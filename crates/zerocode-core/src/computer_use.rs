@@ -12908,6 +12908,34 @@ mod tests {
         assert!(commands.next().is_none());
     }
 
+    /// A window that shows only pixels has no background road: what the skill
+    /// teaches for one parses, and each press says that it takes the desktop.
+    #[test]
+    fn the_presses_taught_for_pixels_take_the_desktop() {
+        let row = include_str!("../../../skills/zerocode-computer/SKILL.md")
+            .split_once("- `empty_tree`:")
+            .and_then(|(_, rest)| rest.split_once("(Windows"))
+            .map(|(row, _)| row.split_whitespace().collect::<Vec<_>>().join(" "))
+            .expect("the road for pixels");
+        let taught: Vec<ComputerCommand> = row
+            .split('`')
+            .filter(|said| said.starts_with("observe ") || said.starts_with("click "))
+            .map(|said| {
+                let said = said
+                    .replace("<app>", "Fixture")
+                    .replace("<id>", "1.2")
+                    .replace("<words>", "Go")
+                    .replace(" N ", " 3 ");
+                parse_command(&words(&said.split(' ').collect::<Vec<_>>()))
+                    .unwrap_or_else(|error| panic!("{said}: {error}"))
+            })
+            .collect();
+        assert_eq!(taught.len(), 3, "a look and two presses: {row}");
+        for press in &taught[1..] {
+            assert_eq!(press.params["foreground"], true, "{row}");
+        }
+    }
+
     #[test]
     fn an_unwritten_grid_cell_is_never_retried_as_letter_keys() {
         let skill = include_str!("../../../skills/zerocode-computer/SKILL.md");
