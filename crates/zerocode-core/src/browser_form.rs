@@ -1191,6 +1191,10 @@ pub struct ReadAside {
     /// Fields past [`BROWSER_FORM_FIELD_CAP`].
     pub more: usize,
     pub wordless: Vec<Wordless>,
+    /// The form's, and its buttons, as `fields` reads them: what a `fill` with
+    /// these handles is held to.
+    pub fingerprint: String,
+    pub actions: Vec<FormAction>,
 }
 
 /// A button or a link that shows no words: the name `click --text` takes, and

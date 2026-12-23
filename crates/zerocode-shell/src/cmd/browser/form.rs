@@ -1438,7 +1438,7 @@ for (const el of zcRoots().flatMap((root) => [...root.querySelectorAll(request.m
   const name = zcWords(zcMarkName(el), request.labelCap);
   if (zcKey(name) && zcInReach(el)) wordless.set(name, (wordless.get(name) || 0) + 1);
 }
-return zcEncode({ ok: true, value: { fields: read.fields, more: read.more,
+return zcEncode({ ok: true, value: { fields: read.fields, more: read.more, fingerprint: read.print, actions: read.actions,
   wordless: [...wordless].map(([name, times]) => ({ name, times })) } }, request.answerCap);
 "#;
 
@@ -2557,9 +2557,19 @@ pub(crate) async fn automate_fields(
 /// How long a read of the whole page waits for what its text leaves out.
 const BROWSER_ASIDE_WAIT: Duration = Duration::from_secs(1);
 
-/// What a read of the whole page ends with ([`aside_lines`]). Its agent asked
-/// for no form, so none is remembered as the one it knows (a press by selector
-/// stays the plain one); a page that does not answer in time adds nothing.
+/// The form a read of the whole page told of is the one its agent knows now,
+/// where it knew one: the `fill` that takes these handles is held to this page
+/// and not to the page before. Where it asked for none it knows none, and a
+/// press by selector stays the plain one.
+pub(crate) fn told_of_form(label: &str, told: &ReadAside) {
+    if known_form(label).is_some() {
+        remember_form(label, &told.fingerprint);
+        remember_buttons(label, &told.actions);
+    }
+}
+
+/// What a read of the whole page ends with ([`aside_lines`]); a page that does
+/// not answer in time adds nothing.
 pub(crate) async fn read_aside(
     app: &AppHandle,
     state: &AppState,
@@ -2581,6 +2591,7 @@ pub(crate) async fn read_aside(
     for field in aside.fields.iter().filter(|field| field.masked) {
         remember_masked(label, &field.handle);
     }
+    told_of_form(label, &aside);
     aside_lines(&aside, text)
 }
 
