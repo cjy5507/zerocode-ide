@@ -34295,10 +34295,8 @@ mod browser_look_settle_pin {
     fn a_read_of_the_whole_page_asks_for_what_its_text_leaves_out() {
         let door = block_after(shipped_backend(), "async fn dispatch_browser_command(");
         let read = block_after(door, "(\"read\", 2) | (\"read\", 3) => {");
-        assert!(
-            read.contains("None => cmd::browser::form::read_aside("),
-            "{read}"
-        );
+        let whole = block_after(read, "if read.selector.is_none() {");
+        assert!(whole.contains("form::read_aside("), "{read}");
         let aside = block_after(
             include_str!("cmd/browser/form.rs"),
             "pub(crate) async fn read_aside(",

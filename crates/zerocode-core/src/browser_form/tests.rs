@@ -307,7 +307,7 @@ fn a_read_ends_with_the_fields_and_the_wordless_buttons_its_text_leaves_out() {
     let text = "Results\nAlbum of mount Geumgang\t1712\nNext to it\n";
     assert_eq!(
         aside_lines(&aside, text),
-        "\n입력 칸 — type·fill이 받는 손잡이로:\n  #q · search · Search... = \"\"\n  #pw · password · Password = (가림)\n(+3칸 — fields)\n\
+        "\n입력 칸 — type·fill이 받는 손잡이로:\n  #q · search · Search... = \"\"\n  #pw · password · Password = (가림)\n(+3칸 — fields)\n\n\
          글자 없는 버튼·링크 — click --text로: Next · Share ×3 · Last page (+1 — marks)\n"
     );
     assert_eq!(aside_lines(&ReadAside::default(), text), "");

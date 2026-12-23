@@ -190,7 +190,7 @@ export const clickScript = (selector) => doorScript({ selector, expect: null }, 
 /* `click --text` (`automate_click_named`): the same press, of the one element the words name. */
 const NAMED_REQUEST = {
   selectors: MARKS_REQUEST.selectors, listens: rustList(CORE, "BROWSER_LISTENING"), besideCap: MARKS_REQUEST.besideCap, plainWordCap: MARKS_REQUEST.plainWordCap,
-  labelCap: rustNumber(DOOR, "NAMED_LABEL_CHARS"), listCap: rustNumber(DOOR, "NAMED_LIST_CAP"), watch: GUEST_KEY,
+  labelCap: rustNumber(DOOR, "NAMED_LABEL_CHARS"), listCap: rustNumber(DOOR, "NAMED_LIST_CAP"), nearCap: rustNumber(DOOR, "NAMED_NEAR_CAP"), watch: GUEST_KEY,
 };
 export const namedScript = ({ words, near = null, nth = null }, held = undefined) => {
   for (const [key, value] of Object.entries(NAMED_REQUEST)) need(`the press by words' ${key}`, value);

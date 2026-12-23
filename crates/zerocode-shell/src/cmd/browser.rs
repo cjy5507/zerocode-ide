@@ -828,6 +828,9 @@ pub(crate) const NOT_ONE_NAMED: &str = "not_one_named";
 /// a name that only holds the words is sent back whole.
 const NAMED_LIST_CAP: usize = 12;
 const NAMED_LABEL_CHARS: usize = 200;
+/// The most controls beside plain words a press on them names: past these the
+/// words stand among many things, and none of them is what the words do.
+const NAMED_NEAR_CAP: usize = 3;
 
 pub(crate) fn page_failure(reply: &serde_json::Value) -> String {
     match reply
@@ -5068,10 +5071,25 @@ const zcNamed = (request) => {
   };
   const to = those.length > 1 && leads(those[0]), same = to && those.every((one) => leads(one) === to);
   const { nth } = request;
+  // A name too long to tell whole says that it is cut.
+  const name = (el) => {
+    const whole = zcWords(zcMarkName(el), Infinity);
+    return whole.length > request.labelCap ? zcCut(whole, request.labelCap) + "…" : whole;
+  };
+  // Plain words may do nothing, and a control beside them what they say (a fold's title): the few of the smallest box
+  // around them that holds any.
+  const nearest = (el) => {
+    for (let at = el; at && !/^(html|body)$/i.test(at.tagName); at = zcAround(at)) {
+      const some = [...at.querySelectorAll(kinds)].filter((each) => !typed(each) && zcMarkName(each) && zcInReach(each));
+      if (some.length) return some.length > request.nearCap ? [] : some.map(name);
+    }
+    return [];
+  };
   const one = nth ? list[nth - 1] : those.length === 1 || same ? those.find((each) => each.top) || those[0] : null;
   if (one && (nth || one.control || !holds.length)) {
     return { element: one.press, own: [one.key, ...(one.key.labels || [])], meant: [...one.meant],
-      told: { epoch: zcEpoch(), control: one.control, others: list.length - (nth ? 1 : those.length) } };
+      told: { epoch: zcEpoch(), control: one.control, others: list.length - (nth ? 1 : those.length),
+        ...(one.control ? {} : { beside: nearest(one.press) }) } };
   }
   // Each is told with the words of its card: the last element around it that holds no other of its kind.
   const card = ({ press, control }) => {
@@ -5079,11 +5097,6 @@ const zcNamed = (request) => {
     let held = press;
     for (let at = zcAround(held); at && !/^(html|body)$/i.test(at.tagName) && !others.some((other) => zcStandsIn(other, at)); at = zcAround(at)) held = at;
     return zcShown(held).join(" ");
-  };
-  // A name too long to tell whole says that it is cut.
-  const name = (el) => {
-    const whole = zcWords(zcMarkName(el), Infinity);
-    return whole.length > request.labelCap ? zcCut(whole, request.labelCap) + "…" : whole;
   };
   const told = (press, control, beside) => ({ role: zcWords(zcMarkRole(press) || (control ? "" : "text"), request.labelCap),
     label: name(press), beside: zcKey(beside) === want ? "" : zcWords(beside, request.besideCap) });
@@ -5993,6 +6006,7 @@ pub(crate) async fn automate_click_named(
                 "plainWordCap": BROWSER_PLAIN_WORD_CAP,
                 "labelCap": NAMED_LABEL_CHARS,
                 "listCap": NAMED_LIST_CAP,
+                "nearCap": NAMED_NEAR_CAP,
                 "watch": settle_watch(),
             }});
             let helpers = format!(
@@ -6006,7 +6020,7 @@ pub(crate) async fn automate_click_named(
             }
             let value = input_value(reply)?;
             let epoch = value["epoch"].as_str().unwrap_or_default().to_string();
-            let beside = named_beside(&value, near.is_some() || nth.is_some());
+            let beside = named_beside(label, words, &value, near.is_some() || nth.is_some());
             let mut report = press_report(&pane, value)?;
             report.settle = Some(settle_after_press(&pane, &epoch, report.pressed_at).await);
             if let Some(limitation) = &mut report.limitation {
@@ -6020,8 +6034,16 @@ pub(crate) async fn automate_click_named(
 
 /// What a press by words says beside its report: that the words were no
 /// control, and that the same words stand elsewhere too — unless the caller
-/// chose among them.
-pub(crate) fn named_beside(value: &serde_json::Value, chosen: bool) -> String {
+/// chose among them. The controls that stand beside such words are named in
+/// the page's fence, with the press that takes one: a fold opens by its
+/// button, not by its title.
+pub(crate) fn named_beside(
+    label: &str,
+    words: &str,
+    value: &serde_json::Value,
+    chosen: bool,
+) -> String {
+    use zerocode_core::agent_browser::{BROWSER_CLI, CLICK_NEAR_FLAG, CLICK_TEXT_FLAG};
     let plain = match value["control"].as_bool() {
         Some(false) => " — 버튼이나 링크가 아닌 글을 눌렀습니다",
         _ => "",
@@ -6032,7 +6054,18 @@ pub(crate) fn named_beside(value: &serde_json::Value, chosen: bool) -> String {
         }
         _ => String::new(),
     };
-    format!("{plain}{others}")
+    let names: Vec<&str> = value["beside"].as_array().map_or_else(Vec::new, |names| {
+        names.iter().filter_map(serde_json::Value::as_str).collect()
+    });
+    let nearest = if names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". 바뀐 것이 없으면 곁의 버튼·링크를 누르세요: {BROWSER_CLI} click {label} {CLICK_TEXT_FLAG} <아래 이름> {CLICK_NEAR_FLAG} \"{words}\"\n{}",
+            zerocode_core::untrusted::fence(label, &names.join("\n"), usize::MAX).trim_end()
+        )
+    };
+    format!("{plain}{others}{nearest}")
 }
 
 /// Why words pressed nothing, and what the page showed for them — its own

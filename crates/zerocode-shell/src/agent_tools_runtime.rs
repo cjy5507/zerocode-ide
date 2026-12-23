@@ -11586,13 +11586,17 @@ async fn dispatch_browser_command(
             });
             match answered {
                 Ok(report) => {
+                    let mut aside = String::new();
                     // A page read whole is the raw inbox's input (t-43992):
                     // handed over before its words are answered, written off
                     // this road.
                     if read.selector.is_none() {
                         cmd::second_brain::feed_read_page(app, pane, &report);
+                        aside =
+                            cmd::browser::form::read_aside(app, &state, &read.label, &report.text)
+                                .await;
                     }
-                    page_said(&read.label, read_words(report))
+                    page_said(&read.label, read_words(report) + &aside)
                 }
                 Err(why) => browser_refused(format!("zerocode-browser: {why}\n")),
             }
