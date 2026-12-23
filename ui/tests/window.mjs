@@ -159,6 +159,7 @@ import { testRightColumnGeist } from "./right-column-geist.mjs";
 import { testDialogShellsGeist } from "./dialog-shells-geist.mjs";
 import { testPhoneAwake } from "./phone-awake.mjs";
 import { testChatList, testChatListKeyed, testNewChat, testNewChatStart } from "./chat-list.mjs";
+import { testAsideFold, testChatListFolds, testSidebarMarks } from "./sidebar-marks.mjs";
 import { testConversationSurfaces } from "./conversation-surfaces.mjs";
 import { testSelfAct } from "./self-act.mjs";
 import { testComputerShare } from "./computer-share.mjs";
@@ -759,6 +760,9 @@ suite("phone-awake", ({ browser, origin, ok }) => testPhoneAwake(browser, origin
 // The T3 Code chat view, stages 2 and 3 (2026-11-08): the sidebar's conversation list, and the 「새 대화」 start page.
 suite("chat-list", ({ browser, origin, ok }) => testChatList(browser, origin, ok));
 suite("chat-list-keyed", ({ browser, origin, ok }) => testChatListKeyed(browser, origin, ok));
+suite("chat-list-folds", ({ browser, origin, ok }) => testChatListFolds(browser, origin, ok));
+suite("aside-fold", ({ browser, origin, ok }) => testAsideFold(browser, origin, ok));
+suite("sidebar-marks", ({ browser, origin, ok }) => testSidebarMarks(browser, origin, ok));
 suite("new-chat", ({ browser, origin, ok }) => testNewChat(browser, origin, ok));
 suite("new-chat-start", ({ browser, origin, ok }) => testNewChatStart(browser, origin, ok));
 // One ground, one box and one send wherever a person talks to an agent: the start page, the conversation, a helper's page (2026-12-21).
@@ -1726,7 +1730,7 @@ await page.evaluate(() => setSettingsOpen(true));
 await page.waitForTimeout(250);
 await page.evaluate(() => showSettingsPane("appearance"));
 const box = await page.evaluate(() => {
-  const input = document.getElementById("show-tasks");
+  const input = document.getElementById("chat-list-sidebar");
   const label = input.nextElementSibling.getBoundingClientRect();
   const panel = document.getElementById("settings-view").getBoundingClientRect();
   return { width: input.getBoundingClientRect().width, label: label.right, panel: panel.right };
@@ -3780,17 +3784,16 @@ ok(
   JSON.stringify(covered),
 );
 
-// Orca 1.4.180 keeps both sidebar-door switches together in Appearance's
-// Window & Sidebar section, while their destination panes stay independent.
 await page.evaluate(() => showSettingsPane("appearance"));
 const settle = 250;
+const switchStood = await page.evaluate(() => document.getElementById("chat-list-sidebar").checked);
 const readSwitch = async (thrown) => {
   await page.evaluate((on) => {
-    document.getElementById("show-tasks").checked = on;
+    document.getElementById("chat-list-sidebar").checked = on;
   }, thrown);
   await page.waitForTimeout(settle);
   return page.evaluate(() => {
-    const box = document.getElementById("show-tasks");
+    const box = document.getElementById("chat-list-sidebar");
     const face = getComputedStyle(box);
     const thumb = getComputedStyle(box, "::before");
     const rect = box.getBoundingClientRect();
@@ -3805,9 +3808,9 @@ const readSwitch = async (thrown) => {
 };
 const thrownOn = await readSwitch(true);
 const thrownOff = await readSwitch(false);
-await page.evaluate(() => {
-  document.getElementById("show-tasks").checked = true;
-});
+await page.evaluate((stood) => {
+  document.getElementById("chat-list-sidebar").checked = stood;
+}, switchStood);
 const toggle = { on: thrownOn, off: thrownOff, wide: thrownOn.wide, tall: thrownOn.tall };
 ok(
   "a sidebar switch is drawn by this window, not by the platform",

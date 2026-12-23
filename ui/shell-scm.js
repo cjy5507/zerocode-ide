@@ -398,12 +398,28 @@ function setPanelFolded(side, on) {
   });
 }
 
+/* The right column comes back as the person left it (`shell.js`, at the boot). Kept at their own press alone: a
+ * browser beside the terminal and 「집중 보기」 fold it for a while. */
+const ASIDE_FOLD_KEY = "zerocode.asideFolded";
+
+function keepAsideFold() {
+  try { localStorage.setItem(ASIDE_FOLD_KEY, folded.aside ? "1" : "0"); } catch { /* it lasts the window */ }
+}
+
+function restoreAsideFold() {
+  try { if (localStorage.getItem(ASIDE_FOLD_KEY) !== "1") return; } catch { return; /* it opens */ }
+  // Marked shut first: it never stood open in this window, so there is nothing to ease.
+  folded.aside = true;
+  setPanelFolded("aside", true);
+}
+
 /* Bring an activity to where it can actually be used: unfold the column it
  * lives in first, because switching a panel the person cannot see is the
  * shortcut appearing to do nothing. `searchMode` is for the chord that means
  * "search", which has to arrive with the field ready to type into. */
 function revealActivity(name, searchMode) {
   setPanelFolded("aside", false);
+  keepAsideFold();
   setActivityItem(name);
   openRailSheet("aside");
   if (searchMode) setFileSearchMode(searchMode);
@@ -574,7 +590,10 @@ function closeRailSheetsOutside(event) {
 function pressPanelToggle(side) {
   if (railSheet[side]) closeRailSheet(side);
   else if (rails.away) openRailSheet(side);
-  else setPanelFolded(side, !folded[side]);
+  else {
+    setPanelFolded(side, !folded[side]);
+    if (side === "aside") keepAsideFold();
+  }
 }
 
 el("toggle-sidebar").addEventListener("click", () => pressPanelToggle("sidebar"));

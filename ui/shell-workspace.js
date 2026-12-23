@@ -17974,6 +17974,8 @@ el("nav-skills").addEventListener("click", openSkillsView);
  * borrowing only the outer insets before splitting into even rows. */
 const navRows = document.querySelector(".nav-rows");
 const navMarks = [...navRows.children].filter((child) => child.classList.contains("nav-row"));
+/* A mark's name, as its button says it. */
+const navName = (row) => row.querySelector("[data-i18n]").textContent;
 function fitNavMarks() {
   const shown = navMarks.filter((mark) => !mark.hidden).length;
   const style = getComputedStyle(navRows);
@@ -18037,7 +18039,8 @@ const CHAT_WAIT_LABELS = {
   failed: { key: "yourTurn.kindFailed", word: "실패" },
   paused: { key: "board.autonomy.paused", word: "일시 정지" },
 };
-/* The groups that stand open; 「오늘 끝남」 starts folded, as in the draft. */
+/* The groups that stand open; 「오늘 끝남」 starts folded, as in the draft. A
+ * group the person folded or opened comes back that way (`chatListNotes.folds`). */
 const chatListOpen = new Set(["pinned", "waiting", "working"]);
 let chatListDrawn = "";
 // What of the drawing stands rows: the time words and the pane in front change no row's height (`white-space: nowrap`).
@@ -18089,15 +18092,22 @@ function readChatListNotes() {
     const held = JSON.parse(localStorage.getItem(CHAT_LIST_STORE) ?? "{}");
     const pinned = new Set(Array.isArray(held.pinned) ? held.pinned.filter((key) => typeof key === "string") : []);
     const away = new Map(Object.entries(held.away ?? {}).filter(([, state]) => typeof state === "string"));
+    const folds = new Map(Object.entries(held.folds ?? {}).filter(([, open]) => typeof open === "boolean"));
     trimCollection(pinned, CHAT_LIST_NOTE_LIMIT);
     trimCollection(away, CHAT_LIST_NOTE_LIMIT);
-    return { pinned, away };
+    return { pinned, away, folds };
   } catch {
-    return { pinned: new Set(), away: new Map() };
+    return { pinned: new Set(), away: new Map(), folds: new Map() };
   }
 }
 
 const chatListNotes = readChatListNotes();
+for (const [name, open] of chatListNotes.folds) standChatGroupOpen(name, open);
+
+function standChatGroupOpen(name, open) {
+  if (open) chatListOpen.add(name);
+  else chatListOpen.delete(name);
+}
 
 function keepChatListNotes() {
   trimCollection(chatListNotes.pinned, CHAT_LIST_NOTE_LIMIT);
@@ -18106,6 +18116,7 @@ function keepChatListNotes() {
     localStorage.setItem(CHAT_LIST_STORE, JSON.stringify({
       pinned: [...chatListNotes.pinned],
       away: Object.fromEntries(chatListNotes.away),
+      folds: Object.fromEntries(chatListNotes.folds),
     }));
   } catch {
     // The notes last for this window.
@@ -18642,8 +18653,11 @@ function chatListGroupNode(group) {
   head.append(mark, words, count, chevron);
   head.addEventListener("click", (event) => {
     if (event.detail > 1) return;
-    if (chatListOpen.has(group.name)) chatListOpen.delete(group.name);
-    else chatListOpen.add(group.name);
+    const open = !chatListOpen.has(group.name);
+    standChatGroupOpen(group.name, open);
+    // Kept at the press alone: what 「집중 보기」 opens for a while is not the person's fold.
+    chatListNotes.folds.set(group.name, open);
+    keepChatListNotes();
     paintChatList();
   });
   node.append(head);

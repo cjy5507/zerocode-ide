@@ -8807,21 +8807,26 @@ fn putting_a_task_source_away_leaves_a_way_back() {
     }
 }
 
-/// Putting a shortcut row away leaves a way back.
+/// Putting a sidebar mark away leaves a way back.
 ///
-/// Orca keeps these two behind `showTasksButton`/`showAutomationsButton`
-/// and offers `Hide from sidebar` on the row itself (1-k). Only half of
-/// that pair is a feature: a hide with no way back does not put a
-/// destination away, it removes one — and this window has no other route
-/// to either row, so the gesture and the switch have to exist together.
+/// A hide with no way back does not put a destination away, it removes one.
+/// So one menu holds every mark with a tick, and two doors raise it: a right
+/// click on the strip, and a button in settings that stands when the strip
+/// has nothing left to click.
 #[test]
 fn putting_a_shortcut_row_away_leaves_a_way_back() {
     let window = window_source();
     let markup = include_str!("../../../ui/index.html");
 
+    let menu = block_after(window, "function openShortcutMenu(x, y, opener = null) {");
     assert!(
-        window.contains("t(\"sidebar.hideFromSidebar\", "),
-        "no row offers to put itself away"
+        menu.contains("SHORTCUT_ROWS.") && menu.contains("setShortcutHidden(name, "),
+        "the menu does not put away and bring back every mark:\n{menu}"
+    );
+    assert_eq!(
+        window.matches("openShortcutMenu(").count(),
+        3,
+        "the menu has a door besides the strip's right click and the setting's button"
     );
     assert_canonical_setting_round_trip(
         shipped_backend(),
@@ -8833,9 +8838,7 @@ fn putting_a_shortcut_row_away_leaves_a_way_back() {
         "hidden_shortcuts",
         "snapshot.hidden_shortcuts ?? []",
     );
-    // Every row the backend will store is a row this dialog can switch
-    // back on. Read from `SHORTCUTS` rather than repeated, so adding a
-    // third row to that list fails here until it has a switch.
+    // The way back that does not need the strip.
     let appearance_start = markup
         .find("<section class=\"settings-pane\" data-pane=\"appearance\"")
         .expect("Appearance settings pane is absent");
@@ -8843,23 +8846,22 @@ fn putting_a_shortcut_row_away_leaves_a_way_back() {
     let appearance_end = appearance_tail[1..]
         .find("<section class=\"settings-pane\" data-pane=")
         .map_or(appearance_tail.len(), |offset| offset + 1);
-    let appearance = &appearance_tail[..appearance_end];
-    for name in SHORTCUTS {
-        let control = format!("id=\"show-{name}\"");
-        assert!(
-            appearance.contains(&control),
-            "`{name}` can be hidden and nothing in settings brings it back"
-        );
-        assert_eq!(
-            markup.matches(&control).count(),
-            1,
-            "`{name}` visibility has more than one settings owner"
-        );
-    }
-    // The markup starts both rows hidden. `boot()` cannot know which ones
-    // were put away until `boot_report` answers, and a row painted first
+    assert!(
+        appearance_tail[..appearance_end].contains("id=\"sidebar-icons\""),
+        "with every mark put away, nothing in settings brings one back"
+    );
+    // The strip's marks and the names the backend keeps are one list, so a
+    // mark added to the strip can be put away as well.
+    let strip: Vec<&str> = markup
+        .split("<button class=\"nav-row\" id=\"nav-")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert_eq!(strip, SHORTCUTS, "the strip and `SHORTCUTS` disagree");
+    // The markup starts every mark hidden. `boot()` cannot know which ones
+    // were put away until `boot_report` answers, and a mark painted first
     // and hidden a tick later is the exact flash `hidden` in the markup
-    // is for — `paintShortcuts` only ever turns it back off.
+    // is for — `paintShortcuts` turns it off for the ones that stand.
     for row in SHORTCUTS {
         let id = format!("nav-{row}");
         let opening = markup

@@ -3649,19 +3649,31 @@ async function reopenRecentPlace(place) {
   }
 }
 
-/* The doors ⌘J lists under 「이동」: the ones the sidebar already has. A door
+/* The doors ⌘J lists under 「이동」. Before a word is typed it names the ones the
+ * sidebar shows, short of the six it never listed (`typed`); a word finds every
+ * door, the marks put away from the sidebar too (`mark`, its row there). A door
  * with no screen yet (`open: null`) is not drawn; the table needs one line
  * when its screen lands. */
+const navDoor = (mark, open, more = {}) => {
+  const row = el(`nav-${mark}`);
+  return { id: mark, mark, typed: true, icon: row.querySelector("use").getAttribute("href"), label: () => navName(row), open, ...more };
+};
 const GO_PLACES = Object.freeze([
   // The 「새 대화」 start screen (2026-11-08, the T3 Code chat view, stage 3): the sidebar list's own first door,
   // listed while the list stands — this group names only the doors the sidebar has.
   { id: "newchat", icon: "#i-plus", label: () => t("chatList.new", "새 대화"), shown: () => chatListShown(), open: () => startNewConversation() },
-  { id: "board", icon: "#i-tasks", label: () => t("board.tasks.heading", "작업 상황판"), open: () => showAgentBoard() },
-  { id: "inbox", icon: "#i-bell", label: () => t("palette.goInbox", "받은 편지함"), open: () => openInboxView() },
-  { id: "artifacts", icon: "#i-ft-file-box", label: () => t("sidebar.artifacts", "아티팩트"), open: () => el("nav-artifacts").click() },
-  { id: "automations", icon: "#i-calendar-clock", label: () => t("sidebar.automations", "자동화"), shown: () => !el("nav-automations").hidden, open: () => el("nav-automations").click() },
-  { id: "vault", icon: "#i-archive", label: () => t("sidebar.vault", "보관함"), open: () => el("nav-vault").click() },
-  { id: "skills", icon: "#i-sparkles", label: () => t("skills.title", "스킬"), open: () => el("nav-skills").click() },
+  { id: "board", mark: "agents", icon: "#i-tasks", label: () => t("board.tasks.heading", "작업 상황판"), open: () => showAgentBoard() },
+  { id: "inbox", mark: "inbox", icon: "#i-bell", label: () => t("palette.goInbox", "받은 편지함"), open: () => openInboxView() },
+  { id: "artifacts", mark: "artifacts", icon: "#i-ft-file-box", label: () => t("sidebar.artifacts", "아티팩트"), open: () => el("nav-artifacts").click() },
+  { id: "automations", mark: "automations", icon: "#i-calendar-clock", label: () => t("sidebar.automations", "자동화"), open: () => el("nav-automations").click() },
+  { id: "vault", mark: "vault", icon: "#i-archive", label: () => t("sidebar.vault", "보관함"), open: () => el("nav-vault").click() },
+  { id: "skills", mark: "skills", icon: "#i-sparkles", label: () => t("skills.title", "스킬"), open: () => el("nav-skills").click() },
+  navDoor("tasks", () => setTaskOpen(true), { shown: () => !el("nav-tasks").disabled }),
+  navDoor("bots", () => el("nav-bots").click()),
+  navDoor("knowledge", () => openWorkbenchView("knowledge"), { shown: () => secondBrainVault !== "" }),
+  navDoor("jev", () => openJevView()),
+  navDoor("board", () => { workbenchScopes.workspaces = null; setWorkspaceBoardOpen(true); }),
+  navDoor("mobile", () => el("nav-mobile").click()),
   { id: "settings", icon: "#i-gear", label: () => t("app.settings", "설정"), open: () => setSettingsOpen(true) },
 ]);
 
@@ -3764,7 +3776,8 @@ const FINDERS = {
         .map((place, at) => ({ group: "recent", place, number: at + 1 }))
         .filter((item) => named(item.place.label));
       const go = GO_PLACES
-        .filter((place) => place.open && (place.shown?.() ?? true) && named(place.label()))
+        .filter((place) => place.open && (place.shown?.() ?? true) && named(place.label())
+          && (needle !== "" || !(place.typed || hiddenShortcuts.has(place.mark))))
         .map((place) => ({ group: "go", place }));
       const trees = worktrees
         .filter(
