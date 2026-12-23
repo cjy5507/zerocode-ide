@@ -758,7 +758,7 @@ async fn suggest_at(cwd: PathBuf, task: String, session: Option<String>) -> Opti
     }
     let mode = asking_mode(&cwd, &SKILL_SUGGESTION)?;
     let acting = mode.applies_with(runtime::jev_seat_applies(&cwd, &SKILL_SUGGESTION));
-    let skills = runtime::discover_skills(&cwd);
+    let skills = runtime::discover_all_skills(&cwd);
     let candidates = skill_candidates(&skills);
     if candidates.is_empty() {
         return acting.then(|| suggestion_note(None));

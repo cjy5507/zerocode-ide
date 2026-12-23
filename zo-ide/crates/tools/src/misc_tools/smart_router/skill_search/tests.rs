@@ -424,7 +424,7 @@ fn skill_search_request_cost() {
         |_| std::env::current_dir().expect("cwd"),
         PathBuf::from,
     );
-    let skills = runtime::discover_skills(&cwd);
+    let skills = runtime::discover_all_skills(&cwd);
     assert!(!skills.is_empty(), "no skills discovered");
 
     let held = runtime::skill_rank::skill_candidates(&skills);

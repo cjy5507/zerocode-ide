@@ -389,7 +389,7 @@ pub(crate) fn execute_skill_search_for_session(
             )))
         }
     };
-    let installed = runtime::discover_skills(cwd);
+    let installed = runtime::discover_all_skills(cwd);
     let searched = super::smart_router::skill_search_for_session(cwd, task, &installed, session);
     // What the turn does next is this seat's only evidence, so the names the
     // JUDGMENT gave are remembered before any skill is loaded — not the ones
@@ -515,7 +515,7 @@ pub(crate) fn execute_skill_load(
     if input.names.is_empty() {
         return Err(ToolError::InvalidInput("names must not be empty".into()));
     }
-    let installed = runtime::discover_skills(cwd);
+    let installed = runtime::discover_all_skills(cwd);
     let names: Vec<String> = installed.iter().map(|skill| skill.name.clone()).collect();
     let mut skills = Vec::new();
     let mut unknown = Vec::new();
@@ -1159,6 +1159,27 @@ mod tests {
         assert_eq!(output.ranked_by, zerocode_core::jev::ROUTE_USE_FALLBACK);
         assert!(output.skills[0].confidence.is_none(), "a word count is not a confidence");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A skill the prompt's index has no room for (it lists 32) is found by the
+    /// search and by the load.
+    #[test]
+    fn a_skill_past_the_prompt_index_is_found_and_loaded() {
+        let fill: Vec<String> = (0..40).map(|n| format!("zqfill{n:02}")).collect();
+        let mut planted: Vec<(&str, &str)> = fill.iter().map(|name| (name.as_str(), "Bakes bread")).collect();
+        planted.push(("zqlast", "Runs the zqneedle pipeline"));
+        let (root, cwd) = project_with_skills(&planted);
+        let found = execute_skill_search(
+            &SkillSearchInput { task: "zqneedle pipeline".to_string(), max_skills: Some(1) },
+            &cwd,
+        )
+        .expect("a search");
+        let loaded = execute_skill_load(&SkillLoadInput { names: vec!["zqlast".to_string()] }, &cwd)
+            .expect("a load");
+        let _ = std::fs::remove_dir_all(root);
+        for skills in [&found.skills, &loaded.skills] {
+            assert_eq!(skills.first().map(|skill| skill.skill.as_str()), Some("zqlast"));
+        }
     }
 
     /// A cap the search does not offer is refused rather than clamped: a

@@ -1095,25 +1095,17 @@ fn discover_memory_index(cwd: &Path) -> Option<ContextFile> {
     None
 }
 
+/// The skills the system prompt's `# Available skills` index may list: as many
+/// of [`discover_all_skills`] as that section's token budget has room for.
 fn discover_skills_index(cwd: &Path) -> Vec<SkillIndexEntry> {
-    discover_skills_index_inner(cwd)
+    discover_skills_up_to(cwd, MAX_SKILL_INDEX_ENTRIES)
 }
 
-/// Discover the active project + global skills for `cwd` — the same set the
-/// system prompt's `# Available skills` index lists (proposed skills excluded).
-/// Public so the turn-start suggestion and the skill tools can re-scan
-/// without rebuilding the whole prompt; re-scanning each turn matches Claude
-/// Code/Codex live change detection.
-#[must_use]
-pub fn discover_skills(cwd: &Path) -> Vec<SkillIndexEntry> {
-    discover_skills_index_inner(cwd)
-}
-
-/// Every active skill `cwd` can call by name: [`discover_skills`] without the
-/// prompt index's cap (`MAX_SKILL_INDEX_ENTRIES`). The cap is the system
-/// prompt's token budget; a list a person scrolls (the `/` popup, `zo
-/// commands`) and a name a person types owe nothing to it, and a machine with
-/// zo's own skills and the window's common store holds more than 32.
+/// Every active skill `cwd` can call by name (proposed drafts excluded). The
+/// prompt index's cap (`MAX_SKILL_INDEX_ENTRIES`) is the system prompt's token
+/// budget; a search, a load, a list a person scrolls (the `/` popup, `zo
+/// commands`) and a name a person types owe nothing to it. The folders are read
+/// on every call, so a skill added while a session runs is found.
 #[must_use]
 pub fn discover_all_skills(cwd: &Path) -> Vec<SkillIndexEntry> {
     discover_skills_up_to(cwd, usize::MAX)
@@ -1124,10 +1116,6 @@ pub fn discover_all_skills(cwd: &Path) -> Vec<SkillIndexEntry> {
 #[must_use]
 pub fn skill_body(content: &str) -> &str {
     parse_frontmatter(content).map_or(content, |(_fields, body)| body)
-}
-
-fn discover_skills_index_inner(cwd: &Path) -> Vec<SkillIndexEntry> {
-    discover_skills_up_to(cwd, MAX_SKILL_INDEX_ENTRIES)
 }
 
 fn discover_skills_up_to(cwd: &Path, cap: usize) -> Vec<SkillIndexEntry> {

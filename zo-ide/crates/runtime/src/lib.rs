@@ -336,7 +336,7 @@ pub use permissions::{
     PermissionRequest, ReadOnlyHold, RuleToolName, TemporaryAllowGrant,
 };
 pub use prompt::{
-    discover_all_skills, discover_skills, load_system_prompt, load_system_prompt_for_main,
+    discover_all_skills, load_system_prompt, load_system_prompt_for_main,
     load_system_prompt_for_main_with_mode, load_system_prompt_for_main_with_mode_and_reach,
     output_style, prepend_bullets, skill_body, skill_search_roots,
     split_system_with_identity, teaches_clarifying_questions, ContextFile, ProjectContext,

@@ -141,7 +141,7 @@ pub(crate) fn person_attached_tools(cwd: &Path, mcp_config: Option<&Path>) -> bo
     if !plugin_tools.is_ok_and(|tools| tools.is_empty()) {
         return true;
     }
-    !runtime::discover_skills(cwd).is_empty()
+    !runtime::discover_all_skills(cwd).is_empty()
 }
 
 /// The settings a session opened in `cwd` loads, with the launch's
