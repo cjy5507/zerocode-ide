@@ -2691,8 +2691,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         };
         let request = self.compaction_summary_request(&plan, focus);
         let raw_summary =
-            Self::request_compaction_summary_async(&async_client, request, id_gen, progress)
-                .await?;
+            request_compaction_summary_async(&async_client, request, id_gen, progress).await?;
         let raw_summary = Self::faithful_summary_or_local(raw_summary, &plan);
         Ok(apply_compaction(plan, &raw_summary))
     }
@@ -2851,137 +2850,137 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         else {
             return Err(RuntimeError::new(summary_deadline_reason()));
         };
-        Self::summary_text_from_events(events)
+        summary_text_from_events(events)
     }
+}
 
-    /// Async sibling of [`Self::request_compaction_summary`]. Drives the summary
-    /// through the async client so the round-trip await-suspends and the
-    /// drive-loop `select!` keeps servicing render/reveal/input. The summary is
-    /// internal (it rewrites the system prompt, never the transcript), so its
-    /// text is only counted; how the request stands — its phases and the
-    /// provider's notices — goes on to `progress`, as a turn request's does.
-    /// The whole wait ends at [`COMPACTION_SUMMARY_DEADLINE`].
-    async fn request_compaction_summary_async(
-        async_client: &Arc<dyn AsyncApiClient>,
-        request: ApiRequest,
-        id_gen: &BlockIdGen,
-        progress: Option<&mpsc::Sender<RenderBlock>>,
-    ) -> Result<String, RuntimeError> {
-        let (sink_tx, mut sink_rx) = mpsc::channel::<RenderBlock>(64);
-        let progress_tx = progress.cloned();
-        // The summary's wait is named the way a turn's request is: the status
-        // line counts it from here until the first characters (t-68694).
-        if let Some(tx) = &progress_tx {
-            let _ = tx
-                .send(RenderBlock::StreamPhase(StreamPhase::RequestSent { attempt: 1 }))
-                .await;
-        }
-        // P2: the summary's own deltas never reach the transcript, but their
-        // volume is the only live progress signal a multi-minute compaction
-        // has — fold a throttled counter into the spinner via the id-less
-        // `CompactionProgress` block (the `Usage` precedent: live ledger only).
-        let drain = tokio::spawn(async move {
-            let mut streamed_chars: u64 = 0;
-            let mut last_reported: Option<u64> = None;
-            while let Some(block) = sink_rx.recv().await {
-                // The summarizer's reasoning counts as well as its text: at a
-                // high effort a summary's first minute is thinking, and a
-                // counter that waits for text reads as a stall (t-10956).
-                if let RenderBlock::TextDelta { text, .. } | RenderBlock::Reasoning { text, .. } =
-                    &block
-                {
-                    streamed_chars += text.chars().count() as u64;
-                    // The first characters end the wait at once; after them,
-                    // every 2,000 more.
-                    let due = last_reported.map_or(streamed_chars > 0, |last| {
-                        streamed_chars.saturating_sub(last) >= 2_000
-                    });
-                    if due {
-                        last_reported = Some(streamed_chars);
-                        if let Some(tx) = &progress_tx {
-                            let _ = tx
-                                .send(RenderBlock::CompactionProgress { streamed_chars })
-                                .await;
-                        }
-                    }
-                } else if matches!(block, RenderBlock::StreamPhase(_) | RenderBlock::System { .. }) {
-                    // How the request stands — a retry, a quiet stretch — and
-                    // the provider's notices about it (a reconnect, a wait for
-                    // a login) are the person's to see, as a turn's are. A
-                    // quiet stretch is the compaction's wait, not the model
-                    // reasoning: the turn stopped to compact (t-71285).
-                    let block = match block {
-                        RenderBlock::StreamPhase(StreamPhase::QuietReasoning { since_secs }) => {
-                            RenderBlock::StreamPhase(StreamPhase::QuietWaiting { since_secs })
-                        }
-                        block => block,
-                    };
+/// Async sibling of `request_compaction_summary`. Drives the summary
+/// through the async client so the round-trip await-suspends and the
+/// drive-loop `select!` keeps servicing render/reveal/input. The summary is
+/// internal (it rewrites the system prompt, never the transcript), so its
+/// text is only counted; how the request stands — its phases and the
+/// provider's notices — goes on to `progress`, as a turn request's does.
+/// The whole wait ends at [`COMPACTION_SUMMARY_DEADLINE`].
+async fn request_compaction_summary_async(
+    async_client: &Arc<dyn AsyncApiClient>,
+    request: ApiRequest,
+    id_gen: &BlockIdGen,
+    progress: Option<&mpsc::Sender<RenderBlock>>,
+) -> Result<String, RuntimeError> {
+    let (sink_tx, mut sink_rx) = mpsc::channel::<RenderBlock>(64);
+    let progress_tx = progress.cloned();
+    // The summary's wait is named the way a turn's request is: the status
+    // line counts it from here until the first characters (t-68694).
+    if let Some(tx) = &progress_tx {
+        let _ = tx
+            .send(RenderBlock::StreamPhase(StreamPhase::RequestSent { attempt: 1 }))
+            .await;
+    }
+    // P2: the summary's own deltas never reach the transcript, but their
+    // volume is the only live progress signal a multi-minute compaction
+    // has — fold a throttled counter into the spinner via the id-less
+    // `CompactionProgress` block (the `Usage` precedent: live ledger only).
+    let drain = tokio::spawn(async move {
+        let mut streamed_chars: u64 = 0;
+        let mut last_reported: Option<u64> = None;
+        while let Some(block) = sink_rx.recv().await {
+            // The summarizer's reasoning counts as well as its text: at a
+            // high effort a summary's first minute is thinking, and a
+            // counter that waits for text reads as a stall (t-10956).
+            if let RenderBlock::TextDelta { text, .. } | RenderBlock::Reasoning { text, .. } =
+                &block
+            {
+                streamed_chars += text.chars().count() as u64;
+                // The first characters end the wait at once; after them,
+                // every 2,000 more.
+                let due = last_reported.map_or(streamed_chars > 0, |last| {
+                    streamed_chars.saturating_sub(last) >= 2_000
+                });
+                if due {
+                    last_reported = Some(streamed_chars);
                     if let Some(tx) = &progress_tx {
-                        let _ = tx.send(block).await;
+                        let _ = tx
+                            .send(RenderBlock::CompactionProgress { streamed_chars })
+                            .await;
                     }
                 }
-            }
-        });
-        let result = tokio::time::timeout(
-            COMPACTION_SUMMARY_DEADLINE,
-            async_client.stream_async(request, sink_tx, id_gen.next()),
-        )
-        .await;
-        let Ok(events) = result else {
-            // The deadline dropped the request. Nothing more of it is worth
-            // forwarding, and a sender it left behind must not hold the turn
-            // past its deadline.
-            drain.abort();
-            return Err(RuntimeError::new(summary_deadline_reason()));
-        };
-        // `sink_tx` moved into `stream_async`; when its future resolves the
-        // sender drops, closing the channel so the drain task ends.
-        let _ = drain.await;
-        Self::summary_text_from_events(events?)
-    }
-
-    /// Reduce a compaction summarizer's event stream to its `<summary>` text,
-    /// rejecting tool use, missing stop, empty, or unstructured output. Shared
-    /// by the sync and async summary paths.
-    fn summary_text_from_events(
-        events: impl IntoIterator<Item = AssistantEvent>,
-    ) -> Result<String, RuntimeError> {
-        let mut text = String::new();
-        let mut saw_stop = false;
-
-        for event in events {
-            match event {
-                AssistantEvent::TextDelta(delta) => text.push_str(&delta),
-                AssistantEvent::MessageStop => saw_stop = true,
-                AssistantEvent::ToolUse { .. } => {
-                    return Err(RuntimeError::new(SUMMARY_CALLED_A_TOOL));
+            } else if matches!(block, RenderBlock::StreamPhase(_) | RenderBlock::System { .. }) {
+                // How the request stands — a retry, a quiet stretch — and
+                // the provider's notices about it (a reconnect, a wait for
+                // a login) are the person's to see, as a turn's are. A
+                // quiet stretch is the compaction's wait, not the model
+                // reasoning: the turn stopped to compact (t-71285).
+                let block = match block {
+                    RenderBlock::StreamPhase(StreamPhase::QuietReasoning { since_secs }) => {
+                        RenderBlock::StreamPhase(StreamPhase::QuietWaiting { since_secs })
+                    }
+                    block => block,
+                };
+                if let Some(tx) = &progress_tx {
+                    let _ = tx.send(block).await;
                 }
-                // The summarizer's own reasoning is not part of its summary text.
-                AssistantEvent::Thinking { .. }
-                | AssistantEvent::RedactedThinking { .. }
-                | AssistantEvent::Usage(_)
-                | AssistantEvent::PromptCache(_)
-                | AssistantEvent::StopReason(_)
-                | AssistantEvent::ThoughtSignature(_)
-                | AssistantEvent::ProviderState(_)
-                | AssistantEvent::ReasoningReplay(_)
-                | AssistantEvent::Model(_)
-                | AssistantEvent::RefusalCategory(_) => {}
             }
         }
+    });
+    let result = tokio::time::timeout(
+        COMPACTION_SUMMARY_DEADLINE,
+        async_client.stream_async(request, sink_tx, id_gen.next()),
+    )
+    .await;
+    let Ok(events) = result else {
+        // The deadline dropped the request. Nothing more of it is worth
+        // forwarding, and a sender it left behind must not hold the turn
+        // past its deadline.
+        drain.abort();
+        return Err(RuntimeError::new(summary_deadline_reason()));
+    };
+    // `sink_tx` moved into `stream_async`; when its future resolves the
+    // sender drops, closing the channel so the drain task ends.
+    let _ = drain.await;
+    summary_text_from_events(events?)
+}
 
-        if !saw_stop {
-            return Err(RuntimeError::new(SUMMARY_WITHOUT_STOP));
-        }
-        if text.trim().is_empty() {
-            return Err(RuntimeError::new(SUMMARY_WITHOUT_TEXT));
-        }
-        if !text.contains("<summary>") {
-            return Err(RuntimeError::new(SUMMARY_UNSTRUCTURED));
-        }
+/// Reduce a compaction summarizer's event stream to its `<summary>` text,
+/// rejecting tool use, missing stop, empty, or unstructured output. Shared
+/// by the sync and async summary paths.
+fn summary_text_from_events(
+    events: impl IntoIterator<Item = AssistantEvent>,
+) -> Result<String, RuntimeError> {
+    let mut text = String::new();
+    let mut saw_stop = false;
 
-        Ok(text)
+    for event in events {
+        match event {
+            AssistantEvent::TextDelta(delta) => text.push_str(&delta),
+            AssistantEvent::MessageStop => saw_stop = true,
+            AssistantEvent::ToolUse { .. } => {
+                return Err(RuntimeError::new(SUMMARY_CALLED_A_TOOL));
+            }
+            // The summarizer's own reasoning is not part of its summary text.
+            AssistantEvent::Thinking { .. }
+            | AssistantEvent::RedactedThinking { .. }
+            | AssistantEvent::Usage(_)
+            | AssistantEvent::PromptCache(_)
+            | AssistantEvent::StopReason(_)
+            | AssistantEvent::ThoughtSignature(_)
+            | AssistantEvent::ProviderState(_)
+            | AssistantEvent::ReasoningReplay(_)
+            | AssistantEvent::Model(_)
+            | AssistantEvent::RefusalCategory(_) => {}
+        }
     }
+
+    if !saw_stop {
+        return Err(RuntimeError::new(SUMMARY_WITHOUT_STOP));
+    }
+    if text.trim().is_empty() {
+        return Err(RuntimeError::new(SUMMARY_WITHOUT_TEXT));
+    }
+    if !text.contains("<summary>") {
+        return Err(RuntimeError::new(SUMMARY_UNSTRUCTURED));
+    }
+
+    Ok(text)
 }
 
 /// The tier-1 trim priced at the session model's cache rates (t-78937 Z1).
