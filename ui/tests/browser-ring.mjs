@@ -20,6 +20,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { arriveScript } from "./browser-scripts.mjs";
 import { chromium } from "./playwright-chromium.mjs";
 
 const UI = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -56,6 +57,12 @@ const site = createServer((request, response) => {
     case "/ok":
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ answered: true }));
+      return;
+    case "/slow":
+      // Its headers come at once, its body half a second later.
+      response.writeHead(200, { "content-type": "text/plain" });
+      response.write("first");
+      setTimeout(() => response.end("last"), 500);
       return;
     case "/img-ok.png":
       response.writeHead(200, { "content-type": "image/png" });
@@ -302,6 +309,56 @@ await test("XHR is observed through its own loadend, and the page's handlers sti
   assert(row && row.method === "PUT" && row.status === 404 && row.ok === false, "XHR row", held.entries);
   assert(row.url === `${origin}/missing?sessionId=%5Bredacted%5D&keep=1`, "XHR url not scrubbed", row.url);
   assert(!JSON.stringify(held).includes("payload-never-recorded"), "a body crossed into the ring");
+});
+
+await test("what an act set off is told by when it was asked for and when it came — a fetch by its headers", async () => {
+  await page.evaluate((origin) => fetch(`${origin}/ok`), origin);
+  await settle();
+  const since = Date.now() + 1;
+  await page.waitForTimeout(5);
+  const facts = async (from = page, leaves = false) => JSON.parse(await from.evaluate(arriveScript(since, leaves))).value;
+  const before = await facts();
+  assert(before.asked.length === 0 && before.born > 0 && before.born < since && before.now >= since, "what was asked for before the act is told", before);
+  assert(before.loading === false && Number.isInteger(before.still) && before.still >= 0, "the document's own facts", before);
+  await page.evaluate((origin) => {
+    window.slow = fetch(`${origin}/slow`);
+    const xhr = new XMLHttpRequest();
+    window.drawn = new Promise((done) => { xhr.onloadend = done; });
+    xhr.open("GET", `${origin}/ok`);
+    window.flying = () => xhr.send();
+    window.flying();
+  }, origin);
+  const during = await facts();
+  assert(during.asked.length === 2 && during.asked.every(([begin]) => begin >= since), "two were asked for", during);
+  const early = await page.evaluate(async () => { const answer = await window.slow; await window.drawn; window.body = answer.text(); return true; });
+  const after = await facts();
+  assert(early && after.asked.length === 2 && after.asked.every(([begin, end]) => end >= begin), "both came: the fetch before its body did", after);
+  await page.evaluate(() => window.body);
+  // One whose `send` threw is not on its way.
+  const refused = await page.evaluate(({ key, since }) => {
+    try { new XMLHttpRequest().send(); } catch (_) { return window[key].ring.going(since).asked.filter(([, end]) => end === null).length; }
+    return "sent";
+  }, { key: GUEST_KEY, since });
+  assert(refused === 0, "a request that never left is waited for", refused);
+  // One still on its way has no end, and a page without a ring says so of nothing.
+  const flying = await page.evaluate(({ key, since }) => { fetch("/slow?again"); return window[key].ring.going(since).asked.at(-1); }, { key: GUEST_KEY, since });
+  assert(flying[0] >= since && flying[1] === null, "one on its way has no end", flying);
+  const bare = await browser.newPage();
+  try {
+    await bare.setContent("<!doctype html><p>bare</p>");
+    const none = await facts(bare);
+    assert(none.born === 0 && none.asked.length === 0 && none.loading === false, "a page without a ring", none);
+    // A tab on its way to an address stands on the blank page until it leaves for it.
+    assert((await facts(bare, true)).loading === true, "the blank page a tab began with was taken for the page it was opened for");
+  } finally { await bare.close(); }
+  // A document stands still from when its watch began, however late the clock is read again.
+  const ticking = await browser.newPage();
+  try {
+    await ticking.evaluate(() => { let at = 0; performance.now = () => (at += 1); });
+    const { still } = await facts(ticking);
+    assert(still >= 0, "a document stood still for less than no time", still);
+  } finally { await ticking.close(); }
+  return `${after.asked.map(([begin, end]) => end - begin).join(", ")} ms`;
 });
 
 await test("images and other resources arrive by PerformanceObserver with their status", async () => {

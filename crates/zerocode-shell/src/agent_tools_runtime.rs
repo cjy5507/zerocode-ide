@@ -10934,10 +10934,10 @@ pub(super) fn found_answer(
     }
 }
 
-/// The look a press by name (`click --text`) is found on, made by the door's
+/// The look a press by words (`click --text`) stands on, made by the door's
 /// own `marks` where the tab stands as its agent left it (`admits_a_name`):
-/// its agent sends one command, and the press is proved against that look as
-/// any press by number is. The refusal, when there is no look to press on.
+/// its agent sends one command, and the press is admitted against that look
+/// as any press is. The refusal, when there is no look to press on.
 async fn look_for_name(
     app: &AppHandle,
     argv: &[String],
@@ -10958,6 +10958,46 @@ async fn look_for_name(
     (looked.exit_code != 0).then_some(looked)
 }
 
+/// `open <url> --read`: an `open`, and the `read` an agent sends right behind
+/// it, for one asking. The two keep inside the door's one budget, so a page
+/// slow to come never costs the agent its tab's name.
+async fn open_and_read(
+    app: &AppHandle,
+    url: &str,
+    pane: Option<&str>,
+) -> zerocode_hookd::TeamAnswer {
+    let until = tokio::time::Instant::now() + cmd::browser::BROWSER_DOOR_BUDGET;
+    let open = ["open", url].map(str::to_string);
+    let opened = Box::pin(answer_browser_command(app, &open, pane, None, &mut None)).await;
+    let Some(label) = zerocode_core::agent_browser::opened_browser_label(&opened.stdout) else {
+        return opened;
+    };
+    let read = ["read", label].map(str::to_string);
+    let read = tokio::time::timeout_at(
+        until,
+        Box::pin(answer_browser_command(app, &read, pane, None, &mut None)),
+    )
+    .await;
+    opened_and_read(label, read.ok())
+}
+
+/// Its answer: the tab first, on its own line as `open` says it, then what the
+/// page shows — or why nothing was read (`None`: the page had not come yet)
+/// and what to send for it. The tab is open either way, so it is no refusal.
+pub(super) fn opened_and_read(
+    label: &str,
+    read: Option<zerocode_hookd::TeamAnswer>,
+) -> zerocode_hookd::TeamAnswer {
+    let shown = match read {
+        Some(read) if read.exit_code == 0 => read.stdout,
+        unread => format!(
+            "{}아직 읽지 못했습니다 — zerocode-browser read {label}\n",
+            unread.map_or_else(String::new, |refused| refused.stderr)
+        ),
+    };
+    browser_said(cmd::browser::open_answer(label, true) + &shown)
+}
+
 pub(super) async fn answer_browser_command(
     app: &AppHandle,
     argv: &[String],
@@ -10971,6 +11011,9 @@ pub(super) async fn answer_browser_command(
             Err(error) => return browser_refused(format!("zerocode-browser: {error}\n")),
         };
     let argv = &command.argv;
+    if let Some(url) = zerocode_core::agent_browser::opens_and_reads(argv) {
+        return open_and_read(app, url, pane).await;
+    }
     let expected_revision = command.workspace_revision;
     let state = app.state::<AppState>();
     let actor = step_actor(app, pane);
@@ -11075,7 +11118,35 @@ pub(super) async fn answer_browser_command(
     // — the person takes it, a pause or their stop holds it — is answered at
     // once with who holds the tab (t-67064); a change is waited for whole.
     let dispatching = async {
-        dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched).await
+        use zerocode_core::agent_browser::{opened_browser_label, sets_off, waits_for_act};
+        // The first look after an act, an agent's or its recording's, stands
+        // until what the act set off has come. A goal walk waits in its own way.
+        if waits_for_act(verb)
+            && !computer_use::confirm::in_a_walk()
+            && let Some(label) = label
+        {
+            cmd::browser::await_last_act(app, &state, label).await;
+        }
+        let sent_at = epoch_ms_now().unsigned_abs();
+        let answer =
+            dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched).await;
+        let acted_on = match verb {
+            "open" => opened_browser_label(&answer.stdout),
+            _ if sets_off(verb) && dispatched != crate::browser_workspace::Dispatch::NotSent => {
+                label.map(String::as_str)
+            }
+            _ => None,
+        };
+        if let Some(label) = acted_on {
+            // A `fill` writes in passes until it answers; any other act is
+            // done as it is sent.
+            let done_at = match verb {
+                "fill" => epoch_ms_now().unsigned_abs(),
+                _ => sent_at,
+            };
+            cmd::browser::note_act(label, (sent_at, done_at));
+        }
+        answer
     };
     let (mut answer, answered) =
         match crate::browser_workspace::unless_taken(operation.as_ref(), dispatching).await {
@@ -11531,8 +11602,8 @@ async fn dispatch_browser_command(
         // pane's last `marks`, pinned so a moved or changed control is refused;
         // `click <label> --at <x>,<y>` presses a point of the pane's picture,
         // what no look numbers (t-70755: a canvas grid's cell);
-        // `click <label> --text <words> [--nth <n>]` presses the control so
-        // named, by its number on the look the door just made;
+        // `click <label> --text <words> [--near <words> | --nth <n>]` presses
+        // the one element that shows these words, wherever the page keeps it;
         // `--settle-later` answers at once with the page the press changed, its
         // settle finished by the pane's next `marks` (t-9712) — a press that
         // left the legend as it was settles first, as a plain one does (t-9876).
@@ -11548,8 +11619,16 @@ async fn dispatch_browser_command(
                 Ok(ClickTarget::At(point)) => {
                     cmd::browser::automate_click_at(app, &state, &argv[1], point).await
                 }
-                Ok(ClickTarget::Named { words, nth }) => {
-                    cmd::browser::automate_click_named(app, &state, &argv[1], &words, nth).await
+                Ok(ClickTarget::Named { words, near, nth }) => {
+                    cmd::browser::automate_click_named(
+                        app,
+                        &state,
+                        &argv[1],
+                        &words,
+                        near.as_deref(),
+                        nth,
+                    )
+                    .await
                 }
                 Ok(ClickTarget::MarkSettleLater(mark)) => {
                     let later =

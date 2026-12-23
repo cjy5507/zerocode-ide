@@ -42,10 +42,24 @@ pub const BROWSER_CLI: &str = "zerocode-browser";
 pub const BROWSER_OPENED_PREFIX: &str = "열림 ";
 pub const BROWSER_OPENED_TAB_KEY: &str = "browserOpenedTab";
 
+/// The tab an `open` opened: its answer's first line. What the page shows may
+/// stand under it ([`OPEN_READ_FLAG`]).
 #[must_use]
 pub fn opened_browser_label(stdout: &str) -> Option<&str> {
-    let label = stdout.trim_end().strip_prefix(BROWSER_OPENED_PREFIX)?;
+    let label = stdout.lines().next()?.strip_prefix(BROWSER_OPENED_PREFIX)?;
     valid_browser_label(label).then_some(label)
+}
+
+/// The flag that has `open` answer with what its page shows, too.
+pub const OPEN_READ_FLAG: &str = "--read";
+
+/// The address of an `open <url> --read`.
+#[must_use]
+pub fn opens_and_reads(argv: &[String]) -> Option<&str> {
+    match argv {
+        [verb, url, flag] if verb == "open" && flag == OPEN_READ_FLAG => Some(url),
+        _ => None,
+    }
 }
 
 #[must_use]
@@ -162,6 +176,22 @@ pub fn observation_revision(stdout: &str) -> Option<u64> {
 #[must_use]
 pub fn observes(verb: &str) -> bool {
     matches!(verb, "read" | "marks" | "fields" | "screenshot")
+}
+
+/// Whether a verb can set its page off — to another page, or to ask for
+/// something it then shows — so that the tab's next look waits for that
+/// ([`still_coming`]). A scroll, an upload and an eval are not waited for:
+/// what waiting costs and brings after those is not measured.
+#[must_use]
+pub fn sets_off(verb: &str) -> bool {
+    matches!(verb, "click" | "type" | "press" | "fill" | "goto")
+}
+
+/// Whether a verb reads its page as it stands, so that it waits for what the
+/// tab's last act set off.
+#[must_use]
+pub fn waits_for_act(verb: &str) -> bool {
+    observes(verb) || verb == "find"
 }
 
 /// Form writes in a saved procedure need a current form observation after
@@ -362,7 +392,8 @@ pub fn arity_ok_in(table: &[BrowserVerb], cli: &str, argv: &[String]) -> Result<
 /// — the shape the shim sends for `--value-stdin`; so does `fill` its bundle.
 pub const BROWSER_VERBS: [BrowserVerb; 22] = [
     verb("list", 0, 0, 0),
-    changes_page(verb("open", 1, 1, BROWSER_DOOR_BUDGET_MS)),
+    // `open <url>` or `open <url> --read`, both inside the one budget.
+    changes_page(verb("open", 1, 2, BROWSER_DOOR_BUDGET_MS)),
     act_verb("goto", 2, 2, BROWSER_DOOR_BUDGET_MS),
     // `eval <label> <expr>` or `eval <label> --value <expr>` — the stdin road,
     // for a script that carries a person's details (t-37883).
@@ -371,11 +402,11 @@ pub const BROWSER_VERBS: [BrowserVerb; 22] = [
     // when the agent says so (`parse_read`).
     verb("read", 1, 2, BROWSER_CALLBACK_DEADLINE_MS),
     // `click <label> <css>`, `click <label> --mark <n> [--settle-later]`,
-    // `click <label> --at <x>,<y>` or `click <label> --text <words> [--nth
-    // <n>]` — the same press named by a selector, by a number the pane's last
-    // `marks` handed out, by a point of its picture (t-70755), or by the
-    // control's own name; a press by number may leave its settle to the pane's
-    // next `marks` (t-9712).
+    // `click <label> --at <x>,<y>` or `click <label> --text <words> [--near
+    // <words> | --nth <n>]` — the same press named by a selector, by a number
+    // the pane's last `marks` handed out, by a point of its picture (t-70755),
+    // or by the words the page shows; a press by number may leave its settle
+    // to the pane's next `marks` (t-9712).
     act_verb("click", 2, 5, BROWSER_CALLBACK_DEADLINE_MS),
     act_verb("type", 3, 4, BROWSER_CALLBACK_DEADLINE_MS),
     // `press <label> <key> [css]` — one key, in the desktop's own key names,
@@ -501,6 +532,15 @@ pub const BROWSER_MARKABLE: &[&str] = &[
     "[role=menuitem]",
     "[role=checkbox]",
     "[role=radio]",
+    "[onclick]",
+    "[ng-click]",
+    "[data-ng-click]",
+    "[contenteditable]",
+];
+
+/// The rows of [`BROWSER_MARKABLE`] that only say an element listens: it may
+/// hold a whole page, so words inside it are not its own.
+pub const BROWSER_LISTENING: &[&str] = &[
     "[onclick]",
     "[ng-click]",
     "[data-ng-click]",
@@ -1015,7 +1055,7 @@ pub fn parse_upload(argv: &[String]) -> Result<UploadCommand, String> {
 }
 
 /// What `click` names its control by: a CSS selector, a number on the pane's
-/// last marked look, a point of its picture, or the control's own name — one
+/// last marked look, a point of its picture, or the words the page shows — one
 /// of them, and a mark is a positive whole number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickTarget {
@@ -1030,10 +1070,14 @@ pub enum ClickTarget {
     /// `--at <x>,<y>` (t-70755): a point of the pane's picture, for what no
     /// look numbers — a canvas grid's cells are pixels.
     At(PicturePoint),
-    /// `--text <words> [--nth <n>]`: the control whose whole name these words
-    /// are, on a look the door makes for the press ([`named_mark`]).
+    /// `--text <words> [--near <words> | --nth <n>]`: the one control — or,
+    /// where no control says them, the one piece of text — whose name, or a
+    /// whole line of what it shows, is these words, wherever the page keeps
+    /// it; of several, the one that has `near` beside it, the `nth` as its
+    /// refusal lists them, in the page's own order, or the one surely meant.
     Named {
         words: String,
+        near: Option<String>,
         nth: Option<usize>,
     },
 }
@@ -1041,9 +1085,10 @@ pub enum ClickTarget {
 /// The flag that names a press by a point of the pane's picture.
 pub const CLICK_AT_FLAG: &str = "--at";
 
-/// The flag that names a press by the control's own name, and the one that
-/// says which of several so named.
+/// The flag that names a press by the words the page shows, and the two that
+/// say which of several: what stands beside it, or its place among them.
 pub const CLICK_TEXT_FLAG: &str = "--text";
+pub const CLICK_NEAR_FLAG: &str = "--near";
 pub const CLICK_NTH_FLAG: &str = "--nth";
 
 /// A point of a pane's picture (`screenshot`), in its whole pixels from its
@@ -1074,11 +1119,11 @@ fn parse_point(word: &str) -> Result<PicturePoint, String> {
 }
 
 /// Read `click <label> <css>`, `click <label> --mark <n> [--settle-later]`,
-/// `click <label> --at <x>,<y>` or `click <label> --text <words> [--nth <n>]`
-/// — the arity is already checked, so this only tells the shapes apart and
-/// refuses a number that is not one, a word after the number that is not the
-/// settle's, a point that is not two whole pixels, a blank name, or a selector
-/// shaped like a flag.
+/// `click <label> --at <x>,<y>` or `click <label> --text <words> [--near
+/// <words> | --nth <n>]` — the arity is already checked, so this only tells
+/// the shapes apart and refuses a number that is not one, a word after the
+/// number that is not the settle's, a point that is not two whole pixels,
+/// blank words, or a selector shaped like a flag.
 pub fn parse_click(argv: &[String]) -> Result<ClickTarget, String> {
     if argv.first().map(String::as_str) != Some("click") {
         return Err(usage());
@@ -1091,6 +1136,11 @@ pub fn parse_click(argv: &[String]) -> Result<ClickTarget, String> {
             .ok_or_else(|| format!("{what} is a positive whole number"))
     };
     let mark = |number: &String| count(number, "a mark");
+    let by_words = || {
+        format!(
+            "click {CLICK_TEXT_FLAG} takes the words the page shows, then {CLICK_NEAR_FLAG} <words>, {CLICK_NTH_FLAG} <n> or nothing ({BROWSER_CLI} click <label> {CLICK_TEXT_FLAG} <words> [{CLICK_NEAR_FLAG} <words> | {CLICK_NTH_FLAG} <n>])"
+        )
+    };
     match (
         argv.get(2).map(String::as_str),
         argv.get(3),
@@ -1111,23 +1161,24 @@ pub fn parse_click(argv: &[String]) -> Result<ClickTarget, String> {
         (Some(CLICK_AT_FLAG), _, _) => Err(format!(
             "click {CLICK_AT_FLAG} takes one point ({BROWSER_CLI} click <label> {CLICK_AT_FLAG} <x>,<y>)"
         )),
-        (Some(CLICK_TEXT_FLAG), Some(words), None) if !words.trim().is_empty() => {
-            Ok(ClickTarget::Named {
+        (Some(CLICK_TEXT_FLAG), Some(words), which) if !words.trim().is_empty() => {
+            let named = |near, nth| ClickTarget::Named {
                 words: words.clone(),
-                nth: None,
-            })
+                near,
+                nth,
+            };
+            match (which, argv.get(5)) {
+                (None, _) => Ok(named(None, None)),
+                (Some(CLICK_NEAR_FLAG), Some(near)) if !near.trim().is_empty() => {
+                    Ok(named(Some(near.clone()), None))
+                }
+                (Some(CLICK_NTH_FLAG), Some(nth)) => {
+                    count(nth, CLICK_NTH_FLAG).map(|nth| named(None, Some(nth)))
+                }
+                _ => Err(by_words()),
+            }
         }
-        (Some(CLICK_TEXT_FLAG), Some(words), Some(CLICK_NTH_FLAG))
-            if !words.trim().is_empty() && argv.len() == 6 =>
-        {
-            Ok(ClickTarget::Named {
-                words: words.clone(),
-                nth: Some(count(&argv[5], CLICK_NTH_FLAG)?),
-            })
-        }
-        (Some(CLICK_TEXT_FLAG), _, _) => Err(format!(
-            "click {CLICK_TEXT_FLAG} takes the control's name, then {CLICK_NTH_FLAG} <n> or nothing ({BROWSER_CLI} click <label> {CLICK_TEXT_FLAG} <words> [{CLICK_NTH_FLAG} <n>])"
-        )),
+        (Some(CLICK_TEXT_FLAG), _, _) => Err(by_words()),
         (Some(css), None, None) if !css.is_empty() && !css.starts_with("--") => {
             Ok(ClickTarget::Css(css.to_string()))
         }
@@ -1137,8 +1188,8 @@ pub fn parse_click(argv: &[String]) -> Result<ClickTarget, String> {
     }
 }
 
-/// Whether a line is a press by name: the door looks before it, so the press
-/// has a look to find the name on.
+/// Whether a line is a press by words: the door looks before it, so the press
+/// stands on a look as any other does.
 #[must_use]
 pub fn presses_by_name(argv: &[String]) -> bool {
     matches!(parse_click(argv), Ok(ClickTarget::Named { .. }))
@@ -1559,60 +1610,6 @@ pub fn numbered_faces(
         .map(|(at, (place, face))| (place, at + 1, face))
 }
 
-/// A name as two of them are compared: one normal form, any run of spaces and
-/// line breaks one space, no case — the ways a page writes the same words.
-fn name_key(name: &str) -> String {
-    use unicode_normalization::UnicodeNormalization as _;
-    let plain = name.nfkc().collect::<String>().to_lowercase();
-    plain.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Why a name chose no control of a look.
-#[derive(Debug, Clone, PartialEq)]
-pub struct NotOneNamed {
-    /// How many controls have exactly this name.
-    pub named: usize,
-    /// Those — or, when none has, the ones whose names only hold the words.
-    pub shown: Vec<BrowserMark>,
-}
-
-/// The one control of a look whose whole name is `words`, or the `nth` of
-/// several, counted from 1 in the look's order. A name that only holds the
-/// words is never chosen for them: 「삭제」 is not 「삭제 취소」.
-pub fn named_mark<'a>(
-    marks: &'a [BrowserMark],
-    words: &str,
-    nth: Option<usize>,
-) -> Result<&'a BrowserMark, NotOneNamed> {
-    let wanted = name_key(words);
-    let those = |fits: &dyn Fn(&str) -> bool| -> Vec<&'a BrowserMark> {
-        marks
-            .iter()
-            .filter(|mark| {
-                mark.label
-                    .as_deref()
-                    .is_some_and(|name| fits(&name_key(name)))
-            })
-            .collect()
-    };
-    let named = those(&|name| name == wanted);
-    let chosen = match nth {
-        Some(nth) => nth.checked_sub(1).and_then(|at| named.get(at)),
-        None => named.first().filter(|_| named.len() == 1),
-    };
-    chosen.copied().ok_or_else(|| {
-        let shown = if named.is_empty() {
-            those(&|name| name.contains(&wanted))
-        } else {
-            named.clone()
-        };
-        NotOneNamed {
-            named: named.len(),
-            shown: shown.into_iter().cloned().collect(),
-        }
-    })
-}
-
 /// The control re-measured at a mark's selector, as the click's page script
 /// answers it just before pressing.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -1974,6 +1971,67 @@ fn quiet_ms() -> f64 {
     BROWSER_SETTLE_QUIET_MS as f64
 }
 
+/// What a page asks for this soon after an act, the act set off
+/// ([`still_coming`]).
+pub const BROWSER_ARRIVE_WAVE_MS: u64 = 300;
+/// And what it asks for this soon after one of those came.
+pub const BROWSER_ARRIVE_CHAIN_MS: u64 = 100;
+/// How far apart the two clocks a page tells those times by may read.
+const BROWSER_ARRIVE_SLACK_MS: u64 = 5;
+/// A page that only keeps moving, with nothing on its way, is read after this.
+pub const BROWSER_ARRIVE_STIR_MS: u64 = 200;
+/// The most the first look after an act waits for what the act set off. With
+/// these four, over 83 recorded presses and searches on public pages, what was
+/// to show stood there when the wait ended in 57 of 74 — against 37 with no
+/// wait — for a median of 141 ms.
+pub const BROWSER_ARRIVE_MS: u64 = 3_000;
+
+/// What a page says on one poll of that wait, in milliseconds on the
+/// machine's own clock: the time, when its document began (zero where it does
+/// not say), whether that is still being parsed, whether a frame on screen is
+/// still to show its page, how long it has stood still, and what its scripts
+/// asked for since the act, in order — when each was asked for, and when it
+/// came: none while it is on its way.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ArriveFacts {
+    pub now: u64,
+    pub born: u64,
+    pub loading: bool,
+    pub arriving: bool,
+    pub still: u64,
+    pub asked: Vec<(u64, Option<u64>)>,
+}
+
+/// Whether something an act sent at `sent` set off is still on its way: the
+/// page it went to, until that is parsed — one that was loading before the
+/// act is not its doing —, a frame's page, or what the page it was made in
+/// asked for while the act went on, until `done`, and soon after — and a
+/// moment more, for the page to draw it.
+#[must_use]
+pub fn still_coming(facts: &ArriveFacts, sent: u64, done: u64) -> bool {
+    let another = facts.born > sent;
+    if facts.arriving || facts.loading && (another || facts.born == 0) {
+        return true;
+    }
+    if another {
+        return false;
+    }
+    let mut came: Vec<u64> = Vec::new();
+    for &(asked, end) in &facts.asked {
+        let heels = |end: &u64| {
+            *end <= asked + BROWSER_ARRIVE_SLACK_MS
+                && asked.saturating_sub(*end) <= BROWSER_ARRIVE_CHAIN_MS
+        };
+        if asked > done + BROWSER_ARRIVE_WAVE_MS && !came.iter().any(heels) {
+            continue;
+        }
+        let Some(end) = end else { return true };
+        came.push(end);
+    }
+    came.iter()
+        .any(|end| facts.now.saturating_sub(*end) < BROWSER_SETTLE_QUIET_MS)
+}
+
 /// What a look knew about one mark beyond its face: the document it was
 /// read in and, for a field, the digest of what the field held (a secret's
 /// is a constant, never its fingerprint).
@@ -2325,6 +2383,10 @@ pub fn parse_screenshot(argv: &[String]) -> Result<ScreenshotCommand, String> {
 pub fn usage() -> String {
     [
         "zerocode-browser — ZeroCode 창의 브라우저 판을 조종합니다",
+        "빠른 길: read로 읽고, 읽은 글을 그대로 click --text로 누르고, 누르기와 다음 read를 한 명령에 잇습니다 — read는 방금 누른 것이 부른 화면이 올 때까지 기다리므로 sleep이나 wait가 필요 없습니다.",
+        "  예: zerocode-browser click <label> --text \"<읽은 글>\" && zerocode-browser read <label>",
+        "      (Windows PowerShell 5.1은 &&를 모르니 ;로 잇습니다. 링크가 새 탭을 열었으면 tabs에서 그 라벨을 찾아 그 탭을 읽습니다)",
+        "번호(marks)와 사진(screenshot)은 글이 없는 것을 누를 때만 씁니다. 작업 탭은 eval을 받지 않습니다 — read로 읽습니다.",
         "",
         "  zerocode-browser list                 열린 판의 라벨과 주소",
         format!(
@@ -2332,6 +2394,7 @@ pub fn usage() -> String {
         )
         .as_str(),
         "  zerocode-browser open <url>           새 브라우저 탭 — 답이 라벨(browser-N)을 바로 말합니다",
+        "  zerocode-browser open <url> --read    열고 그 페이지를 읽기까지 한 번에 — 답에 라벨과 페이지의 글이 같이 옵니다",
         "  zerocode-browser close <label>        판을 닫음 (창이 닫고, 사라질 때까지 기다림)",
         "  zerocode-browser goto <label> <url>   그 판을 그 주소로",
         "  zerocode-browser eval <label> <expr>  게스트 페이지의 동기 식과 JSON 값",
@@ -2342,8 +2405,8 @@ pub fn usage() -> String {
         "  zerocode-browser click <label> <css>  보이는 첫 요소를 클릭",
         "  zerocode-browser click <label> --mark <n> [--settle-later]",
         "                                             마지막 marks의 번호 n을 누름 (움직였거나 바뀌었으면 거절; --settle-later: 누름이 범례를 바꿨으면 즉시 그 자리의 marks --json으로 답하고 정착은 판의 다음 marks가 끝냄, 범례가 그대로면 정착까지 마치고 답함)",
-        "  zerocode-browser click <label> --text <words> [--nth N]",
-        "                                             이름이 정확히 이 말인 컨트롤을 직접 찾아 누름 — marks를 먼저 볼 필요 없음. 지금 화면에 하나일 때만 누르고, 없거나 여럿이면 누르지 않고 번호와 함께 답함 (--nth: 여럿 중 N번째)",
+        "  zerocode-browser click <label> --text <words> [--near <words> | --nth N]",
+        "                                             read에서 읽은 글을 그대로 누름 — 페이지 어디에 있든 찾아 그 자리로 가서 누르므로 marks·find·scroll이 먼저 필요 없음. 이름이나 보이는 한 줄 전체가 같은 것을 누름. 여럿이면 하나가 분명할 때만(열린 대화상자 안의 것, 이름이 꼭 그 글인 것) 누르고 몇 곳에 더 있는지 답하며, 아니면 누르지 않고 곁의 글과 함께 답함 (--near: 곁에 이 글이 있는 것, --nth: 여럿 중 N번째)",
         "  zerocode-browser type <label> <css> <text>",
         "                                             요소 내용을 바꾸고 입력 이벤트 (비밀번호 칸은 거절)",
         "  zerocode-browser type <label> <css> --value-stdin",
@@ -2382,7 +2445,6 @@ pub fn usage() -> String {
         "작업 탭의 바꾸는 명령(click·type·press·fill·scroll·goto·close·find)에 번호가 없으면, 이 판이 그 탭을 마지막으로 본 번호를 씁니다.",
         "다른 판의 관측은 쓰지 않습니다. 본 적이 없으면 workspace_observation_required, 본 뒤 화면이 바뀌었으면 workspace_changed — 둘 다 marks로 다시 보고 다시 보내세요.",
         "바꾸는 명령의 답도 끝에 workspaceRevision: 줄을 붙입니다. 그 번호로 다시 보지 않고 다음 변경을 이어 갈 수 있습니다. 일반 탭은 번호가 필요 없습니다.",
-        "예: zerocode-browser marks <label> 다음 zerocode-browser click <label> --mark <n>",
         format!(
             "작업 탭의 {WORKSPACE_PAUSED}[resume={RESUME_OBSERVE}] 거절은 read·marks·fields·screenshot으로 새로 본 뒤 이어 가고, [resume={RESUME_PERSON}]은 멈추고 사람에게 알립니다(--json 답은 error.resume). 자동으로 재시도하지 마세요."
         )
@@ -3055,6 +3117,7 @@ printf 'ok\n200'
         for verb in [
             "list",
             "open <url>",
+            "open <url> --read",
             "goto <label> <url>",
             "eval <label> <expr>",
             "read <label> [css]",
@@ -3076,6 +3139,35 @@ printf 'ok\n200'
         }
         assert!(said.contains("내장 브라우저") && said.contains("CDP가 아닙니다"));
         assert!(said.contains("method") && said.contains("trusted-events"));
+    }
+
+    /// `open <url> --read` is told by its flag alone, and what its page said
+    /// after the label is never taken for one.
+    #[test]
+    fn an_open_that_reads_is_told_by_its_flag_and_its_tab_by_the_first_line() {
+        let reads = |line: &[&str]| {
+            let argv: Vec<String> = line.iter().map(|word| (*word).to_string()).collect();
+            opens_and_reads(&argv).map(str::to_string)
+        };
+        assert_eq!(
+            reads(&["open", "https://x", OPEN_READ_FLAG]).as_deref(),
+            Some("https://x")
+        );
+        for other in [
+            &["open", "https://x"][..],
+            &["open", OPEN_READ_FLAG],
+            &["open", "https://x", READ_FULL_FLAG],
+            &["goto", "b", OPEN_READ_FLAG],
+        ] {
+            assert_eq!(reads(other), None, "{other:?}");
+        }
+        assert_eq!(opened_browser_label("열림 browser-3\n"), Some("browser-3"));
+        assert_eq!(
+            opened_browser_label("열림 browser-3\n제목: x\n열림 browser-4\n"),
+            Some("browser-3")
+        );
+        assert_eq!(opened_browser_label("제목: x\n열림 browser-4\n"), None);
+        assert_eq!(opened_browser_label("열림 browser-3 x\n"), None);
     }
 
     /// The ring reads take a cursor and a filter, and refuse what they do
@@ -3264,6 +3356,7 @@ printf 'ok\n200'
             &["list"][..],
             &["tabs"],
             &["open", "https://x"],
+            &["open", "https://x", OPEN_READ_FLAG],
             &["goto", "b", "https://x"],
             &["read", "b"],
             &["read", "b", "main"],
@@ -3284,6 +3377,14 @@ printf 'ok\n200'
             &["click", "b", "--mark", "3"],
             &["click", "b", "--mark", "3", BROWSER_SETTLE_LATER_FLAG],
             &["click", "b", CLICK_TEXT_FLAG, "Reply", CLICK_NTH_FLAG, "2"],
+            &[
+                "click",
+                "b",
+                CLICK_TEXT_FLAG,
+                "Reply",
+                CLICK_NEAR_FLAG,
+                "Kim",
+            ],
         ] {
             assert_eq!(arity_ok(&argv(ok)), Ok(()), "{ok:?}");
         }
@@ -3291,6 +3392,7 @@ printf 'ok\n200'
             &[][..],
             &["nope", "b"],
             &["list", "b"],
+            &["open", "https://x", OPEN_READ_FLAG, "b"],
             &["find", "b"],
             &["wait", "b"],
             &["wait", "b", "#done", "500", "x"],
@@ -3398,30 +3500,35 @@ printf 'ok\n200'
         assert!(parse_click(&argv(&["click", "b", "--other"])).is_err());
     }
 
-    /// `click --text` names a control by its own name: the words alone, or the
-    /// words and which of several — nothing blank, nothing else beside them.
+    /// `click --text` takes the words an agent read: alone, with what stands
+    /// beside them, or with which of several — one of the two, nothing blank.
     /// The door looks before such a press, and before no other.
     #[test]
-    fn a_press_by_name_takes_the_words_then_which_of_several_or_nothing() {
+    fn a_press_by_words_takes_what_stands_beside_them_or_which_of_several() {
         let argv = |line: &[&str]| line.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
-        let named = |words: &str, nth: Option<usize>| {
+        let named = |words: &str, near: Option<&str>, nth: Option<usize>| {
             Ok(ClickTarget::Named {
                 words: words.to_string(),
+                near: near.map(str::to_string),
                 nth,
             })
         };
         for (line, read) in [
             (
                 &["click", "b", "--text", "로그인"][..],
-                named("로그인", None),
+                named("로그인", None, None),
             ),
             (
                 &["click", "b", "--text", "-- 선택 --"],
-                named("-- 선택 --", None),
+                named("-- 선택 --", None, None),
             ),
             (
                 &["click", "b", "--text", "Reply", "--nth", "2"],
-                named("Reply", Some(2)),
+                named("Reply", None, Some(2)),
+            ),
+            (
+                &["click", "b", "--text", "Reply", "--near", "Kim"],
+                named("Reply", Some("Kim"), None),
             ),
         ] {
             assert_eq!(parse_click(&argv(line)), read, "{line:?}");
@@ -3433,9 +3540,12 @@ printf 'ok\n200'
             &["click", "b", "--text", "Reply", "--nth"],
             &["click", "b", "--text", "Reply", "--nth", "0"],
             &["click", "b", "--text", "Reply", "--nth", "x"],
+            &["click", "b", "--text", "Reply", "--near"],
+            &["click", "b", "--text", "Reply", "--near", " "],
             &["click", "b", "--text", "Reply", "--mark", "2"],
             &["click", "b", "--text", "Reply", "2"],
             &["click", "b", "--nth", "2"],
+            &["click", "b", "--near", "Kim"],
         ] {
             assert!(parse_click(&argv(refused)).is_err(), "{refused:?}");
         }
@@ -3446,58 +3556,17 @@ printf 'ok\n200'
         ] {
             assert!(!presses_by_name(&argv(other)), "{other:?}");
         }
-        assert!(usage().contains("zerocode-browser click <label> --text <words> [--nth N]"));
-    }
-
-    /// A name chooses the one control called exactly that, however the page
-    /// spaces, cases or composes it, and never one whose name only holds the
-    /// words. A look with none so named, or several, says what it saw instead.
-    #[test]
-    fn a_name_chooses_the_one_control_called_exactly_that() {
-        let look: Vec<BrowserMark> = [
-            Some("삭제 취소"),
-            Some("Sign\n\u{a0} in"),
-            Some("답글"),
-            None,
-            Some("\u{1103}\u{1161}\u{11b8}\u{1100}\u{1173}\u{11af}"),
-            Some(" "),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(at, label)| BrowserMark {
-            mark: at + 1,
-            tag: "button".into(),
-            role: "button".into(),
-            label: label.map(str::to_string),
-            selector: format!("#b{at}"),
-            x: 0.0,
-            y: 0.0,
-            width: 10.0,
-            height: 10.0,
-            near: String::new(),
-            near_up: 0,
-        })
-        .collect();
-        let pressed = |words, nth| named_mark(&look, words, nth).map(|mark| mark.mark);
-        let kept_from = |words, nth| {
-            pressed(words, nth)
-                .map_err(|none| {
-                    let shown: Vec<_> = none.shown.iter().map(|mark| mark.mark).collect();
-                    (none.named, shown)
-                })
-                .expect_err("nothing is chosen")
-        };
-        assert_eq!(pressed("sign in", None), Ok(2));
-        assert_eq!(pressed("답글", Some(2)), Ok(5), "one name, composed or not");
-        assert_eq!(kept_from("답글", None), (2, vec![3, 5]));
-        assert_eq!(kept_from("답글", Some(3)), (2, vec![3, 5]));
-        assert_eq!(
-            kept_from("삭제", None),
-            (0, vec![1]),
-            "a deletion's undo is not the deletion"
+        assert!(
+            usage().contains(
+                "zerocode-browser click <label> --text <words> [--near <words> | --nth N]"
+            )
         );
-        assert_eq!(kept_from("삭제", Some(1)), (0, vec![1]));
-        assert_eq!(kept_from("결제", None), (0, vec![]));
+        // What only listens is a control of a page all the same.
+        assert!(
+            BROWSER_LISTENING
+                .iter()
+                .all(|one| BROWSER_MARKABLE.contains(one))
+        );
     }
 
     /// A canvas grid (t-70755): its cells are pixels and commit on Enter, so
@@ -3986,6 +4055,74 @@ printf 'ok\n200'
             assert!(BROWSER_SETTLE_MS < BROWSER_CALLBACK_DEADLINE_MS);
             assert!(BROWSER_SETTLE_MS < BROWSER_WAIT_MAX_MS);
         }
+    }
+
+    /// A look after an act waits for what the act set off: what the page
+    /// asked for soon after it, what was asked for on the heels of one of
+    /// those, a page it went to until that is parsed, and a frame's until it
+    /// shows — never for what a page asks for on its own later, nor for what
+    /// another document asks, nor for a page that was still loading before it.
+    #[test]
+    fn a_look_waits_for_what_the_act_set_off_and_nothing_else() {
+        const ACT: u64 = 10_000;
+        let at = |now: u64, asked: &[(u64, Option<u64>)]| ArriveFacts {
+            now: ACT + now,
+            born: ACT - 5_000,
+            loading: false,
+            arriving: false,
+            still: 0,
+            asked: asked
+                .iter()
+                .map(|(begin, end)| (ACT + begin, end.map(|end| ACT + end)))
+                .collect(),
+        };
+        let coming = |now, asked: &[(u64, Option<u64>)]| still_coming(&at(now, asked), ACT, ACT);
+        assert!(!coming(400, &[]));
+        assert!(coming(400, &[(300, None)]), "the act asked for it");
+        assert!(!coming(900, &[(301, None)]), "the page did, on its own");
+        assert!(
+            coming(649, &[(20, Some(600))]),
+            "what came is yet to be drawn"
+        );
+        assert!(!coming(650, &[(20, Some(600))]));
+        assert!(coming(900, &[(20, Some(600)), (700, None)]), "on its heels");
+        assert!(!coming(900, &[(20, Some(600)), (701, None)]));
+        assert!(
+            coming(900, &[(20, Some(600)), (598, None)]),
+            "two clocks a little apart"
+        );
+        // A fill writes in passes: what its last one asked for is its own too.
+        let filled = at(900, &[(790, None)]);
+        assert!(still_coming(&filled, ACT, ACT + 500));
+        assert!(!still_coming(&filled, ACT, ACT + 480));
+
+        let landed = ArriveFacts {
+            born: ACT + 300,
+            ..at(900, &[(310, None)])
+        };
+        let stands = |facts: ArriveFacts| !still_coming(&facts, ACT, ACT);
+        assert!(stands(landed.clone()), "another document stands");
+        let parsing = |facts: ArriveFacts| ArriveFacts {
+            loading: true,
+            ..facts
+        };
+        assert!(!stands(parsing(landed)), "until it is parsed");
+        assert!(stands(parsing(at(900, &[]))), "loading before the act");
+        let silent = ArriveFacts {
+            born: 0,
+            ..at(900, &[])
+        };
+        assert!(!stands(parsing(silent)), "it may have begun after the act");
+        assert!(!stands(ArriveFacts {
+            arriving: true,
+            ..at(900, &[])
+        }));
+        // A look is not an act, and what sets a page off is one.
+        assert!(
+            BROWSER_VERBS
+                .iter()
+                .all(|row| !sets_off(row.word) || row.acts && !waits_for_act(row.word))
+        );
     }
 
     /// Visible is not settled and settled is not done: the verdict never

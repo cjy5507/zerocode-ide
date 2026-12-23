@@ -158,6 +158,14 @@ pub fn enter_sends() -> bool {
     !RECORDED.try_with(|replays| *replays).unwrap_or(false)
 }
 
+/// Whether this browser step is a goal walk's, which paces its own looks. A
+/// recording does not: no look of the agent whose commands it holds is in it,
+/// so each of its own waits as that agent's did.
+#[must_use]
+pub fn in_a_walk() -> bool {
+    RECORDED.try_with(|replays| !*replays).unwrap_or(false)
+}
+
 /// What a browser press is told on such a walk: each kind held, with its
 /// words. `None` for every other press.
 #[must_use]
