@@ -3284,6 +3284,7 @@ printf 'ok\n200'
             &["click", "b", "--mark", "3"],
             &["click", "b", "--mark", "3", BROWSER_SETTLE_LATER_FLAG],
             &["click", "b", CLICK_TEXT_FLAG, "Reply", CLICK_NTH_FLAG, "2"],
+            &["click", "b", CLICK_TEXT_FLAG, "Reply", CLICK_NEAR_FLAG, "Kim"],
         ] {
             assert_eq!(arity_ok(&argv(ok)), Ok(()), "{ok:?}");
         }
@@ -3398,30 +3399,35 @@ printf 'ok\n200'
         assert!(parse_click(&argv(&["click", "b", "--other"])).is_err());
     }
 
-    /// `click --text` names a control by its own name: the words alone, or the
-    /// words and which of several — nothing blank, nothing else beside them.
+    /// `click --text` takes the words an agent read: alone, with what stands
+    /// beside them, or with which of several — one of the two, nothing blank.
     /// The door looks before such a press, and before no other.
     #[test]
-    fn a_press_by_name_takes_the_words_then_which_of_several_or_nothing() {
+    fn a_press_by_words_takes_what_stands_beside_them_or_which_of_several() {
         let argv = |line: &[&str]| line.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
-        let named = |words: &str, nth: Option<usize>| {
+        let named = |words: &str, near: Option<&str>, nth: Option<usize>| {
             Ok(ClickTarget::Named {
                 words: words.to_string(),
+                near: near.map(str::to_string),
                 nth,
             })
         };
         for (line, read) in [
             (
                 &["click", "b", "--text", "로그인"][..],
-                named("로그인", None),
+                named("로그인", None, None),
             ),
             (
                 &["click", "b", "--text", "-- 선택 --"],
-                named("-- 선택 --", None),
+                named("-- 선택 --", None, None),
             ),
             (
                 &["click", "b", "--text", "Reply", "--nth", "2"],
-                named("Reply", Some(2)),
+                named("Reply", None, Some(2)),
+            ),
+            (
+                &["click", "b", "--text", "Reply", "--near", "Kim"],
+                named("Reply", Some("Kim"), None),
             ),
         ] {
             assert_eq!(parse_click(&argv(line)), read, "{line:?}");
@@ -3433,9 +3439,12 @@ printf 'ok\n200'
             &["click", "b", "--text", "Reply", "--nth"],
             &["click", "b", "--text", "Reply", "--nth", "0"],
             &["click", "b", "--text", "Reply", "--nth", "x"],
+            &["click", "b", "--text", "Reply", "--near"],
+            &["click", "b", "--text", "Reply", "--near", " "],
             &["click", "b", "--text", "Reply", "--mark", "2"],
             &["click", "b", "--text", "Reply", "2"],
             &["click", "b", "--nth", "2"],
+            &["click", "b", "--near", "Kim"],
         ] {
             assert!(parse_click(&argv(refused)).is_err(), "{refused:?}");
         }
@@ -3446,58 +3455,11 @@ printf 'ok\n200'
         ] {
             assert!(!presses_by_name(&argv(other)), "{other:?}");
         }
-        assert!(usage().contains("zerocode-browser click <label> --text <words> [--nth N]"));
-    }
-
-    /// A name chooses the one control called exactly that, however the page
-    /// spaces, cases or composes it, and never one whose name only holds the
-    /// words. A look with none so named, or several, says what it saw instead.
-    #[test]
-    fn a_name_chooses_the_one_control_called_exactly_that() {
-        let look: Vec<BrowserMark> = [
-            Some("삭제 취소"),
-            Some("Sign\n\u{a0} in"),
-            Some("답글"),
-            None,
-            Some("\u{1103}\u{1161}\u{11b8}\u{1100}\u{1173}\u{11af}"),
-            Some(" "),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(at, label)| BrowserMark {
-            mark: at + 1,
-            tag: "button".into(),
-            role: "button".into(),
-            label: label.map(str::to_string),
-            selector: format!("#b{at}"),
-            x: 0.0,
-            y: 0.0,
-            width: 10.0,
-            height: 10.0,
-            near: String::new(),
-            near_up: 0,
-        })
-        .collect();
-        let pressed = |words, nth| named_mark(&look, words, nth).map(|mark| mark.mark);
-        let kept_from = |words, nth| {
-            pressed(words, nth)
-                .map_err(|none| {
-                    let shown: Vec<_> = none.shown.iter().map(|mark| mark.mark).collect();
-                    (none.named, shown)
-                })
-                .expect_err("nothing is chosen")
-        };
-        assert_eq!(pressed("sign in", None), Ok(2));
-        assert_eq!(pressed("답글", Some(2)), Ok(5), "one name, composed or not");
-        assert_eq!(kept_from("답글", None), (2, vec![3, 5]));
-        assert_eq!(kept_from("답글", Some(3)), (2, vec![3, 5]));
-        assert_eq!(
-            kept_from("삭제", None),
-            (0, vec![1]),
-            "a deletion's undo is not the deletion"
+        assert!(
+            usage().contains("zerocode-browser click <label> --text <words> [--near <words> | --nth N]")
         );
-        assert_eq!(kept_from("삭제", Some(1)), (0, vec![1]));
-        assert_eq!(kept_from("결제", None), (0, vec![]));
+        // What only listens is a control of a page all the same.
+        assert!(BROWSER_LISTENING.iter().all(|one| BROWSER_MARKABLE.contains(one)));
     }
 
     /// A canvas grid (t-70755): its cells are pixels and commit on Enter, so

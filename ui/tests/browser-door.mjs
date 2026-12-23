@@ -3656,7 +3656,7 @@ await test("a_press_by_words_that_name_several_or_none_presses_nothing_and_lists
     const still = async (why) => { const now = await shop.evaluate(() => [window.heard.length, window.scrollY]); assert(JSON.stringify(now) === "[0,0]", `${why}: the page was sent something, or moved`, now); };
     const two = await press("Add to cart");
     assert(!two.ok && two.code === "not_one_named" && two.found === 2, "two buttons of one name", two);
-    assert(two.list[0].beside.includes("blue kettle") && two.list[1].beside.includes("red kettle") && !two.list[0].beside.includes("red"), "each is told by the words of its own card", two.list);
+    assert(two.list[0].beside.includes("Blue kettle") && two.list[1].beside.includes("Red kettle") && !two.list[0].beside.includes("Red"), "each is told by the words of its own card", two.list);
     for (const [more, why] of [[{ near: "kettle" }, "words beside both"], [{ near: "green" }, "words beside neither"], [{ nth: 3 }, "the third of two"]]) {
       const none = await press("Add to cart", more);
       assert(none.code === "not_one_named" && none.found === 2 && none.list.length === 2, why, none);

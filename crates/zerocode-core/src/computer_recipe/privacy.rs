@@ -323,8 +323,10 @@ mod tests {
     #[test]
     fn the_name_a_browser_press_is_aimed_at_is_kept_and_typed_text_is_not() {
         let argv = |list: &[&str]| list.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
-        let press = argv(&["click", "browser-1", "--text", "다음", "--nth", "2"]);
-        assert!(value_positions("browser", &press).is_empty());
+        for which in [["--nth", "2"], ["--near", "둘째 카드"]] {
+            let press = argv(&["click", "browser-1", "--text", "다음", which[0], which[1]]);
+            assert!(value_positions("browser", &press).is_empty(), "{which:?}");
+        }
         let typed = argv(&["type", "browser-1", "#name", "hunter2"]);
         assert_eq!(value_positions("browser", &typed), [3]);
     }

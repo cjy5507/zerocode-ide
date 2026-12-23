@@ -946,10 +946,19 @@ fn a_pages_unsent_refusals_come_before_its_first_event() {
             && unsent.len() == 13,
         "{unsent:?}"
     );
-    // The fourteenth is named by its constant: the press a walk nobody is
-    // watching leaves to the person. Both press scripts answer it before
-    // their first event too — through `zcHeldPress`, not `zcFail`.
-    assert!(table.contains("\n    HELD_PRESS,\n") && table.contains("[&str; 14]"));
+    // Two more are named by their constants. The press a walk nobody is
+    // watching leaves to the person: both press scripts answer it before
+    // their first event too — through `zcHeldPress`, not `zcFail`. And words
+    // that name no one element: answered before the page is so much as scrolled.
+    assert!(
+        table.contains("\n    HELD_PRESS,\n")
+            && table.contains("\n    NOT_ONE_NAMED,\n")
+            && table.contains("[&str; 15]")
+    );
+    let press = raw_body(BROWSER, "pub(crate) const CLICK_BODY: &str");
+    assert!(
+        press.find("if (selected.none) return").unwrap() < press.find("scrollIntoView(").unwrap()
+    );
     for (opens, sends) in [
         ("pub(crate) const CLICK_BODY: &str", "scrollIntoView("),
         ("pub(crate) const POINT_PRESS_BODY: &str", "dispatchEvent("),
@@ -1053,6 +1062,7 @@ fn an_executor_says_unsent_for_what_it_refused_before_sending() {
     assert!(holding[held..].starts_with("SecretEntryVerdict::PersonsEntry {\n        return Err(BrowserRefusal::Unsent(page_failure("));
     for executor in [
         "async fn press(",
+        "pub(crate) async fn automate_click_named(",
         "pub(crate) async fn automate_type(",
         "pub(crate) async fn automate_scroll(",
     ] {
