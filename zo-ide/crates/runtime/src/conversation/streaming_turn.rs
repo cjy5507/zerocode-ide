@@ -1596,11 +1596,11 @@ where
             let __req_t = std::time::Instant::now();
             let mut stream_stamps =
                 crate::request_timings::StreamStamps::in_turn(__req_t, &mut self.turn_clock, preflight);
-            // Recall runs in `spawn_blocking` (FREEZE-1): the dense ONNX embedding
-            // forward pass no longer executes on this `select!` task, so it cannot
-            // starve render_tick. The recall inputs are cloned out of `&self`
-            // here, BEFORE the await, so the spawned turn future never holds a
-            // `&self` borrow across it (the runtime is `Send` but not `Sync`).
+            // Recall runs in `spawn_blocking` (FREEZE-1), not on this `select!`
+            // task, so it cannot starve render_tick. The recall inputs are cloned
+            // out of `&self` here, BEFORE the await, so the spawned turn future
+            // never holds a `&self` borrow across it (the runtime is `Send` but
+            // not `Sync`).
             // The seat is asked once per reading of the turn, not per request
             // (`SettledOnce`). `assemble_request` itself is pure (Arc clones only).
             let recall_abort = self.hook_abort_signal.clone();

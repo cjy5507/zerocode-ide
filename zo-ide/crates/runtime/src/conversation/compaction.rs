@@ -1016,11 +1016,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     fn request_estimate_over(&self, messages: &[ConversationMessage]) -> u64 {
         // Estimate WITHOUT running recall — do NOT call
         // `request_wire_reminders` here. On the streaming path this runs in the
-        // drive-loop preflight (micro + auto compaction), and for the dense
-        // retriever it would execute a synchronous ONNX recall embed there,
-        // re-introducing the very freeze the off-thread seam removes (and twice,
-        // once per preflight). Transient reminders are cheap locals, so they
-        // are counted directly.
+        // drive-loop preflight (micro + auto compaction), and a recall there
+        // would hold the loop up, re-introducing the very freeze the off-thread
+        // seam removes (and twice, once per preflight). Transient reminders are
+        // cheap locals, so they are counted directly.
         let base = crate::compact::estimate_messages_tokens(messages)
             + estimate_system_prompt_tokens(&self.system_prompt)
             + estimate_system_prompt_tokens(&self.transient_reminders);

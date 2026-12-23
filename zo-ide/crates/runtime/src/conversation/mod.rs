@@ -846,9 +846,8 @@ pub struct ConversationRuntime<C, T> {
     /// cacheable static prefix do not accumulate stale per-turn memory.
     ///
     /// `Arc` (not `Box`) so the streaming turn can `Arc::clone` it into a
-    /// `spawn_blocking` recall — keeping the dense (ONNX) embedding forward pass
-    /// off the drive-loop thread (FREEZE-1). `recall` takes `&self`, so the
-    /// shared handle is a drop-in for the prior owned box.
+    /// `spawn_blocking` recall, off the drive-loop thread (FREEZE-1). `recall`
+    /// takes `&self`, so the shared handle is a drop-in for the prior owned box.
     memory_retriever: Option<Arc<dyn MemoryRetriever + Send + Sync>>,
     user_preference_source: Option<Arc<crate::memory::user_preferences::UserPreferenceSource>>,
     /// Seated beside the retriever and shown every recall after it settles;

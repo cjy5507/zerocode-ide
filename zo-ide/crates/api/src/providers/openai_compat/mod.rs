@@ -347,15 +347,6 @@ pub struct CustomProviderConfig {
     /// images are degraded to a text placeholder.
     #[serde(default)]
     pub supports_vision: Option<bool>,
-    /// Read-only advisory VRAM estimate for local models. Zo displays this
-    /// only when the `model-fit-hints` feature is enabled; it never selects or
-    /// serves a model from the estimate.
-    #[serde(default)]
-    pub estimated_vram_gb: Option<u16>,
-    /// Quantization label paired with [`Self::estimated_vram_gb`], such as
-    /// `Q4_K_M`. Ignored when no estimate is present.
-    #[serde(default)]
-    pub quantization: Option<String>,
     /// Named client-fingerprint preset. `"codex"` or `"claude-code"` make zo
     /// present that client's `User-Agent`, for gateways that only accept a
     /// whitelisted client wire image (a 401 `unauthorized_client_error`
@@ -577,16 +568,6 @@ impl CustomProviderConfig {
         } else {
             Box::leak(pairs.into_boxed_slice())
         }
-    }
-
-    #[must_use]
-    pub fn to_fit_hint(&self) -> Option<super::ModelFitHint> {
-        self.estimated_vram_gb.map(|estimated_vram_gb| {
-            super::ModelFitHint::new(
-                estimated_vram_gb,
-                self.quantization.as_deref().map_or("unknown", leak),
-            )
-        })
     }
 }
 

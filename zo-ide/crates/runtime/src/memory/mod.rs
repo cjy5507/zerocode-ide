@@ -1,6 +1,4 @@
 pub mod classification;
-#[cfg(feature = "memory-embed")]
-pub mod embed_fastembed;
 pub mod model_tag;
 pub mod paths;
 pub mod recall;
