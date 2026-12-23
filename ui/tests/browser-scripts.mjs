@@ -183,6 +183,17 @@ export const evalFormScript = (expression) => formScript(FORM_REQUEST,
 export const evalScript = (expression) => expression.includes(`${need("BROWSER_EVAL_FORM_OBJECT", EVAL_FORM_OBJECT)}.`)
   ? evalFormScript(expression) : doorScript({}, inlinedEvalBody(expression));
 export const clickScript = (selector) => doorScript({ selector, expect: null }, need("CLICK_BODY", CLICK_BODY));
+/* `click --text` (`automate_click_named`): the same press, of the one element the words name. */
+const NAMED_REQUEST = {
+  selectors: MARKS_REQUEST.selectors, listens: rustList(CORE, "BROWSER_LISTENING"), besideCap: MARKS_REQUEST.besideCap,
+  labelCap: rustNumber(DOOR, "NAMED_LABEL_CHARS"), listCap: rustNumber(DOOR, "NAMED_LIST_CAP"), watch: GUEST_KEY,
+};
+export const namedScript = ({ words, near = null, nth = null }, held = undefined) => {
+  for (const [key, value] of Object.entries(NAMED_REQUEST)) need(`the press by words' ${key}`, value);
+  return doorScript({ named: { ...NAMED_REQUEST, words, near, nth }, held },
+    `${need("BROWSER_OBSERVE_HELPERS", OBSERVE_HELPERS)}\n${need("BROWSER_MARK_HELPERS", MARK_HELPERS)}\n`
+    + `${need("BROWSER_NAMED_HELPERS", rustText(DOOR, "BROWSER_NAMED_HELPERS"))}\n${need("CLICK_BODY", CLICK_BODY)}`);
+};
 /* `type`: the keys road, or — for `--value-stdin` — the setter road. */
 export const typeScript = (selector, text, road, expect = null) => {
   const request = { selector, text, road };

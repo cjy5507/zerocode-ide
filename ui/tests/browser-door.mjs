@@ -3611,6 +3611,99 @@ await test("a_control_inside_a_frame_or_an_open_shadow_root_is_pressed_by_its_pa
   } finally { await inside.close(); }
 });
 
+/* A press by words (`click --text`): what an agent has read, pressed as it read it. The words are looked for on the
+ * whole page, not on the part a look numbered, and pressed by the script that found them. */
+const SHOP = `<!doctype html><title>shop</title>
+  <style>body{margin:0;font:16px/24px system-ui} section{height:120px;padding:8px} #box{position:absolute;opacity:0;width:0;height:0}</style>
+  <header><a href="/home">Home</a><nav id="menu" hidden><a id="out" href="/out">Sign out</a></nav></header>
+  <section><h3>Blue kettle</h3><p>Boils a litre</p><button id="blue">Add to cart</button></section>
+  <section><h3>Red kettle</h3><p>Boils two litres</p><button id="red">Add to cart</button></section>
+  <section><p>Sign in</p><button id="in">Sign <b>in</b></button><button id="wipe">Delete forever</button><button id="pay">Pay now</button></section>
+  <section><a href="https://news.example/1"><img alt="Flood warning" width="20" height="20"></a><a id="flood" href="https://news.example/1">Flood warning</a>
+    <label id="agree"><input id="box" type="checkbox">I agree</label><button id="reply"></button></section>
+  <div style="height:3000px"></div><button id="far">Contact us</button>
+  <script>
+    document.getElementById("reply").textContent = "답글".normalize("NFD");
+    window.heard = [];
+    addEventListener("click", (event) => { heard.push(event.target.id || event.target.tagName); if (event.target.closest("a")) event.preventDefault(); }, true);
+  </script>`;
+const openShop = async () => { const shop = await browser.newPage({ viewport: { width: 900, height: 600 } }); await shop.setContent(SHOP); return shop; };
+await test("a_press_by_words_presses_the_one_control_they_name_wherever_the_page_keeps_it", async () => {
+  const shop = await openShop();
+  try {
+    const press = (words, more = {}) => evalJson(shop, twin.namedScript({ words, ...more }));
+    const heard = () => shop.evaluate(() => window.heard.splice(0).join());
+    // Below the fold, spaced and cased otherwise, split by an element, composed otherwise: the control, not the same words beside it.
+    for (const [words, id, others] of [["Contact us", "far", 0], ["  SIGN   in ", "in", 1], ["답글", "reply", 0], ["Flood warning", "flood", 0]]) {
+      const answer = await press(words);
+      assert(answer.ok && answer.value.control === true && answer.value.others === others, `「${words}」 was not pressed as a control`, answer);
+      const went = await heard();
+      assert(went === id, `「${words}」 pressed something else`, went);
+    }
+    // A box a page draws by its label is pressed by the label.
+    assert((await press("I agree")).ok && await shop.evaluate(() => document.getElementById("box").checked), "the label's box was not checked");
+    await heard();
+    // Words that are no control are pressed themselves, and the answer says so.
+    const plain = await press("Boils a litre");
+    assert(plain.ok && plain.value.control === false && await heard() === "P", "plain words were not pressed as plain words", plain);
+    return "off screen, split, composed, two links to one address, a label's box, plain words";
+  } finally { await shop.close(); }
+});
+await test("a_press_by_words_that_name_several_or_none_presses_nothing_and_lists_what_it_saw", async () => {
+  const shop = await openShop();
+  try {
+    const press = (words, more = {}, held = undefined) => evalJson(shop, twin.namedScript({ words, ...more }, held));
+    const still = async (why) => { const now = await shop.evaluate(() => [window.heard.length, window.scrollY]); assert(JSON.stringify(now) === "[0,0]", `${why}: the page was sent something, or moved`, now); };
+    const two = await press("Add to cart");
+    assert(!two.ok && two.code === "not_one_named" && two.found === 2, "two buttons of one name", two);
+    assert(two.list[0].beside.includes("blue kettle") && two.list[1].beside.includes("red kettle") && !two.list[0].beside.includes("red"), "each is told by the words of its own card", two.list);
+    for (const [more, why] of [[{ near: "kettle" }, "words beside both"], [{ near: "green" }, "words beside neither"], [{ nth: 3 }, "the third of two"]]) {
+      const none = await press("Add to cart", more);
+      assert(none.code === "not_one_named" && none.found === 2 && none.list.length === 2, why, none);
+    }
+    // A name that only holds the words is listed, never pressed for them.
+    const part = await press("Delete");
+    assert(part.code === "not_one_named" && part.found === 0 && part.holds.map((one) => one.label).join() === "Delete forever", "「Delete」 is not 「Delete forever」", part);
+    const shut = await press("Sign out");
+    assert(shut.code === "not_one_named" && shut.found === 0 && shut.hidden === 1, "a link in a shut menu is told as hidden", shut);
+    const paid = await press("Pay now", {}, [{ kind: "payment", words: ["pay now"] }]);
+    assert(paid.code === "held_press", "a walk's press by words paid", paid);
+    await still("refused");
+    await shop.evaluate(() => { document.getElementById("menu").hidden = false; });
+    const went = [];
+    for (const [words, more] of [["Add to cart", { near: "Red kettle" }], ["Add to cart", { nth: 1 }], ["Sign out", {}]]) {
+      const answer = await press(words, more);
+      assert(answer.ok, `「${words}」 ${JSON.stringify(more)} was refused`, answer);
+      went.push(await shop.evaluate(() => window.heard.pop()));
+    }
+    assert(went.join() === "red,blue,out", "another one was pressed", went);
+    return `refused with a list; then ${went.join(", ")}`;
+  } finally { await shop.close(); }
+});
+await test("a_press_by_words_reaches_into_frames_and_components_and_leaves_the_settles_watch_standing", async () => {
+  const inside = await openInside();
+  try {
+    await inside.evaluate(() => {
+      const page = document.getElementById("main").contentDocument;
+      page.body.insertAdjacentHTML("beforeend", "<div style='height:900px'></div><button id='under'>Under it all</button>");
+      page.getElementById("go").addEventListener("click", () => setTimeout(() => { page.body.append("Opened"); }, 40));
+    });
+    for (const [words, id] of [["Far below", "late"], ["Under it all", "under"], ["Card words", "deep"], ["Open the post", "go"]]) {
+      const answer = await evalJson(inside, twin.namedScript({ words }));
+      assert(answer.ok, `「${words}」 inside the frame was refused`, answer);
+      assert((await inside.evaluate(() => document.getElementById("main").contentWindow.heard.at(-1)))[1] === id, `「${words}」 pressed something else`);
+      if (id !== "go") continue;
+      // What the press changes later is heard: the watch stood before its first event, in the document the answer names.
+      await inside.waitForTimeout(80);
+      const facts = (await evalJson(inside, settleScript())).value;
+      assert(facts.watched && facts.documentEpoch === answer.value.epoch && facts.last > answer.value.pressedAt, "the settle did not hear what the press changed", { facts, answer });
+    }
+    assert((await evalJson(inside, twin.namedScript({ words: "Second" }))).ok, "a component's button was refused");
+    assert(JSON.stringify(await inside.evaluate(() => window.pressed)) === '["Second"]', "the component did not hear its press");
+    return "a frame, below its fold, a slot, a shadow root";
+  } finally { await inside.close(); }
+});
+
 /* A form hands out its fields as properties of its own: with a field named id, `form.id` is that field, not a word. */
 await test("a_button_in_a_form_with_a_field_named_id_is_pressed_by_the_path_its_look_gives", async () => {
   const page = await browser.newPage();
