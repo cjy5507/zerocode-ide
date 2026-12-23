@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::SystemTime;
 
 use core_types::text::truncate_on_char_boundary;
@@ -205,6 +205,10 @@ struct MemoryIndex {
     /// the first time a lone CJK message asks — most sessions never do, so
     /// neither a boot nor a store reload pays for them.
     names: std::sync::OnceLock<Names>,
+    /// The last recall over this reading. A turn asks one question on each of
+    /// its requests, and a long one over a vault took a second every time: 5.3
+    /// of the 5.6 hours nine days of recall took (2026-12-23).
+    last: Mutex<Option<LastRecall>>,
 }
 
 impl MemoryIndex {
@@ -213,8 +217,19 @@ impl MemoryIndex {
             stamp,
             entries: index_entries(entries),
             names: std::sync::OnceLock::new(),
+            last: Mutex::default(),
         }
     }
+}
+
+/// What one recall was asked and what it brought back: everything its answer
+/// depends on that can change under one [`MemoryIndex`].
+#[derive(Debug)]
+struct LastRecall {
+    query: String,
+    k: usize,
+    demand: Arc<RecallDemand>,
+    hits: Vec<MemoryHit>,
 }
 
 /// Cheap freshness fingerprint of the watched stores: per read root, the
@@ -628,10 +643,11 @@ impl LexicalMemoryRetriever {
             .collect();
         self.corpus = scan.pages;
         self.corpus_incoming = scan.incoming;
-        // The names are read over the corpus too, so a reading taken before
-        // it arrived is no longer the graph's.
-        self.index.get_mut().unwrap_or_else(PoisonError::into_inner).names =
-            std::sync::OnceLock::new();
+        // The names and the last answer are read over the corpus too, so a
+        // reading taken before it arrived is no longer the graph's.
+        let index = self.index.get_mut().unwrap_or_else(PoisonError::into_inner);
+        index.names = std::sync::OnceLock::new();
+        index.last = Mutex::default();
         self
     }
 
@@ -1351,13 +1367,18 @@ impl LexicalMemoryRetriever {
     fn recall_by_words(&self, query: &str, k: usize) -> Option<Vec<MemoryHit>> {
         self.refresh_if_stale();
         let index = self.read_index();
-        let query_tokens = self.query_tokens_for_recall(query, &index)?;
-        let query_runs = zerocode_core::second_brain_related::query_runs(query);
-        let query_lower = query.to_lowercase();
         // Asked once per recall, before the ranking reads it in two places:
         // a source answering differently between the prior and the graph
         // would rank one recall on two demands.
         let demand = self.demand_now();
+        if let Some(last) = &*index.last.lock().unwrap_or_else(PoisonError::into_inner) {
+            if last.k == k && last.query == query && last.demand == demand {
+                return Some(last.hits.clone());
+            }
+        }
+        let query_tokens = self.query_tokens_for_recall(query, &index)?;
+        let query_runs = zerocode_core::second_brain_related::query_runs(query);
+        let query_lower = query.to_lowercase();
         let allowed_corpus = self.allowed_corpus_pages(&query_lower);
         let rarity = QueryRarity::over(
             index
@@ -1434,7 +1455,14 @@ impl LexicalMemoryRetriever {
                 hit
             })
             .collect();
-        Some(pair_contradictions(hits, &contradictions))
+        let hits = pair_contradictions(hits, &contradictions);
+        *index.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(LastRecall {
+            query: query.to_owned(),
+            k,
+            demand,
+            hits: hits.clone(),
+        });
+        Some(hits)
     }
 }
 
@@ -4246,6 +4274,24 @@ mod tests {
                 .and_then(|indexed| indexed.classification.model.clone()),
             MemoryModelTag::new("claude-opus-5"),
         );
+    }
+
+    /// A turn asks its question again on every request: the second asking takes
+    /// the first one's answer, and only the same question does.
+    #[test]
+    fn a_question_asked_again_is_not_searched_for_again() {
+        let retriever = LexicalMemoryRetriever::from_index_markdown(INDEX);
+        let asked = "opencode command palette";
+        let found = retriever.recall(asked, 5);
+        assert!(!found.is_empty());
+        let forget = || retriever.read_index().last.lock().unwrap().as_mut().unwrap().hits.clear();
+
+        forget();
+        assert!(retriever.recall(asked, 5).is_empty(), "read from the kept answer");
+        assert_eq!(retriever.recall(asked, 1), found[..1], "another count is another search");
+        forget();
+        assert!(!retriever.recall("byte slice panic", 1).is_empty(), "and so is another question");
+        assert_eq!(retriever.recall(asked, 5), found, "one answer is kept, the last");
     }
 
     #[test]
