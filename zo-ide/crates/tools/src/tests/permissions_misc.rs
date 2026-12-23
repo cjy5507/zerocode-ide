@@ -911,7 +911,8 @@ fn config_and_plan_mode_keep_the_persons_local_file_theirs_unless_they_widen_it(
         runtime::local_file_recorded(&config_home, &real, &std::fs::read(&local).expect("read"))
     };
     assert!(theirs(), "zo recorded the grant");
-    let plain = run_tool("Config", &json!({"setting": "model", "value": "opus"})).expect("set the model");
+    let plain = run_tool("Config", &json!({"setting": "outputStyle", "value": "concise"}))
+        .expect("set the output style");
     assert!(theirs(), "a plain setting keeps the file the person's");
     assert!(!plain.contains("\"note\""), "nothing to say: {plain}");
     run_tool("EnterPlanMode", &json!({})).expect("enter plan mode");

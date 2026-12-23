@@ -1831,8 +1831,6 @@ fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() 
     let source_row = format!("| source | User | `{}` |", user_settings_path.display());
     let kept_scalar_rows = [
         "| setting | `deskGuard` | `false` |",
-        "| setting | `model` | `\"demo-model\"` |",
-        "| setting | `reasoningEffort` | `\"smart\"` |",
         "| setting | `theme` | `\"tokyo-night\"` |",
         "| setting | `workspaceTrust` | `\"always-full\"` |",
     ];
@@ -1848,15 +1846,15 @@ fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() 
         "| setting | `emptyObject` | 0 entries |",
         "| setting | `helperModel` | 2 entries |",
         "| setting | `mcpServers` | 2 entries |",
-        kept_scalar_rows[1],
+        "| setting | `model` | `\"demo-model\"` |",
         "| setting | `modelCatalog` | 2 entries |",
         "| setting | `modelMigrations` | 3 items |",
         "| setting | `modelRouter` | 1 entries |",
         "| setting | `providers` | 2 items |",
-        kept_scalar_rows[2],
+        "| setting | `reasoningEffort` | `\"smart\"` |",
         "| setting | `smart` | 3 entries |",
-        kept_scalar_rows[3],
-        kept_scalar_rows[4],
+        kept_scalar_rows[1],
+        kept_scalar_rows[2],
     ]
     .join("\n");
 
@@ -1884,7 +1882,7 @@ fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() 
         assert!(after.contains(&format!("`{key}`")), "missing `{key}`: {after}");
         assert!(!after.contains(&format!("| setting | `{key}` |")), "leaked `{key}`: {after}");
     }
-    for banned in ["emptyList", "emptyObject", "entries", "items", "must-not-reach-prompt"] {
+    for banned in ["emptyList", "emptyObject", "entries", "items", "must-not-reach-prompt", "`model`", "reasoningEffort"] {
         assert!(!after.contains(banned), "banned `{banned}` leaked: {after}");
     }
     assert!(after.len() < before.len(), "before={} after={}", before.len(), after.len());

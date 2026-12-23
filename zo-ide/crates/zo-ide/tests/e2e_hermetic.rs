@@ -14905,6 +14905,32 @@ async fn marks_new_chat_reads_saved_roles_independently() {
     assert!(service.request_bodies().await.is_empty());
 }
 
+/// The key that steps the effort saves the effort alone. This conversation's
+/// model came with its run (`--settings`): the default stays what the person
+/// chose, and `/harness` names what `/new` opens on in this run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_stepping_the_effort_saves_no_model() {
+    let layout = Layout::new();
+    let home = layout.home.join("settings.json");
+    fs::write(&home, br#"{"model":"opus","reasoningEffort":"high","smart":{"autoClassifier":"off"}}"#).unwrap();
+    let file = layout.home.join("run-settings.json");
+    fs::write(&file, br#"{"model":"sonnet"}"#).unwrap();
+    let service = ScriptedAnthropicService::text("unused").await.unwrap();
+    let mut args = interactive_args().to_vec();
+    args.extend(["--settings", file.to_str().unwrap()]);
+    let mut run = pty_with_env(&layout, service.base_url(), &args, &[ENGLISH_MENU]);
+    run.wait_for("Ask zo to do anything", TEST_TIMEOUT);
+    run.send(b"\x1b,").expect("one step down");
+    run.send(b"/harness\r").expect("read the setup");
+    let sonnet = api::resolve_catalog_alias("sonnet");
+    run.wait_for_screen(&format!("Lead        {sonnet} medium"), 40, TEST_TIMEOUT);
+    run.wait_for_screen(&format!("New chats: {sonnet} medium"), 40, TEST_TIMEOUT);
+    let _ = run.finish();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&home).unwrap()).unwrap();
+    assert_eq!((saved["model"].as_str(), saved["reasoningEffort"].as_str()), (Some("opus"), Some("medium")));
+    assert!(service.request_bodies().await.is_empty());
+}
+
 /// `--plain` on an open PTY must exit 0 on `/exit` + Enter alone without any
 /// further input, EOF (Ctrl-D), or terminal hang-up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

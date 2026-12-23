@@ -44,12 +44,13 @@ fn desk_guard_defaults_on_and_only_a_persons_settings_turn_it_off() {
     assert!(error.to_string().contains("deskGuard"));
 }
 
-/// Settings nobody reads any more: zo once asked a model what a session's
-/// words teach (`dreamLessons: true`), and once parsed `review`, `ship`,
-/// `checkpoint` and `tui` for nobody, and the two keys of a team inbox digest
-/// that reached no turn. A settings file written then still loads — with the
-/// values it could hold, and with the wrong types the loader used to refuse —
-/// in the person's own home and in a repository alike.
+/// Settings no code of zo's reads any more: zo once asked a model what a
+/// session's words teach (`dreamLessons: true`), and once parsed `review`,
+/// `ship`, `checkpoint` and `tui` for nobody, and the two keys of a team inbox
+/// digest that reached no turn. A settings file written then still loads — with
+/// the values it could hold, and with the wrong types the loader used to refuse
+/// — in the person's own home and in a repository alike. The model still sees a
+/// left-over key: the prompt's settings table prints every one a file holds.
 #[test]
 fn a_settings_file_that_still_holds_a_removed_key_loads() {
     let _serial = CLI_OVERRIDE_LOCK

@@ -137,6 +137,13 @@ pub fn load() -> Preferences {
     load_from_path(&preferences_path())
 }
 
+/// What a new conversation of this run opens on: the saved choices, with the
+/// model and the effort of the run's own `--settings` file in their place.
+#[must_use]
+pub(crate) fn for_new_conversations() -> Preferences {
+    load().with_run_settings(runtime::ConfigLoader::cli_settings_file().as_deref())
+}
+
 /// Load preferences from an explicit path. This is public so callers and
 /// hermetic tests can use the same parser without changing process-global
 /// environment variables.

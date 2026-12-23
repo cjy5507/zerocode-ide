@@ -618,8 +618,7 @@ fn keep_stores_out_of_the_tree(session_path: &Path) {
 
 /// The catalog first: the persisted model is an alias, and an alias resolves
 /// against whatever the bridge has published — so discovery's rows must be
-/// live before the alias is read. The model and effort of the run's own
-/// `--settings` file stand in the saved ones' place.
+/// live before the alias is read.
 fn preferences_behind_the_catalog(ephemeral: bool) -> crate::preferences::Preferences {
     // A session start is a connection: the quiet sources are asked again.
     crate::runtime_support::connect_model_catalog();
@@ -633,7 +632,7 @@ fn preferences_behind_the_catalog(ephemeral: bool) -> crate::preferences::Prefer
             Err(error) => eprintln!("[zo] could not pin the persisted model alias: {error}"),
         }
     }
-    crate::preferences::load().with_run_settings(runtime::ConfigLoader::cli_settings_file().as_deref())
+    crate::preferences::for_new_conversations()
 }
 
 /// Over-cap tool results are folded by the provider's fast model unless the
@@ -2863,7 +2862,9 @@ impl PlainSession {
     }
 
     /// `/effort` — 다음 턴의 라이브 클라이언트부터 적용된다.
-    /// effort 를 세우고 다음 세션 기본값으로 저장한다.
+    /// effort 를 세우고 다음 세션 기본값으로 저장한다. 모델의 기본값은 그대로
+    /// 둔다 — 이 대화의 모델은 다른 데서 왔을 수 있다(`--model`, `--settings`,
+    /// 다시 연 대화의 제 기록).
     ///
     /// 인메모리 선택은 저장 실패와 무관하게 선다 — 사람이 방금 고른 값을
     /// 디스크 사정으로 되돌리지 않는다. 대신 실패 사유를 **돌려준다**:
@@ -2872,12 +2873,7 @@ impl PlainSession {
     pub fn set_effort(&mut self, effort: Effort) -> Result<(), Box<dyn std::error::Error>> {
         self.effort = Some(effort);
         self.publish_selection();
-        let lead = if self.model_selection == super::plan_execution::ModelSelection::Pinned {
-            crate::preferences::LeadPreference::ModelAndEffort(self.model.as_str(), effort)
-        } else {
-            crate::preferences::LeadPreference::EffortOnly(effort)
-        };
-        self.persist_selection(lead, false, false)
+        self.persist_selection(crate::preferences::LeadPreference::EffortOnly(effort), false, false)
     }
 
     // Both frontends mutate selection through this seam. Publishing here also
@@ -3154,7 +3150,7 @@ impl PlainSession {
             format!("{} {} (when asked)", choice.model, choice.effort.as_deref().unwrap_or("auto"))
         });
         let scope = if self.selection_scope == SelectionScope::Session { "this chat only" } else { "this chat and new chats" };
-        let saved = crate::preferences::load();
+        let saved = crate::preferences::for_new_conversations();
         let next_lead = saved.model.as_deref().unwrap_or("automatic");
         let next_effort = saved.effort.unwrap_or(DEFAULT_EFFORT).canonical();
         let next_helper = saved.helper_model.as_ref().map_or_else(|| "automatic".to_owned(), |choice| {
