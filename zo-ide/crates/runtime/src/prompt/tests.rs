@@ -1495,14 +1495,16 @@ fn active_project_skills_are_discovered_after_review() {
     );
 }
 
+/// Skill files written for older versions carry trigger keys that nothing
+/// reads now: such a skill still loads, with the invocation it names.
 #[test]
-fn parses_skill_trigger_frontmatter_for_auto_routing() {
+fn a_skill_with_trigger_keys_still_loads_with_its_invocation() {
     use super::{discover_skills, SkillInvocationMode};
 
     let root = own_root().unwrap_or_else(temp_dir);
     let homes = no_global_homes(&root);
     with_root_exported(
-        "parses_skill_trigger_frontmatter_for_auto_routing",
+        "a_skill_with_trigger_keys_still_loads_with_its_invocation",
         &root,
         &homes,
         false,
@@ -1521,12 +1523,6 @@ fn parses_skill_trigger_frontmatter_for_auto_routing() {
                 .find(|entry| entry.name == "render-perf")
                 .expect("render-perf skill discovered");
             assert_eq!(entry.invocation_mode, SkillInvocationMode::Auto);
-            assert_eq!(entry.triggers.keywords, vec!["smooth rendering", "reveal"]);
-            assert_eq!(
-                entry.triggers.paths,
-                vec!["crates/zo-cli/src/tui/app/reveal.rs"]
-            );
-            assert_eq!(entry.triggers.excludes, vec!["react"]);
         },
     );
 }
@@ -3028,29 +3024,10 @@ fn retarget_prompt_model_ignores_a_prompt_without_an_environment_section() {
     assert_eq!(sections, before);
 }
 
-#[test]
-fn artifact_skills_frontmatter_routes_korean_and_english_deliverables() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../skills");
-    for (name, requests) in [
-        ("artifact-design", &["아티팩트", "artifact", "HTML 한 페이지", "대시보드"][..]),
-        ("dataviz", &["차트", "chart"][..]),
-        ("artifact-diagramming", &["그림", "diagram"][..]),
-    ] {
-        let path = root.join(name).join("SKILL.md");
-        let body = std::fs::read_to_string(&path).expect("bundled skill");
-        let entry = super::parse_skill_index_entry(name.to_string(), path, &body).unwrap();
-        for request in requests {
-            let found = crate::skills::recommend_skills(&crate::skills::SkillMatchInput { user_text: request, touched_paths: &[] }, std::slice::from_ref(&entry));
-            assert!(!found.is_empty(), "{name} must route {request}");
-        }
-    }
-}
-
 /// What a person says when a phone is on the other end: five sentences in
 /// Korean and five in English, all made up. A Korean sentence carries the bare
-/// noun a person says ("아이폰 연결해놨어"): neither word matcher sees through a
-/// particle glued to a word, and that is the model-led path's job (see
-/// `skills.rs`).
+/// noun a person says ("아이폰 연결해놨어"): the word match does not see through
+/// a particle glued to a word, and that is the model-led path's job.
 const PHONE_SENTENCES: [&str; 10] = [
     "아이폰 연결해놨어, 앱 켜서 로그인 화면 확인해줘",
     "안드로이드 폰에 앱 설치해뒀어. 첫 화면 스크린샷 찍어줘",
@@ -3084,11 +3061,10 @@ fn shipped_skills() -> Vec<SkillIndexEntry> {
         .collect()
 }
 
-/// The ten sentences put to the two matchers zo has that need no model: the
+/// The ten sentences put to the matcher zo has that needs no model: the
 /// skill search's word match (`lexical_rank`, which the turn-start suggestion
-/// and the explicit search both fall back to) and the turn matcher
-/// (`recommend_skills`). Over the skills this product ships, the mobile skill is
-/// first for every one (t-36920).
+/// and the explicit search both fall back to). Over the skills this product
+/// ships, the mobile skill is first for every one (t-36920).
 #[test]
 fn the_mobile_skill_ranks_first_for_what_a_person_says_about_a_phone() {
     let entries = shipped_skills();
@@ -3105,21 +3081,11 @@ fn the_mobile_skill_ranks_first_for_what_a_person_says_about_a_phone() {
             Some(mobile),
             "the word match for `{sentence}`: {ranked:?}"
         );
-        let found = crate::skills::recommend_skills(
-            &crate::skills::SkillMatchInput { user_text: sentence, touched_paths: &[] },
-            &entries,
-        );
-        assert_eq!(
-            found.first().map(|rec| rec.name.as_str()),
-            Some(mobile),
-            "the turn matcher for `{sentence}`: {found:?}"
-        );
     }
 }
 
-/// The ten sentences' numbers as the two matchers give them — the table of the
-/// t-36920 report: the two best skills of the word match with their share of the
-/// sentence's words, and the two best of the turn matcher with score and decision.
+/// The ten sentences' numbers as the word match gives them — the table of the
+/// t-36920 report: its two best skills with their share of the sentence's words.
 /// Run on purpose: `cargo test -p runtime --lib -- --ignored --nocapture the_ten_sentences_table`.
 #[test]
 #[ignore = "a measurement: run on purpose, with --nocapture"]
@@ -3128,23 +3094,14 @@ fn the_ten_sentences_table() {
     let candidates = crate::skill_rank::skill_candidates(&entries);
     for sentence in PHONE_SENTENCES {
         let ranked = crate::skill_rank::lexical_rank(sentence, &candidates);
-        let found = crate::skills::recommend_skills(
-            &crate::skills::SkillMatchInput { user_text: sentence, touched_paths: &[] },
-            &entries,
-        );
         let word_match: Vec<(&str, f64)> = ranked
             .iter()
             .take(2)
             .map(|reading| (reading.name.as_str(), (reading.normalised * 100.0).round() / 100.0))
             .collect();
-        let turn_matcher: Vec<(&str, f32, String)> = found
-            .iter()
-            .take(2)
-            .map(|rec| (rec.name.as_str(), rec.score, format!("{:?}", rec.decision)))
-            .collect();
         println!(
             "TEN_SENTENCES {}",
-            serde_json::json!({ "sentence": sentence, "word_match": word_match, "turn_matcher": turn_matcher })
+            serde_json::json!({ "sentence": sentence, "word_match": word_match })
         );
     }
 }

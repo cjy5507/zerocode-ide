@@ -344,7 +344,7 @@ pub use prompt::{
     output_style, prepend_bullets, skill_body, skill_search_roots,
     split_system_with_identity, teaches_clarifying_questions, ContextFile, ProjectContext,
     PromptBuildError, PromptMode, PromptToolReach,
-    render_reminders, SkillIndexEntry, SkillInvocationMode, SkillTriggers, SkillsIndexRoad,
+    render_reminders, SkillIndexEntry, SkillInvocationMode, SkillsIndexRoad,
     SystemPromptBuilder,
     ReminderCandidate, SKILLS_INDEX_HEADING, SKILL_INDEX_BUDGET_TOKENS, MAX_REMINDER_LINES,
     MAX_REMINDER_TOKENS,
@@ -353,10 +353,7 @@ pub use prompt::{
     frontier_model_name, retarget_prompt_model, CLAUDE_CODE_IDENTITY,
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY, delegation_first_line, DELEGATION_HEADING,
 };
-pub use skills::{
-    build_skill_recommendation_reminder, recommend_skills, SkillDecision, SkillMatchInput,
-    SkillRecommendation, SKILL_RECOMMENDATION_REMINDER_PREFIX,
-};
+pub use skills::SKILL_RECOMMENDATION_REMINDER_PREFIX;
 pub use skill_sources::{SkillCandidate, SkillCatalog, SkillSource};
 pub use sandbox::{
     build_linux_sandbox_command, detect_container_environment, detect_container_environment_from,
