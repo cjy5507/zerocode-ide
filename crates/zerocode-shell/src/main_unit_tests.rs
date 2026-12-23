@@ -12344,6 +12344,24 @@ fn popout_bounds_come_back_only_when_a_screen_still_holds_them() {
     assert_eq!(restorable_bounds(Some(home), &[], POPOUT_MIN_SIZE), None);
 }
 
+/// A page whose window is off the screen keeps running its timers (macOS 14+).
+#[test]
+fn a_hidden_main_windows_page_is_throttled_not_stopped() {
+    let conf: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json is JSON");
+    let main = conf["app"]["windows"]
+        .as_array()
+        .expect("declared windows")
+        .iter()
+        .find(|window| window["label"] == MAIN_WINDOW_LABEL)
+        .expect("the main window");
+    assert_eq!(
+        main["backgroundThrottling"], "throttle",
+        "under WebKit's default policy a hidden window's page stops running its timers after \
+         eight to nine minutes; throttled, it still ran every two seconds ten minutes in"
+    );
+}
+
 /// 메인 창의 자리가 재시작을 살아남는다 (P0-16 절반).
 ///
 /// Orca는 이것을 UI 스토어의 두 열쇠로 들고 있다 — `windowBounds`와
