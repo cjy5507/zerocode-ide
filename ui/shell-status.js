@@ -5850,19 +5850,17 @@ function openTab(tab, { focus = true, before = null } = {}) {
     Object.assign(held, owned);
     held.preview = staying;
   } else {
-    // One glance at a time: a new preview takes the seat the old one held,
-    // rather than a row of tabs nobody asked to keep (I18nProvider:57610).
-    // Safe to drop silently — a preview with typing in it stopped being a
-    // preview at the first keystroke, so what goes has nothing to lose.
-    if (owned.preview && previewReplaceable(owned.kind)) {
-      const glanced = tabs.find(
+    // One glance at a time: a new preview takes the seat the old one held —
+    // its side of the stage with it — rather than a row of tabs nobody asked
+    // to keep (I18nProvider:57610).
+    const glanced = owned.preview && previewReplaceable(owned.kind)
+      ? tabs.find(
         (existing) =>
           existing.preview &&
           existing.worktree === owned.worktree &&
           previewReplaceable(existing.kind) === previewReplaceable(owned.kind),
-      );
-      if (glanced) dropTab(glanced.id);
-    }
+      )
+      : undefined;
     // The leaf a tab is born into is a leaf of the tree IN FRONT — and the
     // tree in front belongs to the active checkout. A tab opened for another
     // checkout (an orchestration worker seated by `term:worker` while the
@@ -5871,9 +5869,13 @@ function openTab(tab, { focus = true, before = null } = {}) {
     // holds is listed by the sidebar (which reads `tabs`) and drawn by
     // nothing (the strip and the stage read the group). Every tree has
     // group 0 — it is the chassis that never folds — so that is home.
-    const pane = owned.worktree === activeWorktreePath ? focusedPane : 0;
+    const pane = glanced?.pane ?? (owned.worktree === activeWorktreePath ? focusedPane : 0);
     if (before) tabs.splice(tabs.indexOf(before), 0, { pane, ...owned });
     else tabs.push({ pane, ...owned });
+    // Dropped once the new one stands, or a side holding nothing else would
+    // fold. Safe to drop silently — a preview with typing in it stopped being
+    // a preview at the first keystroke, so what goes has nothing to lose.
+    if (glanced) dropTab(glanced.id);
   }
   const batch = tabOpenBatch;
   if (focus) {

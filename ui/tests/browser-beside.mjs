@@ -18,8 +18,8 @@
  *
  * And what each side of a divided stage shows (2026-12-23): an agent's work browser the person picks — its tab, or its
  * row in the 「탭 N」 menu — stands beside the conversation already watched, instead of taking the conversation's place
- * folded; the side the person is not working in keeps the tab last looked at in it; and a conversation they were
- * reading stays where they were in it.
+ * folded; the side the person is not working in keeps the tab last looked at in it; a conversation they were reading
+ * stays where they were in it; and the next file or helper looked at takes the side the last one stood in.
  *
  *   node ui/tests/browser-beside.mjs
  *   WINDOW_SUITES=browser-beside node ui/tests/window.mjs */
@@ -100,6 +100,21 @@ const openByPaletteSplit = async (page) => {
       .find((row) => row.textContent.includes(t("tabs.newBrowserSplit", "새 브라우저 탭 — 옆에 분할"))).click();
   });
   await page.waitForFunction(() => tabs.some((one) => one.kind === "browser"));
+  await settled(page);
+};
+
+/* A tab dragged by hand to a place in a side: 0.5 is its middle, which joins it; its right edge divides it. */
+const dragTab = async (page, id, side, across = 0.5) => {
+  const { from, to } = await page.evaluate(({ id, side, across }) => {
+    const tab = document.querySelector(`.tab[data-tab="${CSS.escape(id)}"]`).getBoundingClientRect();
+    const room = groupOf(side).el.getBoundingClientRect();
+    return { from: { x: tab.x + tab.width / 2, y: tab.y + tab.height / 2 },
+      to: { x: room.x + room.width * across, y: room.y + room.height / 2 } };
+  }, { id, side, across });
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(to.x, to.y, { steps: 5 });
+  await page.mouse.up();
   await settled(page);
 };
 
@@ -214,6 +229,43 @@ export async function testDividedStageKeepsItsPages(browser, origin, ok) {
   } finally { await page.close(); }
 }
 
+/* What is looked at next takes the side the last one stood in. A file or a helper's page set beside the terminal is the
+ * only tab of its side: the next one pressed folded that side, and stood over the terminal instead. */
+export async function testDividedStageKeepsTheGlance(browser, origin, ok) {
+  const looks = {
+    "a file of the tree": (name) => openFile(`/tmp/zerocode-window-test/${name}.rs`, { preview: true }),
+    "a helper's page": (name) => {
+      const tab = tabs.find((one) => one.kind === "term");
+      return openHelperPage({ term: activePaneOf(tab), agent: "claude", worktree: tab.worktree, tab }, { id: name, name, state: "done" });
+    },
+  };
+  for (const [what, look] of Object.entries(looks)) {
+    const { page, faults } = await standWindow(browser, origin, ROOMY_WINDOW);
+    try {
+      const terminal = await page.evaluate(() => {
+        window.__ANSWER__.read_text_file = () => ({ text: "x\n", mtime: 1, size: 2 });
+        window.__ANSWER__.subagent_log = () => ({ found: true, next: 1, turns: [{ role: "assistant", text: "reading" }] });
+        return tabs.find((one) => one.kind === "term").id;
+      });
+      const fronts = () => page.evaluate(() => stageGroups()
+        .map((group) => groupOf(group).el.querySelector(".tab.is-front")?.dataset.tab ?? null));
+      const looked = async (name) => {
+        await page.evaluate(look, name);
+        await settled(page);
+        return page.evaluate(() => currentTab().id);
+      };
+      await dragTab(page, await looked("first"), 0, 0.97);
+      const [second, atWork] = [await looked("second"), await fronts()];
+      await page.evaluate((id) => document.querySelector(`.tab[data-tab="${CSS.escape(id)}"]`).click(), terminal);
+      const [third, atTerminal] = [await looked("third"), await fronts()];
+      ok(`${what} looked at next takes the side the last one stood in, and leaves the terminal in front of its own`,
+        JSON.stringify([atWork, atTerminal]) === JSON.stringify([[terminal, second], [terminal, third]]) && second !== third,
+        JSON.stringify({ terminal, second, atWork, third, atTerminal }));
+      ok(`looking at ${what} from a side of its own raises no page errors`, faults.length === 0, faults.join("\n"));
+    } finally { await page.close(); }
+  }
+}
+
 /* What the person is reading when the stage divides, when it folds back, and when its tab is taken to the other side,
  * stays under their eyes: the page is moved in the document, and a browser forgets how far a box was scrolled once it
  * leaves it; and the words wrap anew at every width the side goes through while the right column folds. */
@@ -245,18 +297,12 @@ export async function testDividedStageKeepsReading(browser, origin, ok) {
       await settled(page);
       const back = await talkOf(page);
       await openByLink(page, "https://example.com/the-other-side");
-      const { tab, side } = await page.evaluate(() => {
-        const talk = tabs.find((one) => one.kind === "term" && paneChatOn(activePaneOf(one)));
-        const middle = ({ x, y, width, height }) => ({ x: x + width / 2, y: y + height / 2 });
-        return { tab: middle(document.querySelector(`.tab[data-tab="${CSS.escape(talk.id)}"]`).getBoundingClientRect()),
-          side: middle(groupOf(tabs.findLast((one) => one.kind === "browser").pane).el.getBoundingClientRect()) };
-      });
-      await page.mouse.move(tab.x, tab.y);
-      await page.mouse.down();
-      await page.mouse.move(side.x, side.y, { steps: 5 });
-      await page.mouse.up();
-      await settled(page);
-      const taken = { ...await talkOf(page), side: await page.evaluate(() => activeTabIn(tabs.findLast((one) => one.kind === "browser").pane).kind) };
+      const { talk, side } = await page.evaluate(() => ({
+        talk: tabs.find((one) => one.kind === "term" && paneChatOn(activePaneOf(one))).id,
+        side: tabs.findLast((one) => one.kind === "browser").pane,
+      }));
+      await dragTab(page, talk, side);
+      const taken = { ...await talkOf(page), side: await page.evaluate((side) => activeTabIn(side).kind, side) };
       const said = JSON.stringify({ whole, beside, back, taken });
       const moved = beside.groups === 2 && beside.wide < whole.wide && back.groups === 1 && taken.side === "term";
       if (from === "above") {
@@ -276,6 +322,7 @@ export async function testBrowserBeside(browser, origin, ok) {
   await testPickedWorkBrowser(browser, origin, ok);
   await testDividedStageKeepsItsPages(browser, origin, ok);
   await testDividedStageKeepsReading(browser, origin, ok);
+  await testDividedStageKeepsTheGlance(browser, origin, ok);
   let narrowStage = null;
   {
     const { page, faults } = await standWindow(browser, origin, DEFAULT_WINDOW);
