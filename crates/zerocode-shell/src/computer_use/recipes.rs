@@ -1818,6 +1818,37 @@ mod tests {
         );
     }
 
+    /// Nor does the name of a file that a step was given, which a recipe asks
+    /// its next run for, or the form a refusal was written down in. What the
+    /// refusal says is kept, and judged.
+    #[test]
+    fn a_given_files_name_and_a_refusals_form_do_not_stop_a_recipe() {
+        let root = tempfile::tempdir().unwrap();
+        let evidence = root.path().join("evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        let file = "invoice-2026-12-23-acme.pdf";
+        let mut given = step(1, &["upload", "browser-1", "#file", file], true);
+        given.tool = "browser".into();
+        let press = ["mouse-click", "--x", "900", "--y", "600", "--foreground"];
+        let mut refused = step(2, &press, false);
+        let mut saved = |said: &str| {
+            let error = serde_json::json!({ "code": "app_blocked", "message": said });
+            refused.error = Some(serde_json::json!({ "ok": false, "error": error }).to_string());
+            let lines = [&given, &refused].map(|row| serde_json::to_string(row).unwrap());
+            std::fs::write(evidence.join("steps.jsonl"), lines.join("\n")).unwrap();
+            save(root.path(), "Files", None, &evidence, None, 1)
+        };
+        let said = "(900, 600) lands on ZeroCode's own window";
+        let text = std::fs::read_to_string(saved(said).expect("saved")).unwrap();
+        assert!(!text.contains(file), "{text}");
+        assert!(
+            text.contains(&format!("{RECIPE_MARK_FAILED} {said}")),
+            "{text}"
+        );
+        let secret = saved(&format!("not taken: {}", "z9".repeat(16))).expect_err("judged");
+        assert!(secret.message.starts_with("recipe_credentials"));
+    }
+
     /// A run's browser steps are the recipe's too (review 20): every browser
     /// line that left evidence is kept, in the door's own word, a typed value
     /// a named parameter like the desktop's — and the walk sends each one

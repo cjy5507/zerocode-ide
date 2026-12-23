@@ -34352,9 +34352,9 @@ mod browser_look_settle_pin {
         BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_NEW_TAB_WAIT, BROWSER_OBSERVE_HELPERS,
         BROWSER_REMEASURE_BODY, BROWSER_SAME_LINE, BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID,
         CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, SettleReport, Unread,
-        leave_unread, arrive_with, held_refusal, hold_settle, input_report, input_said, last_act,
+        arrive_with, held_refusal, hold_settle, input_report, input_said, last_act, line_unread,
         look_after_held_settle, look_after_press, look_of, marks_json, marks_lines, note_act,
-        note_new_tab, page_failure, pressed_rect, read_parsed, settle_held, settle_later_json,
+        note_new_tab, of_line, page_failure, pressed_rect, read_parsed, settle_held, settle_later_json,
         settle_with, shown, stand_while, take_held_settle, take_new_tabs, unread_since,
         unseen_since, waited_for,
     };
@@ -34671,13 +34671,22 @@ mod browser_look_settle_pin {
         assert_eq!(unseen_since(tab), None, "read");
         note_act(tab, (9, 9), Unread::Written);
         assert_eq!(unseen_since(tab), Some(Unread::Written));
+        // What is written behind a page shown in the same line stands as written:
+        // the line has not read that page, and the next turn has.
+        note_act(tab, (12, 12), Unread::Leaving);
+        waited_for(tab, (12, 12));
+        shown(tab);
+        note_act(tab, (15, 15), Unread::after("type", unread_since(tab)));
+        assert_eq!(unseen_since(tab), Some(Unread::Leaving), "in its line");
+        tokio::time::advance(BROWSER_SAME_LINE).await;
+        assert_eq!(unseen_since(tab), Some(Unread::Written), "in the next turn");
 
         let door = block_after(shipped_backend(), "async fn answer_browser_command(");
         let steps = [
             "cmd::browser::unseen_since(label)",
             "look_for_name(app, argv, pane, expected_revision)",
             "unseen.filter(",
-            "Unread::after(verb, unseen)",
+            "Unread::after(verb, chained)",
             "operation.finish_observation()",
             "OWN_LOOK.try_with(",
             "cmd::browser::shown(label)",
@@ -34691,35 +34700,38 @@ mod browser_look_settle_pin {
     /// In a line that goes on whatever happens (`a; b; c`: 163 of 321 lines of
     /// several acts, 14 days of records, 2026-12-23) an act that is refused stops
     /// nothing. What stands behind it was written as if it had been done, so it
-    /// is held as behind a page nobody read, however long a `sleep` or a `wait`
-    /// stands between them, until its agent looks. So it is behind an act done
-    /// in part, and behind one of a kind that no look waits for.
+    /// is held as behind a page nobody read for as long as the line goes on; a
+    /// new turn has read the refusal. So it is behind an act done in part, and
+    /// behind one of a kind that no look waits for.
     #[tokio::test(start_paused = true)]
     async fn what_stands_behind_a_refused_act_in_its_line_is_held() {
         let tab = "browser-undone";
         let stands = || (last_act(tab), unread_since(tab), unseen_since(tab));
-        let held = (None, Some(Unread::Left), Some(Unread::Left));
-        leave_unread(tab);
+        let held = (None, None, Some(Unread::Left));
+        line_unread(tab);
         assert_eq!(stands(), held, "nothing is on its way, and nothing was done");
-        tokio::time::advance(Duration::from_secs(60)).await;
+        // A `wait` in the line, however long it stands, ends in the line.
+        let wait = of_line(tab);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        drop(wait);
         assert_eq!(stands(), held, "a wait shows no page");
-        shown(tab);
         tokio::time::advance(BROWSER_SAME_LINE).await;
-        assert_eq!(stands(), (None, None, None), "its agent has looked");
-        leave_unread(tab);
-        assert_eq!(stands(), held, "and was refused again");
+        drop(of_line(tab));
+        assert_eq!(stands(), (None, None, None), "a new turn has read the refusal");
 
-        // Behind an act that stands unread nothing is shown by a refusal, and
-        // the page those wrote in is no longer the one the next was written for.
-        note_act(tab, (5, 5), Unread::Written);
-        leave_unread(tab);
-        assert_eq!(unread_since(tab), Some(Unread::Left));
-        note_act(tab, (9, 9), Unread::Leaving);
-        leave_unread(tab);
-        assert_eq!((last_act(tab), unread_since(tab)), (Some((9, 9)), Some(Unread::Leaving)));
+        // What was done stands for the next turn as what it was: a form written
+        // in part is written, and a press on its way is on its way.
+        for (verb, left) in [("fill", Unread::Written), ("click", Unread::Leaving)] {
+            note_act(tab, (5, 5), Unread::after(verb, None));
+            line_unread(tab);
+            assert_eq!(unseen_since(tab), Some(Unread::Left), "{verb}, in its line");
+            tokio::time::advance(BROWSER_SAME_LINE).await;
+            assert_eq!(unseen_since(tab), Some(left), "{verb}, in the next turn");
+        }
 
         let door = block_after(shipped_backend(), "async fn answer_browser_command(");
         for refused in [
+            "own.and_then(|label| cmd::browser::of_line(label))",
             "return undone(refused);",
             "return undone(door_refused(argv, &error))",
             "if answer.exit_code != 0 || !zerocode_core::agent_browser::sets_off(verb) {\n        answer = undone(answer);",
