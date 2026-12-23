@@ -3658,6 +3658,7 @@ fn main() -> ExitCode {
 
         ]))
         .setup(move |app| {
+            boot_timeline::step("setup_began");
             computer_use::initialize(app.path().resource_dir().ok());
             run_evidence::install_window(app.handle().clone());
             kill_witness::install_window(app.handle().clone());
@@ -3724,7 +3725,9 @@ fn main() -> ExitCode {
             // conversations come back, on a thread of its own.
             pane_leftovers::sweep_at_boot(crash_root.to_path_buf(), note_window_event);
             boot_timeline::set_root(paths.active_root(app_paths::PathClass::LocalData));
+            boot_timeline::step("paths_ready");
             let state = build_app_state(paths, root.clone());
+            boot_timeline::step("state_built");
             state.set_legacy_authority(legacy_authority);
             let wants_blur = state.window_blur_active();
             if !app.manage(state) {
@@ -3813,6 +3816,7 @@ fn main() -> ExitCode {
             #[cfg(target_os = "macos")]
             native_tray::watch_full_screen_exit(&handle);
             close_popout_with_main(&handle);
+            boot_timeline::step("window_placed");
             // The hook bridge, before anything can launch an agent. `start`
             // binds loopback and writes the endpoint file; `None` means this
             // machine gets no hooks and every other surface still works.
@@ -3842,6 +3846,7 @@ fn main() -> ExitCode {
             // one of those is closed here rather than being carried forward as
             // a pane that is not there.
             crumbs::record("boot", format_args!("ledger"));
+            boot_timeline::step("ledger_began");
             let swept = orchestration::open(&local_data_root, now_epoch_ms());
             if swept.ended > 0 {
                 note_window_event(
@@ -3900,6 +3905,7 @@ fn main() -> ExitCode {
                     federation_loop(farm, federation).await
                 });
             }
+            boot_timeline::step("hooks_ready");
             // And the socket a walk's first question will ride (t-5535). The
             // agents' roads are open above, so a walk can now be asked for;
             // the handshake it would otherwise pay is opened here instead, on
@@ -3944,6 +3950,7 @@ fn main() -> ExitCode {
             )), handle.clone());
             artifact_runtime::note_retention_days(retention_days);
             automation_runtime::adopt_stored_evidence(&local_data_root);
+            boot_timeline::step("artifacts_open");
             cmd::bots::spawn_bots_routine_loop(handle.clone());
             // A killed window leaves its endpoint-bot turn homes behind; only the
             // window that holds the single-instance lock clears them.
@@ -4106,10 +4113,13 @@ fn main() -> ExitCode {
         // The main page starting to load is the earliest the webview engine
         // can be said to be up; the page's own script and paint follow.
         .on_page_load(|webview, payload| {
-            if webview.label() == MAIN_WINDOW_LABEL
-                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-            {
-                boot_timeline::mark(boot_timeline::Phase::RendererUp);
+            if webview.label() == MAIN_WINDOW_LABEL {
+                match payload.event() {
+                    tauri::webview::PageLoadEvent::Started => {
+                        boot_timeline::mark(boot_timeline::Phase::RendererUp);
+                    }
+                    tauri::webview::PageLoadEvent::Finished => boot_timeline::step("page_loaded"),
+                }
             }
         })
         .build(tauri::generate_context!());
@@ -4135,6 +4145,7 @@ fn main() -> ExitCode {
             );
         }
     }
+    boot_timeline::step("loop_began");
     app.run(|handle, event| {
         let _scope = crumbs::MainScope::enter(hang_watchdog::event_name(&event));
         // The one moment every shell is still alive and nothing more will be

@@ -4845,6 +4845,7 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
     let authority = vault.join(AUTHORITY_STORE_FILE);
     let store = match WorkflowStore::open(&authority) {
         Ok(store) => {
+            crate::boot_timeline::step("ledger_store_open");
             let _ = AUTHORITY_STORE.set(authority);
             store
         }
@@ -4885,6 +4886,7 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
             return Restarted::default();
         }
     };
+    crate::boot_timeline::step("ledger_runtime_started");
     let _ = TERMINAL_EXITS
         .set(zerocode_orchestrator::terminal_exit::TerminalExitJournal::new(store.clone()));
     /* An effect the last window died inside of is reconciled FIRST — the
@@ -4948,6 +4950,7 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
             return Restarted::default();
         }
     };
+    crate::boot_timeline::step("ledger_last_window_settled");
     install_runtime(actor, overrides, usage);
     /* The federation heartbeat starts with the authority it relays for —
      * in production. The test binary shares one process across a thousand

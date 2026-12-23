@@ -5,6 +5,10 @@
 //! Nothing but phase names and numbers goes in: no paths, no titles, no
 //! terminal text — the file is safe to attach to a report.
 //!
+//! Between two phases the backend also notes finer [`step`]s, under a name the
+//! code spells out: they say where a phase's time went and are part of no
+//! order (t-221555).
+//!
 //! The order of [`Phase::ORDER`] is the contract. A change that moves restore
 //! or ledger work in front of the first paint shows up as a `first_paint`
 //! number that grew, and as a test that goes red (`boot_timeline` tests plus
@@ -37,6 +41,7 @@ pub(crate) enum Phase {
     StageRestored,
     LayoutsRead,
     PanesRestored,
+    FrontPaneReady,
     BrowserTabsRestored,
     FirstBrowserTab,
     TerminalsResumed,
@@ -46,7 +51,7 @@ impl Phase {
     /// The order a healthy boot reaches them in. Phases the window cannot
     /// reach in the same order (a restore that finds nothing to restore still
     /// reports) are still reported in this order.
-    pub(crate) const ORDER: [Phase; 14] = [
+    pub(crate) const ORDER: [Phase; 15] = [
         Phase::EngineLoaded,
         Phase::SettingsRead,
         Phase::LedgerReady,
@@ -57,6 +62,7 @@ impl Phase {
         Phase::StageRestored,
         Phase::LayoutsRead,
         Phase::PanesRestored,
+        Phase::FrontPaneReady,
         Phase::BrowserTabsRestored,
         Phase::ChromiumReady,
         Phase::FirstBrowserTab,
@@ -65,19 +71,21 @@ impl Phase {
 
     /// The phases the page reports through `boot_phase`; the rest are the
     /// backend's own.
-    pub(crate) const FROM_PAGE: [Phase; 7] = [
+    pub(crate) const FROM_PAGE: [Phase; 8] = [
         Phase::PageScriptLoaded,
         Phase::FirstPaint,
         Phase::StageRestored,
         Phase::LayoutsRead,
         Phase::PanesRestored,
+        Phase::FrontPaneReady,
         Phase::BrowserTabsRestored,
         Phase::TerminalsResumed,
     ];
 
-    /// Where a phase stands in the chain. The browser tabs and the resumed
-    /// terminals both follow the panes and neither follows the other: the
-    /// resumes run behind the browser restore and finish whenever they do.
+    /// Where a phase stands in the chain. The front pane's own program, the
+    /// browser tabs and the resumed terminals all follow the panes and none
+    /// follows another: the wakes run behind the browser restore and finish
+    /// whenever they do.
     pub(crate) fn rank(self) -> usize {
         match self {
             Phase::EngineLoaded | Phase::SettingsRead => 0,
@@ -91,7 +99,8 @@ impl Phase {
             Phase::PanesRestored => 8,
             // The engine starts with the first browser pane (low-spec 3): at
             // the boot that is the browser restore's, after the panes.
-            Phase::BrowserTabsRestored
+            Phase::FrontPaneReady
+            | Phase::BrowserTabsRestored
             | Phase::ChromiumReady
             | Phase::FirstBrowserTab
             | Phase::TerminalsResumed => 9,
@@ -121,6 +130,7 @@ impl Phase {
             Phase::StageRestored => "stage_restored",
             Phase::LayoutsRead => "layouts_read",
             Phase::PanesRestored => "panes_restored",
+            Phase::FrontPaneReady => "front_pane_ready",
             Phase::BrowserTabsRestored => "browser_tabs_restored",
             Phase::FirstBrowserTab => "first_browser_tab",
             Phase::TerminalsResumed => "terminals_resumed",
@@ -139,6 +149,8 @@ impl Phase {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Timeline {
     reached: Vec<(Phase, u64)>,
+    /// The finer steps, in the order they were reached.
+    steps: Vec<(&'static str, u64)>,
 }
 
 impl Timeline {
@@ -157,6 +169,13 @@ impl Timeline {
             .iter()
             .find(|(held, _)| *held == phase)
             .map(|(_, at_ms)| *at_ms)
+    }
+
+    /// The first report of a step wins, as a phase's does.
+    fn note_step(&mut self, name: &'static str, at_ms: u64) {
+        if self.steps.iter().all(|(held, _)| *held != name) {
+            self.steps.push((name, at_ms));
+        }
     }
 
     pub(crate) fn complete(&self) -> bool {
@@ -199,6 +218,11 @@ impl Timeline {
             "unit": "ms since main began",
             "complete": self.complete(),
             "phases": phases,
+            "steps": self
+                .steps
+                .iter()
+                .map(|(name, at_ms)| ((*name).to_string(), serde_json::Value::from(*at_ms)))
+                .collect::<serde_json::Map<_, _>>(),
         })
     }
 
@@ -216,6 +240,10 @@ impl Timeline {
         let early: Vec<&str> = self.out_of_order().into_iter().map(Phase::key).collect();
         if !early.is_empty() {
             line.push_str(&format!(" out_of_order={}", early.join(",")));
+        }
+        for (at, (name, at_ms)) in self.steps.iter().enumerate() {
+            line.push_str(if at == 0 { " | " } else { " " });
+            line.push_str(&format!("{name}={at_ms}"));
         }
         line
     }
@@ -256,12 +284,29 @@ pub(crate) fn set_root(local_data_root: &Path) {
     }
 }
 
+/// Milliseconds since `main` began.
+fn now_ms(recorder: &Recorder) -> u64 {
+    u64::try_from(recorder.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Note a finer step inside a phase. Held in memory: the next [`mark`] writes
+/// it out with the phase it led to.
+pub(crate) fn step(name: &'static str) {
+    let recorder = recorder();
+    let at_ms = now_ms(recorder);
+    recorder
+        .timeline
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .note_step(name, at_ms);
+}
+
 /// Reach a phase now. Cheap and safe from any thread; the file is rewritten
 /// (a few hundred bytes) and the log line goes out once, when the last phase
 /// lands.
 pub(crate) fn mark(phase: Phase) {
     let recorder = recorder();
-    let at_ms = u64::try_from(recorder.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let at_ms = now_ms(recorder);
     let (fresh, snapshot) = {
         let mut held = recorder
             .timeline
@@ -349,6 +394,7 @@ mod tests {
                 "stage_restored",
                 "layouts_read",
                 "panes_restored",
+                "front_pane_ready",
                 "browser_tabs_restored",
                 "chromium_ready",
                 "first_browser_tab",
@@ -414,11 +460,31 @@ mod tests {
         let top: Vec<_> = json.as_object().expect("object").keys().cloned().collect();
         for key in &top {
             assert!(
-                ["version", "app_version", "unit", "complete", "phases"].contains(&key.as_str()),
+                [
+                    "version",
+                    "app_version",
+                    "unit",
+                    "complete",
+                    "phases",
+                    "steps"
+                ]
+                .contains(&key.as_str()),
                 "unexpected key {key}"
             );
         }
         assert!(phases.values().all(serde_json::Value::is_number));
+    }
+
+    #[test]
+    fn a_step_is_kept_once_beside_the_phases_and_judges_no_order() {
+        let mut timeline = full(0);
+        let whole = timeline.log_line();
+        timeline.note_step("store_open", 3);
+        timeline.note_step("store_open", 900);
+        assert_eq!(timeline.to_json()["steps"]["store_open"], 3);
+        assert!(timeline.out_of_order().is_empty());
+        assert!(timeline.complete());
+        assert_eq!(timeline.log_line(), format!("{whole} | store_open=3"));
     }
 
     #[test]
@@ -467,9 +533,11 @@ mod tests {
         let paint = mark_at("await paintFirstFrame();", 0);
         let restore = mark_at("await restoreActiveWorktreeTab();", paint);
         let panes = mark_at("markBootPhase(\"panes_restored\");", restore);
+        let front = mark_at("markBootPhase(\"front_pane_ready\")", panes);
         let browsers = mark_at("markBootPhase(\"browser_tabs_restored\");", panes);
         let resumed = mark_at("markBootPhase(\"terminals_resumed\")", panes);
         assert!(paint < restore && restore < panes && panes < browsers && panes < resumed);
+        assert!(panes < front && front < browsers);
         // The restore's own steps are marked where they happen.
         let status = include_str!("../../../ui/shell-status.js");
         let term = include_str!("../../../ui/shell-term.js");

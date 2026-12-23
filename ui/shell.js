@@ -23999,6 +23999,9 @@ async function boot() {
   // one yourself.
   await restoreActiveWorktreeTab();
   markBootPhase("panes_restored");
+  // The pane in front has its program: the stage started this wake, and it
+  // settles once the backend holds the pane (t-221555).
+  void Promise.allSettled([waking.get(activeTabId)]).then(() => markBootPhase("front_pane_ready"));
   // And behind it, the workspaces whose conversations were running when the
   // window went — one at a time, after the front's own wakes, with nobody
   // having to click them (t-14036). Not awaited: the window is usable now.

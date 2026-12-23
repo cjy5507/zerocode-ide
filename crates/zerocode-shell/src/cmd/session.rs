@@ -119,6 +119,7 @@ pub(crate) async fn pane_open_run(
 
 #[tauri::command(async)]
 pub(crate) fn boot_report(state: State<'_, AppState>) -> BootReport {
+    crate::boot_timeline::step("boot_report_asked");
     let registry = state.registry();
     let zo = state
         .supervisor()
@@ -148,6 +149,7 @@ pub(crate) fn boot_report(state: State<'_, AppState>) -> BootReport {
     // boot's incident. The beat, not this site, presents the seat: no leader
     // pane has been cut when this report is built.
     crash_triage::arm();
+    crate::boot_timeline::step("boot_report_answered");
     report
 }
 
