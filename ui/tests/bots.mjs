@@ -3231,10 +3231,12 @@ async function checkBubbles(page, baseUrl) {
     // A turn the person stopped leaves nothing at all: the bubble goes, no message comes.
     await tell(writing("지우게 될 말"));
     await live.locator("#live-stream-text").getByText("지우게 될 말").waitFor();
-    const before = await page.locator("#transcript-items .bots-msg").count();
+    // The room's messages, not the rows drawn: the list takes a row far above the reader off the page.
+    const held = () => page.evaluate(() => window.__BOTS_DEBUG__.getMessageCount());
+    const before = await held();
     await tell({ kind: "turn_cancelled", bot_id: "bot-research", channel_id: "ch-main", mood: "idle" });
     await frames(3);
-    expect(await streamIsGone(live) && await page.locator("#transcript-items .bots-msg").count() === before && await page.getByText("지우게 될 말").count() === 0,
+    expect(await streamIsGone(live) && await held() === before && await page.getByText("지우게 될 말").count() === 0,
       "1.1.202 live: a stopped turn's bubble leaves, and none of its words stay");
   }, scene);
 
@@ -7309,7 +7311,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
     const diagnosticText = await diagnostics.innerText();
     expect(["gpt-6.2-sol", "빠른 연결", "800", "120", "400"].every((word) => diagnosticText.includes(word)), `keyboard-accessible turn metrics: ${diagnosticText}`);
 
-    await page.locator(".bots-msg-retry-btn").first().click({ force: true });
+    await page.locator(".bots-msg-retry-btn").first().click();
     await page.waitForFunction(() => (window.__TEST_STATE__.retryCalls?.length || 0) === 2);
 
     // Failed-turn row's "다시 시도" button disables while channel is locked and re-enables when unlocked
