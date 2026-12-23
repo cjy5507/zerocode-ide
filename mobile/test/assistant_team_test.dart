@@ -1103,6 +1103,35 @@ void main() {
     expect(jsonEncode(gemini.asked.map((r) => r.body).toList()), isNot(contains('2025550101')));
   });
 
+  test('what Claude thought while planning does not follow its phone action into the chat', () async {
+    List<String> thought(String signature, Map<String, Object?> block, String stop) => [
+      jsonEncode({
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'thinking', 'thinking': '', 'signature': signature},
+      }),
+      jsonEncode({'type': 'content_block_start', 'index': 1, 'content_block': block}),
+      jsonEncode({
+        'type': 'message_delta',
+        'delta': {'stop_reason': stop},
+      }),
+    ];
+    direct.device = FakeDevice((_, _) => (status: 200, value: <Object>[])).call;
+    direct.select(a.id);
+    anthropic.replies
+      ..add(thought('sig-chat', {'type': 'text', 'text': 'Hello.'}, 'end_turn'))
+      ..add(
+        thought('sig-plan', {'type': 'tool_use', 'id': 'toolu_1', 'name': 'calendar_list_today', 'input': {}}, 'tool_use'),
+      )
+      ..add(claudeText('Nothing today.'));
+    await post(direct, {'action': 'send', 'text': 'hi'});
+    await settled(direct);
+    await post(direct, {'action': 'send', 'team': [lead.id, b.id], 'text': 'my day?'});
+    expect((await settled(direct))['events'].last['text'], 'Nothing today.');
+    expect(anthropic.asked, hasLength(3));
+    expect(jsonEncode(anthropic.asked.last.body['messages']), allOf(contains('toolu_1'), isNot(contains('sig-'))));
+  });
+
   test('auto keeps the roster but calls only the needed worker and answers a correction in one call', () async {
     final options = {'team': [a.id, b.id], 'adaptive': true, 'search': true};
     final preset = (await post(direct, {'action': 'setTeam', ...options}))['teamPreset'];

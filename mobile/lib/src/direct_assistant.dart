@@ -1437,6 +1437,9 @@ class DirectAssistantService extends ChangeNotifier {
   List<Map<String, Object?>> get _log => _thread.log;
   final _history = <ChatTurn>[];
 
+  /// What stood ahead of [_history] in the last request ([_keepThinking]).
+  int? _ahead;
+
   /// The photo sent with the last question, held only to ask that again.
   String? _photo;
   String _brief = '';
@@ -1888,6 +1891,8 @@ class DirectAssistantService extends ChangeNotifier {
     if ((switchedEndpoint || another) && _agent == saved.provider) {
       leave();
     } else if (_agent == saved.provider && (previous == null || previous.accessToken != saved.accessToken)) {
+      // A key and a sign-in send other words ahead.
+      _ahead = null;
       _clearStorage();
       _invalidateAppAccess();
       if (refused && _status == 'failed' && _failure == 'auth') {
@@ -4657,6 +4662,7 @@ class DirectAssistantService extends ChangeNotifier {
     }
     _thread.rememberContext(summary, boundary);
     _brief = _thread.brief;
+    _ahead = null;
     _history.removeRange(0, cut);
     _compacting = false;
     _summarized = _brief.isNotEmpty;
@@ -4748,6 +4754,24 @@ class DirectAssistantService extends ChangeNotifier {
     }
   }
 
+  /// Claude takes back the thinking in its replies only while the words, the
+  /// tools and the turns ahead of it are the ones it came after. Its newer
+  /// models refuse the whole request otherwise. What it said and did stays.
+  void _keepThinking(String system, List<ToolSpec> offered) {
+    final schemas = jsonEncode([for (final tool in offered) tool.anthropic]);
+    final ahead = Object.hash(system, schemas, _brief, _voiceTurn ? _key : null);
+    if (ahead == _ahead) return;
+    _ahead = ahead;
+    for (final (i, turn) in _history.indexed) {
+      if (turn.raw case final raw?) {
+        _history[i] = ChatTurn.assistant(turn.text, turn.calls, [
+          for (final block in raw)
+            if (block is! Map || block['type'] != 'thinking' && block['type'] != 'redacted_thinking') block,
+        ]);
+      }
+    }
+  }
+
   /// All calls, including parallel team members, share the same account,
   /// refresh and cancellation checks. Each stream owns its own abort handle.
   Future<LlmReply> _request(
@@ -4769,11 +4793,13 @@ class DirectAssistantService extends ChangeNotifier {
     final abort = StreamAbort();
     _requests.add(abort);
     final offered = input == null ? tools.offered() : planningTools;
+    final words = system ?? _systemFor(offered);
+    if (input == null) _keepThinking(words, offered);
     var started = false;
     try {
       return await _client.complete(
         credential: _resolvedCredential(credential),
-        system: system ?? _systemFor(offered),
+        system: words,
         turns: input ?? _turnsForRequest(),
         tools: offered,
         onText: (text) {
@@ -4884,6 +4910,8 @@ class DirectAssistantService extends ChangeNotifier {
             _team = null;
             _log[team.turn].remove('teamLead');
             _history.last = ChatTurn.user(words);
+            // Its thinking came after the planner's words.
+            _ahead = null;
             _steps = 1;
             await _acceptReply(run, reply);
           }

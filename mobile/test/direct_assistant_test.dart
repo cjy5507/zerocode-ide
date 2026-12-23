@@ -880,6 +880,53 @@ void main() {
     expect(results.single['content'][0]['text'], contains('Design sync'));
   });
 
+  test("Claude's thinking goes back only while what stood ahead of it is the same", () async {
+    final direct = await service(provider, kind: DirectProvider.anthropicApi);
+    List<dynamic> said() => [
+      for (final message in provider.asked.last.body['messages'] as List)
+        if (message['role'] == 'assistant') ...message['content'] as List,
+    ];
+    Future<List<dynamic>> thinking(String text, {bool voice = false}) async {
+      final n = provider.asked.length;
+      provider.replies.add([
+        jsonEncode({
+          'type': 'content_block_start',
+          'index': 0,
+          'content_block': {'type': 'thinking', 'thinking': '', 'signature': 'sig-$n'},
+        }),
+        jsonEncode({
+          'type': 'content_block_start',
+          'index': 1,
+          'content_block': {'type': 'text', 'text': 'Answer $n'},
+        }),
+        jsonEncode({
+          'type': 'message_delta',
+          'delta': {'stop_reason': 'end_turn'},
+        }),
+      ]);
+      await post(direct, {'action': 'send', 'text': text, if (voice) 'voiceTurn': true});
+      await settled(direct);
+      return [
+        for (final block in said())
+          if (block['type'] == 'thinking') block['signature'],
+      ];
+    }
+
+    expect(await thinking('zero'), isEmpty);
+    expect(await thinking('one'), ['sig-0']);
+    expect(await thinking('two'), ['sig-0', 'sig-1']);
+    await post(direct, {'action': 'setAutomation', 'on': true});
+    expect(await thinking('three'), isEmpty, reason: 'the tools and their words are new');
+    expect(await thinking('four'), ['sig-3']);
+    await thinking('five', voice: true);
+    expect(await thinking('six'), isEmpty, reason: "a spoken question's own rule went with it");
+    expect(await thinking('seven'), ['sig-6']);
+    expect([
+      for (final block in said())
+        if (block['type'] == 'text') block['text'],
+    ], [for (var n = 0; n < 7; n++) 'Answer $n']);
+  });
+
   test('tier 1 runs at once and shows which tool works; the next request carries its result', () async {
     provider.replies
       ..add(chatCall('call_today', 'calendar_list_today', {}))
