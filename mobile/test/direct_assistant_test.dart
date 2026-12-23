@@ -608,6 +608,8 @@ void main() {
         ChatTurn.user('sent by user', photo: 'attached'),
         ChatTurn.tools([ToolResult(call, 'private-result', photo: 'private-photo')]),
         ChatTurn.tools([ToolResult(call, 'private-error', error: true)]),
+        ChatTurn.tools([ToolResult(ToolCall('page', 'web_fetch', {}), 'a public page')]),
+        ChatTurn.tools([ToolResult(ToolCall('search', 'web_search', {}), 'the search did not work', error: true)]),
       ];
       final contents = DirectLlmClient.geminiContents(history, localResults: true);
       expect(jsonEncode(contents), isNot(contains('private-')));
@@ -618,6 +620,8 @@ void main() {
         'response': {'success': true},
       });
       expect((contents[2]['parts'] as List).single['functionResponse']['response'], {'success': false});
+      expect((contents[3]['parts'] as List).single['functionResponse']['response'], {'result': 'a public page'});
+      expect((contents[4]['parts'] as List).single['functionResponse']['response'], {'result': 'the search did not work'});
       expect(jsonEncode(DirectLlmClient.geminiContents(history)), contains('private-photo'));
     },
   );

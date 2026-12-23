@@ -191,6 +191,7 @@ same guest can refer to the last exchange.
   permissions will not help. The publisher must configure the signed build.
   With the app's Google login, phone reads appear in a temporary panel. Dismiss
   it or send the next message to clear it. Gemini receives the action status.
+  The web pages and places it looks up are public and do reach Gemini.
   Your messages, explicit attachments and choices still go to Gemini. Saved
   notes and reopened history stay local. For calls, pick a contact and check
   the number on the confirmation card. Automatic photo sharing, custom MCP
@@ -391,12 +392,11 @@ did not work. It doesn't report that as "no results".
 ### Places on a map
 
 On an iPhone with iOS 18 or later and **Phone access** on, the assistant can
-look for places with Apple Maps. This works with every sign-in except
-Google's. The places an answer names stand on a map under it. Tap a pin or a
-row for Apple's own card, with directions and what Apple knows of the place.
-Tap the phone button to call. The phone asks before it calls. Apple Maps gives
-the assistant no opening hours, prices or reviews, so it looks for those on
-the web. An answer from a team has no map.
+look for places with Apple Maps. The places an answer names stand on a map
+under it. Tap a pin or a row for Apple's own card, with directions and what
+Apple knows of the place. Tap the phone button to call. The phone asks before
+it calls. Apple Maps gives the assistant no opening hours, prices or reviews,
+so it looks for those on the web. An answer from a team has no map.
 
 ### Open an answer link or a stock chart
 

@@ -352,7 +352,7 @@ bool _iosOnly(ToolSession session) => session.ios;
 
 /// Apple's maps name their places for an app from iOS 18 on. A version that
 /// cannot be read counts as new enough: the search itself says so if it is not.
-bool _appleMaps(ToolSession session) => session.ios && _iosVersion >= 18 && !session.localResults;
+bool _appleMaps(ToolSession session) => session.ios && _iosVersion >= 18;
 final _iosVersion =
     int.tryParse(RegExp(r'\d+').stringMatch(Platform.isIOS ? Platform.operatingSystemVersion : '') ?? '') ?? 18;
 bool _mobileOnly(ToolSession session) =>
@@ -668,6 +668,10 @@ List<Map<String, Object?>> permissionGroups(ToolSession session) => [
 /* ---- how the rows run ------------------------------------------------------ */
 
 const _closed = 'The person closed it without choosing anything.';
+
+/// What these bring is public, nothing of the person's or their phone's. A
+/// model reads it even where the phone keeps its own results to itself.
+const publicTools = {'web_search', 'web_fetch', 'place_search'};
 
 /// A tool that runs on one of the page's phone actions.
 ToolRun _onDevice(

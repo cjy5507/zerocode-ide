@@ -798,6 +798,7 @@ class DirectLlmClient {
 
   /// An explicit message or choice belongs to the user. Automatic phone
   /// reads, including images and failures, stay out of native Google requests.
+  /// What came from the open web or a map goes with them.
   @visibleForTesting
   static List<Map<String, dynamic>> geminiContents(List<ChatTurn> turns, {bool localResults = false}) => [
     for (final turn in turns)
@@ -828,9 +829,10 @@ class DirectLlmClient {
                 'functionResponse': {
                   if (result.call.sentId) 'id': result.call.id,
                   'name': result.call.name,
-                  'response': localResults && (result.call.name != 'clarify' || result.error)
-                      ? {'success': !result.error}
-                      : {'result': result.text},
+                  'response': !localResults || publicTools.contains(result.call.name) ||
+                          result.call.name == 'clarify' && !result.error
+                      ? {'result': result.text}
+                      : {'success': !result.error},
                 },
               },
             if (!localResults)
@@ -2961,7 +2963,9 @@ class DirectAssistantService extends ChangeNotifier {
       "You are the person's assistant inside ZeroIDE Mobile, on their phone. Answer in the language they write in.",
       if (local)
         'Phone reads are displayed only on the device. You receive only success or failure, except for an explicit '
-            'choice. Do not guess results, ask for private data, or repeat a failed action. Never claim to have seen a readout.',
+            'choice. Do not guess results, ask for private data, or repeat a failed action. Never claim to have seen a readout. '
+            "What you find on the web or a map does reach you. The phone's location does not: to look nearby, ask "
+            'the person for a town or a station.',
       'Your assistant name is "$name". Use it when you introduce yourself.',
       answerRules,
       if (offered.isNotEmpty)
@@ -4707,8 +4711,8 @@ class DirectAssistantService extends ChangeNotifier {
     _thread.rememberContext(summary, boundary);
     _brief = _thread.brief;
     _history.removeRange(0, cut);
-    _compacting = false;
     _ahead = null;
+    _compacting = false;
     _summarized = _brief.isNotEmpty;
     _persist();
     _bump();
@@ -4923,7 +4927,7 @@ class DirectAssistantService extends ChangeNotifier {
               !_log[team.turn].containsKey('mentions');
           // The team search switch governs web retrieval through lookup.
           final offered = planning && device != null && pageOpen()
-              ? tools.offered().where((s) => !const {'web_search', 'web_fetch', 'place_search'}.contains(s.wire)).toList()
+              ? tools.offered().where((s) => !publicTools.contains(s.wire)).toList()
               : const <ToolSpec>[];
           final appTools = offered.any((spec) => spec.wire == 'app_open');
           final reply = await _ask(
@@ -4955,9 +4959,9 @@ class DirectAssistantService extends ChangeNotifier {
             _log[team.turn].remove('teamLead');
             _history.last = ChatTurn.user(words);
             _steps = 1;
-            await _acceptReply(run, reply);
             // Its thinking came after the planner's words.
             _ahead = null;
+            await _acceptReply(run, reply);
           }
           return '';
         },
@@ -5261,7 +5265,7 @@ class DirectAssistantService extends ChangeNotifier {
       _clearStorage();
     }
     _bump();
-    if (_localResults) {
+    if (_localResults && !publicTools.contains(spec.wire)) {
       final current = accessEpoch == _appAccessEpoch && pageOpen() && tools.isOn(spec);
       if (output == null || !current || (spec.deviceAction == DeviceAction.contact && _picked == null)) {
         return ToolResult(call, '', error: true);

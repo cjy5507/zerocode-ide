@@ -139,14 +139,14 @@ void main() {
     Future<Map<Object?, Object?>> last(DirectAssistantService direct) async =>
         ((await settled(direct))['events'] as List).last as Map;
 
-    test('is offered on an iPhone, not on Android, nor where what the phone reads stays off the model', () {
+    test('is offered on an iPhone with any sign-in, and not on Android', () {
       Set<String> offered(ToolSession session) => {for (final spec in session.offered()) spec.wire};
       expect(offered(const ToolSession(automation: true, platform: TargetPlatform.iOS)), contains('place_search'));
-      expect(offered(const ToolSession(automation: true)), isNot(contains('place_search')));
       expect(
         offered(const ToolSession(automation: true, platform: TargetPlatform.iOS, localResults: true)),
-        isNot(contains('place_search')),
+        contains('place_search'),
       );
+      expect(offered(const ToolSession(automation: true)), isNot(contains('place_search')));
     });
 
     test('tells the model of each place but its identifier, and the answer carries those it names', () async {

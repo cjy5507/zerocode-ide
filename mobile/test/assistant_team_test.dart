@@ -546,7 +546,7 @@ void main() {
     expect(gemini.asked, isEmpty);
   });
 
-  test('only a successful tool read upgrades a result, even for a local-only account', () async {
+  test('only a successful tool read upgrades a result, and a local-only account reads the page too', () async {
     const url = 'https://example.com/item';
     gemini.replies
       ..add(geminiCall('web_search', {'query': 'public transport'}))
@@ -557,7 +557,8 @@ void main() {
     expect(result['events'].last['sources'], [
       {'title': 'Article', 'url': url, 'kind': 'page'},
     ]);
-    expect(jsonEncode(gemini.asked.last.body), isNot(contains('Page contents')));
+    expect(jsonEncode(gemini.asked.last.body), contains('Page contents'));
+    expect(direct.localReadouts.value, isEmpty);
     gemini.replies.add(geminiReply({'text': 'hello'}));
     await post(direct, {'action': 'send', 'text': 'hello'});
     expect((await settled(direct))['events'].last['sources'], isNull);
