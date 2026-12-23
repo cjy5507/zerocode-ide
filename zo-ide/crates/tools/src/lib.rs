@@ -223,10 +223,7 @@ pub use registry::{
     ToolManifestEntry, ToolOffer, ToolReach, ToolRegistry, ToolSource, ToolSpec, ADVISOR_HOOK,
 };
 pub use team_tools::{ensure_team_inbox_store, host_post_team_inbox_update};
-pub use workflow_tools::{
-    event_log_terminal_status, event_phase_statuses, event_timeline_lines, read_event_log,
-    request_foreground_workflow_cancel, EventPhase, WorkflowEventKind, WorkflowEventRecord,
-};
+pub use workflow_tools::request_foreground_workflow_cancel;
 pub use workspace_checkpoint::{
     WorkspaceRestorePreview,
     render_workspace_checkpoint_list, render_workspace_restore_summary, WorkspaceCheckpoint,
