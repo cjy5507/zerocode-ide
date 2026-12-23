@@ -1224,7 +1224,10 @@ pub fn aside_lines(aside: &ReadAside, text: &str) -> String {
         .take(ASIDE_FIELDS)
         .map(|field| {
             let mut line = field_line(field);
-            if let Some((cut, _)) = line.char_indices().nth(ASIDE_LINE_CHARS) {
+            // The handle is told whole: a cut one names nothing.
+            let handle = field.handle.chars().count();
+            let most = ASIDE_LINE_CHARS.max(handle + ASIDE_LINE_CHARS / 2);
+            if let Some((cut, _)) = line.char_indices().nth(most) {
                 line.truncate(cut);
                 line.push('…');
             }
