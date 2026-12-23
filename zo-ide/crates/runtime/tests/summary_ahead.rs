@@ -304,16 +304,18 @@ async fn a_summary_that_failed_beside_the_turn_is_asked_for_again_at_the_line() 
 }
 
 /// A turn that ends past the line ends at once. The summary is written while
-/// the person reads, and the next turn compacts without a wait.
+/// the person reads, and the next turn compacts without a wait. (A compaction
+/// keeps the last four messages at least, so the first turn here has more.)
 #[tokio::test(start_paused = true)]
 async fn a_turn_that_ends_past_the_line_leaves_its_summary_to_the_pause() {
     trace_root::isolate();
-    let model = Arc::new(Model::new(&[Ends(105_000), Ends(20_000)], 100));
+    let script = [Calls(50_000), Calls(60_000), Ends(105_000), Ends(20_000)];
+    let model = Arc::new(Model::new(&script, 100));
     let mut runtime = runtime_over(&model, Session::new());
 
     let (compacted, took) = run_turn(&mut runtime, "survey").await;
     assert!(!compacted);
-    assert_eq!(took, 60, "the answer was on screen and the turn still ran");
+    assert_eq!(took, 3 * 60, "the answer was on screen and the turn still ran");
     tokio::time::sleep(Duration::from_secs(200)).await;
 
     let (compacted, took) = run_turn(&mut runtime, "and now").await;
@@ -322,7 +324,7 @@ async fn a_turn_that_ends_past_the_line_leaves_its_summary_to_the_pause() {
     let summaries = model.sent(Asked::SummaryBeside);
     assert_eq!(summaries.len(), 1);
     assert!(model.sent(Asked::Summary).is_empty());
-    assert!(opens_with(&model.sent(Asked::Turn)[1], &summaries[0]));
+    assert!(opens_with(&model.sent(Asked::Turn)[3], &summaries[0]));
 }
 
 /// A conversation picked up again past the line may find its cache gone. A
