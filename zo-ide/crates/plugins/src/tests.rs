@@ -616,7 +616,9 @@ fn load_plugin_from_directory_accumulates_multiple_validation_errors() {
 
 #[test]
 fn discovers_builtin_and_bundled_plugins() {
-    let manager = PluginManager::new(PluginManagerConfig::new(temp_dir("discover")));
+    let mut config = PluginManagerConfig::new(temp_dir("discover"));
+    config.bundled_root = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bundled"));
+    let manager = PluginManager::new(config);
     let plugins = manager.list_plugins().expect("plugins should list");
     assert!(plugins
         .iter()
@@ -921,13 +923,29 @@ fn install_invalidates_cache_primed_by_registry_report() {
 }
 
 #[test]
-fn default_bundled_root_loads_repo_bundles_as_installed_plugins() {
-    let config_home = temp_dir("default-bundled-home");
+fn a_home_that_names_no_bundled_root_has_no_plugins() {
+    let config_home = temp_dir("no-bundled-root-home");
     let manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+
+    let installed = manager.list_installed_plugins().expect("an empty list");
+    assert!(
+        installed.is_empty(),
+        "the folder zo was built from is not a source of plugins"
+    );
+
+    let _ = fs::remove_dir_all(config_home);
+}
+
+#[test]
+fn the_repo_bundles_load_as_installed_plugins_when_named() {
+    let config_home = temp_dir("default-bundled-home");
+    let mut config = PluginManagerConfig::new(&config_home);
+    config.bundled_root = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bundled"));
+    let manager = PluginManager::new(config);
 
     let installed = manager
         .list_installed_plugins()
-        .expect("default bundled plugins should auto-install");
+        .expect("named bundled plugins should auto-install");
     assert!(installed
         .iter()
         .any(|plugin| plugin.metadata.id == "example-bundled@bundled"));
