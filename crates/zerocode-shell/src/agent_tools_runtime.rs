@@ -10958,6 +10958,42 @@ async fn look_for_name(
     (looked.exit_code != 0).then_some(looked)
 }
 
+/// `open <url> --read`: an `open`, and the `read` an agent sends right behind
+/// it, for one asking. The two keep inside the door's one budget, so a page
+/// slow to come never costs the agent its tab's name.
+async fn open_and_read(
+    app: &AppHandle,
+    url: &str,
+    pane: Option<&str>,
+) -> zerocode_hookd::TeamAnswer {
+    let until = tokio::time::Instant::now() + cmd::browser::BROWSER_DOOR_BUDGET;
+    let open = ["open", url].map(str::to_string);
+    let opened = Box::pin(answer_browser_command(app, &open, pane, None, &mut None)).await;
+    let Some(label) = zerocode_core::agent_browser::opened_browser_label(&opened.stdout) else {
+        return opened;
+    };
+    let read = ["read", label].map(str::to_string);
+    let read = Box::pin(answer_browser_command(app, &read, pane, None, &mut None));
+    opened_and_read(label, tokio::time::timeout_at(until, read).await.ok())
+}
+
+/// Its answer: the tab first, on its own line as `open` says it, then what the
+/// page shows — or why nothing was read (`None`: the page had not come yet)
+/// and what to send for it. The tab is open either way, so it is no refusal.
+pub(super) fn opened_and_read(
+    label: &str,
+    read: Option<zerocode_hookd::TeamAnswer>,
+) -> zerocode_hookd::TeamAnswer {
+    let shown = match read {
+        Some(read) if read.exit_code == 0 => read.stdout,
+        unread => format!(
+            "{}아직 읽지 못했습니다 — zerocode-browser read {label}\n",
+            unread.map_or_else(String::new, |refused| refused.stderr)
+        ),
+    };
+    browser_said(cmd::browser::open_answer(label, true) + &shown)
+}
+
 pub(super) async fn answer_browser_command(
     app: &AppHandle,
     argv: &[String],
@@ -10971,6 +11007,9 @@ pub(super) async fn answer_browser_command(
             Err(error) => return browser_refused(format!("zerocode-browser: {error}\n")),
         };
     let argv = &command.argv;
+    if let Some(url) = zerocode_core::agent_browser::opens_and_reads(argv) {
+        return open_and_read(app, url, pane).await;
+    }
     let expected_revision = command.workspace_revision;
     let state = app.state::<AppState>();
     let actor = step_actor(app, pane);

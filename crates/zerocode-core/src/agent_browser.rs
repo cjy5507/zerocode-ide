@@ -42,10 +42,24 @@ pub const BROWSER_CLI: &str = "zerocode-browser";
 pub const BROWSER_OPENED_PREFIX: &str = "열림 ";
 pub const BROWSER_OPENED_TAB_KEY: &str = "browserOpenedTab";
 
+/// The tab an `open` opened: its answer's first line. What the page shows may
+/// stand under it ([`OPEN_READ_FLAG`]).
 #[must_use]
 pub fn opened_browser_label(stdout: &str) -> Option<&str> {
-    let label = stdout.trim_end().strip_prefix(BROWSER_OPENED_PREFIX)?;
+    let label = stdout.lines().next()?.strip_prefix(BROWSER_OPENED_PREFIX)?;
     valid_browser_label(label).then_some(label)
+}
+
+/// The flag that has `open` answer with what its page shows, too.
+pub const OPEN_READ_FLAG: &str = "--read";
+
+/// The address of an `open <url> --read`.
+#[must_use]
+pub fn opens_and_reads(argv: &[String]) -> Option<&str> {
+    match argv {
+        [verb, url, flag] if verb == "open" && flag == OPEN_READ_FLAG => Some(url),
+        _ => None,
+    }
 }
 
 #[must_use]
@@ -378,7 +392,8 @@ pub fn arity_ok_in(table: &[BrowserVerb], cli: &str, argv: &[String]) -> Result<
 /// — the shape the shim sends for `--value-stdin`; so does `fill` its bundle.
 pub const BROWSER_VERBS: [BrowserVerb; 22] = [
     verb("list", 0, 0, 0),
-    changes_page(verb("open", 1, 1, BROWSER_DOOR_BUDGET_MS)),
+    // `open <url>` or `open <url> --read`, both inside the one budget.
+    changes_page(verb("open", 1, 2, BROWSER_DOOR_BUDGET_MS)),
     act_verb("goto", 2, 2, BROWSER_DOOR_BUDGET_MS),
     // `eval <label> <expr>` or `eval <label> --value <expr>` — the stdin road,
     // for a script that carries a person's details (t-37883).
@@ -2357,6 +2372,9 @@ pub fn parse_screenshot(argv: &[String]) -> Result<ScreenshotCommand, String> {
 pub fn usage() -> String {
     [
         "zerocode-browser — ZeroCode 창의 브라우저 판을 조종합니다",
+        "빠른 길: read로 읽고, 읽은 글을 그대로 click --text로 누르고, 누르기와 다음 read를 한 명령에 잇습니다 — read는 방금 누른 것이 부른 화면이 올 때까지 기다리므로 sleep이나 wait가 필요 없습니다.",
+        "  예: zerocode-browser click <label> --text \"<읽은 글>\" && zerocode-browser read <label>",
+        "번호(marks)와 사진(screenshot)은 글이 없는 것을 누를 때만 씁니다. 작업 탭은 eval을 받지 않습니다 — read로 읽습니다.",
         "",
         "  zerocode-browser list                 열린 판의 라벨과 주소",
         format!(
@@ -2364,6 +2382,7 @@ pub fn usage() -> String {
         )
         .as_str(),
         "  zerocode-browser open <url>           새 브라우저 탭 — 답이 라벨(browser-N)을 바로 말합니다",
+        "  zerocode-browser open <url> --read    열고 그 페이지를 읽기까지 한 번에 — 답에 라벨과 페이지의 글이 같이 옵니다",
         "  zerocode-browser close <label>        판을 닫음 (창이 닫고, 사라질 때까지 기다림)",
         "  zerocode-browser goto <label> <url>   그 판을 그 주소로",
         "  zerocode-browser eval <label> <expr>  게스트 페이지의 동기 식과 JSON 값",
@@ -2414,7 +2433,6 @@ pub fn usage() -> String {
         "작업 탭의 바꾸는 명령(click·type·press·fill·scroll·goto·close·find)에 번호가 없으면, 이 판이 그 탭을 마지막으로 본 번호를 씁니다.",
         "다른 판의 관측은 쓰지 않습니다. 본 적이 없으면 workspace_observation_required, 본 뒤 화면이 바뀌었으면 workspace_changed — 둘 다 marks로 다시 보고 다시 보내세요.",
         "바꾸는 명령의 답도 끝에 workspaceRevision: 줄을 붙입니다. 그 번호로 다시 보지 않고 다음 변경을 이어 갈 수 있습니다. 일반 탭은 번호가 필요 없습니다.",
-        "예: zerocode-browser marks <label> 다음 zerocode-browser click <label> --mark <n>",
         format!(
             "작업 탭의 {WORKSPACE_PAUSED}[resume={RESUME_OBSERVE}] 거절은 read·marks·fields·screenshot으로 새로 본 뒤 이어 가고, [resume={RESUME_PERSON}]은 멈추고 사람에게 알립니다(--json 답은 error.resume). 자동으로 재시도하지 마세요."
         )
