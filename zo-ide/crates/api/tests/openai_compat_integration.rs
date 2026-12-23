@@ -48,8 +48,8 @@ async fn custom_openai_base_url_skips_official_prompt_cache_controls() {
         .await
         .expect("request should succeed");
 
-    assert_eq!(response.usage.input_tokens, 10);
-    assert_eq!(response.usage.cache_read_input_tokens, 0);
+    assert_eq!(response.usage.input_tokens, 2);
+    assert_eq!(response.usage.cache_read_input_tokens, 8);
     let captured = state.lock().await;
     let request = captured.first().expect("server should capture request");
     let body: serde_json::Value = serde_json::from_str(&request.body).expect("json body");

@@ -1735,9 +1735,9 @@ impl std::fmt::Display for ProviderKind {
 /// place. Every [`ProviderKind`] accessor reads from this profile, so adding a
 /// provider is exactly one [`ProviderKind`] variant plus one row in
 /// [`ProviderKind::profile`], instead of an edit to six scattered `match` arms
-/// (the old `connection` / `Display` / `supports_cache_tokens` /
-/// `prompt_cache_strategy` / `supports_thinking` / `rate_limit_key` split, where
-/// a forgotten arm silently gave a new provider the wrong capability).
+/// (the old `connection` / `Display` / `prompt_cache_strategy` /
+/// `supports_thinking` / `rate_limit_key` split, where a forgotten arm silently
+/// gave a new provider the wrong capability).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProviderProfile {
     /// Human-facing provider name (used by `Display`).
@@ -1750,8 +1750,6 @@ struct ProviderProfile {
     base_url_env: &'static str,
     /// Default API endpoint when `base_url_env` is unset.
     default_base_url: &'static str,
-    /// Whether the provider reports cache token counts in its usage payload.
-    supports_cache_tokens: bool,
     /// Whether the provider streams extended-thinking / reasoning content.
     supports_thinking: bool,
     /// Provider-specific prompt-cache request strategy.
@@ -1780,7 +1778,6 @@ impl ProviderKind {
                 auth_env: "ANTHROPIC_API_KEY",
                 base_url_env: "ANTHROPIC_BASE_URL",
                 default_base_url: anthropic::DEFAULT_BASE_URL,
-                supports_cache_tokens: true,
                 supports_thinking: true,
                 prompt_cache_strategy: PromptCacheStrategy::AnthropicCacheControl,
                 effort_keys_the_cache: true,
@@ -1791,7 +1788,6 @@ impl ProviderKind {
                 auth_env: "XAI_API_KEY",
                 base_url_env: "XAI_BASE_URL",
                 default_base_url: openai_compat::DEFAULT_XAI_BASE_URL,
-                supports_cache_tokens: false,
                 supports_thinking: false,
                 prompt_cache_strategy: PromptCacheStrategy::NoRequestControls,
                 effort_keys_the_cache: false,
@@ -1802,7 +1798,6 @@ impl ProviderKind {
                 auth_env: "OPENAI_API_KEY",
                 base_url_env: "OPENAI_BASE_URL",
                 default_base_url: openai_compat::DEFAULT_OPENAI_BASE_URL,
-                supports_cache_tokens: true,
                 supports_thinking: false,
                 prompt_cache_strategy: PromptCacheStrategy::OpenAiPromptCacheKey,
                 effort_keys_the_cache: false,
@@ -1813,7 +1808,6 @@ impl ProviderKind {
                 auth_env: "GOOGLE_API_KEY",
                 base_url_env: "GOOGLE_BASE_URL",
                 default_base_url: openai_compat::DEFAULT_GOOGLE_BASE_URL,
-                supports_cache_tokens: false,
                 supports_thinking: false,
                 prompt_cache_strategy: PromptCacheStrategy::NoRequestControls,
                 effort_keys_the_cache: false,
@@ -1824,7 +1818,6 @@ impl ProviderKind {
                 auth_env: "OLLAMA_API_KEY",
                 base_url_env: "OLLAMA_BASE_URL",
                 default_base_url: openai_compat::DEFAULT_OLLAMA_BASE_URL,
-                supports_cache_tokens: false,
                 supports_thinking: false,
                 prompt_cache_strategy: PromptCacheStrategy::NoRequestControls,
                 effort_keys_the_cache: false,
@@ -1842,14 +1835,6 @@ impl ProviderKind {
             base_url_env: profile.base_url_env,
             default_base_url: profile.default_base_url,
         }
-    }
-
-    /// Whether the provider reports cache token counts in its usage payload.
-    /// Anthropic reports explicit cache read/write fields; OpenAI reports
-    /// prompt cache reads through `prompt_tokens_details.cached_tokens`.
-    #[must_use]
-    pub const fn supports_cache_tokens(self) -> bool {
-        self.profile().supports_cache_tokens
     }
 
     /// Provider-specific prompt-cache request strategy.
@@ -2203,12 +2188,6 @@ impl ProviderCatalogEntry {
     #[must_use]
     pub const fn metadata(&self) -> ProviderMetadata {
         self.provider.metadata()
-    }
-
-    /// See [`ProviderKind::supports_cache_tokens`].
-    #[must_use]
-    pub const fn supports_cache_tokens(&self) -> bool {
-        self.provider.supports_cache_tokens()
     }
 
     /// See [`ProviderKind::supports_thinking`].
@@ -8479,8 +8458,6 @@ mod tests {
 
     #[test]
     fn provider_capabilities_distinguish_cache_from_thinking_support() {
-        assert!(ProviderKind::Anthropic.supports_cache_tokens());
-        assert!(ProviderKind::OpenAi.supports_cache_tokens());
         assert!(ProviderKind::Anthropic.supports_thinking());
         assert_eq!(
             ProviderKind::Anthropic.prompt_cache_strategy(),
@@ -8495,7 +8472,6 @@ mod tests {
             ProviderKind::Xai,
             ProviderKind::Ollama,
         ] {
-            assert!(!kind.supports_cache_tokens(), "{kind} should not cache");
             assert!(!kind.supports_thinking(), "{kind} should not think");
             assert_eq!(
                 kind.prompt_cache_strategy(),
@@ -8669,10 +8645,6 @@ mod tests {
         for entry in provider_catalog() {
             assert_eq!(entry.metadata(), entry.provider.metadata());
             assert_eq!(entry.metadata().provider, entry.provider);
-            assert_eq!(
-                entry.supports_cache_tokens(),
-                entry.provider.supports_cache_tokens()
-            );
             // Every alias maps to a non-empty canonical id.
             assert!(!entry.canonical_model_id.is_empty());
         }

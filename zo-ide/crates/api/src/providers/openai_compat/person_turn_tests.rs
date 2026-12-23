@@ -545,10 +545,8 @@ async fn a_one_shot_request_reads_the_responses_answer() {
         .await
         .expect("the one-shot answer");
     assert!(matches!(&response.content[..], [OutputContentBlock::Text { text }] if text == "done"));
-    // A person's row is not taken to report cache reads: they stay inside
-    // the input count, as on Chat.
-    assert_eq!(response.usage.input_tokens, 120);
-    assert_eq!(response.usage.cache_read_input_tokens, 0);
+    assert_eq!(response.usage.input_tokens, 20);
+    assert_eq!(response.usage.cache_read_input_tokens, 100);
     let seen = seen.lock().expect("seen");
     assert_eq!(seen.last().map(|request| request.path.as_str()), Some("/v1/responses"));
     assert_eq!(seen.last().map(|request| request.body["stream"].clone()), Some(json!(false)));

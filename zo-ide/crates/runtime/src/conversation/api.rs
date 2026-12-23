@@ -419,18 +419,18 @@ pub fn flush_pending_tool_events(
     }
 }
 
-/// Record cache-token usage for non-Anthropic providers that expose provider-side
-/// cache reads (for example OpenAI-compatible `cached_tokens`). Anthropic keeps
-/// its own prompt-cache tracker inside the API client because it also owns
-/// `cache_control` placement; this helper fills the stats/event gap for other
-/// providers without duplicating wire-format logic.
+/// Record what an answer of a non-Anthropic provider cost, the tokens it read
+/// from the provider's cache (for example OpenAI-compatible `cached_tokens`)
+/// among them. Anthropic keeps its own prompt-cache tracker inside the API
+/// client because it also owns `cache_control` placement; this helper fills the
+/// stats/event gap for other providers without duplicating wire-format logic.
 pub fn record_non_anthropic_prompt_cache_usage(
     session_id: &str,
     provider: api::ProviderKind,
     request: &api::MessageRequest,
     events: &mut Vec<AssistantEvent>,
 ) {
-    if provider == api::ProviderKind::Anthropic || !provider.supports_cache_tokens() {
+    if provider == api::ProviderKind::Anthropic {
         return;
     }
     let Some(usage) = events.iter().rev().find_map(|event| match event {
