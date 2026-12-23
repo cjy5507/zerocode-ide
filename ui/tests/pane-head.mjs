@@ -322,6 +322,83 @@ export async function testPaneHead(browser, origin, ok) {
   } finally { await page.close(); }
 }
 
+/* A login that changed makes Claude Code go on in a copy of the conversation, titled 「Branched session
+ * (Branch 4)」: after the 2026-12-24 05:12 restart three of four tabs said that, and a second copy of one
+ * conversation was opened from the CLI's own picker without a word.
+ *
+ *  - The mark is no name: a pane keeps the one it wore, and a pane that never had one is asked once for its
+ *    conversation's — also when the title came before the hook that names the conversation.
+ *  - A conversation another pane holds too says so with the way to that pane.
+ *
+ *   WINDOW_SUITES=pane-copied node ui/tests/window.mjs */
+export async function testCopiedConversation(browser, origin, ok) {
+  const { page } = await openWindowTestPage(browser, origin);
+  try {
+    const seen = await page.evaluate(async () => {
+      const tell = (name, payload) => {
+        for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
+      };
+      const settle = async () => {
+        await window.__PAINTED__();
+        await new Promise((done) => setTimeout(done, 80));
+      };
+      const names = new Map();
+      const asked = [];
+      window.__ANSWER__.conversation_title = ({ term }) => {
+        asked.push(term);
+        return names.get(term) ?? null;
+      };
+      const title = (term, title) => tell("term:title", { term, title });
+      const report = (term, id) =>
+        tell("hook:agent", { term, state: "working", agent: "claude", session: { id }, resumable: true });
+      const label = (term) => tabLabel(tabOfTerm(term));
+      const seen = {};
+
+      const worn = await openTermTab({ placement: "tab" });
+      report(worn, "s-copy-0001");
+      title(worn, "✳ Slow folder picker");
+      seen.worn = label(worn);
+      report(worn, "s-copy-0002");
+      title(worn, "✳ Branched session (Branch 4)");
+      await settle();
+      seen.kept = label(worn);
+
+      const back = await openTermTab({ placement: "tab" });
+      names.set(back, "Release lane");
+      title(back, "✳ Branched session (Branch)");
+      seen.early = asked.filter((term) => term === back).length;
+      report(back, "s-copy-0003");
+      for (const mark of ["⠂", "✳", "⠐"]) title(back, `${mark} Branched session (Branch)`);
+      await settle();
+      seen.found = label(back);
+      seen.asked = asked.filter((term) => term === back).length;
+      title(back, "✳ Merge (Branch protection)");
+      seen.own = label(back);
+
+      seen.front = tabOfTerm(back).id === activeTabId;
+      tell("pane:conversation", { term: back, word: "held", session: "s-copy-0001", holder: worn });
+      await settle();
+      const button = document.querySelector(".toast .toast-action");
+      seen.says = button?.parentElement.textContent ?? "";
+      button?.click();
+      await settle();
+      seen.went = tabOfTerm(worn).id === activeTabId;
+      return { ...seen, number: String(worn) };
+    });
+    ok(
+      "a copy of a conversation keeps the name the person knows: the one its pane wore, or its original's, asked for once",
+      seen.worn === "Slow folder picker" && seen.kept === seen.worn && seen.early === 0 &&
+        seen.found === "Release lane" && seen.asked === 1 && seen.own === "Merge (Branch protection)",
+      JSON.stringify(seen),
+    );
+    ok(
+      "a conversation another pane holds too says which, and one press goes there",
+      seen.front && seen.says.includes(seen.number) && seen.went,
+      JSON.stringify(seen),
+    );
+  } finally { await page.close(); }
+}
+
 /* What the head says to a person with no pointer (t-81786 P3-10, P3-11,
  * P3-12). The conversation's count of what it did is a stop the keyboard
  * reaches — a focused stop shows its tooltip — and the family counts and

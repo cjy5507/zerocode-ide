@@ -14040,6 +14040,7 @@ listen("hook:agent", (event) => {
   // once the new one holds the pane, never dropped with the old record.
   const replaced = named && paneSessions.get(term)?.carriedOnly ? paneSessions.get(term) : null;
   if (session) paneSessions.set(term, { agent, session, resumable: event.payload.resumable });
+  if (named && copiedPanes.has(term)) void nameCopiedPane(term);
   const changedPage = syncPaneChatSession(term);
   const opened = agent && !(asking && !shaped) && standPaneConversation(term);
   if (paneChatOn(term)) {
@@ -15937,7 +15938,12 @@ function settlePaneConversationWord(term, state, session) {
 listen("pane:conversation", ({ payload }) => {
   const line = paneConversationLine(payload);
   paneConversationWords.set(payload.term, { line, session: payload.session ?? null });
-  if (payload.word !== "picked") toast(line, "warn");
+  const holder = payload.word === "held" ? tabOfTerm(payload.holder) : null;
+  const action = holder && {
+    label: t("worker.wireGoToPane", "그 터미널로"),
+    run: () => void focusAgentPane(holder.worktree, holder.id, payload.holder, paneAgents.get(payload.holder)),
+  };
+  if (payload.word !== "picked") toast(line, "warn", { action });
   paintShownPaneHeads();
 });
 

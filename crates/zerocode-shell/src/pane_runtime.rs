@@ -1029,7 +1029,15 @@ pub(super) async fn hook_loop(
                                     &zerocode_core::payload::HookPayload::of(&envelope.payload),
                                 )
                             },
-                            |wanted| conversation_wake::holding_pane(state.inner(), wanted),
+                            // Another pane, never this one: it may be going back to
+                            // the conversation its own copy carries on.
+                            |wanted| {
+                                conversation_wake::holding_pane_but(
+                                    state.inner(),
+                                    wanted,
+                                    Some(report.term),
+                                )
+                            },
                         )
                     };
                     // Replaced, but not stripped: an event that names the same

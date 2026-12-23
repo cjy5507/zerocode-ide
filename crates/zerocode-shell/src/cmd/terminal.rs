@@ -211,6 +211,16 @@ pub(crate) fn subagent_log(
     Ok(log)
 }
 
+/// What the conversation in a pane is called, off its own transcript — asked
+/// when the pane's program titled its terminal with the mark of a copy
+/// (`zerocode_core::transcript::conversation_title`). `None` when nothing in it
+/// says.
+#[tauri::command(async)]
+pub(crate) fn conversation_title(state: State<'_, AppState>, term: TermId) -> Option<String> {
+    let path = crate::pane_transcript::pane_transcript(&state, term).ok()?;
+    zerocode_core::transcript::conversation_title(&path)
+}
+
 /// Where a pane's helper keeps its conversation. The vendor may have said so
 /// itself — zo names each running helper's session file in its `subagents`
 /// frame and the row remembers it — and failing that, Claude Code's helpers

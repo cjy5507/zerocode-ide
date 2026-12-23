@@ -20,7 +20,7 @@
 //! window down with it.
 
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How long a title or preview line is kept.
 pub const SUMMARY_CHARS: usize = 240;
@@ -1026,6 +1026,137 @@ pub fn last_naming_prompt_words(path: &Path) -> Option<String> {
     tail.lines().rev().find_map(|line| {
         let prompt = prompt_line(&typed_prompt(line.trim())?)?;
         names_the_turn(&prompt).then_some(prompt)
+    })
+}
+
+/// How many copies of copies are followed back to the conversation they carry
+/// on. One login change makes one; the bound is for a file naming itself.
+const COPIES_FOLLOWED: usize = 32;
+
+/// What the Claude conversation at `path` is called: the title its CLI wrote
+/// for it, or the name a person gave it there. `None` for a conversation with
+/// neither, and for every other CLI's file.
+///
+/// Claude Code copies a conversation it resumes under another login than the
+/// one that began it, and names the copy after its first words alone:
+/// 「Branched session (Branch 4)」 over 「폴더 열기가 느린 문제」, on every
+/// pane a restart brought back after an account switch (2026-12-24). A copy's
+/// own title is that mark, so the name is the conversation's it was copied
+/// from.
+#[must_use]
+pub fn conversation_title(path: &Path) -> Option<String> {
+    let mut path = path.to_path_buf();
+    for _ in 0..COPIES_FOLLOWED {
+        let title = Tail::read(&path)?.lines().rev().find_map(title_line);
+        match title {
+            Some(title) if !is_copy_title(&title) => return Some(clamp(&title)),
+            _ => path = copied_from(&head_of(&path)?, &path)?,
+        }
+    }
+    None
+}
+
+/// The ids of the conversations the Claude one at `path` carries on under
+/// another login, nearest first: the ones Claude Code copied it from because
+/// the account had changed. A copy a person asked for (`/branch`) keeps its
+/// login and is a conversation of its own — the original stays one a person
+/// may open beside it.
+#[must_use]
+pub fn carried_on_from(path: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut path = path.to_path_buf();
+    let Some(mut head) = head_of(&path) else {
+        return ids;
+    };
+    while ids.len() < COPIES_FOLLOWED {
+        let Some(original) = copied_from(&head, &path) else {
+            break;
+        };
+        let Some(before) = head_of(&original) else {
+            break;
+        };
+        match (session_owner(&head), session_owner(&before)) {
+            (Some(now), Some(then)) if now != then => {}
+            _ => break,
+        }
+        ids.extend(
+            original
+                .file_stem()
+                .map(|id| id.to_string_lossy().into_owned()),
+        );
+        (path, head) = (original, before);
+    }
+    ids
+}
+
+/// The title one transcript line writes down: the CLI's own (`ai-title`) or a
+/// person's (`custom-title`).
+fn title_line(line: &str) -> Option<String> {
+    if !line.contains("-title\"") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let field = match value.get("type")?.as_str()? {
+        "ai-title" => "aiTitle",
+        "custom-title" => "customTitle",
+        _ => return None,
+    };
+    let said = value.get(field)?.as_str()?.trim();
+    (!said.is_empty()).then(|| said.to_string())
+}
+
+/// Whether `title` ends in the mark Claude Code puts on a copy: ` (Branch)`,
+/// ` (Branch 2)`.
+fn is_copy_title(title: &str) -> bool {
+    title
+        .strip_suffix(')')
+        .and_then(|title| title.rsplit_once(" (Branch"))
+        .is_some_and(|(_, nth)| {
+            nth.is_empty()
+                || nth
+                    .strip_prefix(' ')
+                    .is_some_and(|nth| nth.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+}
+
+/// The first [`MAX_TAIL_BYTES`] of a transcript, where Claude Code writes
+/// whose the conversation is and what it was copied from.
+fn head_of(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_TAIL_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The transcript the one at `path` was copied from, off the first record that
+/// names it (`forkedFrom`). The id becomes a file's name, so only one that can
+/// be nothing else is read as one.
+fn copied_from(head: &str, path: &Path) -> Option<PathBuf> {
+    let id = head.lines().find_map(|line| {
+        if !line.contains("\"forkedFrom\"") {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        let id = value.get("forkedFrom")?.get("sessionId")?.as_str()?;
+        id.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            .then(|| id.to_string())
+    })?;
+    Some(path.with_file_name(format!("{id}.jsonl")))
+}
+
+/// Whose login a Claude conversation began under (`session-owner`).
+fn session_owner(head: &str) -> Option<serde_json::Value> {
+    head.lines().find_map(|line| {
+        if !line.contains("\"session-owner\"") {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        (value.get("type")?.as_str()? == "session-owner")
+            .then(|| serde_json::json!([value.get("accountUuid"), value.get("organizationUuid")]))
     })
 }
 
@@ -4398,6 +4529,83 @@ mod tests {
         let bare = write("bare.jsonl", &[user("계속".into()), user("r".into())]);
         assert_eq!(last_naming_prompt(&bare), None);
         assert_eq!(last_naming_prompt(&dir.path().join("absent.jsonl")), None);
+    }
+
+    /// A copy Claude Code made because the login changed is called what the
+    /// conversation it carries on is called, however many logins ago that was
+    /// — and it carries every one of them on. A copy a person asked for keeps
+    /// its login: it borrows the name and stands for nothing but itself.
+    #[test]
+    fn a_copy_is_called_and_counted_as_the_conversation_it_carries_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = |id: &str| dir.path().join(format!("{id}.jsonl"));
+        let write = |id: &str,
+                     login: &str,
+                     from: Option<&str>,
+                     title: Option<serde_json::Value>| {
+            let mut lines = vec![serde_json::json!({
+                "type": "session-owner", "accountUuid": login, "organizationUuid": "o", "sessionId": id
+            })];
+            let mut said = serde_json::json!({
+                "type": "user", "message": { "role": "user", "content": "look at \"forkedFrom\" and \"ai-title\"" }
+            });
+            if let Some(from) = from {
+                said["forkedFrom"] = serde_json::json!({ "sessionId": from, "messageUuid": "m" });
+            }
+            lines.push(said);
+            lines.extend(title);
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(file(id), text).expect("write");
+        };
+        let mark = |nth: &str| {
+            Some(
+                serde_json::json!({ "type": "custom-title", "customTitle": format!("Branched session (Branch{nth})") }),
+            )
+        };
+        write(
+            "first",
+            "a",
+            None,
+            Some(serde_json::json!({ "type": "ai-title", "aiTitle": "Slow folder picker" })),
+        );
+        write("second", "b", Some("first"), mark(""));
+        write("third", "c", Some("second"), mark(" 12"));
+        write("asked-for", "a", Some("first"), mark(" 2"));
+        write("unnamed", "a", None, None);
+        write("unnamed-copy", "b", Some("unnamed"), mark(" 3"));
+        write("orphan", "b", Some("gone"), mark(" 4"));
+        write("itself", "a", Some("itself"), mark(" 5"));
+        write("elsewhere", "b", Some("../first"), mark(" 6"));
+
+        for id in ["first", "second", "third", "asked-for"] {
+            assert_eq!(
+                conversation_title(&file(id)).as_deref(),
+                Some("Slow folder picker"),
+                "{id}"
+            );
+        }
+        for id in [
+            "unnamed",
+            "unnamed-copy",
+            "orphan",
+            "itself",
+            "elsewhere",
+            "absent",
+        ] {
+            assert_eq!(conversation_title(&file(id)), None, "{id}");
+        }
+        assert_eq!(carried_on_from(&file("third")), ["second", "first"]);
+        for id in [
+            "first",
+            "asked-for",
+            "orphan",
+            "itself",
+            "elsewhere",
+            "absent",
+        ] {
+            assert!(carried_on_from(&file(id)).is_empty(), "{id}");
+        }
+        assert!(!is_copy_title("Merge (Branch protection)"));
     }
 
     /// The prompt whole, for a caller that tells one long prompt from
