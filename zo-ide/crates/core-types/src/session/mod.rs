@@ -3432,7 +3432,7 @@ fn write_atomic(path: &Path, contents: &str) -> Result<(), SessionError> {
         // never fail the save itself — on a filesystem without POSIX
         // permissions, or a session directory the process does not own, the
         // write still succeeds. The session *directory* is restricted where
-        // zo creates it (see `runtime::session_control`), not against
+        // zo creates it (see zo-ide's `session_registry`), not against
         // arbitrary parents here.
         file.sync_all()?;
         #[cfg(unix)]
