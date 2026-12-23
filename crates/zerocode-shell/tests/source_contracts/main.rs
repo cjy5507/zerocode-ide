@@ -1056,6 +1056,18 @@ mod tests {
                 && helper.contains("format_answer(&paths)"),
             "the helper no longer opens the panel on the shared contract"
         );
+        // Opening the panel holds the thread that reads this process's events,
+        // and a moving mouse overflows them meanwhile: a word that we are the
+        // active application still unread by then is thrown away, and the panel
+        // stands in front without ever taking a click (2026-12-23).
+        let forward = block_after(helper, "fn come_forward(");
+        let asked = forward.find("activate(&app)");
+        assert!(
+            asked.is_some()
+                && asked < forward.find("read_until_active(&app)")
+                && helper.find("    come_forward();") < helper.find("= match ask(&request)"),
+            "the panel opens before the helper has read that it is active:\n{forward}"
+        );
         // Every picker rides the one road: two commands for the window's
         // browser (folder and files), Warp files and folder, the cookie
         // file — and the emulator app, whose module is not in this haystack.
