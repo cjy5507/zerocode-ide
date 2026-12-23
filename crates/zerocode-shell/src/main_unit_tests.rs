@@ -34105,11 +34105,12 @@ mod browser_look_settle_pin {
     use super::*;
     use cmd::browser::{
         BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_OBSERVE_HELPERS, BROWSER_REMEASURE_BODY,
-        BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID, CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED,
-        PAGE_TIMED_OUT, SettleReport, Unread, arrive_with, held_refusal, hold_settle, input_report,
-        input_said, last_act, look_after_held_settle, look_after_press, look_of, marks_json,
-        marks_lines, note_act, page_failure, pressed_rect, read_parsed, settle_held,
-        settle_later_json, settle_with, take_held_settle, unread_since, waited_for,
+        BROWSER_SAME_LINE, BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID, CLICK_SAID_KEY,
+        HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, SettleReport, Unread, arrive_with,
+        held_refusal, hold_settle, input_report, input_said, last_act, look_after_held_settle,
+        look_after_press, look_of, marks_json, marks_lines, note_act, page_failure, pressed_rect,
+        read_parsed, settle_held, settle_later_json, settle_with, shown, take_held_settle,
+        unread_since, unseen_since, waited_for,
     };
     use serde_json::json;
     use std::time::Duration;
@@ -34318,7 +34319,7 @@ mod browser_look_settle_pin {
         // never into an answer that is one JSON object.
         let door = block_after(shipped_backend(), "async fn answer_browser_command(");
         let steps = [
-            "cmd::browser::unread_since(label)",
+            ".and_then(|label| cmd::browser::unread_since(label));",
             "look_for_name(app, argv, pane, expected_revision)",
             "operation.settle(dispatched)",
             "dispatched == crate::browser_workspace::Dispatch::NotSent",
@@ -34363,7 +34364,13 @@ mod browser_look_settle_pin {
         assert_eq!(last_act(tab), Some((9, 12)));
         assert_eq!(unread_since(tab), Some(Unread::Left));
         waited_for(tab, (9, 12));
-        assert_eq!((last_act(tab), unread_since(tab)), (None, None));
+        assert_eq!(
+            (last_act(tab), unread_since(tab)),
+            (None, Some(Unread::Left)),
+            "waited out, and shown to nobody"
+        );
+        shown(tab);
+        assert_eq!(unread_since(tab), None);
         // What was written since does not bring back the page an act left, and
         // the act behind it has no page to wait for.
         assert_eq!(Unread::after("type", None), Unread::Written);
@@ -34387,6 +34394,51 @@ mod browser_look_settle_pin {
         ]
         .map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
         assert!(steps.is_sorted(), "{steps:?}");
+    }
+
+    /// One line in four that an agent acts by holds several acts, and most of
+    /// those a look between them (279 and 211 of 1,039, 14 days of records,
+    /// 2026-12-23): it reads none of the answers before the line is done. A
+    /// command that comes sooner after the page was shown than any turn begins
+    /// was written before the page was read, and the door's own look for a press
+    /// by words is shown to nobody.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_shown_in_the_line_a_command_stands_in_is_not_read_yet() {
+        let tab = "browser-one-line";
+        assert_eq!(unseen_since(tab), None, "nothing was done here");
+        note_act(tab, (5, 5), Unread::Leaving);
+        shown(tab);
+        assert_eq!(
+            unread_since(tab),
+            Some(Unread::Leaving),
+            "a page shown before the act was waited out is not the one it brought"
+        );
+        waited_for(tab, (5, 5));
+        shown(tab);
+        assert_eq!(
+            (unread_since(tab), unseen_since(tab)),
+            (None, Some(Unread::Leaving)),
+            "shown, and not read yet"
+        );
+        tokio::time::advance(BROWSER_SAME_LINE).await;
+        assert_eq!(unseen_since(tab), None, "read");
+        note_act(tab, (9, 9), Unread::Written);
+        assert_eq!(unseen_since(tab), Some(Unread::Written));
+
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let steps = [
+            "cmd::browser::unseen_since(label)",
+            "look_for_name(app, argv, pane, expected_revision)",
+            "unseen.filter(",
+            "Unread::after(verb, unseen)",
+            "operation.finish_observation()",
+            "OWN_LOOK.try_with(",
+            "cmd::browser::shown(label)",
+        ]
+        .map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
+        let own = block_after(shipped_backend(), "async fn look_for_name(");
+        assert!(own.contains("OWN_LOOK.scope("), "{own}");
     }
 
     /// The acts of one command follow each other faster than a page comes. One
@@ -42187,7 +42239,8 @@ async fn a_press_behind_an_act_not_yet_read_leaves_what_cannot_be_taken_back() {
         let said = told(kind).await;
         assert!(
             said.contains(&format!("{word} 누름"))
-                && said.contains("이 누름만 다시")
+                && said.contains("같은 명령 안에서 읽은 것은 아직 본 것이 아닙니다")
+                && said.contains("이 누름만 따로")
                 && !said.contains(zerocode_core::computer_use::WALK_HELD_PRESS_SAID),
             "{said}"
         );
