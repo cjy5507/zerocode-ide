@@ -102,7 +102,7 @@ fn every_core_owned_registerable_event_offers_framed_owner_wording() {
             }
         }
     }
-    // 20 of the 27 registerable events have core-owned definitions; zo's CLI owns the rest.
+    // 20 of the 26 registerable events have core-owned definitions; zo's CLI owns the rest.
     assert_eq!(events, 20);
     assert_eq!(Suggestion::of(CUSTOM_DECISIONS.id, &[]), None);
 }

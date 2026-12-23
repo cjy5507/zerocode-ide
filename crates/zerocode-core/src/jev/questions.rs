@@ -44,12 +44,6 @@ pub const COMPACTION_RUBRIC_VERSION: u32 = 2;
 /// Version 2 (t-10010) says what each of an `ask`'s two answers means,
 /// where version 1 offered `yes` and `no` by name alone.
 pub const AGENT_TOOL_RUBRIC_VERSION: u32 = 2;
-/// The mention rerank seat's rubric, whose words are zo's
-/// `tools::misc_tools::smart_router::mention_rerank::rubric_words` and are
-/// pinned there. Version 2 (t-10010) names each option by its row's place
-/// and the title the row shows, where version 1 pointed at the place alone,
-/// and its question names what each row carries.
-pub const MENTION_RERANK_RUBRIC_VERSION: u32 = 2;
 /// The claim seat's rubric, whose words are [`crate::jev::claim::rubric_words`]
 /// — the question, spelled beside the state it reads and asked of the
 /// window's panes, the three options of [`crate::jev::CLAIM_CRITERIA`] and

@@ -156,7 +156,7 @@ pub const FROM: LedgerKey = LedgerKey {
 /// When the request a label row grades was made — that request row's
 /// [`AT`], copied by the writer that knows which request it graded
 /// (t-6877). A name alone ([`LABEL`]) picks out one request only while it
-/// is asked once: the recall and mention seats name a request by the
+/// is asked once: the recall and skill seats name a request by the
 /// fingerprints of what was asked, and the same words asked again carry
 /// the same name. With the time beside the name a label grades one
 /// occurrence of a request and no other; a label that carries none grades a

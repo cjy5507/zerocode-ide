@@ -1046,100 +1046,6 @@ fn the_notify_seat_judges_one_ring_and_rises_on_the_persons_reaction() {
     );
 }
 
-/// A fuzzy page is reordered by what the person is writing, never by a
-/// body: the seat sends the sentence in progress, the token typed and one
-/// page of candidate names with the head each row already shows, asks one
-/// closed choice over them, and rises on the comparison the person makes
-/// with every pick — the row they took against the row the judgment put
-/// first. The wall is the routing seat's, because nothing waits on it: a
-/// late answer is dropped, and the page the person already sees stands.
-#[test]
-fn the_mention_seat_reranks_a_fuzzy_page_and_rises_on_the_persons_pick() {
-    assert_eq!(jev_use("mention_rerank"), Some(&MENTION_RERANK));
-    assert_eq!(MENTION_RERANK.setting, "jevMentionRerank");
-    let sent: Vec<&str> = MENTION_RERANK.sends.iter().map(|sent| sent.at).collect();
-    assert_eq!(
-        sent,
-        [
-            "/state/intent",
-            "/state/query",
-            "/state/candidates",
-            "/state/candidates/*/name",
-            "/state/candidates/*/head",
-            "/questions/*/criteria/*",
-        ],
-        "names and heads only: no file body, no page body, no transcript"
-    );
-    assert_eq!(
-        MENTION_RERANK.sends[5].cap,
-        Cap::Uncut,
-        "an option names its row by the title the state already carries under its own cap"
-    );
-    let caps: Vec<Cap> = MENTION_RERANK.sends.iter().map(|sent| sent.cap).collect();
-    assert_eq!(caps[0], Cap::Chars(MENTION_INTENT_CHAR_CAP));
-    assert_eq!(
-        caps[1],
-        Cap::Chars(MENTION_INTENT_CHAR_CAP),
-        "the token is part of the same sentence"
-    );
-    assert_eq!(caps[2], Cap::Items(MENTION_CANDIDATE_CAP));
-    assert_eq!(caps[4], Cap::Bytes(MENTION_HEAD_BYTE_CAP));
-    // One page, and one page only: the popup's window (codex
-    // `MAX_POPUP_ROWS`), which zo's own view pins to the same number.
-    const { assert!(MENTION_CANDIDATE_CAP == 8) };
-    assert_eq!(
-        MENTION_INTENT_CHAR_CAP, RECALL_REQUEST_CHAR_CAP,
-        "the same kind of text, the same cap"
-    );
-    assert_eq!(MENTION_HEAD_BYTE_CAP, RECALL_SUMMARY_BYTE_CAP);
-
-    const { assert!(MENTION_RERANK.promotes) };
-    assert_eq!(MENTION_RERANK.agreement_kind, AgreementKind::Comparison);
-    assert_eq!(
-        MENTION_RERANK.answer_floor_permille,
-        Some(MENTION_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        MENTION_RERANK.agreement_floor_permille,
-        Some(MENTION_AGREEMENT_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        MENTION_RERANK.apply_deadline_ms,
-        Some(MENTION_APPLY_DEADLINE_MS),
-        "the one wall a late answer is dropped past is the row's"
-    );
-    assert_eq!(MENTION_RERANK.window_forgives, Some(FORGIVES_A_BAD_MINUTE));
-    assert_eq!(
-        MENTION_RERANK.agreement_rows_wanted,
-        Some(A_WINDOW_OF_COMPARISONS)
-    );
-    assert_eq!(
-        MENTION_RERANK.modes,
-        &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-        "the recall seat's words: a person's on, and an auto that rises on its own labels"
-    );
-    assert!(MENTION_RERANK.mode_of(Some(&json!("on"))).applies());
-    assert!(
-        !MENTION_RERANK
-            .mode_of(Some(&json!("shadow")))
-            .applies_with(true)
-    );
-    assert!(
-        MENTION_RERANK
-            .mode_of(Some(&json!("auto")))
-            .applies_with(true)
-    );
-    assert!(
-        !MENTION_RERANK
-            .mode_of(Some(&json!("auto")))
-            .applies_with(false)
-    );
-    assert!(
-        !MENTION_RERANK.permits_press(1.0, crate::guarded::ControlKind::Plain),
-        "a rerank presses nothing"
-    );
-}
-
 /// A stall's answer is a row beside what the coordinator did, never an act:
 /// the use offers nothing that applies, and so nothing it could rise to.
 #[test]
@@ -1516,7 +1422,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 28);
+    assert_eq!(JEV_USES.len(), 27);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -1764,7 +1670,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
     assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
     assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 28);
+    assert_eq!(JEV_USES.len(), 27);
     assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
 }
 
@@ -2572,10 +2478,6 @@ fn every_seat_names_its_rubric_and_how_its_labels_name_a_request() {
         AGENT_TOOL.rubric_version,
         questions::AGENT_TOOL_RUBRIC_VERSION
     );
-    assert_eq!(
-        MENTION_RERANK.rubric_version,
-        questions::MENTION_RERANK_RUBRIC_VERSION
-    );
 }
 
 /// Every option, level and outcome a request's `questions` offer that says
@@ -2980,7 +2882,6 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                     ZO_STEP_EFFORT.id,
                     COMPACTION.id,
                     AGENT_TOOL.id,
-                    MENTION_RERANK.id,
                     CLAIM.id,
                     FILE_PICK.id,
                 ]
@@ -3043,9 +2944,7 @@ fn every_seat_says_what_its_request_name_picks_out() {
     for row in &JEV_USES {
         let expected = match row.id {
             id if id == ROUTING.id => Naming::Turn,
-            id if [RECALL.id, MENTION_RERANK.id, SKILLS.id, SKILL_SUGGESTION.id].contains(&id) => {
-                Naming::Words
-            }
+            id if [RECALL.id, SKILLS.id, SKILL_SUGGESTION.id].contains(&id) => Naming::Words,
             _ => Naming::Request,
         };
         assert_eq!(row.names, expected, "{}", row.id);

@@ -65,7 +65,6 @@ pub mod input;
 pub mod keymap;
 pub mod markdown;
 pub mod mention;
-pub mod rerank;
 pub mod models;
 mod model_menu;
 pub mod painter;

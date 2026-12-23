@@ -185,7 +185,6 @@ const JEV_SEATS = Object.freeze([
   Object.freeze({ id: "project_rules", setting: "projectRules", modes: "off shadow on" }),
   Object.freeze({ id: "custom", setting: "customDecisions", modes: "off shadow on" }),
   Object.freeze({ id: "notify", setting: "jevNotify", modes: "off shadow on auto" }),
-  Object.freeze({ id: "mention_rerank", setting: "jevMentionRerank", modes: "off shadow on auto" }),
   Object.freeze({ id: "branching", setting: "jevBranching", modes: "off shadow on auto" }),
   Object.freeze({ id: "challenger", setting: "jevChallenger", modes: "off shadow on auto" }),
   Object.freeze({ id: "claim", setting: "jevClaimCheck", modes: "off shadow on auto" }),

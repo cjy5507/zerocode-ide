@@ -106,8 +106,6 @@ pub use hunk_attribution::{
 pub use misc_tools::advisor_answers;
 pub use misc_tools::agent_store_dir;
 pub use misc_tools::stdin_is_terminal;
-pub use misc_tools::mention_rerank_rubric_words;
-pub use misc_tools::mention_rerank_question_definitions;
 pub use misc_tools::jev_summary;
 pub use misc_tools::{custom_decide, custom_decide_with, CustomVerdict};
 pub use misc_tools::{
@@ -126,12 +124,6 @@ pub use misc_tools::{
     RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE,
     RERANK_SHADOW_SETTING, ROUTE_STOOD,
     merged_settings_root,
-};
-pub use misc_tools::{
-    jev_mention_rerank_mode_from, mention_rerank_path, MentionAnswer, MentionAsk, MentionCandidate,
-    MentionJudged, MentionLabelRow, MentionRerank, MentionRerankRow, MentionSurface,
-    JEV_MENTION_RERANK_SETTING, MENTION_OUTCOME_ANSWERED, MENTION_RERANK_DEADLINE, MENTION_RERANK_FILE,
-    MENTION_RUBRIC_VERSION,
 };
 pub use misc_tools::{
     note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered,

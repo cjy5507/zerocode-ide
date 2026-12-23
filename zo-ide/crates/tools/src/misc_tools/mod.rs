@@ -13,8 +13,6 @@ mod session_recall;
 mod skill_tools;
 mod smart_router;
 pub use smart_router::jev_summary;
-pub use smart_router::mention_rerank_rubric_words;
-pub use smart_router::mention_rerank_question_definitions;
 pub use smart_router::{custom_decide, custom_decide_with, CustomVerdict};
 mod specs;
 
@@ -36,12 +34,6 @@ pub use smart_router::{
     SmartSettingDefaults, AssessmentReaders, SmartTurnRouting, TurnOrchestrationHint,
     TurnProbeAssessment,
     merged_settings_root,
-};
-pub use smart_router::{
-    jev_mention_rerank_mode_from, mention_rerank_path, MentionAnswer, MentionAsk, MentionCandidate,
-    MentionJudged, MentionLabelRow, MentionRerank, MentionRerankRow, MentionSurface,
-    JEV_MENTION_RERANK_SETTING, MENTION_OUTCOME_ANSWERED, MENTION_RERANK_DEADLINE, MENTION_RERANK_FILE,
-    MENTION_RUBRIC_VERSION,
 };
 pub use smart_router::{
     note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered,

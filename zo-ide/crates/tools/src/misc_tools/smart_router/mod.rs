@@ -14,9 +14,6 @@ mod jev_gate;
 mod jev_mock;
 #[cfg(test)]
 mod replay_support;
-pub use mention_rerank::rubric_words as mention_rerank_rubric_words;
-pub use mention_rerank::question_definitions as mention_rerank_question_definitions;
-mod mention_rerank;
 mod metadata;
 mod project_rules;
 pub mod jev_summary;
@@ -115,11 +112,6 @@ pub use tool_guard::{
     ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, COMMAND_GUARD_FILE, TOOL_GUARD_OUTCOME_ANSWERED,
     TOOL_TEXT_GUARD_FILE,
 };
-pub use mention_rerank::{
-    mention_rerank_path, MentionAnswer, MentionAsk, MentionCandidate, MentionJudged, MentionLabelRow,
-    MentionRerank, MentionRerankRow, MentionSurface, MENTION_OUTCOME_ANSWERED, MENTION_RERANK_DEADLINE,
-    MENTION_RERANK_FILE, MENTION_RUBRIC_VERSION,
-};
 pub use skill_search::{
     note_loaded_skill, note_search_answer, search as skill_search, search_for_session as skill_search_for_session,
     skill_search_path, Chosen, Searched, SkillLabelRow, SkillRequestName, SkillSearchRow,
@@ -142,10 +134,9 @@ pub(crate) use settings::live_agent_model_policy;
 pub use settings::{
     agent_tool_mode_from, decision_shadow_mode_from, jev_challenger_mode_from, jev_compaction_mode_from,
     jev_command_guard_mode_from, jev_file_pick_mode_from, jev_tool_text_guard_mode_from,
-    jev_mention_rerank_mode_from, rerank_shadow_mode_from,
+    rerank_shadow_mode_from,
     skill_search_mode_from, DecisionShadowMode, DECISION_SHADOW_SETTING,
     JEV_COMPACTION_SETTING,
-    JEV_MENTION_RERANK_SETTING,
     RERANK_SHADOW_SETTING,
     cache_settings_for, cache_settings_from_root, CACHE_ANCHOR_TTL_ENV,
     smart_deep_tier_models, smart_deep_tier_models_for, smart_setting_defaults,

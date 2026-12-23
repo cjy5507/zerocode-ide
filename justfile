@@ -105,7 +105,6 @@ tools-test:
     t tools/tests/test_compaction_replay_seed.py; \
     t tools/tests/test_agent_tool_replay_seed.py; \
     t tools/tests/test_notify_replay_seed.py; \
-    t tools/tests/test_mention_rerank_replay_seed.py; \
     t tools/tests/test_branching_replay_seed.py; \
     t tools/tests/test_file_pick_replay_seed.py; \
     t tools/tests/test_routing_replay_seed.py; \

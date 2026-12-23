@@ -220,7 +220,7 @@ fn common(id: &str) -> Option<(String, String)> {
 }
 
 /// One row for each event a person can register.
-const FRAMINGS: [Framing; 27] = [
+const FRAMINGS: [Framing; 26] = [
     Framing {
         id: jev::ROUTING.id,
         scope: "Event: a new request reached zo, and its difficulty, risk, intent and a few facts about it are judged to help choose the model that fits the task.",
@@ -461,13 +461,6 @@ const FRAMINGS: [Framing; 27] = [
         id: jev::NOTIFY.id,
         scope: "Event: a pane stopped or finished while the person is at the app, and a system notification is about to ring; it can ring now, be gathered for later, or be skipped.",
         limits: "A pane waiting on something only the person can supply should reach them. When unsure whether the person needs it now, prefer batch over ignore. The answer only times the notification; it answers nothing on the person's behalf.",
-        items: &[],
-        answers: &[],
-    },
-    Framing {
-        id: jev::MENTION_RERANK.id,
-        scope: "Event: the person is choosing a file with @ or a session with /resume in zo, and the row they mean is moved to the top of the list.",
-        limits: "Judge from the sentence being written and each row's name and head only. When no row clearly fits, prefer the one the typed query matches most literally. Moving a row selects nothing; the person still picks.",
         items: &[],
         answers: &[],
     },

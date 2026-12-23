@@ -30,7 +30,6 @@ def load_picker(name: str, path: Path):
 
 _TOOLS = Path(__file__).resolve().parents[1]
 picker = load_picker("file_pick_compaction_replay_seed", _TOOLS / "compaction-replay" / "seed.py")
-session_picker = load_picker("file_pick_mention_replay_seed", _TOOLS / "mention-rerank-replay" / "seed.py")
 
 SEED_LOOKBACK_DAYS = 7
 
@@ -57,6 +56,16 @@ def started_at_ms(path: Path) -> int | None:
         return int(slug)
     except ValueError:
         return None
+
+
+def session_cwd(path: Path) -> Path | None:
+    """The folder a session ran in, from the `.cwd` file beside its transcript."""
+    try:
+        raw = json.loads(path.with_suffix(".cwd").read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    cwd = raw.get("cwd") if isinstance(raw, dict) else None
+    return Path(cwd) if isinstance(cwd, str) and cwd.strip() else None
 
 
 def describe(path: Path, cwd: Path) -> dict | None:
@@ -108,7 +117,7 @@ def main() -> int:
         started = started_at_ms(path)
         if started is None or started < cutoff_ms:
             continue
-        cwd = session_picker.zo_cwd(path)
+        cwd = session_cwd(path)
         if cwd is None or not cwd.is_dir():
             continue
         row = describe(path, cwd)
