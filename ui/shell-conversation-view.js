@@ -562,13 +562,24 @@ function chatFollowState(list) {
     // from the start page (`takeFirstAsk`) — the room kept under the words, and whether the person has moved
     // the list since.
     pin: null, pinNext: first && chatFollowMode === "question", room: 0, pinMoved: false,
-    // The row a reader who left the foot is on (`keepChatReading`), and the width its words wrapped at.
-    reading: null, wide: 0,
+    // What the reader of a list they moved has under its top (`noteChatReading`), the width its words wrapped at,
+    // and whether the list went without a box since it was last read (`chatFollowState`).
+    reading: null, wide: 0, unseen: false,
     // The page's own glide to a pinned question (`standChatPinRoom`): where it goes, and when it began.
     pinGlide: null,
   };
+  standChatAgain(list, list.__follow);
   noteChatScroll(list, list.__follow);
   return list.__follow;
+}
+
+/* A list that was out of sight, its box back: put where it stood before anything reads it. A browser forgets the offset
+ * of a box moved in the document meanwhile — the stage divided, another workspace came and went — and the top it then
+ * tells was read as its reader's own way up: a conversation at its foot stood at its first words and followed no more. */
+function standChatAgain(list, state) {
+  if (!state.unseen || list.clientHeight === 0) return;
+  state.unseen = false;
+  list.scrollTop = state.top;
 }
 
 /* One move of the list, read as the extension reads its `scroll`: up is
@@ -1057,14 +1068,33 @@ function chatReading(list) {
   return null;
 }
 
-/* A list its reader left, stood again on the row they were on: its words wrap
- * anew at another width, and the same offset is another row (a column folds, a
- * divider moves, the stage divides). VS Code's list keeps its place the same
- * way, by the first row in sight. */
+/* Whether the list stands where its reader took it: off its foot, or off the question it was pinned under. */
+function chatMoved(state) {
+  return state.away || (state.pin !== null && state.pinMoved);
+}
+
+/* What that reader has under the list's top, and how far from it: the row, or the block of a long answer that began
+ * above. Null while the list goes by itself. */
+function noteChatReading(list, state) {
+  state.reading = null;
+  if (!chatMoved(state)) return;
+  const top = list.getBoundingClientRect().top;
+  const inSight = (nodes) => [...nodes].find((node) => node.getBoundingClientRect().bottom > top);
+  let node = null;
+  let next = inSight(list.querySelectorAll(":scope > [data-turn]"));
+  while (next) {
+    node = next;
+    next = node.getBoundingClientRect().top < top ? inSight(node.children) : null;
+  }
+  if (node) state.reading = { node, offset: node.getBoundingClientRect().top - top };
+}
+
+/* And the list stood there again: its words wrap anew at another width, and the same offset is other words (a column
+ * folds, a divider moves, the stage divides). VS Code's list keeps its place the same way, by the first row in sight. */
 function keepChatReading(list) {
-  const reading = list.__follow?.away ? list.__follow.reading : null;
-  if (!reading?.row.isConnected) return;
-  list.scrollTop += reading.row.getBoundingClientRect().top - list.getBoundingClientRect().top - reading.offset;
+  const state = list.__follow;
+  if (!state?.reading || !chatMoved(state) || state.reading.node.getClientRects().length === 0) return;
+  list.scrollTop += state.reading.node.getBoundingClientRect().top - list.getBoundingClientRect().top - state.reading.offset;
 }
 
 /* The reader's place, kept on the run as its page leaves the host: nothing
@@ -1480,9 +1510,9 @@ function keepToFoot(list) {
       standChatPinRoom(list);
       releaseChatPinAtFoot(list, state);
     }
-    // A move told of once the width has changed under it names another row: the list's watch, next in this same
-    // frame, stands the reader back on the one before.
-    if (list.clientWidth === state.wide) state.reading = chatReading(list);
+    // A move told of once the width has changed under it names other words: the list's watch, next in this same
+    // frame, stands the reader back on the ones before.
+    if (list.offsetWidth === state.wide) noteChatReading(list, state);
     paintFootDoor(list);
   }, { passive: true });
   // A diagram that lands after its row was drawn (t-58437) changes the row's
@@ -1497,19 +1527,23 @@ function keepToFoot(list) {
   });
   // The list's own box: the first one places it (`standChatPlace`), and a
   // list that follows its foot keeps to it when the box changes size — a
-  // shorter window, a notice standing over it — and one its reader left keeps
-  // to their row (`keepChatReading`). Its border box: the room kept
+  // shorter window, a notice standing over it — and one its reader moved keeps
+  // to what they read (`keepChatReading`). Its border box: the room kept
   // under the words for the dock is padding the dock's own watch writes and
   // answers for (`chatDockNode`), and a content box would be asked again in
   // the same frame — WebKit's "ResizeObserver loop" error.
   if (typeof ResizeObserver === "function") {
     list.__footWatch = new ResizeObserver(() => {
-      if (list.clientHeight === 0) return;
-      state.wide = list.clientWidth;
+      if (list.clientHeight === 0) {
+        state.unseen = true;
+        return;
+      }
+      standChatAgain(list, state);
+      state.wide = list.offsetWidth;
       if (!state.placed) standChatPlace(list);
       else if (state.pin) standChatPinRoom(list);
       else if (!state.away) carryToFoot(list);
-      else keepChatReading(list);
+      keepChatReading(list);
       paintFootDoor(list);
       // The rail beside it changed its height with it (t-22100).
       askTurnRail(list);

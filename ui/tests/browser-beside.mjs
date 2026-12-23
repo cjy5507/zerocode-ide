@@ -266,54 +266,71 @@ export async function testDividedStageKeepsTheGlance(browser, origin, ok) {
   }
 }
 
-/* What the person is reading when the stage divides, when it folds back, and when its tab is taken to the other side,
- * stays under their eyes: the page is moved in the document, and a browser forgets how far a box was scrolled once it
- * leaves it; and the words wrap anew at every width the side goes through while the right column folds. */
+/* What the person is reading stays under their eyes when the stage divides, folds back, divides while their tab stands
+ * behind another, and when their tab is taken to the other side: the page is moved in the document, and a browser
+ * forgets how far a box was scrolled once it leaves it; and the words wrap anew at every width the side goes through
+ * while the right column folds. */
 export async function testDividedStageKeepsReading(browser, origin, ok) {
+  // The row at the list's top, or the paragraph of it when the row began above, and how far from the top it stands.
   const talkOf = (page) => page.evaluate(() => {
     const list = document.querySelector(".pane-chat .helper-turns");
     const { top } = list.getBoundingClientRect();
-    const row = [...list.querySelectorAll(":scope > [data-turn]")].find((one) => one.getBoundingClientRect().bottom > top);
+    const inSight = (nodes) => [...nodes].findIndex((one) => one.getBoundingClientRect().bottom > top);
+    const rows = [...list.querySelectorAll(":scope > [data-turn]")];
+    const row = rows[inSight(rows)];
+    const parts = [...row.querySelectorAll("p")];
+    const part = parts[inSight(parts)] ?? row;
     return { groups: stageGroups().length, toFoot: Math.round(chatFootGap(list)), row: Number(row.dataset.turn),
-      under: Math.round(row.getBoundingClientRect().top - top), wide: list.clientWidth };
+      part: parts.indexOf(part), under: Math.round(part.getBoundingClientRect().top - top), wide: list.clientWidth };
   });
-  for (const from of ["its foot", "above"]) {
+  const words = "읽던 줄을 잃지 않아야 합니다. ".repeat(20);
+  const said = (turns) => turns.map((text, at) => ({ role: at % 2 ? "assistant" : "user", text, message_index: at, session_id: "reading-session" }));
+  const talks = said(Array.from({ length: 60 }, (_, at) => `${at}번째 말입니다. ${words}`));
+  const answer = Array.from({ length: 40 }, (_, at) => `${at}번째 문단입니다. ${words}`).join("\n\n");
+  const readers = {
+    "at its foot": { turns: talks },
+    "read from above": { turns: talks, wheel: -2400 },
+    "read inside a long answer under its question": { turns: said(["먼저 한 말", "답", "긴 답을 주세요", answer]), pinned: true, wheel: 2400 },
+  };
+  for (const [reader, { turns, wheel = 0, pinned = false }] of Object.entries(readers)) {
     const { page, faults } = await standWindow(browser, origin, ROOMY_WINDOW);
     try {
-      await openPaneConversation(page, Array.from({ length: 60 }, (_, at) => ({
-        role: at % 2 ? "assistant" : "user", text: `${at}번째 말입니다. ${"읽던 줄을 잃지 않아야 합니다. ".repeat(20)}`,
-        message_index: at, session_id: "reading-session",
-      })));
-      if (from === "above") {
+      await openPaneConversation(page, turns);
+      if (pinned) await page.evaluate(() => {
+        const list = document.querySelector(".pane-chat .helper-turns");
+        pinChatQuestion(list, [...list.querySelectorAll(":scope > .helper-turn.is-user")].at(-1));
+      });
+      if (wheel !== 0) {
         const spot = await page.locator(".pane-chat .helper-turns").boundingBox();
         await page.mouse.move(spot.x + spot.width / 2, spot.y + spot.height / 2);
-        await page.mouse.wheel(0, -2400);
+        await page.mouse.wheel(0, wheel);
       }
       await settled(page);
+      const talk = await page.evaluate(() => currentTab().id);
       const whole = await talkOf(page);
       await openByLink(page, "https://example.com/while-reading");
       const beside = await talkOf(page);
       await page.evaluate(() => closeTab(tabs.findLast((tab) => tab.kind === "browser").id));
       await settled(page);
       const back = await talkOf(page);
-      await openByLink(page, "https://example.com/the-other-side");
-      const { talk, side } = await page.evaluate(() => ({
-        talk: tabs.find((one) => one.kind === "term" && paneChatOn(activePaneOf(one))).id,
-        side: tabs.findLast((one) => one.kind === "browser").pane,
-      }));
+      await page.evaluate(() => openTermTab({ placement: "tab" }));
+      await settled(page);
+      await openByLink(page, "https://example.com/from-another-tab");
+      await page.evaluate((id) => document.querySelector(`.tab[data-tab="${CSS.escape(id)}"]`).click(), talk);
+      await settled(page);
+      const returned = await talkOf(page);
+      const side = await page.evaluate(() => tabs.findLast((one) => one.kind === "browser").pane);
       await dragTab(page, talk, side);
-      const taken = { ...await talkOf(page), side: await page.evaluate((side) => activeTabIn(side).kind, side) };
-      const said = JSON.stringify({ whole, beside, back, taken });
-      const moved = beside.groups === 2 && beside.wide < whole.wide && back.groups === 1 && taken.side === "term";
-      if (from === "above") {
-        const same = (other) => other.row === whole.row && Math.abs(other.under - whole.under) <= 2;
-        ok("a conversation read from above keeps the row being read: the stage divides, folds back, and its tab goes to the other side",
-          moved && whole.toFoot > 500 && whole.row > 10 && [beside, back, taken].every(same), said);
-      } else {
-        ok("a conversation at its foot stays there: the stage divides, folds back, and its tab goes to the other side",
-          moved && [whole, beside, back, taken].every((at) => at.toFoot <= 2), said);
-      }
-      ok(`reading from ${from} across a division raises no page errors`, faults.length === 0, faults.join("\n"));
+      const taken = await talkOf(page);
+      const went = beside.groups === 2 && beside.wide < whole.wide && back.groups === 1 && returned.groups === 2
+        && await page.evaluate(({ side, talk }) => activeTabIn(side).id === talk, { side, talk });
+      const same = wheel === 0 ? (at) => at.toFoot <= 2
+        : (at) => at.toFoot > 500 && at.row === whole.row && at.part === whole.part && Math.abs(at.under - whole.under) <= 2;
+      const steps = { whole, beside, back, returned, taken };
+      const lost = Object.keys(steps).filter((step) => !same(steps[step]));
+      ok(`a conversation ${reader} stays there: the stage divides, folds back, divides behind another tab, and its tab goes to the other side`,
+        went && lost.length === 0 && (!pinned || whole.part > 5), JSON.stringify({ lost, went, ...steps }));
+      ok(`a conversation ${reader} raises no page errors across a division`, faults.length === 0, faults.join("\n"));
     } finally { await page.close(); }
   }
 }
