@@ -4111,6 +4111,64 @@ await test("a_read_and_a_count_answer_the_text_inside_frames_and_shadow_roots", 
   } finally { await shown.close(); }
 });
 
+/* What a page shows besides its text — the fields to write in, and the buttons and links that are a picture — cost an
+ * agent a look of its own each time (15 of 144 turns, 2026-12-23). A read of the whole page tells them: a field by the
+ * handle `type` and `fill` take, a button by the name a press by words takes. */
+await test("a_read_tells_the_fields_and_the_buttons_that_show_no_words", async () => {
+  const shown = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  const icon = `src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'/%3E"`;
+  try {
+    await shown.setContent(`<!doctype html><title>Album</title>
+      <button aria-label="Menu"><svg width="16" height="16"></svg></button>
+      <form onsubmit="return false"><input id="q" type="search" placeholder="Search..."><input id="pw" type="password" value="s3cret"><input type="submit" value="Go"></form>
+      <label><input type="checkbox" id="all"> Every room</label>
+      <ul>${["Mount Geumgang", "River Han"].map((name) => `<li><a href="#${name[0]}"><img ${icon} alt="${name}"></a><p>${name}</p><button title="Share"><img ${icon}></button></li>`).join("")}</ul>
+      <a href="#more">Read more</a> <button><svg width="16" height="16"></svg></button>
+      <a href="#prev" style="display:none"><img ${icon} alt="Previous"></a>
+      <a href="#next"><img ${icon} alt="Next"></a> <a href="#last"><img ${icon} alt="Last page"></a>
+      <x-deep></x-deep>
+      <script>document.querySelector("x-deep").attachShadow({ mode: "open" }).innerHTML = "<button aria-label='Deep'><svg width=16 height=16></svg></button>";
+        window.heard = []; for (const root of [document, document.querySelector("x-deep").shadowRoot]) root.addEventListener("click", (event) => { const at = event.composedPath()[0].closest("a, button, input"); if (at) heard.push(at.getAttribute("aria-label") || at.value || (at.querySelector("img") || {}).alt); event.preventDefault(); }, true);</script>`);
+    const answer = await evalJson(shown, twin.asideScript());
+    assert(answer.ok, "the read's second look was refused", answer);
+    const { fields, wordless } = answer.value;
+    assert(JSON.stringify(fields.map((field) => [field.handle, field.kind])) === JSON.stringify([["#q", "search"], ["#pw", "password"], ["#all", "checkbox"]]), "the fields", fields);
+    assert(!JSON.stringify(answer).includes("s3cret"), "a secret left its page", fields);
+    const said = wordless.map(({ name, times }) => `${name} ${times}`);
+    assert(JSON.stringify(said) === JSON.stringify(["Menu 1", "Go 1", "Mount Geumgang 1", "Share 2", "River Han 1", "Next 1", "Last page 1", "Deep 1"]), "the buttons that show no words", said);
+    // Each one told is one the press by words takes by that name.
+    for (const name of ["Menu", "Go", "Next", "Last page", "Deep"]) {
+      const pressed = await evalJson(shown, twin.namedScript({ words: name }));
+      const heard = await shown.evaluate(() => window.heard.splice(0));
+      assert(pressed.ok && heard.length && heard.every((one) => one === name), `「${name}」 was told and not pressed`, { pressed, heard });
+    }
+    return said.join(" · ");
+  } finally { await shown.close(); }
+});
+
+/* A title whose fold opens by a button beside it was pressed in vain, and the agent read the help twice to learn how to
+ * press the button (a small-body database, 2026-12-23): a press on plain words names the few controls of the smallest
+ * box around them, and none where there are many — a paragraph's links are not what its words do. */
+await test("a_press_on_plain_words_names_the_control_beside_them", async () => {
+  const folds = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  try {
+    await folds.setContent(`<!doctype html><title>folds</title>
+      ${["Orbit", "Discovery"].map((name) => `<section><div><h4>${name}</h4><button>[show]</button></div><p>${name} folded</p></section>`).join("")}
+      <p id="prose">Prose with <a href="#1">one</a> <a href="#2">two</a> <a href="#3">three</a> <a href="#4">four</a></p>
+      <div><span>Alone</span></div>`);
+    const beside = async (words) => { const answer = await evalJson(folds, twin.namedScript({ words })); assert(answer.ok, `「${words}」 was refused`, answer); return answer.value.beside; };
+    assert(JSON.stringify(await beside("Discovery")) === '["[show]"]', "the fold's button is not named", await beside("Discovery"));
+    assert(JSON.stringify(await beside("Prose with")) === "[]", "a paragraph's links were named", await beside("Prose with"));
+    assert(JSON.stringify(await beside("Alone")) === "[]", "the whole page was read as what stands beside", await beside("Alone"));
+    // A press on a control says nothing of the others.
+    assert((await beside("one")) === undefined, "a link's press named what stands beside it");
+    // What it names is pressed by the words that were pressed in vain.
+    const pressed = await evalJson(folds, twin.namedScript({ words: "[show]", near: "Discovery" }));
+    assert(pressed.ok && pressed.value.control, "the button named was not pressed", pressed);
+    return "the fold's own button";
+  } finally { await folds.close(); }
+});
+
 /* A page whose content stands in a box or a frame of its own has nowhere to scroll itself, and a page's scroll moved
  * nothing on it: a scroll moves what a wheel over the middle of the screen would. A page that can scroll does. */
 await test("a_scroll_moves_the_box_or_the_frame_a_wheel_would_when_the_page_has_nowhere_to_go", async () => {

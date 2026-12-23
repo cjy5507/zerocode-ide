@@ -34287,6 +34287,28 @@ mod browser_look_settle_pin {
         );
     }
 
+    /// A read of the whole page asks once more, for what its text leaves out:
+    /// a page slow to say it costs the read a second and no more, and the
+    /// form it tells of is none its agent asked for, so a press by selector
+    /// stays the plain one.
+    #[test]
+    fn a_read_of_the_whole_page_asks_for_what_its_text_leaves_out() {
+        let door = block_after(shipped_backend(), "async fn dispatch_browser_command(");
+        let read = block_after(door, "(\"read\", 2) | (\"read\", 3) => {");
+        assert!(
+            read.contains("None => cmd::browser::form::read_aside("),
+            "{read}"
+        );
+        let aside = block_after(
+            include_str!("cmd/browser/form.rs"),
+            "pub(crate) async fn read_aside(",
+        );
+        assert!(
+            aside.contains("BROWSER_ASIDE_WAIT") && !aside.contains("remember_form("),
+            "{aside}"
+        );
+    }
+
     /// An act is waited for by the looks that stand until it is done with,
     /// and by none after them; one sent meanwhile is the next look's.
     #[test]
@@ -35140,12 +35162,29 @@ fn a_press_by_words_that_pressed_nothing_says_why_and_fences_the_pages_words() {
 /// among them.
 #[test]
 fn a_press_by_words_says_what_it_pressed_beside_its_report() {
-    use cmd::browser::named_beside;
+    let named_beside = |value: &serde_json::Value, chosen| {
+        cmd::browser::named_beside("browser-1", "Discovery", value, chosen)
+    };
     let told = |control: bool, others: u64| json!({ "control": control, "others": others });
     assert_eq!(named_beside(&told(true, 0), false), "");
     assert!(named_beside(&told(false, 0), false).contains("버튼이나 링크가 아닌 글"));
     assert!(named_beside(&told(true, 3), false).contains("3곳 더"));
     assert_eq!(named_beside(&told(true, 3), true), "");
+
+    // A fold's own title is pressed in vain: what stands beside it is named, in the page's words
+    // and its fence, with the press that takes it.
+    let fold = json!({ "control": false, "others": 0, "beside": ["[show]"] });
+    let said = named_beside(&fold, false);
+    let (ours, fenced) = said.split_once('\n').expect("the page's words on lines of their own");
+    assert!(
+        ours.contains("--near \"Discovery\"") && !ours.contains("[show]"),
+        "{said}"
+    );
+    assert!(
+        fenced.starts_with(&zerocode_core::untrusted::open_marker("browser-1"))
+            && fenced.contains("[show]"),
+        "{said}"
+    );
 }
 
 /// The two words Claude Code writes beside a helper's transcript reach the
