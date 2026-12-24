@@ -463,7 +463,7 @@ pub(super) fn build_agent_runtime_on<C: runtime::ApiClient>(
     let tool_executor = build_subagent_tool_executor(job, allowed_tools, &permission_policy)
         .with_plan_owner(&session.session_id);
     let feature_config = RuntimeFeatureConfig::default()
-        .with_hooks(job.hook_config.clone())
+        .with_hooks(job.handed_on.hooks.clone())
         // The name of the model itself, as `set_context_model` keeps it: a
         // `latest` alias names no family, and the limits are read from it.
         .with_model(api::resolve_model_alias(&model));
@@ -891,7 +891,7 @@ mod tests {
             api_concurrency: None,
             route_fallback_models: Vec::new(),
             mcp_passthrough: None,
-            hook_config: runtime::RuntimeHookConfig::default(),
+            handed_on: crate::HandedOn::default(),
             cancel_signal: runtime::HookAbortSignal::new(),
             judged_agent: None,
             verify_loop: None,
@@ -920,7 +920,7 @@ mod tests {
             "echo \"$HOOK_FIXTURE\" > observed.txt"
         };
         let mut job = job_with_parent_session(None);
-        job.hook_config = runtime::RuntimeHookConfig::default()
+        job.handed_on.hooks = runtime::RuntimeHookConfig::default()
             .with_subagent_lifecycle(vec![command.into()], vec![])
             .with_env([("HOOK_FIXTURE".to_string(), "child fixture".to_string())].into());
         let mut child = build_agent_runtime_on(&job, |_, _, _| Ok(Silent)).expect("child runtime");

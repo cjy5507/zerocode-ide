@@ -1794,7 +1794,7 @@ fn subagent_hook_context_includes_status_and_agent_metadata() {
         api_concurrency: None,
         route_fallback_models: Vec::new(),
         mcp_passthrough: None,
-        hook_config: runtime::RuntimeHookConfig::default(),
+        handed_on: crate::HandedOn::default(),
         cancel_signal: runtime::HookAbortSignal::new(),
         judged_agent: None,
         verify_loop: None,

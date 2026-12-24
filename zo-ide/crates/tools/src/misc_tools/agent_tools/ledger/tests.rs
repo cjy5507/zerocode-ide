@@ -649,13 +649,16 @@ fn a_ledger_helper_runs_the_persons_hooks_and_says_its_time() {
     let client = fake_door(root.path(), "worker_done", true);
     let seen = root.path().join("hooks.txt");
     let hook = |word: &str| vec![format!("echo {word} >> '{}'", seen.display())];
-    let hooks = runtime::RuntimeHookConfig::default().with_subagent_lifecycle(hook("start"), hook("stop"));
+    let handed_on = crate::HandedOn {
+        hooks: runtime::RuntimeHookConfig::default().with_subagent_lifecycle(hook("start"), hook("stop")),
+        ..Default::default()
+    };
     let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","agent":"codex","model":"exact-model","effort":"low","worktree":true})).unwrap();
     input.launch.selected = true;
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-hooks", &root.path().join("store")));
     let launch = input.launch.clone();
     let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
-        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, Some(&hooks))
+        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, Some(&handed_on))
         .unwrap_or_else(|failure| panic!("{failure}"));
     let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(20));
     assert_eq!(results.len(), 1, "{results:?}");

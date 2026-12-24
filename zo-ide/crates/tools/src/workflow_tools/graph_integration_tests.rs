@@ -96,7 +96,7 @@ fn run(input: &Value, session: &str) -> Value {
         false,
         None,
         None,
-        &runtime::RuntimeHookConfig::default(),
+        &crate::HandedOn::default(),
         Some(session),
         None,
         None,

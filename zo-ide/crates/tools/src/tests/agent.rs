@@ -594,19 +594,27 @@ fn agent_input_cwd_threads_into_job() {
 }
 
 #[test]
-fn agent_hook_config_threads_into_job() {
+fn what_a_session_hands_on_reaches_the_job() {
     let _guard = env_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = temp_path("agent-hooks");
     std::env::set_var("ZO_AGENT_STORE", &dir);
-    let hook_config = runtime::RuntimeHookConfig::default()
-        .with_subagent_lifecycle(
-            vec!["echo start".to_string()],
-            vec!["echo stop".to_string()],
-        )
-        // Main-agent-only rule: must be stripped by the sub-agent view below.
-        .with_turn_end(vec!["echo stop-gate".to_string()]);
+    let handed_on = crate::HandedOn {
+        hooks: runtime::RuntimeHookConfig::default()
+            .with_subagent_lifecycle(
+                vec!["echo start".to_string()],
+                vec!["echo stop".to_string()],
+            )
+            // Main-agent-only rule: must be stripped by the sub-agent view below.
+            .with_turn_end(vec!["echo stop-gate".to_string()]),
+        permission_rules: runtime::RuntimePermissionRuleConfig::new(
+            Vec::new(),
+            vec!["Bash(git push:*)".to_string()],
+            Vec::new(),
+        ),
+        disabled_tools: ["WebSearch".to_string()].into(),
+    };
     let captured = Arc::new(Mutex::new(None::<AgentJob>));
     let captured_for_spawn = Arc::clone(&captured);
 
@@ -654,7 +662,7 @@ fn agent_hook_config_threads_into_job() {
             Ok(())
         },
         None,
-        Some(&hook_config),
+        Some(&handed_on),
     )
     .expect("Agent should succeed");
     std::env::remove_var("ZO_AGENT_STORE");
@@ -664,11 +672,13 @@ fn agent_hook_config_threads_into_job() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
         .expect("spawn job should be captured");
-    assert_eq!(captured_job.hook_config.subagent_start().len(), 1);
-    assert_eq!(captured_job.hook_config.subagent_stop().len(), 1);
+    assert_eq!(captured_job.handed_on.hooks.subagent_start().len(), 1);
+    assert_eq!(captured_job.handed_on.hooks.subagent_stop().len(), 1);
     // The job carries the sub-agent VIEW of the parent hooks: Stop/TurnEnd is a
     // main-agent contract (CC parity), so it must not reach the sub-agent.
-    assert!(captured_job.hook_config.turn_end().is_empty());
+    assert!(captured_job.handed_on.hooks.turn_end().is_empty());
+    assert_eq!(captured_job.handed_on.permission_rules, handed_on.permission_rules);
+    assert_eq!(captured_job.handed_on.disabled_tools, handed_on.disabled_tools);
     let _ = std::fs::remove_dir_all(dir);
 }
 

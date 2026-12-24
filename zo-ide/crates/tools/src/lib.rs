@@ -70,7 +70,7 @@ pub use artifacts::{
     prune_artifact_files_in, prune_artifact_stores_under, read_artifact, working_folder_artifact_store,
 };
 pub use context::{
-    ForkSource, HelperModel, SubagentIdentity, ToolContext, TurnAgentPolicy, UserQuestionChannel,
+    ForkSource, HandedOn, HelperModel, SubagentIdentity, ToolContext, TurnAgentPolicy, UserQuestionChannel,
 };
 pub use dispatch::{
     bound_tool_error, bound_tool_error_text, bound_tool_output_text, enforce_permission_check,

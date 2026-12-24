@@ -513,7 +513,7 @@ where
             *input,
             spawn,
             job.parent_model.as_deref(),
-            Some(&job.hook_config),
+            Some(&job.handed_on),
         )
         .err()
         .map(|error| LoopStop::LaunchFailed { error: error.to_string() }),

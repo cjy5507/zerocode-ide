@@ -247,6 +247,31 @@ impl ComputerSight {
     }
 }
 
+/// What a conversation hands on to every helper it starts or continues. One
+/// value, so a road that starts helpers cannot hand on a part of it. A helper
+/// takes it as it stands at its start; none of it is written to disk.
+#[derive(Debug, Clone, Default)]
+pub struct HandedOn {
+    /// The person's hooks, with the settings' `env` they run under.
+    pub hooks: runtime::RuntimeHookConfig,
+    /// The texts of the person's own permission rules. Never the built policy:
+    /// a helper has a mode and tools of its own.
+    pub permission_rules: runtime::RuntimePermissionRuleConfig,
+    /// The tools turned off in `.zo/tool-toggles.json`, under their canonical
+    /// names ([`ToolContext::with_handed_on`] writes them so): `web_search`
+    /// turns off the same handler as `WebSearch`.
+    pub disabled_tools: BTreeSet<String>,
+}
+
+impl HandedOn {
+    /// What a helper runs under: all of it, without the hooks that are the
+    /// main conversation's alone ([`runtime::RuntimeHookConfig::for_subagent`]).
+    #[must_use]
+    pub fn for_helper(&self) -> Self {
+        Self { hooks: self.hooks.for_subagent(), ..self.clone() }
+    }
+}
+
 /// Shared registries constructed at startup and threaded through tool dispatch.
 #[derive(Clone)]
 pub struct ToolContext {
@@ -261,7 +286,9 @@ pub struct ToolContext {
     /// context — held inline by the TUI's largest futures — grows by a
     /// pointer, not by each thing kept.
     computer: Arc<ComputerSight>,
-    pub hook_config: runtime::RuntimeHookConfig,
+    /// What this conversation hands on to a helper it starts: one cell, for
+    /// the reason [`Self::computer`] is one.
+    handed_on: Arc<Mutex<HandedOn>>,
     /// Interactive user-question / mid-run push channel (`AskUserQuestion`,
     /// `send_to_user`).
     ///
@@ -277,7 +304,7 @@ pub struct ToolContext {
     /// Background `Agent` / `SpawnMultiAgent` calls inherit this when
     /// no per-agent model or `ZO_AGENT_MODEL` override is supplied.
     ///
-    /// `Arc<Mutex<…>>` (like [`Self::disabled_tools`]) so a `/model` switch
+    /// `Arc<Mutex<…>>` (like [`Self::handed_on`]) so a `/model` switch
     /// propagates to **every** registry clone — the api client, the executor,
     /// and the concurrent-dispatch closure that actually serves live tool calls
     /// (`runtime_support.rs`). A plain `Option<String>` would freeze each clone
@@ -408,10 +435,6 @@ pub struct ToolContext {
     /// (see [`Self::plan_session_id`]). Plain `Option`, fixed at
     /// context-build time per agent like [`Self::lease_owner`].
     plan_owner: Option<String>,
-    /// Session-local disabled tool names loaded from `.zo/tool-toggles.json`
-    /// and shared across registry clones. Names are stored canonicalized, so
-    /// aliases like `web_search` disable the same handler as `WebSearch`.
-    pub disabled_tools: Arc<Mutex<BTreeSet<String>>>,
     /// The design skills this turn has read ([`Self::artifact_design_read`]);
     /// [`Self::begin_skill_turn`] starts the list again.
     artifact_skill_reads: Arc<Mutex<BTreeSet<String>>>,
@@ -480,7 +503,6 @@ impl fmt::Debug for ToolContext {
         f.debug_struct("ToolContext")
             .field("crons", &self.crons)
             .field("tasks", &self.tasks)
-            .field("hook_config", &"..")
             .field(
                 "user_question_channel",
                 &self.user_question_channel().map(|_| ".."),
@@ -665,7 +687,7 @@ impl ToolContext {
             inspection_shell: Arc::default(),
             person_model_pin: Arc::default(),
             computer: Arc::new(ComputerSight::new()),
-            hook_config: runtime::RuntimeHookConfig::default(),
+            handed_on: Arc::default(),
             user_question_channel: Arc::new(Mutex::new(None)),
             active_model: Arc::new(Mutex::new(None)),
             helper_model: Arc::new(Mutex::new(None)),
@@ -684,7 +706,6 @@ impl ToolContext {
             lease_owner: None,
             subagent_identity: None,
             plan_owner: None,
-            disabled_tools: Arc::new(Mutex::new(BTreeSet::new())),
             artifact_skill_reads: Arc::default(),
             turn_agent_policy: Arc::new(Mutex::new(None)),
             image_sink: Arc::new(Mutex::new(Vec::new())),
@@ -902,15 +923,25 @@ impl ToolContext {
             .clone()
     }
 
+    /// Fill what this conversation hands on ([`HandedOn`]). The main session's
+    /// context is filled where its settings are read.
     #[must_use]
-    pub fn with_hook_config(mut self, hook_config: runtime::RuntimeHookConfig) -> Self {
-        self.hook_config = hook_config;
+    pub fn with_handed_on(self, handed_on: HandedOn) -> Self {
+        let disabled_tools = canonical_disabled_tools(handed_on.disabled_tools);
+        *self
+            .handed_on
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = HandedOn { disabled_tools, ..handed_on };
         self
     }
 
+    /// What a helper started now is handed.
     #[must_use]
-    pub fn hook_config(&self) -> &runtime::RuntimeHookConfig {
-        &self.hook_config
+    pub fn handed_on(&self) -> HandedOn {
+        self.handed_on
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Replace the active foreground model at runtime (e.g. after `/model`),
@@ -1314,25 +1345,19 @@ impl ToolContext {
     /// Replace the disabled-tool set while preserving the shared sink identity
     /// for existing context clones.
     pub fn set_disabled_tools(&self, tools: BTreeSet<String>) {
-        *self
-            .disabled_tools
+        self.handed_on
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = canonical_disabled_tools(tools);
-    }
-
-    /// Attach disabled-tool names while building a fresh context.
-    #[must_use]
-    pub fn with_disabled_tools(self, tools: BTreeSet<String>) -> Self {
-        self.set_disabled_tools(tools);
-        self
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .disabled_tools = canonical_disabled_tools(tools);
     }
 
     /// Snapshot the currently disabled canonical tool names.
     #[must_use]
     pub fn disabled_tools(&self) -> BTreeSet<String> {
-        self.disabled_tools
+        self.handed_on
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .disabled_tools
             .clone()
     }
 
@@ -1377,9 +1402,10 @@ impl ToolContext {
     #[must_use]
     pub fn is_tool_disabled(&self, name: &str) -> bool {
         let canonical = canonical_tool_name(name.trim());
-        self.disabled_tools
+        self.handed_on
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .disabled_tools
             .contains(canonical.as_str())
     }
 }

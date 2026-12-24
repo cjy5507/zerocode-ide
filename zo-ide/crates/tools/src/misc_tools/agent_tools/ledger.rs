@@ -355,7 +355,7 @@ fn receipt_honours(receipt: &Value, agent: &str, model: Option<&str>, effort: Op
 pub(crate) fn execute(
     input: AgentInput,
     parent: Option<&str>,
-    hooks: Option<&runtime::RuntimeHookConfig>,
+    handed_on: Option<&crate::HandedOn>,
 ) -> Result<AgentOutput, ToolError> {
     if super::is_fork_type(input.subagent_type.as_deref()) {
         return Err(error("a ledger worker cannot inherit a native conversation fork; supply its task context in prompt"));
@@ -368,14 +368,14 @@ pub(crate) fn execute(
     }
     let door = availability::current().map_err(|why| error(format!("ledger launch unavailable: {why}")))?;
     let client = Client { program: door.program, run: None };
-    execute_with_client(input, client, parent, hooks)
+    execute_with_client(input, client, parent, handed_on)
 }
 
 fn execute_with_client(
     mut input: AgentInput,
     client: Client,
     parent: Option<&str>,
-    hooks: Option<&runtime::RuntimeHookConfig>,
+    handed_on: Option<&crate::HandedOn>,
 ) -> Result<AgentOutput, ToolError> {
     input.launch.selected = true;
     let mut launch = input.launch.clone();
@@ -397,7 +397,7 @@ fn execute_with_client(
             spawn_with_worktree_policy(&client, &launch, model, job, worktree_explicit)
         },
         parent,
-        hooks,
+        handed_on,
     )
 }
 
@@ -782,7 +782,7 @@ fn prepare_completion(job: &AgentJob, report: Report) -> Result<AgentCompletion,
 
 /// The person's hook for a helper that starts or ends, with the words every other road gives it.
 fn fire_hook(job: &AgentJob, event: runtime::HookEvent, status: &str, result: Option<&str>, failure: Option<&str>) {
-    let _ = runtime::HookRunner::new(job.hook_config.clone())
+    let _ = runtime::HookRunner::new(job.handed_on.hooks.clone())
         .run_lifecycle_event(event, &super::agent_runtime::subagent_hook_context(job, status, result, failure));
 }
 

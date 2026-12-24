@@ -110,11 +110,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
-    epoch_seconds_now, mvp_tool_specs, to_pretty_json, GlobalToolRegistry, SearchableToolSpec,
+    epoch_seconds_now, mvp_tool_specs, to_pretty_json, GlobalToolRegistry, HandedOn, SearchableToolSpec,
     ToolContext, ToolError, ToolSpec,
 };
 use runtime::subagent_panes::{AgeRule, SteerReceipt};
-use runtime::RuntimeHookConfig;
 
 use super::{execute_tool_with_context, from_value, maybe_enforce_permission_check};
 
@@ -910,7 +909,7 @@ fn finish_blocking_agent_call(
 pub(crate) fn run_agent(
     input: AgentInput,
     parent_model: Option<&str>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
     turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<String, ToolError> {
     // Background mode: detach and return AT spawn time so the main model can
@@ -927,7 +926,7 @@ pub(crate) fn run_agent(
         let manifest = agent_tools::execute_agent_with_parent_model_and_hooks(
             input,
             parent_model,
-            hook_config,
+            handed_on,
         )?;
         return running_background_agent_result(&manifest, None);
     }
@@ -940,7 +939,7 @@ pub(crate) fn run_agent(
     let (manifest, completion) = agent_tools::execute_agent_blocking(
         input,
         parent_model,
-        hook_config,
+        handed_on,
         turn_stop,
     )?;
     finish_blocking_agent_call(&manifest, completion, turn_stop)
@@ -1088,7 +1087,7 @@ fn push_title(ctx: &ToolContext) -> String {
 pub(crate) fn run_spawn_multi_agent(
     input: &SpawnMultiAgentInput,
     parent_model: Option<&str>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
     turn_stop: Option<&runtime::HookAbortSignal>,
     named_model: Option<&'static str>,
 ) -> Result<String, ToolError> {
@@ -1453,7 +1452,7 @@ pub(crate) fn run_spawn_multi_agent(
             match agent_tools::execute_agent_with_parent_model_and_hooks(
                 agent_input,
                 parent_model,
-                hook_config,
+                handed_on,
             ) {
                 Ok(output) => {
                     let display_name = output.label.as_deref().unwrap_or(&output.name).to_string();
@@ -2961,7 +2960,7 @@ pub(crate) fn run_send_message(
     registry: Option<std::sync::Arc<agent_tools::AgentRegistry>>,
     input: &SendMessageInput,
     caller: Option<&crate::context::SubagentIdentity>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<runtime::PermissionMode>,
 ) -> Result<String, ToolError> {
@@ -3034,7 +3033,7 @@ pub(crate) fn run_send_message(
         registry,
         &manifest,
         &outgoing_message,
-        hook_config,
+        handed_on,
         mcp_passthrough,
         parent_permission_mode,
         input.refresh_harness,

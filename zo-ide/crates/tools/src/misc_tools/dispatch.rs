@@ -295,7 +295,7 @@ pub(crate) fn dispatch(
                     run_agent(
                         inp,
                         parent.as_deref(),
-                        Some(ctx.hook_config()),
+                        Some(&ctx.handed_on()),
                         ctx.turn_stop().as_ref(),
                     )
                 })
@@ -375,7 +375,7 @@ pub(crate) fn dispatch(
                     run_spawn_multi_agent(
                         &inp,
                         parent.as_deref(),
-                        Some(ctx.hook_config()),
+                        Some(&ctx.handed_on()),
                         ctx.turn_stop().as_ref(),
                         ctx.turn_agent_policy().and_then(|policy| policy.user_named_model),
                     )
@@ -426,7 +426,7 @@ pub(crate) fn dispatch(
                 ctx.registry_handle(),
                 &inp,
                 caller,
-                Some(ctx.hook_config()),
+                Some(&ctx.handed_on()),
                 ctx.mcp_passthrough(),
                 active_parent_mode(ctx, enforcer),
             )

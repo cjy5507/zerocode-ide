@@ -52,16 +52,19 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
     crate::runtime_support::log_boot_stage("plugin-state/mcp", stage);
     let disabled_tools = load_disabled_tool_names(cwd)?;
     crate::runtime_support::log_boot_stage("plugin-state/tool-toggles", stage);
-    let hook_config = feature_config
-        .hooks()
-        .clone()
-        .with_env(feature_config.env().clone());
+    let handed_on = tools::HandedOn {
+        hooks: feature_config
+            .hooks()
+            .clone()
+            .with_env(feature_config.env().clone()),
+        permission_rules: feature_config.permission_rules().clone(),
+        disabled_tools,
+    };
     let tool_context = tasks.map_or_else(ToolContext::new, |tasks| {
         ToolContext::new().with_tasks(tasks)
     })
         .with_workspace_root(cwd.to_path_buf())
-        .with_disabled_tools(disabled_tools)
-        .with_hook_config(hook_config);
+        .with_handed_on(handed_on);
     // Bridge background bash task completion into the agent push-notification
     // path: when a `run_in_background` task reaches a terminal status, re-inject
     // its result as a follow-up turn (parity with background agents). The

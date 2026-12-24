@@ -113,9 +113,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use api::resolve_model_alias;
-use super::{epoch_seconds_now, mvp_tool_specs, ToolError};
+use super::{epoch_seconds_now, mvp_tool_specs, HandedOn, ToolError};
 use runtime::{
-    ContentBlock, LaneEvent, PermissionMode, PermissionPolicy, RuntimeHookConfig,
+    ContentBlock, LaneEvent, PermissionMode, PermissionPolicy,
 };
 
 pub(crate) use self::agent_runtime::SubagentToolExecutor;
@@ -1177,10 +1177,10 @@ pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<Strin
 pub(crate) fn execute_agent_with_parent_model_and_hooks(
     input: AgentInput,
     parent_model: Option<&str>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
 ) -> Result<AgentOutput, ToolError> {
     if takes_the_ledger(&input) {
-        return ledger::execute(input, parent_model, hook_config);
+        return ledger::execute(input, parent_model, handed_on);
     }
     if input.launch.agent.as_deref().is_some_and(|agent| agent != "zo")
         || input.launch.effort.is_some() || input.launch.worktree.is_some() {
@@ -1192,7 +1192,7 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
                 input,
                 panes::spawn_pane_job,
                 parent_model,
-                hook_config,
+                handed_on,
             )
         }
         runtime::subagent_panes::SubagentMode::Inline => {
@@ -1200,7 +1200,7 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
                 input,
                 spawn_agent_job,
                 parent_model,
-                hook_config,
+                handed_on,
             )
         }
     }
@@ -1217,10 +1217,10 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
 pub(crate) fn execute_agent_blocking(
     input: AgentInput,
     parent_model: Option<&str>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
     turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<(AgentOutput, Option<AgentCompletion>), ToolError> {
-    let manifest = execute_agent_with_parent_model_and_hooks(input, parent_model, hook_config)?;
+    let manifest = execute_agent_with_parent_model_and_hooks(input, parent_model, handed_on)?;
     let completion = wait_for_blocking_agent(
         &manifest.agent_id,
         super::SPAWN_MULTI_AGENT_WAIT_TIMEOUT,
@@ -1355,7 +1355,7 @@ pub(crate) fn execute_agent_with_spawn_and_parent_model_and_hooks<F>(
     mut input: AgentInput,
     spawn_fn: F,
     parent_model: Option<&str>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
 ) -> Result<AgentOutput, ToolError>
 where
     F: FnOnce(AgentJob) -> Result<(), ToolError> + Send,
@@ -1768,12 +1768,7 @@ where
         api_concurrency: input.api_concurrency,
         route_fallback_models,
         mcp_passthrough: input.mcp_passthrough,
-        // Sub-agents run the parent's hooks through the sub-agent view:
-        // main-agent-only events (Stop/TurnEnd, UserPromptSubmit, Session*)
-        // stripped, tool/subagent/compaction hooks kept (CC contract).
-        hook_config: hook_config
-            .map(runtime::RuntimeHookConfig::for_subagent)
-            .unwrap_or_default(),
+        handed_on: handed_on.map(HandedOn::for_helper).unwrap_or_default(),
         cancel_signal,
         judged_agent: input.judged_agent,
         verify_loop: input.verify_loop,
@@ -1919,7 +1914,7 @@ pub(crate) fn resume_agent_with_message(
     registry: Option<std::sync::Arc<AgentRegistry>>,
     manifest: &AgentOutput,
     message: &str,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<PermissionMode>,
     refresh_harness: bool,
@@ -1936,7 +1931,7 @@ pub(crate) fn resume_agent_with_message(
             registry,
             manifest,
             message,
-            hook_config,
+            handed_on,
             mcp_passthrough,
             parent_permission_mode,
             refresh_harness,
@@ -1946,7 +1941,7 @@ pub(crate) fn resume_agent_with_message(
             registry,
             manifest,
             message,
-            hook_config,
+            handed_on,
             mcp_passthrough,
             parent_permission_mode,
             refresh_harness,
@@ -1960,7 +1955,7 @@ fn resume_agent_with_spawn<F>(
     registry: Option<std::sync::Arc<AgentRegistry>>,
     manifest: &AgentOutput,
     message: &str,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<PermissionMode>,
     refresh_harness: bool,
@@ -2126,9 +2121,7 @@ where
         api_concurrency: snapshot.api_concurrency,
         route_fallback_models: snapshot.route_fallback_models,
         mcp_passthrough,
-        hook_config: hook_config
-            .map(runtime::RuntimeHookConfig::for_subagent)
-            .unwrap_or_default(),
+        handed_on: handed_on.map(HandedOn::for_helper).unwrap_or_default(),
         cancel_signal,
         // A follow-up turn must never re-credit a review verdict.
         judged_agent: None,

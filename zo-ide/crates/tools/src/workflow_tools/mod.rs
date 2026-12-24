@@ -363,7 +363,7 @@ pub(crate) fn run_workflow(
     parent_model_pinned: bool,
     helper_model: Option<crate::HelperModel>,
     named_model: Option<&'static str>,
-    hook_config: &runtime::RuntimeHookConfig,
+    handed_on: &crate::HandedOn,
     parent_session_id: Option<&str>,
     registry: Option<std::sync::Arc<crate::misc_tools::AgentRegistry>>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
@@ -460,7 +460,7 @@ pub(crate) fn run_workflow(
             .and_then(Value::as_str)
             .map(str::to_owned),
         mcp_passthrough,
-        hook_config: hook_config.clone(),
+        handed_on: handed_on.clone(),
         parent_permission_mode,
         attempts: std::collections::HashMap::new(),
     };
@@ -834,11 +834,9 @@ struct LiveBackend {
     /// they advertise and dispatch the session's MCP tools (mirroring
     /// `parent_session_id`/`tool_call_id` above).
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
-    /// Parent runtime's hook config, inherited by every workflow agent so
-    /// SubagentStart/Stop and tool hooks fire for them exactly like for
-    /// `Agent`/`SpawnMultiAgent` spawns (this was the one spawn path that
-    /// silently dropped hooks).
-    hook_config: runtime::RuntimeHookConfig,
+    /// What the session hands on to every workflow agent, exactly like to
+    /// an `Agent`/`SpawnMultiAgent` helper.
+    handed_on: crate::HandedOn,
     /// Parent's active permission mode, stamped onto every workflow agent so
     /// the spawn clamp applies to engine-spawned agents exactly like
     /// `Agent`/`SpawnMultiAgent` spawns.
@@ -1198,7 +1196,7 @@ impl AgentBackend for LiveBackend {
         crate::misc_tools::execute_agent_with_parent_model_and_hooks(
             input,
             self.parent_model.as_deref(),
-            Some(&self.hook_config),
+            Some(&self.handed_on),
         )
         .map(|output| {
             self.attempts.insert(output.agent_id.clone(), output.run_generation);
@@ -1929,7 +1927,7 @@ mod tests {
             helper_model: None,
             named_model: None,
             parent_session_id: None, registry: Some(registry), tool_call_id: None,
-            mcp_passthrough: None, hook_config: runtime::RuntimeHookConfig::default(),
+            mcp_passthrough: None, handed_on: crate::HandedOn::default(),
             parent_permission_mode: Some(PermissionMode::ReadOnly),
         }
     }
@@ -1993,7 +1991,7 @@ mod tests {
             registry: None,
             tool_call_id: None,
             mcp_passthrough: None,
-            hook_config: runtime::RuntimeHookConfig::default(),
+            handed_on: crate::HandedOn::default(),
             parent_permission_mode: None,
             attempts: std::collections::HashMap::new(),
         };
