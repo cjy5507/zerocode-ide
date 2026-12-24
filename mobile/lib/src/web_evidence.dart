@@ -8,8 +8,18 @@ class WebEvidence {
   static const limit = 8;
   final _rows = <String, Map<String, String>>{};
 
-  List<Map<String, String>> get rows => _rows.values.toList(growable: false);
-  List<String> get urls => _rows.keys.toList(growable: false);
+  List<Map<String, String>> get rows => _rows.values.take(limit).toList(growable: false);
+  List<String> get urls => _rows.keys.take(limit).toList(growable: false);
+
+  /// Those that stand under [answer]: first the pages it links, then the
+  /// others that were read, then what else was found.
+  List<Map<String, String>> under(String answer) {
+    int rank(Map<String, String> row) => answer.contains(row['url']!) ? 0 : (row['kind'] == 'page' ? 1 : 2);
+    return [
+      for (var at = 0; at < 3; at++) ..._rows.values.where((row) => rank(row) == at),
+    ].take(limit).toList(growable: false);
+  }
+
   String? excerpt;
   bool truncated = false;
 
@@ -40,12 +50,6 @@ class WebEvidence {
     final url = row['url'];
     if (url is! String || url.length > 512 || parseAnswerLink(url) == null) return false;
     if (_rows.containsKey(url) && !read) return true;
-    if (_rows.length >= limit && !_rows.containsKey(url)) {
-      if (!read) return false;
-      _rows.remove(
-        _rows.entries.where((entry) => entry.value['kind'] == 'search').firstOrNull?.key ?? _rows.keys.first,
-      );
-    }
     final title = row['title'];
     _rows[url] = {
       'url': url,

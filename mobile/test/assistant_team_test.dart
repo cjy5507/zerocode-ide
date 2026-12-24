@@ -11,6 +11,7 @@ import 'package:zeroide_mobile/src/assistant_team.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
+import 'package:zeroide_mobile/src/web_evidence.dart';
 
 import 'direct_assistant_test.dart'
     show
@@ -546,11 +547,23 @@ void main() {
     expect(gemini.asked, isEmpty);
   });
 
+  test('what stands under an answer begins with the pages it links', () {
+    String at(int page) => 'https://example.com/$page';
+    final evidence = WebEvidence()
+      ..add(jsonEncode({'results': [for (var page = 10; page < 22; page++) {'url': at(page)}]}))
+      ..add(jsonEncode({'url': at(20), 'text': 'words'}), read: true);
+    List<int> under(String answer) => [
+      for (final row in evidence.under(answer)) int.parse(row['url']!.split('/').last),
+    ];
+    expect(under('Try [one](${at(21)}) or [two](${at(12)}).'), [12, 21, 20, 10, 11, 13, 14, 15]);
+    expect(under('No link.'), [20, 10, 11, 12, 13, 14, 15, 16]);
+  });
+
   test('only a successful tool read upgrades a result, and a local-only account reads the page too', () async {
     const url = 'https://example.com/item';
     gemini.replies
       ..add(geminiCall('web_search', {'query': 'public transport'}))
-      ..add(geminiCall('web_fetch', {'url': url}))
+      ..add(geminiCall('web_fetch', {'url': 'http://example.com/item'}))
       ..add(geminiReply({'text': 'Here is a different link https://example.org/other'}));
     await post(direct, {'action': 'send', 'text': 'Compare two routes'});
     final result = await settled(direct);

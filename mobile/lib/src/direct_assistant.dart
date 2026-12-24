@@ -5036,7 +5036,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (reply.text.trim().isNotEmpty) {
       _recordAnswer(
         reply.text.trim(),
-        sources: done ? _evidence.rows : const [],
+        sources: done ? _evidence.under(reply.text) : const [],
         places: done ? _found.namedIn(reply.text) : const [],
       );
     }

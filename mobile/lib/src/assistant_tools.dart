@@ -951,7 +951,9 @@ Future<ToolOutput> _places(Map<String, dynamic> args, ToolRuntime rt, ToolCard? 
     jsonEncode({
       'near': near,
       if (places.every((place) => (place['distance_m'] as int? ?? 0) > _walk))
-        'note': 'None is within walking distance. One shorter, everyday word for the kind of place may find nearer ones.',
+        'note':
+            'None is within walking distance. By a name, this may be another branch. For a kind of place, one '
+            'shorter, everyday word may find nearer ones.',
       'places': [for (final place in places) {...place}..remove('id')],
     }),
     places: {for (final place in places) place['id']! as String: place['name']! as String},
@@ -1032,7 +1034,9 @@ Future<ToolOutput> _forget(Map<String, dynamic> _, ToolRuntime rt, ToolCard? car
 }
 
 Future<ToolOutput> _webFetch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
-  final uri = Uri.tryParse(args['url'] as String);
+  var uri = Uri.tryParse(args['url'] as String);
+  // Searches still find pages by their old address. Only the https one is read.
+  if (uri?.scheme == 'http') uri = uri!.replace(scheme: 'https');
   if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.port != 443) {
     throw const ToolInputError('url must be a public https address.');
   }
@@ -1817,7 +1821,7 @@ final assistantTools = <ToolSpec>[
     tier: 1,
     checkAvailable: _appleMaps,
     description:
-        'Finds real places around a spot with Apple Maps: name, kind, address, distance, phone and website. '
+        'Finds real places around a spot with Apple Maps: name, kind, address, straight-line distance, phone and website. '
         'Use it whenever the person looks for somewhere to go. It knows no opening hours, prices or reviews: '
         'look those up on the web before you recommend one. The places found for this question that your answer '
         'calls by these exact names are shown under it on a map, with their address and buttons to call and to '
@@ -1988,9 +1992,9 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.comms,
     tier: 1,
     description:
-        'Reads one public https web page: its title and plain text. Use it when the passages of a search leave out '
+        'Reads one public web page: its title and plain text. Use it when the passages of a search leave out '
         'what the answer needs, such as opening hours or prices.',
-    params: [ToolParam('url', 'Public https URL to read.', maxLength: 500)],
+    params: [ToolParam('url', 'Address of the page.', maxLength: 500)],
     run: _webFetch,
   ),
   const ToolSpec(
