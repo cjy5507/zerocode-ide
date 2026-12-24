@@ -9304,9 +9304,7 @@ impl App {
             ui.note(SystemLevel::Info, &crate::status_format::window_notice_line(&input.text));
         }
         if let Some(followup) = agent_followup {
-            let agent_result = followup.render_block(&turn_scaffold.ids);
-            let _ = turn_scaffold.publish(&agent_result);
-            ui.block(agent_result);
+            ui.block(followup.render_block(&turn_scaffold.ids));
         }
         if let Some(inbox) = session.agent_notification_inbox() {
             if let Some(agent_completion_pump) = self.agent_completion_pump.as_ref() {

@@ -32,13 +32,11 @@
 //!    one-line summary.
 
 pub mod anthropic;
-mod projection;
 pub mod provider;
 pub mod questions;
 pub mod types;
 
 pub use anthropic::AnthropicStream;
-pub use projection::{ProjectedRenderBlock, project_render_block};
 pub use provider::{
     ProviderId, ProviderRegistry, ProviderRequest, ProviderStream, StreamError, TurnSummary,
 };

@@ -334,7 +334,7 @@ impl EventsChannel {
         // A tool call's start and end blocks are what `session.list` counts
         // its running calls by; every block passes here on its way out.
         self.state.note_tool_block(block);
-        let mut projected = SerializableRenderBlock::from_block(block);
+        let mut projected = SerializableRenderBlock::from_block(block)?;
         // The window's composer chip draws its share from this frame. The
         // number is the status card's, not a second call to the catalog, so
         // the usage and `session_status` frames cannot name different windows.
@@ -342,7 +342,7 @@ impl EventsChannel {
             *context_window = self.state.context_window();
         }
         let Some(kind) = prompt_kind_of(block) else {
-            // 흔한 길(텍스트 델타·툴 호출)은 `Value` 를 거치지 않고 바로 줄이
+            // 흔한 길(텍스트 델타)은 `Value` 를 거치지 않고 바로 줄이
             // 된다. 한 턴에 수천 장이 지나가는 경로라 중간 표현 하나가 그대로
             // 할당 수천 번이다.
             self.state.publish(&projected);
@@ -360,8 +360,8 @@ impl EventsChannel {
         Some(prompt_id)
     }
 
-    /// Report only the skills the tool returned. The ordinary render frames
-    /// carry a display summary, which can omit every name in a batch load.
+    /// Report only the skills the tool returned. No render frame says which
+    /// they were: a tool call is not one.
     pub(crate) fn publish_skill_usage(&self, call_id: &str, tool: &str, output: &str) {
         use serde::Deserialize;
         use zerocode_core::skill::SKILL_FILE;
@@ -1280,6 +1280,29 @@ mod tests {
         let usage: serde_json::Value = serde_json::from_str(&line).expect("a usage frame is JSON");
         assert_eq!(usage["type"], "usage", "{line}");
         assert!(usage.get("context_window").is_none(), "{line}");
+    }
+
+    /// The window has the tools from the hook posts and the transcript, so a
+    /// call is no frame; `session.list` still counts it.
+    #[tokio::test]
+    async fn a_tool_call_is_counted_and_is_no_frame() {
+        use runtime::message_stream::{ToolCallStatus, ToolPreview};
+        let channel = open_channel().await;
+        let mut frames = channel.state.subscribe();
+
+        let call = RenderBlock::ToolCall {
+            id: BlockId(1),
+            tool_call_id: ToolCallId("call-1".to_string()),
+            name: "bash".to_string(),
+            summary: "cargo build".to_string(),
+            preview: ToolPreview::Bash { description: None, command: "cargo build".to_string() },
+            input_print: None,
+            status: ToolCallStatus::Running,
+        };
+        assert_eq!(channel.publish(&call), None);
+
+        assert_eq!(channel.state.running_tools(), 1);
+        assert!(frames.try_recv().is_err());
     }
 
     #[test]
