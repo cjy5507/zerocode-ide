@@ -521,7 +521,7 @@ void main() {
       link.calls[5].answer.complete((status: 403, value: {'error': 'start-not-allowed'}));
       final done403 = await settled(direct);
       expect(done403['status'], 'idle');
-      expect(lastToolResult(provider), contains('PC mobile task permission is required'));
+      expect(lastToolResult(provider), contains('Full mobile access must be on for this phone'));
 
       // 3. Invalid subpath is rejected cleanly before hitting PC.
       provider.replies
