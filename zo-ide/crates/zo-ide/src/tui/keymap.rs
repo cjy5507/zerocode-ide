@@ -17,6 +17,7 @@ pub const KEY_PASTE_IMAGE: &str = "ctrl+v";
 pub const KEY_SHORTCUTS: &str = "?";
 pub const KEY_INTERRUPT: &str = "ctrl+c";
 pub const KEY_BACKGROUND: &str = "ctrl+b";
+pub const KEY_SEARCH: &str = "ctrl+r";
 pub(super) const KEY_QUIT_REMINDER: &str = "ctrl + c";
 pub const KEY_REDRAW: &str = "ctrl+l";
 pub const KEY_STASH: &str = "ctrl+s";
@@ -55,6 +56,7 @@ pub enum Action {
     ShowShortcuts,
     InterruptOrQuit,
     MoveToBackground,
+    SearchPrompts,
     RedrawScreen,
     StashDraft,
     CopyLastAnswer,
@@ -169,7 +171,7 @@ const ALT: KeyModifiers = KeyModifiers::ALT;
 const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
 const ANY: KeyModifiers = KeyModifiers::all();
 
-use Action::{CopyLastAnswer, CyclePermissions, CycleThinking, EditLastQueued, InsertNewLine, InterruptOrQuit, MoveToBackground, OpenAgents, OpenAgentsFromEmptyPrompt, OpenTranscript, OpenWarnings, PasteImage, QueueMessage, RedrawScreen, ShowShortcuts, StashDraft, StepEffortDown, StepEffortUp, ToggleView};
+use Action::{CopyLastAnswer, CyclePermissions, CycleThinking, EditLastQueued, InsertNewLine, InterruptOrQuit, MoveToBackground, OpenAgents, OpenAgentsFromEmptyPrompt, OpenTranscript, OpenWarnings, PasteImage, QueueMessage, RedrawScreen, SearchPrompts, ShowShortcuts, StashDraft, StepEffortDown, StepEffortUp, ToggleView};
 use Group::{Compose, Session, Transcript};
 use KeyCode::Char;
 
@@ -183,6 +185,7 @@ pub const BINDINGS: &[BindingSpec] = &[
     ]),
     BindingSpec::new(PasteImage, KEY_PASTE_IMAGE, strings::SHORTCUT_PASTE_IMAGE, Compose, &[Chord::new(Char('v'), CTRL).allow(ANY).ignore_ascii_case()]),
     BindingSpec::new(StashDraft, KEY_STASH, strings::SHORTCUT_STASH, Compose, &[Chord::new(Char('s'), CTRL).ignore_ascii_case()]),
+    BindingSpec::new(SearchPrompts, KEY_SEARCH, strings::SHORTCUT_SEARCH, Compose, &[Chord::new(Char('r'), CTRL).ignore_ascii_case()]),
     BindingSpec::new(CopyLastAnswer, KEY_COPY, strings::SHORTCUT_COPY, Compose, &[Chord::new(Char('y'), CTRL).ignore_ascii_case()]),
     BindingSpec::new(ShowShortcuts, KEY_SHORTCUTS, strings::SHORTCUT_SHOW, Compose, &[Chord::new(Char('?'), NONE).allow(SHIFT).empty_only()]),
     BindingSpec {

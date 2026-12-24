@@ -7,13 +7,18 @@
 //! 여기 들어온다(터미널이 조합 중 바이트를 부분으로 흘려도 crossterm 이
 //! 완성된 `KeyCode::Char` 로만 준다).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
 use super::ansi::{char_width, str_width, Color, Line, Span, Style};
 use super::clipboard_paste::normalize_pasted_path;
-use super::palette;
+use super::footer_hints::{INDENT, SEPARATOR};
+use super::keymap::{KEY_ENTER, KEY_ESC, KEY_SEARCH};
+use super::{palette, strings};
 use crate::effort::Effort;
 
 /// High-effort tiers that give the composer a distinct static prompt caret.
@@ -143,6 +148,49 @@ enum HistoryRow {
     Held(String),
 }
 
+/// The search in earlier prompts, open over the draft (Codex
+/// `history_search.rs`). The draft itself is not touched until a prompt is
+/// kept, so closing the search leaves it with its cursor and pictures.
+#[derive(Debug)]
+struct PromptSearch {
+    query: String,
+    /// Newest first, each text once: its lower case, and the text.
+    prompts: Vec<(String, String)>,
+    found: Option<usize>,
+}
+
+impl PromptSearch {
+    fn found(&self) -> Option<&str> {
+        self.found.map(|at| self.prompts[at].1.as_str())
+    }
+
+    fn first_match(&self, mut places: impl Iterator<Item = usize>) -> Option<usize> {
+        let words = self.query.to_lowercase();
+        if words.is_empty() {
+            return None;
+        }
+        places.find(|&at| self.prompts[at].0.contains(&words))
+    }
+
+    fn retype(&mut self, change: impl FnOnce(&mut String)) {
+        change(&mut self.query);
+        self.found = self.first_match(0..self.prompts.len());
+    }
+
+    /// At the oldest match, that one stays.
+    fn older(&mut self) {
+        if let Some(found) = self.found {
+            self.found = self.first_match(found + 1..self.prompts.len()).or(self.found);
+        }
+    }
+
+    fn newer(&mut self) {
+        if let Some(found) = self.found {
+            self.found = self.first_match((0..found).rev()).or(self.found);
+        }
+    }
+}
+
 /// How long the composer will wait for a pasted path to prove it is an image.
 ///
 /// Generous for a local decode (measured in microseconds even for a 2 GiB
@@ -193,6 +241,7 @@ pub struct Composer {
     images: Vec<LocalImage>,
     stash: Option<(String, Vec<LocalImage>)>,
     stash_cursor: usize,
+    search: Option<PromptSearch>,
     /// 초안이 화면에 다 들어가지 못할 때 상자 위로 밀려난 초안 행의 수. 캐럿이 보이는
     /// 행들 안에서 움직이는 동안은 그대로 두고, 밖으로 나갈 때만 옮긴다 — codex 의
     /// `TextAreaState::scroll` 과 같다. 그리는 길이 `&self` 라 안에서 고쳐야 하고, 어느
@@ -625,6 +674,112 @@ impl Composer {
         self.images.clear();
     }
 
+    /// Opens the search in earlier prompts: this conversation's own, then the
+    /// rows of the history file that ↑ walks, read here once.
+    pub fn open_search(&mut self) {
+        let mut earlier = Vec::new();
+        if let Some(file) = &self.history_file {
+            each_stored_row(&file.path, |_, text| earlier.push(text));
+        }
+        earlier.extend(self.history.iter().filter_map(|row| match row {
+            HistoryRow::Held(text) => Some(text.clone()),
+            HistoryRow::Stored { .. } => None,
+        }));
+        let mut seen = HashSet::new();
+        let prompts = earlier
+            .into_iter()
+            .rev()
+            .filter(|text| seen.insert(text.clone()))
+            .map(|text| (text.to_lowercase(), text))
+            .collect();
+        self.search = Some(PromptSearch { query: String::new(), prompts, found: None });
+    }
+
+    #[must_use]
+    pub const fn is_searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub fn close_search(&mut self) {
+        self.search = None;
+    }
+
+    /// One key for the open search, which reads every key; `false` when no
+    /// search is open. Enter keeps the prompt it found as the draft and sends
+    /// nothing.
+    pub fn search_key(&mut self, key: &KeyEvent) -> bool {
+        let Some(search) = self.search.as_mut() else {
+            return false;
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match (key.code, control && !alt) {
+            (KeyCode::Esc, _) | (KeyCode::Char('c' | 'C'), true) => self.close_search(),
+            (KeyCode::Enter, _) => self.keep_found(),
+            (KeyCode::Up, _) | (KeyCode::Char('r' | 'R'), true) => search.older(),
+            (KeyCode::Down, _) | (KeyCode::Char('s' | 'S'), true) => search.newer(),
+            (KeyCode::Backspace, _) | (KeyCode::Char('h' | 'H'), true) => search.retype(|query| {
+                query.pop();
+            }),
+            (KeyCode::Char('u' | 'U'), true) => search.retype(String::clear),
+            // AltGr arrives on Windows as Control with Alt, so that one types.
+            (KeyCode::Char(ch), false) if control == alt => search.retype(|query| query.push(ch)),
+            _ => {}
+        }
+        true
+    }
+
+    /// Pasted text joins the query; `false` when no search is open.
+    pub fn search_paste(&mut self, text: &str) -> bool {
+        let Some(search) = self.search.as_mut() else {
+            return false;
+        };
+        search.retype(|query| query.push_str(&normalize_pasted_text(text)));
+        true
+    }
+
+    fn keep_found(&mut self) {
+        let found = self.search.as_ref().and_then(PromptSearch::found).map(str::to_string);
+        if let Some(prompt) = found {
+            self.close_search();
+            self.clear();
+            self.insert_str(&prompt);
+        }
+    }
+
+    /// What the search's row says under the box, in place of the key hints.
+    #[must_use]
+    pub fn search_line(&self, width: usize) -> Option<Line> {
+        let search = self.search.as_ref()?;
+        let mut spans = vec![Span::raw(INDENT), Span::dim(strings::SEARCH_LABEL)];
+        if !search.query.is_empty() {
+            spans.extend([Span::raw(search.query.replace('\n', " ")), Span::dim(SEPARATOR)]);
+            if search.found.is_some() {
+                spans.extend([
+                    Span::bold(KEY_ENTER),
+                    Span::dim(strings::SEARCH_KEEP),
+                    Span::dim(SEPARATOR),
+                    Span::bold(KEY_SEARCH),
+                    Span::dim(strings::SEARCH_OLDER),
+                ]);
+            } else {
+                spans.push(Span::dim(format!("no match in the last {} prompts", search.prompts.len())));
+            }
+            spans.push(Span::dim(SEPARATOR));
+        }
+        spans.extend([Span::bold(KEY_ESC), Span::dim(strings::SEARCH_CANCEL)]);
+        Some(Line::new(spans).truncated(width))
+    }
+
+    /// The text in the box and the cursor in it: the prompt the search found,
+    /// else the draft.
+    fn shown(&self) -> (&str, usize) {
+        self.search
+            .as_ref()
+            .and_then(PromptSearch::found)
+            .map_or((self.text.as_str(), self.cursor), |prompt| (prompt, prompt.len()))
+    }
+
     /// ↑ — 윗줄의 같은 화면 열로. 윗줄이 없거나, 불러온 제출의 맨 앞이나 끝에 커서가
     /// 있으면 이전 제출로 간다(codex `should_handle_navigation`).
     pub fn up(&mut self) {
@@ -889,7 +1044,8 @@ impl Composer {
         visible: usize,
     ) -> (Vec<Line>, (u16, u16)) {
         let content = width.saturating_sub(CARET_WIDTH).max(1);
-        if self.text.is_empty() {
+        let (text, cursor) = self.shown();
+        if text.is_empty() {
             self.scroll.store(0, Ordering::Relaxed);
             let line = Line::new(vec![
                 caret,
@@ -906,8 +1062,8 @@ impl Composer {
         let mut used = 0usize;
         let mut cursor_at = position(0, 0);
         let mut offset = 0usize;
-        for ch in self.text.chars() {
-            if offset == self.cursor {
+        for ch in text.chars() {
+            if offset == cursor {
                 cursor_at = position(rows.len() - 1, used);
             }
             if ch == '\n' {
@@ -932,7 +1088,7 @@ impl Composer {
             used += cell;
             offset += ch.len_utf8();
         }
-        if offset == self.cursor {
+        if offset == cursor {
             cursor_at = position(rows.len() - 1, used);
         }
         let (cursor_col, cursor_row) = cursor_at;
@@ -999,24 +1155,29 @@ pub const fn is_line_break(ch: char) -> bool {
     )
 }
 
-/// The rows in the last [`HISTORY_TAIL_BYTES`] of the file. The row that edge
-/// cuts is the rest of a JSON line, which parses as no entry.
 fn index_history(path: &Path) -> Vec<HistoryRow> {
+    let mut rows = Vec::new();
+    each_stored_row(path, |row, _| rows.push(row));
+    rows
+}
+
+/// The rows in the last [`HISTORY_TAIL_BYTES`] of the file, oldest first, each
+/// with its text. The row that edge cuts is the rest of a JSON line, which
+/// parses as no entry.
+fn each_stored_row(path: &Path, mut take: impl FnMut(HistoryRow, String)) {
     let size = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
     let len = usize::try_from(size).unwrap_or(usize::MAX).min(HISTORY_TAIL_BYTES);
     let mut offset = size - len as u64;
     let Ok(contents) = core_types::paths::read_private_file_range(path, offset, len) else {
-        return Vec::new();
+        return;
     };
-    let mut rows = Vec::new();
     for line in contents.split_inclusive(|byte| *byte == b'\n') {
         let row = line.strip_suffix(b"\n").unwrap_or(line);
-        if parse_history_row(row).is_some_and(|entry| !entry.text.trim().is_empty()) {
-            rows.push(HistoryRow::Stored { offset, len: row.len() });
+        if let Some(entry) = parse_history_row(row).filter(|entry| !entry.text.trim().is_empty()) {
+            take(HistoryRow::Stored { offset, len: row.len() }, entry.text);
         }
         offset += line.len() as u64;
     }
-    rows
 }
 
 fn parse_history_row(row: &[u8]) -> Option<HistoryEntry> {
@@ -1225,6 +1386,8 @@ mod tests {
     }
 
     use std::path::{Path, PathBuf};
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::{
         append_history, Composer, EffortTier, HistoryFile, HISTORY_FILE_NAME, HISTORY_TAIL_BYTES, PASTE_TAB_SPACES,
@@ -1675,6 +1838,95 @@ mod tests {
         for row in [5, 4, 3, 3] {
             composer.history_prev();
             assert!(composer.text() == prompt(row), "row {row}");
+        }
+    }
+
+    fn search_press(composer: &mut Composer, code: KeyCode, modifiers: KeyModifiers) {
+        assert!(composer.search_key(&KeyEvent::new(code, modifiers)), "an open search reads every key");
+    }
+
+    /// The box as it is drawn, less its border and marker.
+    fn box_text(composer: &Composer) -> String {
+        composer.render(60, "placeholder").0[1].plain().trim_matches(['│', ' ', '›']).to_string()
+    }
+
+    /// Ctrl+R finds what earlier sessions sent, newest first and each text
+    /// once; Enter keeps the find as a draft that nothing has sent. The file
+    /// is read when the search opens and not again.
+    #[test]
+    fn a_search_walks_the_earlier_prompts_and_keeps_one_as_the_draft() {
+        const NONE: KeyModifiers = KeyModifiers::NONE;
+        const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join(HISTORY_FILE_NAME);
+        let writer = HistoryFile { path: path.clone(), session_id: "session-a".to_string() };
+        for row in ["Fix the parser", "write a note", "fix 한글 width", "Fix the parser", "read it"] {
+            append_history(&writer, row).expect("append history row");
+        }
+        let mut composer = Composer::with_history_file(path.clone(), "session-b", vec!["resumed FIX".to_string()]);
+        assert!(!composer.search_key(&KeyEvent::new(KeyCode::Char('f'), NONE)), "no search is open");
+        composer.insert_str("draft");
+        composer.open_search();
+        std::fs::remove_file(&path).expect("remove the history file");
+        assert_eq!(box_text(&composer), "draft", "no words yet");
+
+        for ch in "fix".chars() {
+            search_press(&mut composer, KeyCode::Char(ch), NONE);
+        }
+        assert_eq!(box_text(&composer), "resumed FIX");
+        for expected in ["Fix the parser", "fix 한글 width", "fix 한글 width"] {
+            search_press(&mut composer, KeyCode::Char('r'), CTRL);
+            assert_eq!(box_text(&composer), expected);
+        }
+        search_press(&mut composer, KeyCode::Down, NONE);
+        assert_eq!(box_text(&composer), "Fix the parser");
+        assert_eq!(
+            composer.search_line(100).expect("search row").plain(),
+            "  search past prompts: fix · enter keep · ctrl+r older · esc cancel"
+        );
+        assert_eq!(composer.text(), "draft", "the draft waits under the search");
+
+        search_press(&mut composer, KeyCode::Enter, NONE);
+        assert!(!composer.is_searching());
+        assert_eq!((composer.text(), composer.cursor()), ("Fix the parser", "Fix the parser".len()));
+        assert!(!path.exists(), "nothing was sent");
+    }
+
+    /// Esc gives the draft back as it was, and a search that finds nothing
+    /// says how far it looked.
+    #[test]
+    fn a_closed_search_leaves_the_draft_its_cursor_and_its_pictures() {
+        let mut composer = Composer::new();
+        for sent in ["first", "second", "first"] {
+            composer.insert_str(sent);
+            composer.submit();
+        }
+        composer.insert_str("look at ");
+        composer.attach_image(PathBuf::from("sample/diagram.png"));
+        composer.set_cursor("look".len());
+        let draft = composer.text().to_string();
+        for close in [
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            composer.open_search();
+            assert!(composer.search_paste("SEC\r\nxx"));
+            assert_eq!(
+                composer.search_line(100).expect("search row").plain(),
+                "  search past prompts: SEC xx · no match in the last 2 prompts · esc cancel"
+            );
+            assert_eq!(box_text(&composer), draft);
+            search_press(&mut composer, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(composer.is_searching(), "there is nothing to keep");
+            for _ in 0.."\nxx".len() {
+                search_press(&mut composer, KeyCode::Backspace, KeyModifiers::NONE);
+            }
+            assert_eq!(box_text(&composer), "second");
+            search_press(&mut composer, KeyCode::Char('u'), KeyModifiers::CONTROL);
+            assert_eq!(box_text(&composer), draft);
+            assert!(composer.search_key(&close));
+            assert_eq!((composer.text(), composer.cursor()), (draft.as_str(), "look".len()));
+            assert!(composer.has_images() && !composer.is_searching());
         }
     }
 

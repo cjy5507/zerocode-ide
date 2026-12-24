@@ -3454,6 +3454,7 @@ impl Ui {
     /// 물러나는 것은 뷰포트를 통째로 쓰는 화면(피커·다이얼로그)뿐이다.
     fn popup(&self) -> Option<Popup> {
         if self.parked.is_some()
+            || self.composer.is_searching()
             || self.mentions.is_open()
             || matches!(
                 self.overlay.as_ref(),
@@ -3556,6 +3557,7 @@ impl Ui {
                 {
                     return KeyOutcome::Nothing;
                 }
+                if self.composer.search_paste(text) { return KeyOutcome::Nothing; }
                 // The ZeroCode window pastes an image as the PATH of a temp
                 // file it just wrote, so a paste that decodes as an image
                 // becomes an attachment rather than a line of path text.
@@ -3642,6 +3644,7 @@ impl Ui {
             self.callables = Some(crate::slash::callables_on_disk(&self.session_cwd));
         }
         if self.parked.is_some()
+            || self.composer.is_searching()
             || matches!(
                 self.overlay.as_ref(),
                 Some(
@@ -3687,7 +3690,7 @@ impl Ui {
 
     fn idle_key(&mut self, key: KeyEvent) -> KeyOutcome {
         let action = keymap::match_shortcut(&key, false, self.composer.is_empty());
-        if self.shortcut_overlay_key(&key, action) || self.edit_latest_queued(action) {
+        if self.prompt_search_key(&key, action) || self.shortcut_overlay_key(&key, action) || self.edit_latest_queued(action) {
             return KeyOutcome::Nothing;
         }
         if let Some(outcome) = self.start_page_key(&key) {
@@ -4214,6 +4217,24 @@ impl Ui {
             return true;
         }
         open && key.code == KeyCode::Esc
+    }
+
+    /// The search in earlier prompts, while it is open, reads a key before
+    /// everything that reads the composer's keys: esc closes it and stops no
+    /// turn, `?` is a letter of its words. Ctrl+R opens it over the draft, in
+    /// place of the card and of the suggestion lists.
+    fn prompt_search_key(&mut self, key: &KeyEvent, action: Option<Action>) -> bool {
+        if self.composer.search_key(key) {
+            return true;
+        }
+        if action != Some(Action::SearchPrompts) {
+            return false;
+        }
+        if matches!(self.footer_view(), Some(FooterView::Shortcuts)) {
+            self.overlay = None;
+        }
+        self.composer.open_search();
+        true
     }
 
     fn composer_popups_closed(&self) -> bool {
@@ -5732,6 +5753,8 @@ impl Ui {
                 ParkedScreen::Question(Box::new(question::view(question)))
             }
         };
+        // The prompt reads the keys and draws over the search.
+        self.composer.close_search();
         // The composer is the question's own-answer input: what the person
         // was typing waits aside until the question ends (검수 4).
         let question = matches!(prompt, PendingPrompt::Question(_));
@@ -5823,6 +5846,7 @@ impl Ui {
                 {
                     return true;
                 }
+                if self.composer.search_paste(text) { return true; }
                 if !self.composer.handle_paste_image_path(text) {
                     self.composer.insert_pasted(text);
                 }
@@ -5918,7 +5942,7 @@ impl Ui {
             return true;
         }
         // The card closes on any key, and esc closing it is not an interrupt.
-        self.shortcut_overlay_key(key, action)
+        self.prompt_search_key(key, action) || self.shortcut_overlay_key(key, action)
     }
 
     #[cfg(test)]
@@ -13996,6 +14020,55 @@ mod tests {
         until("the command ends", &|| {
             ui.tasks.get(&id).is_some_and(|task| task.status == runtime::task_registry::TaskStatus::Completed)
         });
+    }
+
+    /// The search takes the keys from the turn, the card and the suggestion
+    /// lists alike, and gives them back when it closes.
+    #[test]
+    fn ctrl_r_searches_the_prompts_between_turns_and_during_one() {
+        use super::{Event, FooterView, KeyCode, KeyEvent, KeyModifiers};
+        use crate::tui::test_screen::TestScreen;
+        let ctrl_r = Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        let plain = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        for running in [false, true] {
+            let mut ui = if running { marks_turn() } else { test_ui() };
+            let turn = RecordingTurnControl { cancels: std::cell::Cell::new(0) };
+            let press = |ui: &mut super::Ui, event: &Event| {
+                if running {
+                    ui.turn_event(event, &turn, &mut false, None);
+                } else {
+                    assert!(matches!(ui.idle_event(event), super::KeyOutcome::Nothing));
+                }
+            };
+            ui.composer.insert_str("why?");
+            ui.composer.submit();
+            press(&mut ui, &plain(KeyCode::Char('?')));
+            assert!(matches!(ui.footer_view(), Some(FooterView::Shortcuts)));
+            press(&mut ui, &ctrl_r);
+            assert!(ui.footer_view().is_none() && ui.composer.is_searching(), "the card made way");
+            press(&mut ui, &plain(KeyCode::Char('?')));
+            assert!(ui.footer_view().is_none(), "a letter of the search");
+            press(&mut ui, &plain(KeyCode::Enter));
+            assert_eq!(ui.composer.text(), "why?", "kept, not sent");
+
+            ui.composer.clear();
+            for ch in "/mod".chars() {
+                press(&mut ui, &plain(KeyCode::Char(ch)));
+            }
+            assert!(ui.popup().is_some());
+            press(&mut ui, &ctrl_r);
+            assert!(ui.popup().is_none());
+            press(&mut ui, &Event::Paste("WHY".to_string()));
+            let frame = painted(&mut ui, &mut TestScreen::new(80, 24)).join("\n");
+            assert!(frame.contains("› why?") && frame.contains("search past prompts: WHY · enter keep"), "{frame}");
+            press(&mut ui, &plain(KeyCode::Esc));
+            assert_eq!((ui.composer.text(), turn.cancels.get()), ("/mod", 0));
+            assert!(ui.popup().is_some(), "the list is back");
+
+            ui.open_transcript();
+            press(&mut ui, &ctrl_r);
+            assert!(!ui.composer.is_searching(), "the transcript reads its own keys");
+        }
     }
 
     #[test]

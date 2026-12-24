@@ -2447,9 +2447,10 @@ fn build_start_page(frame: &Frame<'_>, page: &super::start::StartPage, focus: Co
         frame.effort_tier,
         frame.max_rows.saturating_sub(around),
     );
-    let where_row = match frame.status_line {
-        Some(custom) => custom_footer(custom, frame.permission, column),
-        None => footer(
+    let where_row = match (frame.composer.search_line(column), frame.status_line) {
+        (Some(search), _) => search,
+        (None, Some(custom)) => custom_footer(custom, frame.permission, column),
+        (None, None) => footer(
             frame.model,
             frame.effort,
             frame.model_note,
@@ -2805,7 +2806,12 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color, core_above: usize, t
         // row one is the model/cwd footer and row two holds the mode's hints
         // (and any warnings/background badges).
         under.push(footer_row(frame));
-        under.push(super::footer_hints::hint_row(frame.hints, frame.width));
+        under.push(
+            frame
+                .composer
+                .search_line(frame.width)
+                .unwrap_or_else(|| super::footer_hints::hint_row(frame.hints, frame.width)),
+        );
         if matches!(
             frame.hints.mode,
             super::footer_hints::HintMode::Empty
