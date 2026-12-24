@@ -14,8 +14,7 @@ pub use classification::{
 pub use model_tag::MemoryModelTag;
 
 pub use store::{
-    write_hand_written_memory_entry, FsMemoryStore, MemoryStoreError, MemoryWriteRequest,
-    WriteOutcome,
+    write_hand_written_memory_entry, MemoryStoreError, MemoryWriteRequest, WriteOutcome,
 };
 pub use recall::{
     load_lexical_memory_retriever, load_memory_retriever, parse_memory_index,

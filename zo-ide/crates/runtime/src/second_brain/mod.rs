@@ -1,5 +1,5 @@
 //! The second brain: an Obsidian-shaped Markdown vault zo consults before it
-//! answers and writes back what a session actually learned.
+//! answers. The prompt asks the model to leave there what a session learned.
 //!
 //! The vault is only a directory of Markdown — `raw/` holds untouched sources,
 //! `wiki/` holds short atomic pages linked to each other by `[[wikilinks]]`,
@@ -42,16 +42,14 @@ pub const VAULT_ENV: &str = "ZEROCODE_SECOND_BRAIN";
 /// bench) needs a word that says so.
 pub const VAULT_OFF: &str = "off";
 
-/// Settings object holding the vault path and the write-back switch.
+/// Settings object holding the vault path.
 pub const SETTINGS_KEY: &str = "secondBrain";
 /// `secondBrain.vault` — absolute path of the vault.
 pub const VAULT_SETTINGS_FIELD: &str = "vault";
-/// `secondBrain.writeBack` — whether a session may append what it learned.
-pub const WRITE_BACK_SETTINGS_FIELD: &str = "writeBack";
 
 /// Untouched sources. Zo reads them and never writes there.
 pub const RAW_DIR: &str = "raw";
-/// Atomic knowledge pages — the corpus recall indexes and promotion appends to.
+/// Atomic knowledge pages — the corpus recall indexes.
 pub const WIKI_DIR: &str = "wiki";
 /// The vault's own house rules.
 ///
@@ -73,29 +71,11 @@ pub const WIKI_DIR: &str = "wiki";
 /// asserts it reaches the prompt of a session inside the vault and of no
 /// session outside it.
 pub const AGENTS_FILE: &str = "AGENTS.md";
-/// Map of content, relative to [`WIKI_DIR`].
-pub const WIKI_INDEX_FILE: &str = "index.md";
-/// Ingest log, relative to [`WIKI_DIR`]: one line per promotion.
+/// Ingest log, relative to [`WIKI_DIR`]: one line per change.
 pub const WIKI_LOG_FILE: &str = "log.md";
-/// Subdirectory of [`WIKI_DIR`] that zo's own promotions land in, so a page a
-/// person wrote and a page a session left are never confused.
-pub const ZO_PAGE_DIR: &str = "zo";
-/// The `source:` prefix stamped on a promoted page's frontmatter.
-pub const SESSION_SOURCE_PREFIX: &str = "zo:session:";
 
 /// Markdown extension. A wikilink names a page without it.
 pub const PAGE_SUFFIX: &str = ".md";
-
-/// Wikilink target of the vault's map of content, derived from
-/// [`WIKI_INDEX_FILE`] so the file name and the link that points at it cannot
-/// drift into two spellings.
-#[must_use]
-pub fn wiki_index_link() -> String {
-    format!(
-        "{WIKI_DIR}/{}",
-        WIKI_INDEX_FILE.trim_end_matches(PAGE_SUFFIX)
-    )
-}
 
 /// A configured vault. Holding one is the whole feature gate: every seam takes
 /// `Option<SecondBrain>` and does nothing when it is `None`.
@@ -149,25 +129,6 @@ impl SecondBrain {
     #[must_use]
     pub fn wiki_dir(&self) -> PathBuf {
         self.root.join(WIKI_DIR)
-    }
-
-    /// Where untouched sources live. Named so the prompt section and the
-    /// promotion guard agree on the directory nothing may write to.
-    #[must_use]
-    pub fn raw_dir(&self) -> PathBuf {
-        self.root.join(RAW_DIR)
-    }
-
-    /// The ingest log a promotion appends its one line to.
-    #[must_use]
-    pub fn log_path(&self) -> PathBuf {
-        self.wiki_dir().join(WIKI_LOG_FILE)
-    }
-
-    /// Where this session's own promoted pages land.
-    #[must_use]
-    pub fn zo_pages_dir(&self) -> PathBuf {
-        self.wiki_dir().join(ZO_PAGE_DIR)
     }
 
     /// Whether the vault has been set up — the `wiki/` directory exists. A

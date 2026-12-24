@@ -93,27 +93,13 @@ pub struct RuntimePluginConfig {
     registry_path: Option<String>,
 }
 
-/// Parsed `secondBrain` settings: where the vault is and whether a session may
-/// write what it learned back into it.
+/// Parsed `secondBrain` settings: where the vault is.
 ///
-/// Absent settings mean "no vault, write-back irrelevant" — the whole feature
-/// is then off, and its cost is one absent map key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Absent settings mean "no vault" — the whole feature is then off, and its
+/// cost is one absent map key.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeSecondBrainConfig {
     vault: Option<String>,
-    write_back: bool,
-}
-
-impl Default for RuntimeSecondBrainConfig {
-    fn default() -> Self {
-        Self {
-            vault: None,
-            // Reading a vault and never adding to it makes the second brain a
-            // library instead of a brain, so the default is on. The switch
-            // exists for a vault somebody wants zo to consult read-only.
-            write_back: true,
-        }
-    }
 }
 
 impl RuntimeSecondBrainConfig {
@@ -121,13 +107,6 @@ impl RuntimeSecondBrainConfig {
     #[must_use]
     pub fn vault(&self) -> Option<&str> {
         self.vault.as_deref()
-    }
-
-    /// `secondBrain.writeBack` — whether session-end promotion may append to
-    /// the vault. Defaults to `true`.
-    #[must_use]
-    pub const fn write_back(&self) -> bool {
-        self.write_back
     }
 }
 
@@ -2459,15 +2438,12 @@ fn parse_opt_in_flag(root: &JsonValue, key: &str) -> Result<bool, ConfigError> {
     })
 }
 
-/// Parses the `secondBrain` object: `vault` (an absolute path string) and
-/// `writeBack` (a boolean, default `true`).
+/// Parses the `secondBrain` object: `vault`, an absolute path string.
 ///
-/// A missing object, or either field missing from it, keeps the default — the
-/// feature is off without a vault and writes back with one. A field of the
-/// wrong type is a parse error like every other typed key, so a hand-edited
-/// `"writeBack": "no"` is reported rather than silently read as `false`.
+/// Without the object, or without the field, there is no vault. A `vault` of
+/// the wrong type is a parse error like every other typed key.
 fn parse_second_brain_config(root: &JsonValue) -> Result<RuntimeSecondBrainConfig, ConfigError> {
-    use crate::second_brain::{SETTINGS_KEY, VAULT_SETTINGS_FIELD, WRITE_BACK_SETTINGS_FIELD};
+    use crate::second_brain::{SETTINGS_KEY, VAULT_SETTINGS_FIELD};
 
     let mut config = RuntimeSecondBrainConfig::default();
     let Some(section) = root.as_object().and_then(|root| root.get(SETTINGS_KEY)) else {
@@ -2485,13 +2461,6 @@ fn parse_second_brain_config(root: &JsonValue) -> Result<RuntimeSecondBrainConfi
             ))
         })?;
         config.vault = Some(vault.trim().to_string()).filter(|vault| !vault.is_empty());
-    }
-    if let Some(write_back) = section.get(WRITE_BACK_SETTINGS_FIELD) {
-        config.write_back = write_back.as_bool().ok_or_else(|| {
-            ConfigError::Parse(format!(
-                "merged settings.{SETTINGS_KEY}.{WRITE_BACK_SETTINGS_FIELD}: field {WRITE_BACK_SETTINGS_FIELD} must be a boolean"
-            ))
-        })?;
     }
     Ok(config)
 }

@@ -73,64 +73,6 @@ pub struct MemoryWriteRequest {
     pub body: String,
 }
 
-/// Read-only view of a filesystem memory store (`MEMORY.md` slug index).
-#[derive(Debug, Clone)]
-pub struct FsMemoryStore {
-    memory_dir: PathBuf,
-}
-
-impl FsMemoryStore {
-    /// Store rooted at the global per-project memory directory for `cwd`.
-    #[must_use]
-    pub fn at_cwd(cwd: &Path) -> Self {
-        Self {
-            memory_dir: crate::memory::paths::memory_write_dir(cwd, false),
-        }
-    }
-
-    /// Store rooted at the local project overlay (`memory.local/`) for `cwd`.
-    #[must_use]
-    pub fn local_at_cwd(cwd: &Path) -> Self {
-        Self {
-            memory_dir: crate::memory::paths::memory_write_dir(cwd, true),
-        }
-    }
-
-    /// Slugs indexed in this store (plus its read-only global sibling when local).
-    #[must_use]
-    pub fn existing_slugs(&self) -> Vec<String> {
-        let mut slugs = optional_memory_file(
-            &self.memory_dir,
-            Path::new(crate::memory::paths::MEMORY_INDEX_FILE),
-        )
-        .ok()
-        .flatten()
-        .map_or_else(Vec::new, |contents| {
-            contents.lines().filter_map(parse_index_slug).collect()
-        });
-        if let Some(global_dir) = self.read_only_global_dir() {
-            if let Ok(Some(contents)) = optional_memory_file(
-                &global_dir,
-                Path::new(crate::memory::paths::MEMORY_INDEX_FILE),
-            ) {
-                slugs.extend(contents.lines().filter_map(parse_index_slug));
-            }
-        }
-        slugs.sort();
-        slugs.dedup();
-        slugs
-    }
-
-    /// The durable sibling of a local overlay, if this store is local.
-    fn read_only_global_dir(&self) -> Option<PathBuf> {
-        (self.memory_dir.file_name()? == crate::memory::paths::MEMORY_LOCAL_STORE).then(|| {
-            self.memory_dir
-                .parent()
-                .map(|parent| parent.join(crate::memory::paths::MEMORY_STORE))
-        })?
-    }
-}
-
 /// Shared lock for writers of one memory store directory.
 pub struct MemoryStoreLock {
     _process: std::sync::MutexGuard<'static, ()>,
@@ -699,7 +641,7 @@ mod tests {
 
     use super::{
         recover_memory_write_journal, write_hand_written_memory_entry, write_hand_written_transaction,
-        write_memory_journal, FsMemoryStore, MemoryWriteJournal, MemoryWriteJournalState,
+        global_memory_has_slug, write_memory_journal, MemoryWriteJournal, MemoryWriteJournalState,
         MemoryWriteRequest, WriteOutcome, MEMORY_WRITE_JOURNAL_FILE,
     };
 
@@ -795,10 +737,7 @@ mod tests {
                     .join("durable-constraint.md")
                     .exists()
             );
-            assert_eq!(
-                FsMemoryStore::local_at_cwd(workspace.path()).existing_slugs(),
-                vec!["durable-constraint".to_string()]
-            );
+            assert!(global_memory_has_slug(workspace.path(), "durable-constraint"));
         });
     }
 

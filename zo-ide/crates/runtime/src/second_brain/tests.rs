@@ -215,17 +215,13 @@ fn publishing_the_settings_vault_never_rewrites_an_operator_export() {
     );
 }
 
+/// zo used to read a second word here. A file that still has it, with any
+/// value, loads, and the vault beside it counts.
 #[test]
-fn write_back_defaults_on_and_a_boolean_turns_it_off() {
-    let world = World::new("write-back-setting");
-    assert!(world.config().second_brain().write_back());
-    world.write_settings(r#"{"secondBrain":{"writeBack":false}}"#);
-    assert!(!world.config().second_brain().write_back());
-    world.write_settings(r#"{"secondBrain":{"writeBack":"no"}}"#);
-    let error = ConfigLoader::default_for(&world.workspace)
-        .load()
-        .expect_err("a non-boolean writeBack is reported, not read as false");
-    assert!(format!("{error:?}").contains("writeBack"), "{error:?}");
+fn a_settings_file_that_still_says_write_back_loads() {
+    let world = World::new("write-back-unread");
+    world.write_settings(r#"{"secondBrain":{"vault":"notes","writeBack":"no"}}"#);
+    assert_eq!(world.config().second_brain().vault(), Some("notes"));
 }
 
 // ---------------------------------------------------------------------------

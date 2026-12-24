@@ -54,8 +54,7 @@ pub struct LexicalMemoryRetriever {
     /// re-tokenized on every such reload would turn a memory write into a
     /// visible stall. The corpus is instead read once when the retriever is
     /// built and pinned for its lifetime: a page this session writes is recalled
-    /// by the next process, which is what the promotion at session end produces
-    /// anyway.
+    /// by the next process.
     corpus: Vec<std::sync::Arc<IndexedCorpusPage>>,
     /// Who links AT each corpus page, from the same scan the pages came from.
     /// Rebuilt per scan rather than stored on a page, because a page is an
