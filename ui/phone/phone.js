@@ -651,7 +651,7 @@
         return;
       }
       if (code === "read-only") {
-        draft.error = t("answer.readOnly");
+        draft.error = t(typeof lastPanes?.mobileAccess === "boolean" ? "work.pcGrant" : "answer.readOnly");
         await refresh();
         return;
       }
@@ -1303,6 +1303,8 @@
 
   /* ---- boot ------------------------------------------------------------- */
 
+  // The phone's assistant started work on the PC.
+  if (bridge) self.zeroideRefresh = () => void refresh();
   // Native host switching asks only whether replacing this view needs
   // confirmation. No draft or address crosses the bridge.
   if (bridge) self.zeroideHasUnsentInput = () =>

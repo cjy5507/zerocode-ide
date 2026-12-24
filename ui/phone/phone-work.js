@@ -2201,7 +2201,8 @@ self.phoneWork = function phoneWork(context) {
     const links = panes().filter((p) => p.id === pane.review?.parent || p.review?.parent === pane.id);
     const draft = drafts.get(pane.id);
     const order = orders.get(pane.id);
-    const notice = !pane.waiting ? "work.readOnly" : !board.canAnswer ? "answer.readOnly"
+    const notice = board.mobileAccess === false && !board.canAnswer && !pane.review?.readOnly ? "work.pcGrant"
+      : !pane.waiting ? "work.readOnly" : !board.canAnswer ? "answer.readOnly"
       : context.answered.has(pane.id) ? "answer.sent" : "work.onPc";
     const writing = pane.group === "working" && hasReply(detail.live);
     const mark = JSON.stringify([pane.group, writing, pane.waiting, draft?.questionId, notice, draft?.error,

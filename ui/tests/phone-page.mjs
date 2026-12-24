@@ -3921,6 +3921,33 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "with access off, an agent's page names the one switch the PC has", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const mine = { ...running(1, "내 작업"), review: { seat: "mine", at: NOW, title: "내 작업" } };
+      const theirs = { ...running(2, "남의 작업"), review: { seat: "theirs", source: "Orca", readOnly: true, at: NOW, title: "남의 작업" } };
+      const board = { ...instructList(NOW, [mine, theirs], { canInstruct: false }), workVersion: 2, canReview: true, mobileAccess: false };
+      const boards = async () => (await sent()).filter((m) => m.path === "/api/panes").length;
+      const notice = async (name) => {
+        await page.locator(".work-card").filter({ hasText: name }).click();
+        const words = (await page.locator('.work-controls [role="status"]').innerText()).trim();
+        await page.locator(".work-back").click();
+        return words;
+      };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board);
+        await expandProjects(page);
+        const told = [await notice("내 작업"), await notice("남의 작업")];
+        ok("an agent of this PC points at the switch, and one that is only readable says so",
+          told[0] === await said(page, "work.pcGrant") && told[1] === await said(page, "work.readOnly"), JSON.stringify(told));
+        const before = await boards();
+        await page.evaluate(() => window.zeroideRefresh());
+        ok("work the phone's assistant started on the PC is asked for at once", await boards() === before + 1 && !phone.faults.length,
+          phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "timeline follows a session even if its pane status stays unchanged", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, sent, answer } = phone;
