@@ -123,7 +123,7 @@ pub fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> Result<Stri
 }
 
 /// Global default truncation config used for all tool dispatch results.
-fn global_truncation_config() -> &'static TruncationConfig {
+pub(crate) fn global_truncation_config() -> &'static TruncationConfig {
     static CONFIG: OnceLock<TruncationConfig> = OnceLock::new();
     CONFIG.get_or_init(TruncationConfig::default)
 }
@@ -343,6 +343,12 @@ pub(crate) fn finish_successful_tool_output(
 ) -> String {
     let enriched = maybe_enrich_file_tool_result(ctx, canonical_ref, input, raw);
     let shell_run = shell_run(canonical_ref, &enriched);
+    // A shell read the read tool answered is that tool's result, and was
+    // shortened as one (`run_bash_as_dedicated_read`). What it left out is read
+    // again, as after any read that was cut.
+    if shell_run.as_ref().is_some_and(is_a_dedicated_read) {
+        return enriched;
+    }
 
     // Compute the model-facing compressed/outline view first: it is what
     // bounds the wire size for JSON-envelope tools (read_file) whose raw
@@ -452,10 +458,15 @@ fn uncut_text<'a>(
 /// are two characters each. 921 runs in the 14 days to 2026-12-24 were cut
 /// though their text fit, and 321 of them went to the fast model first.
 ///
-/// Not a run whose middle only its spill holds, and not a shell read the read
-/// tool answered: the text of that one is shortened later, as any read's is.
+/// Not a run whose middle only its spill holds.
 fn holds_all_it_printed(run: &runtime::BashCommandOutput) -> bool {
-    run.raw_output_path.is_none() && runtime::split_dedicated_read(&run.stdout).is_none()
+    run.raw_output_path.is_none()
+}
+
+/// Whether the read tool answered this run. A command that prints the note of
+/// one itself is held to what a run keeps in memory.
+fn is_a_dedicated_read(run: &runtime::BashCommandOutput) -> bool {
+    holds_all_it_printed(run) && runtime::split_dedicated_read(&run.stdout).is_some()
 }
 
 /// The run a `bash` result holds; `None` for every other tool.

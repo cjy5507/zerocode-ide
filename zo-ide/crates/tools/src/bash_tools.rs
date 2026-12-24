@@ -310,6 +310,8 @@ fn run_bash_as_dedicated_read(
         cwd,
         &ctx.file_reads,
     )?;
+    let config = crate::dispatch::global_truncation_config();
+    let body = runtime::truncate_tool_output(&body, tool, config).content;
     let output = BashCommandOutput {
         stdout: format!("{}\n{body}", runtime::dedicated_read_note(command, tool)),
         ..BashCommandOutput::default()
