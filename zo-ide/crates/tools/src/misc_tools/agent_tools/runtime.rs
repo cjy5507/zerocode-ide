@@ -93,6 +93,13 @@ impl SubagentToolExecutor {
         self
     }
 
+    /// Keep to what the parent handed this agent: a tool turned off there is off
+    /// here, and this agent's own helpers are handed the same.
+    pub(crate) fn with_handed_on(mut self, handed_on: crate::HandedOn) -> Self {
+        self.context = self.context.with_handed_on(handed_on);
+        self
+    }
+
     /// Inherit the resolved model this sub-agent is actually running on. Nested
     /// delegation tools read this through `spawn_parent_model()` so their model
     /// selection stays in the same provider/model context unless explicitly
@@ -310,6 +317,7 @@ fn build_subagent_tool_executor(
         .with_manifest_path(std::path::PathBuf::from(&job.manifest.manifest_file))
         .with_parent_session_id(job.manifest.parent_session_id.as_deref())
         .with_registry(job.registry.clone())
+        .with_handed_on(job.handed_on.clone())
         .with_parent_model(subagent_parent_model(job))
         .with_parent_model_pinned(subagent_model_pinned(job))
         .with_lease_owner(job.manifest.agent_id.clone())
@@ -988,6 +996,56 @@ mod tests {
                 assert!(executor.execute("bash", &json!({"command": command}).to_string()).is_err(), "{role}: {command}");
             }
         }
+    }
+
+    /// A tool the person turned off is off for a helper too: its list does not
+    /// hold it, its context refuses it, its tool search does not find it. Its
+    /// own helpers are handed the same, and the hooks with it.
+    #[test]
+    fn a_tool_turned_off_is_off_for_a_helper_and_for_its_helpers() {
+        let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = tempfile::tempdir().unwrap();
+        let session = ToolContext::new().with_handed_on(crate::HandedOn {
+            hooks: runtime::RuntimeHookConfig::default().with_subagent_lifecycle(vec!["echo start".into()], vec![]),
+            disabled_tools: ["web_search".to_string()].into(),
+            ..Default::default()
+        });
+        let mut input: super::super::AgentInput = serde_json::from_value(
+            json!({"description": "survey", "prompt": "look around", "subagent_type": "Explore"}),
+        )
+        .unwrap();
+        input.registry = Some(super::super::AgentRegistry::at_root_for_tests("session-off", root.path()));
+        let mut started = None;
+        super::super::execute_agent_with_spawn_and_parent_model_and_hooks(
+            input,
+            |job| {
+                started = Some(job);
+                Ok(())
+            },
+            None,
+            Some(&session.handed_on()),
+        )
+        .expect("the helper starts");
+        let job = started.expect("a job");
+        assert!(!job.allowed_tools.contains("WebSearch") && job.allowed_tools.contains("WebFetch"));
+
+        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let mut executor = build_subagent_tool_executor(&job, job.allowed_tools.clone(), &policy);
+        assert!(executor.context.is_tool_disabled("web_search"));
+        let found = executor
+            .execute("ToolSearch", r#"{"query":"select:WebSearch,WebFetch"}"#)
+            .expect("the search answers");
+        let found: serde_json::Value = serde_json::from_str(&found).expect("json");
+        assert_eq!(found["matches"], json!(["WebFetch"]));
+
+        // A step answers its schema through a tool of its own.
+        let off = crate::HandedOn { disabled_tools: ["StructuredOutput".to_string()].into(), ..Default::default() };
+        assert!(off.for_helper(false).turns_off("StructuredOutput") && !off.for_helper(true).turns_off("StructuredOutput"));
+
+        let nested = executor.context.handed_on();
+        assert_eq!(nested.hooks, job.handed_on.hooks);
+        assert_eq!(nested.hooks.subagent_start().len(), 1);
+        assert!(nested.turns_off("WebSearch"));
     }
 
     /// A helper gets no word when a command ends, and its role has no task

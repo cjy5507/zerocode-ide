@@ -1565,9 +1565,11 @@ where
     // session prompt, so its task carries only the agent's role
     // (`ledger::spawn`); a ledger agent is never resumed here.
     // The allow-list comes first: the prompt teaches only the tools in it.
+    let handed_on = handed_on.map(|parent| parent.for_helper(input.schema.is_some())).unwrap_or_default();
     let mut allowed_tools =
         allowed_tools_for_resolved(&resolved_subagent_type, custom_agent.as_ref());
     extend_allowed_tools_with_mcp(&mut allowed_tools, input.mcp_passthrough.as_ref(), custom_agent.as_ref());
+    allowed_tools.retain(|tool| !handed_on.turns_off(tool));
     let system_prompt = match fork_source.as_ref() {
         Some(source) => source.system_prompt.clone(),
         None if input.launch.selected => {
@@ -1768,7 +1770,7 @@ where
         api_concurrency: input.api_concurrency,
         route_fallback_models,
         mcp_passthrough: input.mcp_passthrough,
-        handed_on: handed_on.map(HandedOn::for_helper).unwrap_or_default(),
+        handed_on,
         cancel_signal,
         judged_agent: input.judged_agent,
         verify_loop: input.verify_loop,
@@ -1994,9 +1996,11 @@ where
         resolve_subagent_type_and_custom_agent(manifest.subagent_type.as_deref());
     // Resume rebuilds the harness on the model the agent was spawned onto, so
     // the resumed prompt names the same model the original run did.
+    let handed_on = handed_on.map(|parent| parent.for_helper(snapshot.schema.is_some())).unwrap_or_default();
     let mut fresh_allowed_tools =
         allowed_tools_for_resolved(&resolved_subagent_type, custom_agent.as_ref());
     extend_allowed_tools_with_mcp(&mut fresh_allowed_tools, mcp_passthrough.as_ref(), custom_agent.as_ref());
+    fresh_allowed_tools.retain(|tool| !handed_on.turns_off(tool));
     let fresh_system_prompt = build_agent_system_prompt(
         &resolved_subagent_type,
         custom_agent.as_ref(),
@@ -2022,7 +2026,7 @@ where
     if stored.is_none() {
         refuse_unreadable_definition(manifest.subagent_type.as_deref())?;
     }
-    let (system_prompt, allowed_tools, permission_rules, permission_mode, harness_state) = match stored {
+    let (system_prompt, mut allowed_tools, permission_rules, permission_mode, harness_state) = match stored {
         Some(stored) => {
             let matches_fresh = stored.system_prompt == fresh_system_prompt
                 && stored.allowed_tools == fresh_allowed_tools
@@ -2063,6 +2067,9 @@ where
             },
         ),
     };
+    // Like the mode: what the resuming session turned off is a fact about now,
+    // so a stored list does not bring it back.
+    allowed_tools.retain(|tool| !handed_on.turns_off(tool));
     let cancel_signal = runtime::HookAbortSignal::new();
     let steering = runtime::SteeringQueue::default();
     let next_manifest = manifest::persist_agent_resumed_state_with(
@@ -2121,7 +2128,7 @@ where
         api_concurrency: snapshot.api_concurrency,
         route_fallback_models: snapshot.route_fallback_models,
         mcp_passthrough,
-        handed_on: handed_on.map(HandedOn::for_helper).unwrap_or_default(),
+        handed_on,
         cancel_signal,
         // A follow-up turn must never re-credit a review verdict.
         judged_agent: None,
@@ -3780,6 +3787,50 @@ mod agent_manifest_tests {
             unregister_agent_cancel_signal(&resumed.agent_id, resumed.run_generation);
             unregister_agent_steering(&resumed.agent_id, resumed.run_generation);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tool turned off after a helper ran is off when it goes on, though the
+    /// harness stored beside it still lists the tool.
+    #[test]
+    fn a_tool_turned_off_since_is_off_for_a_resumed_helper() {
+        let dir = temp_dir("resume-turned-off");
+        let agent_id = format!("agent-resume-turned-off-{}", std::process::id());
+        let mut manifest = seed_terminal_agent(&dir, &agent_id, true);
+        let mut go_on = |disabled_tools: std::collections::BTreeSet<String>| {
+            let handed_on = crate::HandedOn { disabled_tools, ..Default::default() };
+            let mut continued = None;
+            let resumed = resume_agent_with_spawn(
+                None,
+                &manifest,
+                "go on",
+                Some(&handed_on),
+                None,
+                None,
+                false,
+                |job: AgentJob| {
+                    continued = Some(job);
+                    Ok(())
+                },
+            )
+            .expect("the helper goes on");
+            manifest = resumed.manifest;
+            clear_background_agent(&manifest.agent_id);
+            unregister_agent_cancel_signal(&manifest.agent_id, manifest.run_generation);
+            unregister_agent_steering(&manifest.agent_id, manifest.run_generation);
+            manifest.status = "completed".to_string();
+            super::write_agent_manifest(&manifest).expect("the helper ends");
+            (continued.expect("a job"), resumed.harness)
+        };
+
+        // The first resume finds no stored harness and stores the one it runs.
+        let (before, _) = go_on(std::collections::BTreeSet::new());
+        assert!(before.allowed_tools.contains("WebSearch"));
+        let (after, harness) = go_on(["WebSearch".to_string()].into());
+        assert_eq!(harness, super::ResumedHarness::Stale);
+        assert!(!after.allowed_tools.contains("WebSearch"));
+        assert!(after.allowed_tools.contains("WebFetch"));
+        assert!(after.handed_on.turns_off("web_search"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

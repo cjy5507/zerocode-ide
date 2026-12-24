@@ -266,9 +266,20 @@ pub struct HandedOn {
 impl HandedOn {
     /// What a helper runs under: all of it, without the hooks that are the
     /// main conversation's alone ([`runtime::RuntimeHookConfig::for_subagent`]).
+    /// One that `answers_a_schema` keeps the tool it answers with.
     #[must_use]
-    pub fn for_helper(&self) -> Self {
-        Self { hooks: self.hooks.for_subagent(), ..self.clone() }
+    pub fn for_helper(&self, answers_a_schema: bool) -> Self {
+        let mut handed_on = Self { hooks: self.hooks.for_subagent(), ..self.clone() };
+        if answers_a_schema {
+            handed_on.disabled_tools.remove("StructuredOutput");
+        }
+        handed_on
+    }
+
+    /// Whether `tool`, under any of its spellings, is turned off.
+    #[must_use]
+    pub fn turns_off(&self, tool: &str) -> bool {
+        self.disabled_tools.contains(canonical_tool_name(tool.trim()).as_str())
     }
 }
 
@@ -1401,12 +1412,10 @@ impl ToolContext {
     /// True when `name` maps to a disabled canonical tool.
     #[must_use]
     pub fn is_tool_disabled(&self, name: &str) -> bool {
-        let canonical = canonical_tool_name(name.trim());
         self.handed_on
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .disabled_tools
-            .contains(canonical.as_str())
+            .turns_off(name)
     }
 }
 
