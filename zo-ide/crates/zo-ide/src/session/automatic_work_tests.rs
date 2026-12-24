@@ -267,6 +267,35 @@ fn scheduled_graph_keeps_prompt_mode_ask_rules_without_calling_a_model() {
     assert!(executor.block_on(provider.captured_requests()).is_empty());
 }
 
+/// The mode the tools read — for the file boundary and for a helper's own
+/// mode — follows a change between turns and the hold of an unattended turn.
+/// They read a cell of their own, which kept the mode the session was opened
+/// with: a session opened with full access and then put in plan mode started
+/// its helpers with full access.
+#[test]
+fn a_permission_change_between_turns_reaches_the_tools() {
+    if isolated_process("a_permission_change_between_turns_reaches_the_tools") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::DangerFullAccess);
+    let tools_read = |session: &PlainSession| *session.permission_cell().lock().unwrap();
+    assert_eq!(tools_read(&session), Some(PermissionMode::DangerFullAccess));
+
+    session.set_permission_mode(PermissionMode::ReadOnly);
+    assert_eq!(tools_read(&session), Some(PermissionMode::ReadOnly), "narrowed between turns");
+    session.set_permission_mode(PermissionMode::WorkspaceWrite);
+    assert_eq!(tools_read(&session), Some(PermissionMode::WorkspaceWrite), "widened between turns");
+
+    let saved = session.begin_autonomous_turn(crate::autonomy::TurnWrites::ReadOnly(
+        runtime::ReadOnlyHold::RunWithoutAllowWrites,
+    ));
+    assert_eq!(tools_read(&session), Some(PermissionMode::ReadOnly), "an unattended turn without --allow-writes");
+    session.finish_autonomous_turn(saved);
+    assert_eq!(tools_read(&session), Some(PermissionMode::WorkspaceWrite), "after it");
+}
+
 #[test]
 fn unknown_scheduled_outcome_blocks_future_automation_after_reload() {
     if isolated_process("unknown_scheduled_outcome_blocks_future_automation_after_reload") { return; }
