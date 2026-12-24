@@ -1000,6 +1000,21 @@ impl CredentialFileLock {
     }
 }
 
+/// The lock file at `lock_path`, held until the returned file is dropped, or
+/// `None` while somebody else holds it, in this process or another. For work
+/// that takes longer than the update of a file.
+pub fn try_lock_file(lock_path: &Path) -> io::Result<Option<File>> {
+    if let Some(parent) = lock_path.parent() {
+        ensure_credentials_parent(parent)?;
+    }
+    let file = open_credentials_lock(lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn open_credentials_lock(lock_path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
@@ -1615,6 +1630,7 @@ mod tests {
         drop(held);
         assert!(lock_path.exists(), "the reusable lock inode must remain after release");
         let reacquired = CredentialFileLock::acquire(&lock_path).expect("reacquire persistent lock");
+        assert!(super::try_lock_file(&lock_path).expect("a held lock").is_none());
         drop(reacquired);
         let _ = fs::remove_dir_all(dir);
     }

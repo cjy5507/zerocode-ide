@@ -4,14 +4,18 @@ use std::net::TcpListener;
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::{McpOAuthConfig, McpRemoteServerConfig};
 use crate::oauth::{
     credentials_path, generate_pkce_pair, generate_state, is_mcp_token_expired,
-    load_mcp_oauth_token, loopback_redirect_uri, parse_oauth_callback_request_target,
-    save_mcp_oauth_token, OAuthTokenSet, PkceCodePair,
+    load_mcp_oauth_token, load_mcp_sign_in, loopback_redirect_uri,
+    parse_oauth_callback_request_target, replace_mcp_oauth_token, save_mcp_oauth_token,
+    OAuthTokenSet, PkceCodePair,
 };
-use core_types::{OAuthAuthorizationRequest, OAuthConfig, OAuthTokenExchangeRequest};
+use core_types::{
+    OAuthAuthorizationRequest, OAuthConfig, OAuthRefreshRequest, OAuthTokenExchangeRequest,
+};
 
 const DEFAULT_CALLBACK_PORT: u16 = 18_923;
 
@@ -293,13 +297,13 @@ fn save_registered_client(server_name: &str, client: &RegisteredClient) -> io::R
 /// Authenticate a remote (HTTP/SSE) MCP server.
 ///
 /// 1. Check for a cached, non-expired token that the server still takes.
-/// 2. If expired but `refresh_token` exists, attempt refresh.
+/// 2. Refresh a cached token that is not, as the sign-in that gave it says.
 /// 3. Otherwise, run the full browser-based PKCE flow.
 ///
 /// An explicit per-server `oauth` block is highest priority. When it is absent,
 /// this performs bounded native OAuth discovery against the server's endpoint
 /// (probe for a `401` Bearer challenge, resolve RFC 9728 / RFC 8414 metadata) and
-/// drives the same refresh/PKCE flow with the discovered endpoints. The obtained
+/// drives the same PKCE flow with the discovered endpoints. The obtained
 /// token is stored under `server_name` with the server's address, so subsequent
 /// MCP requests to that address inject it regardless of whether settings ever
 /// declared an `oauth` block.
@@ -318,18 +322,24 @@ pub fn authenticate_mcp_server_remote_with_scopes(
     // of the end of one it gave without a date.
     let cached = load_mcp_oauth_token(server_name, &remote.url).ok().flatten();
     if let Some(token) = &cached {
-        let refused = || run_http(probe_oauth_challenge(&remote.url, Some(&token.access_token))).is_ok();
-        if !is_mcp_token_expired(token) && !refused() {
+        let refused = |token: &str| run_http(probe_oauth_challenge(&remote.url, Some(token))).is_ok();
+        if !is_mcp_token_expired(token) && !refused(&token.access_token) {
             return McpAuthResult::AlreadyAuthenticated {
+                server: server_name.to_string(),
+            };
+        }
+        let refresh = refreshed_mcp_token(server_name, &remote.url, &token.access_token);
+        if run_http(refresh).is_ok_and(|fresh| !refused(&fresh)) {
+            return McpAuthResult::Refreshed {
                 server: server_name.to_string(),
             };
         }
     }
 
     // Explicit config wins and is unchanged; otherwise discover natively. Both
-    // build the config in this top-level synchronous context so the refresh path
-    // never nests a `run_http` inside `run_http` — which would panic with "Cannot
-    // start a runtime from within a runtime".
+    // block on the network (`run_http`), so they belong in this top-level
+    // synchronous context: inside another `run_http` they would panic with
+    // "Cannot start a runtime from within a runtime".
     let config = match &remote.oauth {
         Some(mcp_oauth) => mcp_oauth_to_config(server_name, mcp_oauth),
         None => discover_oauth_config(server_name, &remote.url),
@@ -347,32 +357,8 @@ pub fn authenticate_mcp_server_remote_with_scopes(
         config.scopes = scopes.to_vec();
     }
 
-    complete_mcp_auth(server_name, &remote.url, &config, cached.as_ref(), browser)
-}
-
-/// Shared refresh-then-PKCE tail for both the explicit-config and native
-/// discovery entry points. A present `refresh_token` on `cached` is tried before
-/// falling back to the interactive browser flow.
-fn complete_mcp_auth(
-    server_name: &str,
-    server_url: &str,
-    config: &OAuthConfig,
-    cached: Option<&OAuthTokenSet>,
-    browser: &dyn BrowserOpener,
-) -> McpAuthResult {
-    // Try refresh when we have a refresh token.
-    if let Some(token) = cached {
-        if let Some(refresh_token) = &token.refresh_token {
-            let refresh = try_refresh_token(server_name, server_url, config, refresh_token, &token.scopes);
-            if let Ok(result) = run_http(refresh) {
-                return result;
-            }
-            // fall through to full flow on refresh failure
-        }
-    }
-
     // Full PKCE authorization code flow
-    match run_pkce_flow(server_name, server_url, config, browser) {
+    match run_pkce_flow(server_name, &remote.url, &config, browser) {
         Ok(result) => result,
         Err(error) => McpAuthResult::Failed {
             server: server_name.to_string(),
@@ -713,21 +699,53 @@ fn origin_of(url: &str) -> io::Result<String> {
     Ok(format!("{scheme}://{authority}"))
 }
 
-/// Attempt to refresh an MCP server token, granted with `scopes`.
-async fn try_refresh_token(
+/// How long a refresh waits for another one: longer than one takes.
+const REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// A new access token of the MCP server `server_name` at `server_url` in place
+/// of `spent`, which has expired or was refused.
+///
+/// The refresh ends also when its caller is given up, as a call that ran out of
+/// time is: the server may have taken the refresh token for good, and then only
+/// its answer holds the next one.
+pub(crate) async fn refreshed_mcp_token(
     server_name: &str,
     server_url: &str,
-    config: &OAuthConfig,
-    refresh_token: &str,
-    scopes: &[String],
-) -> io::Result<McpAuthResult> {
-    let client = api::sync_bridge::http_client().map_err(io::Error::other)?;
+    spent: &str,
+) -> io::Result<String> {
+    let (server_name, server_url, spent) =
+        (server_name.to_owned(), server_url.to_owned(), spent.to_owned());
+    let refresh = async move { refresh_mcp_token(&server_name, &server_url, &spent).await };
+    api::sync_bridge::spawn_detached(refresh).await.map_err(io::Error::other)?
+}
 
-    let refresh_req = core_types::OAuthRefreshRequest::from_config(config, refresh_token, None);
-    let response = client
-        .post(&config.token_url)
+/// The refresh of [`refreshed_mcp_token`]. A server may take a refresh token
+/// only once, so one refresh runs at a time over all processes of zo, and one
+/// that finds another token stored than `spent` uses that and asks nobody.
+async fn refresh_mcp_token(server_name: &str, server_url: &str, spent: &str) -> io::Result<String> {
+    let _lock = lock_refresh_of(server_name).await?;
+    let Some((token, Some(issuer))) = load_mcp_sign_in(server_name, server_url)? else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no sign-in to refresh"));
+    };
+    if token.access_token != spent {
+        return Ok(token.access_token);
+    }
+    let Some(refresh_token) = token.refresh_token else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no refresh token"));
+    };
+
+    let request = OAuthRefreshRequest {
+        grant_type: "refresh_token",
+        refresh_token: refresh_token.clone(),
+        client_id: issuer.client_id,
+        scopes: token.scopes.clone(),
+        client_secret: issuer.client_secret,
+    };
+    let response = api::sync_bridge::http_client()
+        .map_err(io::Error::other)?
+        .post(&issuer.token_url)
         .timeout(std::time::Duration::from_secs(30))
-        .form(&refresh_req.form_params())
+        .form(&request.form_params())
         .send()
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e))?;
@@ -739,20 +757,32 @@ async fn try_refresh_token(
         ));
     }
 
-    let mut token_set = parse_token_response(response).await?;
+    let mut fresh = parse_token_response(response).await?;
     // The answer may leave out what stays as it was (RFC 6749, sections 5.1
-    // and 6), and the save replaces the whole entry.
-    if token_set.refresh_token.is_none() {
-        token_set.refresh_token = Some(refresh_token.to_string());
+    // and 6).
+    if fresh.refresh_token.is_none() {
+        fresh.refresh_token = Some(refresh_token);
     }
-    if token_set.scopes.is_empty() {
-        token_set.scopes = scopes.to_vec();
+    if fresh.scopes.is_empty() {
+        fresh.scopes = token.scopes;
     }
-    save_mcp_oauth_token(server_name, server_url, &token_set)?;
+    replace_mcp_oauth_token(server_name, spent, &fresh)?;
+    Ok(fresh.access_token)
+}
 
-    Ok(McpAuthResult::Refreshed {
-        server: server_name.to_string(),
-    })
+/// The lock one refresh of `server_name` holds, waited for no longer than
+/// [`REFRESH_WAIT`].
+async fn lock_refresh_of(server_name: &str) -> io::Result<std::fs::File> {
+    let name = format!("mcp_refresh_{:x}.lock", Sha256::digest(server_name.as_bytes()));
+    let path = credentials_path()?.with_file_name(name);
+    let deadline = tokio::time::Instant::now() + REFRESH_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(lock) = api::oauth_store::try_lock_file(&path)? {
+            return Ok(lock);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, "another refresh did not end"))
 }
 
 /// Run the full PKCE authorization code flow.
@@ -818,7 +848,7 @@ fn run_pkce_flow(
         &redirect_uri,
     ))?;
     let scopes = token_set.scopes.clone();
-    save_mcp_oauth_token(server_name, server_url, &token_set)?;
+    save_mcp_oauth_token(server_name, server_url, config, &token_set)?;
 
     Ok(McpAuthResult::Authenticated {
         server: server_name.to_string(),
@@ -1073,6 +1103,19 @@ pub fn get_mcp_bearer_token(server_name: &str, server_url: &str) -> Option<Strin
         return None;
     }
     Some(token.access_token)
+}
+
+/// The token for a request to an MCP server: the stored one, refreshed first if
+/// it has expired. `None` when there is none that could be sent.
+pub(crate) async fn mcp_token_for_request(server_name: &str, server_url: &str) -> Option<String> {
+    let token = load_mcp_oauth_token(server_name, server_url).ok()??;
+    if !is_mcp_token_expired(&token) {
+        return Some(token.access_token);
+    }
+    token.refresh_token?;
+    refreshed_mcp_token(server_name, server_url, &token.access_token)
+        .await
+        .ok()
 }
 
 /// Spawn the platform's default browser opener (`open` on macOS, `start` via
@@ -1527,7 +1570,16 @@ mod tests {
             oauth: None,
             tool_call_timeout_ms: None,
         };
-        save_mcp_oauth_token("remote-fastpath", &remote.url, &token).expect("save");
+        let config = OAuthConfig {
+            client_id: "client".to_string(),
+            authorize_url: "https://auth.example.com/authorize".to_string(),
+            token_url: "https://auth.example.com/token".to_string(),
+            callback_port: None,
+            manual_redirect_url: None,
+            scopes: Vec::new(),
+            client_secret: None,
+        };
+        save_mcp_oauth_token("remote-fastpath", &remote.url, &config, &token).expect("save");
 
         let result =
             authenticate_mcp_server_remote_with_scopes("remote-fastpath", &remote, &[], &browser);
@@ -1627,9 +1679,14 @@ mod tests {
     /// One request to the MCP server `srv` at `url`, as the HTTP transport
     /// sends it.
     fn ask(url: &str) -> io::Result<()> {
+        ask_with(url, std::collections::BTreeMap::new())
+    }
+
+    /// [`ask`], with `headers` in the settings of the server.
+    fn ask_with(url: &str, headers: std::collections::BTreeMap<String, String>) -> io::Result<()> {
         let transport = crate::mcp_client::McpRemoteTransport {
             url: url.to_string(),
-            headers: std::collections::BTreeMap::new(),
+            headers,
             headers_helper: None,
             auth: crate::mcp_client::McpClientAuth::None,
         };
@@ -1673,6 +1730,33 @@ mod tests {
             ask(&url).expect("an answer");
         }
         assert_eq!(*shown.lock().unwrap(), [None, None, Some("the-token".to_string())]);
+    }
+
+    /// Whoever put an `Authorization` header into the settings after a sign-in
+    /// means that one. The token of the sign-in is not sent beside it.
+    #[test]
+    fn an_authorization_header_of_the_settings_is_sent_alone() {
+        let home = OwnHome::new();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let base = spawn_server_reading_heads(|_base| {
+            let shown = shown.clone();
+            move |head: &str, _body: &str| -> MockResponse {
+                let sent = head
+                    .lines()
+                    .filter_map(|line| line.split_once(": "))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, value)| value.to_string());
+                shown.lock().unwrap().extend(sent);
+                an_mcp_answer()
+            }
+        });
+        let url = format!("{base}/mcp");
+        home.hold(&serde_json::json!({"accessToken": "the-token", "serverUrl": url}));
+
+        let headers = std::collections::BTreeMap::from([("authorization".to_string(), "a key".to_string())]);
+        ask_with(&url, headers).expect("an answer");
+
+        assert_eq!(*shown.lock().unwrap(), ["a key"]);
     }
 
     /// Whoever reads the error of a refused request, the person or the model, is
@@ -1739,19 +1823,14 @@ mod tests {
     #[test]
     fn a_refresh_keeps_the_refresh_token_and_the_scopes_its_answer_leaves_out() {
         let home = OwnHome::new();
-        let base = spawn_mock_server(|base| {
-            let base = base.to_owned();
-            move |method: &str, path: &str, _body: &str| -> MockResponse {
-                match (method, path) {
-                    (_, "/token") => MockResponse::json(&serde_json::json!({
+        let base = spawn_mock_server(|_base| {
+            |_method: &str, path: &str, _body: &str| -> MockResponse {
+                match path {
+                    "/token" => MockResponse::json(&serde_json::json!({
                         "access_token": "token-2",
                         "expires_in": 3600,
                     })),
-                    ("POST", _) => MockResponse::unauthorized("Bearer"),
-                    _ => MockResponse::json(&serde_json::json!({
-                        "authorization_endpoint": format!("{base}/authorize"),
-                        "token_endpoint": format!("{base}/token"),
-                    })),
+                    _ => MockResponse::ok_empty(),
                 }
             }
         });
@@ -1762,6 +1841,8 @@ mod tests {
             "expiresAt": 1,
             "scopes": ["read", "write"],
             "serverUrl": remote.url,
+            "tokenUrl": format!("{base}/token"),
+            "clientId": "the-client",
         }));
 
         let result = authenticate_mcp_server_remote_with_scopes("srv", &remote, &[], &NoBrowser);
@@ -1771,6 +1852,118 @@ mod tests {
         assert_eq!(held["accessToken"], "token-2");
         assert_eq!(held["refreshToken"], "refresh-1");
         assert_eq!(held["scopes"], serde_json::json!(["read", "write"]));
+    }
+
+    /// The path and the body of every request a server got.
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// A server that takes only `token-2` at `/mcp` and no token elsewhere, and
+    /// gives it at `/token`. Returns its base address and what it saw.
+    fn a_server_that_renews() -> (String, Seen) {
+        let seen = Seen::default();
+        let base = spawn_server_reading_heads(|_base| {
+            let seen = seen.clone();
+            move |head: &str, body: &str| -> MockResponse {
+                let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                seen.lock().unwrap().push((path.clone(), body.to_string()));
+                match path.as_str() {
+                    "/token" => MockResponse::json(&serde_json::json!({
+                        "access_token": "token-2",
+                        "refresh_token": "refresh-2",
+                        "expires_in": 3600,
+                    })),
+                    "/mcp" if bearer_in(head).as_deref() == Some("token-2") => an_mcp_answer(),
+                    _ => MockResponse::unauthorized("Bearer"),
+                }
+            }
+        });
+        (base, seen)
+    }
+
+    /// What a sign-in at `path` of [`a_server_that_renews`] left there.
+    fn a_renewable_entry(base: &str, path: &str) -> serde_json::Value {
+        serde_json::json!({
+            "accessToken": "token-1",
+            "refreshToken": "refresh-1",
+            "serverUrl": format!("{base}{path}"),
+            "tokenUrl": format!("{base}/token"),
+            "clientId": "the-client",
+            "clientSecret": "the-secret",
+        })
+    }
+
+    /// The person signs in once. A token whose time is over is refreshed before
+    /// the request, one that the server refuses after it, each as the client
+    /// that signed in, and what a refresh gave is stored.
+    #[test]
+    fn a_request_refreshes_a_token_that_is_over() {
+        let home = OwnHome::new();
+        let (base, seen) = a_server_that_renews();
+        let mut expired = a_renewable_entry(&base, "/mcp");
+        expired["expiresAt"] = serde_json::json!(1);
+
+        for (entry, paths) in [
+            (expired, vec!["/token", "/mcp"]),
+            (a_renewable_entry(&base, "/mcp"), vec!["/mcp", "/token", "/mcp"]),
+        ] {
+            home.hold(&entry);
+            ask(&format!("{base}/mcp")).expect("an answer");
+
+            let seen = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(seen.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), paths);
+            let (_, form) = seen.iter().find(|(path, _)| path == "/token").expect("a refresh");
+            for field in ["refresh_token=refresh-1", "client_id=the-client", "client_secret=the-secret"] {
+                assert!(form.split('&').any(|sent| sent == field), "no {field}");
+            }
+            let held = home.held();
+            assert_eq!(held["accessToken"], "token-2");
+            assert_eq!(held["refreshToken"], "refresh-2");
+            assert_eq!(held["clientId"], "the-client");
+        }
+    }
+
+    /// A server that refuses the new token too is not asked a third time, and a
+    /// login goes on to the browser instead of calling that a sign-in.
+    #[test]
+    fn a_request_is_sent_again_only_once() {
+        let home = OwnHome::new();
+        let (base, seen) = a_server_that_renews();
+        home.hold(&a_renewable_entry(&base, "/closed"));
+
+        let error = ask(&format!("{base}/closed")).expect_err("a 401").to_string();
+
+        assert!(error.ends_with("; sign in with `zo mcp login srv`"), "{error}");
+        let seen = seen.lock().unwrap();
+        let paths = seen.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>();
+        assert_eq!(paths, ["/closed", "/token", "/closed"]);
+        drop(paths);
+        drop(seen);
+
+        let remote = a_remote_at(&format!("{base}/closed"));
+        let result = authenticate_mcp_server_remote_with_scopes("srv", &remote, &[], &NoBrowser);
+        assert!(matches!(result, McpAuthResult::Failed { .. }), "{result:?}");
+    }
+
+    /// A server may take a refresh token only once, so two calls that find the
+    /// same token over send one refresh between them.
+    #[test]
+    fn two_calls_at_once_spend_the_refresh_token_once() {
+        let home = OwnHome::new();
+        let (base, seen) = a_server_that_renews();
+        home.hold(&a_renewable_entry(&base, "/mcp"));
+        let url = format!("{base}/mcp");
+
+        let (one, other) = run_http(async {
+            Ok(tokio::join!(
+                refreshed_mcp_token("srv", &url, "token-1"),
+                refreshed_mcp_token("srv", &url, "token-1"),
+            ))
+        })
+        .expect("both ran");
+
+        assert_eq!(one.expect("a token"), "token-2");
+        assert_eq!(other.expect("a token"), "token-2");
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     /// The secret of a registered client is sent to the token endpoint, so a

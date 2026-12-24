@@ -116,17 +116,44 @@ pub fn apply_headers_with_auth(
     builder
 }
 
-/// What ends the error of a request that `server_name` answered with `status`:
-/// after a 401 the way to sign in, else nothing. A server whose settings hold
-/// an `Authorization` header of their own does not sign in that way.
-pub(crate) fn sign_in_hint(
-    status: reqwest::StatusCode,
-    headers: &BTreeMap<String, String>,
+/// Send a request to the server `server_name` at `server_url` with the token of
+/// its sign-in, when there is one. A token that the server refuses is refreshed
+/// and the request sent again, once: a 401 says that it was not carried out.
+pub(crate) async fn send_signed_in(
+    request: impl Fn() -> reqwest::RequestBuilder,
     server_name: Option<&str>,
-) -> String {
-    let own_authorization = headers.keys().any(|key| key.eq_ignore_ascii_case("authorization"));
+    server_url: &str,
+) -> reqwest::Result<reqwest::Response> {
+    let Some(name) = server_name else {
+        return request().send().await;
+    };
+    let Some(token) = crate::mcp_oauth::mcp_token_for_request(name, server_url).await else {
+        return request().send().await;
+    };
+    let response = request().bearer_auth(&token).send().await?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(response);
+    }
+    match crate::mcp_oauth::refreshed_mcp_token(name, server_url, &token).await {
+        Ok(token) => request().bearer_auth(token).send().await,
+        Err(_) => Ok(response),
+    }
+}
+
+/// The name whose sign-in a connection with `headers` uses: none when they hold
+/// an `Authorization` of their own, because a token would be a second one.
+pub(crate) fn sign_in_name(
+    server_name: Option<String>,
+    headers: &BTreeMap<String, String>,
+) -> Option<String> {
+    server_name.filter(|_| !headers.keys().any(|key| key.eq_ignore_ascii_case("authorization")))
+}
+
+/// What ends the error of a request that `server_name` answered with `status`:
+/// after a 401 the way to sign in, else nothing.
+pub(crate) fn sign_in_hint(status: reqwest::StatusCode, server_name: Option<&str>) -> String {
     match server_name {
-        Some(name) if status == reqwest::StatusCode::UNAUTHORIZED && !own_authorization => {
+        Some(name) if status == reqwest::StatusCode::UNAUTHORIZED => {
             format!("; sign in with `zo mcp login {name}`")
         }
         _ => String::new(),

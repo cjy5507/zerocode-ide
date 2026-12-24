@@ -9,6 +9,7 @@
 
 use std::io;
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub use api::oauth_store::{
@@ -20,7 +21,7 @@ pub use core_types::oauth::{parse_oauth_callback_query, parse_oauth_callback_req
 // Re-export OAuth types from core-types so that existing consumers of
 // `runtime::OAuthTokenSet`, etc. continue to compile unchanged.
 pub use core_types::{
-    OAuthAuthorizationRequest, OAuthCallbackParams, OAuthRefreshRequest, OAuthTokenExchangeRequest,
+    OAuthAuthorizationRequest, OAuthCallbackParams, OAuthConfig, OAuthRefreshRequest, OAuthTokenExchangeRequest,
     OAuthTokenSet, OpenAiOAuthTokens, PkceChallengeMethod, PkceCodePair,
 };
 
@@ -28,10 +29,21 @@ pub use core_types::{
 //
 // MCP tokens are keyed by server name under a nested `mcp_oauth` object in the
 // shared credentials file, built on the public `api::oauth_store` primitives.
-// Beside the token an entry keeps the address of the server that gave it.
+// Beside the token an entry keeps the address of the server that gave it, and
+// what a refresh needs ([`McpTokenIssuer`]).
 
 const MCP_OAUTH_KEY: &str = "mcp_oauth";
 const SERVER_URL_KEY: &str = "serverUrl";
+
+/// Where the token of a sign-in is refreshed, and as which client.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpTokenIssuer {
+    pub(crate) token_url: String,
+    pub(crate) client_id: String,
+    #[serde(default)]
+    pub(crate) client_secret: Option<String>,
+}
 
 /// Load the OAuth token that the MCP server `server_name` gave at `server_url`.
 ///
@@ -43,18 +55,32 @@ pub fn load_mcp_oauth_token(
     server_name: &str,
     server_url: &str,
 ) -> io::Result<Option<OAuthTokenSet>> {
-    let root = api::oauth_store::read_credentials_root(&credentials_path()?)?;
-    root.get(MCP_OAUTH_KEY)
-        .and_then(|servers| servers.get(server_name))
-        .filter(|entry| entry.get(SERVER_URL_KEY).and_then(Value::as_str) == Some(server_url))
-        .map(api::oauth_store::token_set_from_value)
-        .transpose()
+    Ok(load_mcp_sign_in(server_name, server_url)?.map(|(token, _)| token))
 }
 
-/// Save the OAuth token that the MCP server `server_name` gave at `server_url`.
+/// [`load_mcp_oauth_token`], and with it whom a refresh asks.
+pub(crate) fn load_mcp_sign_in(
+    server_name: &str,
+    server_url: &str,
+) -> io::Result<Option<(OAuthTokenSet, Option<McpTokenIssuer>)>> {
+    let root = api::oauth_store::read_credentials_root(&credentials_path()?)?;
+    let Some(entry) = root
+        .get(MCP_OAUTH_KEY)
+        .and_then(|servers| servers.get(server_name))
+        .filter(|entry| entry.get(SERVER_URL_KEY).and_then(Value::as_str) == Some(server_url))
+    else {
+        return Ok(None);
+    };
+    let token = api::oauth_store::token_set_from_value(entry)?;
+    Ok(Some((token, McpTokenIssuer::deserialize(entry).ok())))
+}
+
+/// Save the OAuth token that the MCP server `server_name` at `server_url` got
+/// from the sign-in `config` describes.
 pub fn save_mcp_oauth_token(
     server_name: &str,
     server_url: &str,
+    config: &OAuthConfig,
     token_set: &OAuthTokenSet,
 ) -> io::Result<()> {
     api::oauth_store::update_credentials_root(&credentials_path()?, |root| {
@@ -66,7 +92,32 @@ pub fn save_mcp_oauth_token(
         })?;
         let mut entry = api::oauth_store::token_set_to_value(token_set)?;
         entry[SERVER_URL_KEY] = Value::from(server_url);
+        entry["tokenUrl"] = Value::from(config.token_url.as_str());
+        entry["clientId"] = Value::from(config.client_id.as_str());
+        entry["clientSecret"] = Value::from(config.client_secret.clone());
         servers.insert(server_name.to_owned(), entry);
+        Ok(())
+    })
+}
+
+/// Put a refreshed token in the place of the access token `spent`. Whoever
+/// signed in or out while the refresh ran is not overruled.
+pub(crate) fn replace_mcp_oauth_token(
+    server_name: &str,
+    spent: &str,
+    token_set: &OAuthTokenSet,
+) -> io::Result<()> {
+    api::oauth_store::update_credentials_root(&credentials_path()?, |root| {
+        let entry = root
+            .get_mut(MCP_OAUTH_KEY)
+            .and_then(|servers| servers.get_mut(server_name))
+            .and_then(Value::as_object_mut)
+            .filter(|entry| entry.get("accessToken").and_then(Value::as_str) == Some(spent));
+        if let (Some(entry), Value::Object(fresh)) =
+            (entry, api::oauth_store::token_set_to_value(token_set)?)
+        {
+            entry.extend(fresh);
+        }
         Ok(())
     })
 }
@@ -109,8 +160,8 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        is_mcp_token_expired, list_mcp_oauth_servers, load_mcp_oauth_token, save_mcp_oauth_token,
-        OAuthTokenSet,
+        is_mcp_token_expired, list_mcp_oauth_servers, load_mcp_oauth_token, replace_mcp_oauth_token,
+        save_mcp_oauth_token, OAuthConfig, OAuthTokenSet,
     };
 
     const URL: &str = "https://mcp.example.com/mcp";
@@ -184,16 +235,25 @@ mod tests {
             scopes: vec![],
         };
 
-        save_mcp_oauth_token("server-a", URL, &token_a).expect("save a");
-        save_mcp_oauth_token("server-b", URL, &token_b).expect("save b");
+        let config = OAuthConfig {
+            client_id: "client".to_string(),
+            authorize_url: "https://auth.example.com/authorize".to_string(),
+            token_url: "https://auth.example.com/token".to_string(),
+            callback_port: None,
+            manual_redirect_url: None,
+            scopes: Vec::new(),
+            client_secret: None,
+        };
+        save_mcp_oauth_token("server-a", URL, &config, &token_a).expect("save a");
+        save_mcp_oauth_token("server-b", URL, &config, &token_b).expect("save b");
 
         assert_eq!(
             load_mcp_oauth_token("server-a", URL).expect("load a"),
-            Some(token_a)
+            Some(token_a.clone())
         );
         assert_eq!(
             load_mcp_oauth_token("server-b", URL).expect("load b"),
-            Some(token_b)
+            Some(token_b.clone())
         );
         assert_eq!(load_mcp_oauth_token("server-c", URL).expect("load c"), None);
 
@@ -209,6 +269,15 @@ mod tests {
         assert!(load_mcp_oauth_token("server-b", URL)
             .expect("load b after clear a")
             .is_some());
+
+        // A refresh that ends after a sign-out, or after another sign-in, does
+        // not undo it.
+        replace_mcp_oauth_token("server-a", "tok-a", &token_a).expect("signed out");
+        assert_eq!(load_mcp_oauth_token("server-a", URL).expect("load a"), None);
+        replace_mcp_oauth_token("server-b", "an older one", &token_a).expect("signed in again");
+        assert_eq!(load_mcp_oauth_token("server-b", URL).expect("load b"), Some(token_b));
+        replace_mcp_oauth_token("server-b", "tok-b", &token_a).expect("replace b");
+        assert_eq!(load_mcp_oauth_token("server-b", URL).expect("load b"), Some(token_a));
 
         std::env::remove_var("ZO_CONFIG_HOME");
         remove_home(&config_home).expect("cleanup");

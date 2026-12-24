@@ -540,8 +540,9 @@ impl McpServerManager {
         // it no longer has is refused here instead of being sent.
         let route = self.confirm_remembered_listing(route, qualified_tool_name).await?;
 
-        // A tool call need not be idempotent, so it is never sent twice. Once
-        // the request may have reached the server, a timeout or a dropped
+        // A tool call need not be idempotent, so it is never sent twice (only
+        // the transport repeats one that a 401 turned away, with a new token).
+        // Once the request may have reached the server, a timeout or a dropped
         // connection cannot say whether the tool ran: the server is reset as
         // before, and the call comes back as an error that says it was not
         // sent again. The `initialize` handshake ahead of it keeps its own

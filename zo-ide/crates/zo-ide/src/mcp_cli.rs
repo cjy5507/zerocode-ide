@@ -167,7 +167,7 @@ trait TokenStore {
 enum SignIn {
     None,
     Token,
-    /// A token that is no longer sent.
+    /// A token that is no longer sent, with nothing to refresh it with.
     Expired,
 }
 
@@ -184,7 +184,9 @@ impl TokenStore for CredentialFile {
         runtime::load_mcp_oauth_token(name, url)
             .map(|token| match token {
                 None => SignIn::None,
-                Some(token) if runtime::is_mcp_token_expired(&token) => SignIn::Expired,
+                Some(token) if token.refresh_token.is_none() && runtime::is_mcp_token_expired(&token) => {
+                    SignIn::Expired
+                }
                 Some(_) => SignIn::Token,
             })
             .map_err(|error| format!("could not read the stored MCP tokens: {error}"))

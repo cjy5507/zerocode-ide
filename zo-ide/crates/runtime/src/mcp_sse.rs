@@ -16,8 +16,8 @@ use tokio::sync::Mutex;
 
 use crate::mcp_client::McpRemoteTransport;
 use crate::mcp_http_common::{
-    CONNECT_TIMEOUT, InboundBuffer, apply_headers_with_auth, broken_stream, build_http_client, read_bounded_body,
-    resolve_headers_helper, select_jsonrpc_response_frame, sign_in_hint,
+    CONNECT_TIMEOUT, InboundBuffer, apply_headers, broken_stream, build_http_client, read_bounded_body,
+    resolve_headers_helper, select_jsonrpc_response_frame, send_signed_in, sign_in_hint, sign_in_name,
 };
 use crate::mcp_limits::guard_mcp_read_growth;
 use crate::mcp_stdio::{
@@ -88,13 +88,12 @@ impl McpSseProcess {
         merged_headers.extend(helper_headers);
 
         let client = build_http_client(&merged_headers)?;
+        let auth_server_name = sign_in_name(auth_server_name, &merged_headers);
 
-        let mut request = client.get(&transport.url);
-        request = apply_headers_with_auth(request, &merged_headers, auth_server_name.as_deref(), &transport.url);
-        request = request.header("Accept", "text/event-stream");
-
-        let mut response = request
-            .send()
+        let request = || {
+            apply_headers(client.get(&transport.url), &merged_headers).header("Accept", "text/event-stream")
+        };
+        let mut response = send_signed_in(request, auth_server_name.as_deref(), &transport.url)
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e.without_url()))?;
 
@@ -104,7 +103,7 @@ impl McpSseProcess {
                 format!(
                     "SSE connection failed with status {}{}",
                     response.status(),
-                    sign_in_hint(response.status(), &merged_headers, auth_server_name.as_deref())
+                    sign_in_hint(response.status(), auth_server_name.as_deref())
                 ),
             ));
         }
@@ -177,23 +176,7 @@ impl McpSseProcess {
         let body = serde_json::to_vec(&request)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        let mut http_request = self.client.post(&self.message_endpoint);
-        http_request = self.apply_auth(http_request);
-        http_request = http_request.header("Content-Type", "application/json");
-
-        let response = http_request
-            .body(body)
-            .send()
-            .await
-            .map_err(broken_stream)?;
-
-        if !response.status().is_success() {
-            return Err(io::Error::other(format!(
-                "SSE POST for {method} failed with status {}{}",
-                response.status(),
-                self.sign_in_hint(&response)
-            )));
-        }
+        let response = self.post(&body, &format!("for {method}")).await?;
 
         // A classic SSE server (2024-11-05) returns an empty 202 and delivers
         // the response as a `message` event on the GET stream. A Streamable-style
@@ -307,24 +290,30 @@ impl McpSseProcess {
         let body = serde_json::to_vec(&notification_message(method, params))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        let mut http_request = self.client.post(&self.message_endpoint);
-        http_request = self.apply_auth(http_request);
-        http_request = http_request.header("Content-Type", "application/json");
+        self.post(&body, &format!("notification {method}")).await.map(drop)
+    }
 
-        let response = http_request
-            .body(body)
-            .send()
+    /// POST one message, signed in. `what` it is stands in the error of a
+    /// refused one.
+    async fn post(&self, body: &[u8], what: &str) -> io::Result<reqwest::Response> {
+        let server_name = self.auth_server_name.as_deref();
+        let request = || {
+            apply_headers(self.client.post(&self.message_endpoint), &self.headers)
+                .header("Content-Type", "application/json")
+                .body(body.to_vec())
+        };
+        let response = send_signed_in(request, server_name, &self.url)
             .await
             .map_err(broken_stream)?;
 
         if !response.status().is_success() {
             return Err(io::Error::other(format!(
-                "SSE POST notification {method} failed with status {}{}",
+                "SSE POST {what} failed with status {}{}",
                 response.status(),
-                self.sign_in_hint(&response)
+                sign_in_hint(response.status(), server_name)
             )));
         }
-        Ok(())
+        Ok(response)
     }
 
     /// MCP `tools/list`.
@@ -374,17 +363,6 @@ impl McpSseProcess {
     #[must_use]
     pub fn message_endpoint(&self) -> &str {
         &self.message_endpoint
-    }
-
-    /// Apply this connection's headers plus, for an OAuth-authenticated server,
-    /// the current `Authorization: Bearer` token. The single point every POST
-    /// routes through, so a request can never silently skip auth.
-    fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        apply_headers_with_auth(builder, &self.headers, self.auth_server_name.as_deref(), &self.url)
-    }
-
-    fn sign_in_hint(&self, refusal: &reqwest::Response) -> String {
-        sign_in_hint(refusal.status(), &self.headers, self.auth_server_name.as_deref())
     }
 
     /// Drain inbound events captured off the GET stream since the last poll.

@@ -14,8 +14,8 @@ use serde::Serialize;
 
 use crate::mcp_client::McpRemoteTransport;
 use crate::mcp_http_common::{
-    apply_headers_with_auth, broken_stream, build_http_client, read_bounded_body, resolve_headers_helper,
-    select_jsonrpc_response_frame, sign_in_hint, InboundBuffer,
+    apply_headers, apply_headers_with_auth, broken_stream, build_http_client, read_bounded_body,
+    resolve_headers_helper, select_jsonrpc_response_frame, send_signed_in, sign_in_hint, sign_in_name, InboundBuffer,
 };
 use crate::mcp_stdio::{
     inbound_event_for_notification, notification_message, InboundEvent, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
@@ -71,6 +71,7 @@ impl McpHttpProcess {
         merged_headers.extend(helper_headers);
 
         let client = build_http_client(&merged_headers)?;
+        let auth_server_name = sign_in_name(auth_server_name, &merged_headers);
 
         Ok(Self {
             url: transport.url.clone(),
@@ -95,30 +96,7 @@ impl McpHttpProcess {
         let body = serde_json::to_vec(&request)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        let mut http_request = self.client.post(&self.url);
-        http_request = self.apply_auth(http_request);
-        http_request = http_request
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream");
-
-        // Include session ID if we have one from a previous response.
-        if let Some(session_id) = self.current_session_id() {
-            http_request = http_request.header(MCP_SESSION_ID_HEADER, session_id);
-        }
-
-        let response = http_request
-            .body(body)
-            .send()
-            .await
-            .map_err(broken_stream)?;
-
-        if !response.status().is_success() {
-            return Err(io::Error::other(format!(
-                "HTTP POST for {method} failed with status {}{}",
-                response.status(),
-                self.sign_in_hint(&response)
-            )));
-        }
+        let response = self.post(&body, &format!("for {method}")).await?;
 
         // Capture session ID from response headers.
         if let Some(value) = response.headers().get(MCP_SESSION_ID_HEADER) {
@@ -187,30 +165,36 @@ impl McpHttpProcess {
         let body = serde_json::to_vec(&notification_message(method, params))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        let mut http_request = self.client.post(&self.url);
-        http_request = self.apply_auth(http_request);
-        http_request = http_request
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream");
+        self.post(&body, &format!("notification {method}")).await.map(drop)
+    }
 
-        if let Some(session_id) = self.current_session_id() {
-            http_request = http_request.header(MCP_SESSION_ID_HEADER, session_id);
-        }
-
-        let response = http_request
-            .body(body)
-            .send()
+    /// POST one message, signed in. `what` it is stands in the error of a
+    /// refused one.
+    async fn post(&self, body: &[u8], what: &str) -> io::Result<reqwest::Response> {
+        let server_name = self.auth_server_name.as_deref();
+        let request = || {
+            let request = apply_headers(self.client.post(&self.url), &self.headers)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .body(body.to_vec());
+            // Include session ID if we have one from a previous response.
+            match self.current_session_id() {
+                Some(session_id) => request.header(MCP_SESSION_ID_HEADER, session_id),
+                None => request,
+            }
+        };
+        let response = send_signed_in(request, server_name, &self.url)
             .await
             .map_err(broken_stream)?;
 
         if !response.status().is_success() {
             return Err(io::Error::other(format!(
-                "HTTP POST notification {method} failed with status {}{}",
+                "HTTP POST {what} failed with status {}{}",
                 response.status(),
-                self.sign_in_hint(&response)
+                sign_in_hint(response.status(), server_name)
             )));
         }
-        Ok(())
+        Ok(response)
     }
 
     /// MCP `tools/list`.
@@ -256,9 +240,11 @@ impl McpHttpProcess {
     /// support explicit session termination.
     pub async fn shutdown(&self) -> io::Result<()> {
         if let Some(session_id) = self.current_session_id() {
-            let mut request = self.client.delete(&self.url);
-            request = self.apply_auth(request);
-            request = request.header(MCP_SESSION_ID_HEADER, session_id);
+            let server_name = self.auth_server_name.as_deref();
+            // An expired token is not refreshed for a goodbye.
+            let request =
+                apply_headers_with_auth(self.client.delete(&self.url), &self.headers, server_name, &self.url)
+                    .header(MCP_SESSION_ID_HEADER, session_id);
 
             // Best-effort: ignore errors during shutdown.
             let _ = request.send().await;
@@ -279,17 +265,6 @@ impl McpHttpProcess {
     #[must_use]
     pub fn url(&self) -> &str {
         &self.url
-    }
-
-    /// Apply this connection's headers plus, for an OAuth-authenticated server,
-    /// the current `Authorization: Bearer` token. The single point every request
-    /// routes through, so a request can never silently skip auth.
-    fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        apply_headers_with_auth(builder, &self.headers, self.auth_server_name.as_deref(), &self.url)
-    }
-
-    fn sign_in_hint(&self, refusal: &reqwest::Response) -> String {
-        sign_in_hint(refusal.status(), &self.headers, self.auth_server_name.as_deref())
     }
 
     /// Scan a response body — plain JSON or an SSE `data:` stream — for inbound
