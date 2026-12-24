@@ -1323,7 +1323,7 @@ impl OpenAiSseParser {
 /// Content-block index reserved for the coalesced reasoning/thinking block
 /// (`reasoning_content` from DeepSeek-reasoner and other OpenAI-compatible
 /// reasoners). `u32::MAX` so it never collides with the answer-text block
-/// (index 0) or tool-call blocks (`openai_index + 1`).
+/// (index 0) or tool-call blocks (`slot + 1`).
 const OPENAI_REASONING_BLOCK_INDEX: u32 = u32::MAX;
 
 #[allow(clippy::struct_excessive_bools)]
@@ -1452,7 +1452,9 @@ impl StreamState {
             }
 
             for tool_call in choice.delta.tool_calls {
-                let state = self.tool_calls.entry(tool_call.index).or_default();
+                let slot = self.tool_slot(&tool_call);
+                let state = self.tool_calls.entry(slot).or_default();
+                state.slot = slot;
                 state.apply(tool_call);
                 let block_index = state.block_index();
                 if !state.started {
@@ -1490,6 +1492,29 @@ impl StreamState {
         }
 
         Ok(events)
+    }
+
+    /// The call a streamed piece belongs to. Most servers say so by `index`.
+    /// Google sends the calls of a group without one, and Ollama gives them all
+    /// the same, so a named piece with another `id` opens a call of its own.
+    /// Another `id` without a name does not: some servers make one up for every
+    /// piece. A piece that says neither goes to the newest call.
+    fn tool_slot(&self, piece: &DeltaToolCall) -> u32 {
+        let id = piece.id.as_deref().filter(|id| !id.is_empty());
+        let opens = id.is_some() && piece.function.name.as_deref().is_some_and(|name| !name.is_empty());
+        let mut calls = self
+            .tool_calls
+            .values()
+            .rev()
+            .filter(|call| piece.index.is_none() || call.index.is_none() || call.index == piece.index);
+        let named = calls.clone().find(|call| id.is_some() && call.id.as_deref() == id);
+        if let Some(call) = named.or_else(|| calls.find(|call| !opens || call.id.is_none())) {
+            return call.slot;
+        }
+        piece
+            .index
+            .filter(|index| !self.tool_calls.contains_key(index))
+            .unwrap_or_else(|| self.tool_calls.last_key_value().map_or(0, |(last, _)| last + 1))
     }
 
     fn finish(&mut self) -> Result<Vec<StreamEvent>, ApiError> {
@@ -1561,7 +1586,10 @@ impl StreamState {
 
 #[derive(Debug, Default)]
 struct ToolCallState {
-    openai_index: u32,
+    /// Its key in [`StreamState::tool_calls`].
+    slot: u32,
+    /// The `index` its pieces came with, when they had one.
+    index: Option<u32>,
     id: Option<String>,
     name: Option<String>,
     arguments: String,
@@ -1573,7 +1601,7 @@ struct ToolCallState {
 
 impl ToolCallState {
     fn apply(&mut self, tool_call: DeltaToolCall) {
-        self.openai_index = tool_call.index;
+        self.index = self.index.or(tool_call.index);
         if let Some(id) = tool_call.id {
             self.id = Some(id);
         }
@@ -1589,7 +1617,7 @@ impl ToolCallState {
     }
 
     const fn block_index(&self) -> u32 {
-        self.openai_index + 1
+        self.slot + 1
     }
 
     #[allow(clippy::unnecessary_wraps)]
@@ -1600,7 +1628,7 @@ impl ToolCallState {
         let id = self
             .id
             .clone()
-            .unwrap_or_else(|| format!("tool_call_{}", self.openai_index));
+            .unwrap_or_else(|| format!("tool_call_{}", self.slot));
         Ok(Some(ContentBlockStartEvent {
             index: self.block_index(),
             content_block: OutputContentBlock::ToolUse {
@@ -1759,7 +1787,7 @@ struct ChunkDelta {
 #[derive(Debug, Deserialize)]
 struct DeltaToolCall {
     #[serde(default)]
-    index: u32,
+    index: Option<u32>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]

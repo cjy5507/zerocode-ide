@@ -11,7 +11,8 @@ use crate::types::{
     ImageSource, InputContentBlock, InputMessage, MessageRequest, OutputContentBlock, StreamEvent,
     ToolChoice, ToolDefinition, ToolResultContentBlock,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 #[test]
@@ -3561,6 +3562,67 @@ fn a_tool_step_goes_back_to_google_with_its_signature() {
         sent("https://gateway.example.com/v1"),
         ["a1", "a2", "b1", "c1", "c2"].map(|id| step(id, None))
     );
+}
+
+/// Every streamed call keeps its own arguments, however the server tells the
+/// pieces of one call from those of another.
+#[test]
+fn parallel_calls_in_a_stream_stay_apart() {
+    fn calls(pieces: &[Value]) -> Vec<(String, String)> {
+        let mut state = StreamState::new("gemini-3.8-flash".to_string());
+        let mut calls = BTreeMap::<u32, (String, String)>::new();
+        for piece in pieces {
+            let chunk: ChatCompletionChunk =
+                serde_json::from_value(json!({ "id": "c1", "choices": [{ "delta": { "tool_calls": [piece] } }] }))
+                    .expect("valid chunk");
+            for event in state.ingest_chunk(chunk).expect("chunk ingests") {
+                match event {
+                    StreamEvent::ContentBlockStart(start) => {
+                        if let OutputContentBlock::ToolUse { id, .. } = start.content_block {
+                            calls.insert(start.index, (id, String::new()));
+                        }
+                    }
+                    StreamEvent::ContentBlockDelta(delta) => {
+                        if let ContentBlockDelta::InputJsonDelta { partial_json } = delta.delta {
+                            calls.get_mut(&delta.index).expect("a started call").1.push_str(&partial_json);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        calls.into_values().collect()
+    }
+    let open = |id: &str, arguments: &str| json!({ "id": id, "function": { "name": "get_weather", "arguments": arguments } });
+    let more = |arguments: &str| json!({ "function": { "arguments": arguments } });
+    let at = |index: u32, mut piece: Value| {
+        piece["index"] = json!(index);
+        piece
+    };
+    let two = [("a", r#"{"city":"Paris"}"#), ("b", r#"{"city":"Tokyo"}"#)]
+        .map(|(id, arguments)| (id.to_string(), arguments.to_string()));
+
+    // Google: whole calls without an index.
+    assert_eq!(calls(&[open("a", &two[0].1), open("b", &two[1].1)]), two);
+    // The same in pieces: one without an id goes to the call that is open.
+    let pieces = [open("a", ""), more(&two[0].1), open("b", r#"{"city":"#), more(r#""Tokyo"}"#)];
+    assert_eq!(calls(&pieces), two);
+    // Ollama: every call at the same index.
+    assert_eq!(calls(&[at(0, open("a", &two[0].1)), at(0, open("b", &two[1].1))]), two);
+    // OpenAI: by index, the pieces interleaved.
+    let pieces = [
+        at(0, open("a", "")),
+        at(1, open("b", "")),
+        at(0, more(r#"{"city":"#)),
+        at(1, more(r#"{"city":"#)),
+        at(0, more(r#""Paris"}"#)),
+        at(1, more(r#""Tokyo"}"#)),
+    ];
+    assert_eq!(calls(&pieces), two);
+    // An id made up for every piece does not cut a call in two.
+    let mut renamed = at(0, more(&two[0].1));
+    renamed["id"] = json!("other");
+    assert_eq!(calls(&[at(0, open("a", "")), renamed]), two[..1]);
 }
 
 /// The signature beside a step's first tool call is kept, whether the answer
