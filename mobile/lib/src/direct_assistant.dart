@@ -1970,8 +1970,8 @@ class DirectAssistantService extends ChangeNotifier {
     await connect(next);
   }
 
-  /// Each road's live model list, once asked: empty when it did not answer,
-  /// so a road is asked once per sign-in.
+  /// Each road's live model list, once per sign-in: empty while it is asked,
+  /// and gone again when no answer came, so that the next look asks anew.
   final _listed = <DirectRoad, Map<String, List<String>?>>{};
 
   /// Reads [provider]'s live model list. OpenAI asks on demand with in-flight
@@ -1999,7 +1999,10 @@ class DirectAssistantService extends ChangeNotifier {
         return;
       }
       if (models != null) _listed[road] = models;
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (_listed[road]?.isEmpty == true) _listed.remove(road);
+    }
   }
 
   Future<void> _listOpenAiModels() {

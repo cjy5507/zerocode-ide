@@ -1943,9 +1943,10 @@ void main() {
     test('a road with a live list offers what it lists, and takes it; one without keeps its row', () async {
       final catalog = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final paths = <String>[];
+      var down = true;
       catalog.listen((request) async {
         paths.add('${request.method} ${request.uri}');
-        final answer = switch (request.uri.path) {
+        final answer = down ? null : switch (request.uri.path) {
           '/v1/models' => {
             'data': [
               {
@@ -2019,6 +2020,8 @@ void main() {
       ], reason: 'its row until the list answers');
       expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'model': 'claude-listed-1'})).status, 400);
       expect((await post(direct, {'action': 'setOptions', 'effort': 'xhigh'}))['effort'], 'xhigh');
+      expect((await post(direct, {'action': 'options'}))['models'], hasLength(4), reason: 'no list came');
+      down = false;
       final listed = await post(direct, {'action': 'options'});
       expect(listed['models'], ['claude-opus-5-5', 'claude-listed-1'], reason: 'only models that take an effort');
       // A model that takes no xhigh is asked at its own effort, and offers none.
@@ -2033,7 +2036,7 @@ void main() {
       );
       expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'effort': 'xhigh'})).status, 400);
       await post(direct, {'action': 'options'});
-      expect(paths.where((path) => path.startsWith('GET /v1/models')), hasLength(1), reason: 'read once');
+      expect(paths.where((path) => path.startsWith('GET /v1/models')), hasLength(2), reason: 'not after it answered');
 
       // Both direct sign-in methods use the public Gemini model catalog.
       for (final credential in [
@@ -2059,7 +2062,13 @@ void main() {
         'claude-no-effort',
         'claude-no-capabilities',
       ]);
-      expect(paths, ['GET /v1/models?limit=100', 'GET /v1beta/models', 'GET /v1beta/models', 'GET /v1/models']);
+      expect(paths, [
+        'GET /v1/models?limit=100',
+        'GET /v1/models?limit=100',
+        'GET /v1beta/models',
+        'GET /v1beta/models',
+        'GET /v1/models',
+      ]);
     });
 
     test('signed-in ChatGPT OAuth loads real Codex models with headers, efforts, and dynamic selection', () async {
