@@ -60,8 +60,8 @@ pub const UNANSWERED_BEFORE_REST: usize = 8;
 /// seat has no rest to wait out.
 pub const REST: Duration = Duration::from_secs(30 * 60);
 
-/// Current authorization for locally reusing historical evidence. This reads
-/// without migrating consent and does not discard old evidence on a model pin change.
+/// Current authorization for locally reusing historical evidence, which does
+/// not discard old evidence on a model pin change.
 pub(super) fn workspace_permitted_now(cwd: &Path) -> bool {
     let settings = read_settings(&runtime::default_config_home().join(SETTINGS_FILE));
     settings.enabled && settings.consents(&door::resolved_path(cwd))
@@ -1460,6 +1460,29 @@ mod tests {
         assert_eq!(pinned.model(), "jev-1.13.0");
         assert_eq!(pinned.model_key(), model_key("jev-1.13.0"));
         assert_ne!(pinned.model_key(), alias.model_key());
+    }
+
+    /// zo reads the list of folders whose text may be sent and never adds to
+    /// it. It added a folder by itself when the last row of the folder's
+    /// ledger lacked the count every request's row carries: it took such a
+    /// row for one from before the list, but a label's row lacks it too.
+    #[test]
+    fn a_folder_nobody_allowed_is_not_added_to_the_persons_list() {
+        use super::super::jev_mock;
+
+        let endpoint = jev_mock::Mock::serving(200, "{}".into());
+        jev_mock::machine(&RECALL, "shadow", &endpoint.base_url, |cwd| {
+            let path = runtime::default_config_home().join(SETTINGS_FILE);
+            let mut root = read_settings_root(&path);
+            root["smart"]["jev"]["workspaces"] = json!([]);
+            let settings = root.to_string();
+            std::fs::write(&path, &settings).expect("settings");
+            let asked = json!({"at": 1, "outcome": "not_consented", "requests": 0, "redactedLines": 0});
+            ledger_holding(cwd, &RECALL, &[asked, json!({"at": 2, "label": "t-1", "agreed": true})]);
+
+            assert_eq!(door_says(cwd, &RECALL), Some(Refused::NotConsented.token()));
+            assert_eq!(std::fs::read_to_string(&path).expect("settings"), settings, "the person's file was written");
+        });
     }
 
     /// A person's own decisions ask the judgment provider and no one else
