@@ -801,8 +801,8 @@ pub struct MessageResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_signature: Option<String>,
     /// Provider-opaque ChatGPT/Codex reasoning-replay payload assembled for
-    /// this assistant turn (the Responses reasoning items that precede each
-    /// `function_call`, keyed by `call_id`), for a non-streaming response.
+    /// this assistant turn (the Responses reasoning items, and where they stood),
+    /// for a non-streaming response.
     /// Absent for providers that don't emit one. See
     /// [`InputMessage::reasoning_replay`].
     #[serde(default, skip_serializing_if = "Option::is_none")]

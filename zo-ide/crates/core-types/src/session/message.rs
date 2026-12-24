@@ -209,10 +209,8 @@ pub struct ConversationMessage {
     pub thought_signature: Option<String>,
     /// Provider-opaque reasoning-replay payload for this assistant turn (the
     /// ChatGPT/Codex Responses backend's reasoning items that must be echoed
-    /// back before each `function_call` to keep multi-turn reasoning
-    /// continuity — see `api::providers::chatgpt_backend`). Shape:
-    /// `[{"call_id": "...", "items": [<reasoning item JSON>, ...]}, ...]`,
-    /// one entry per tool call this turn made. Same isolation as
+    /// back where they stood to keep multi-turn reasoning continuity; their
+    /// shape is `api::providers::chatgpt_backend`'s). Same isolation as
     /// [`Self::thought_signature`]: only the originating provider's wire
     /// encoder reads it, so it never leaks across providers.
     pub reasoning_replay: Option<serde_json::Value>,
@@ -1001,8 +999,8 @@ mod reasoning_replay_tests {
     /// The turn-boundary extension of the payload — an extra entry keyed
     /// `turn_final` instead of `call_id`, carrying the reasoning that preceded
     /// the turn's final text — round-trips through the session file unchanged,
-    /// so a resumed session still replays it (the ChatGPT encoder's
-    /// `turn_final_reasoning_replay` reads exactly this entry). Shape-specific
+    /// so a resumed session still replays it (the ChatGPT encoder reads exactly
+    /// this entry). Shape-specific
     /// on purpose: the schema is additive and this pins the additive entry.
     #[test]
     fn turn_final_reasoning_replay_entry_round_trips_through_json() {

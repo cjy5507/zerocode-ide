@@ -160,8 +160,7 @@ impl HeldConnection {
 /// when `body` is not an extension of what the server holds: everything but
 /// `input` must equal `sent`'s, `input` must begin with `sent`'s input followed
 /// by items that say what the response's `output` said (reasoning items are
-/// compared on neither side — zo replays them from its own cache), and
-/// something new must follow.
+/// compared on neither side), and something new must follow.
 fn delta_after(sent: &SentRequest, output: &[Value], body: &Value) -> Option<Vec<Value>> {
     let input = body.get("input")?.as_array()?;
     if properties_of(body) != sent.properties {

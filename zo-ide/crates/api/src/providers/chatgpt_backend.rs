@@ -12,7 +12,6 @@
 //! (`sse` submodule, added alongside the client).
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
@@ -53,8 +52,8 @@ pub const USER_AGENT: &str = "codex_cli_rs/0.144.1 (Mac OS; arm64) zo";
 /// is requested so multi-turn reasoning continuity is preserved.
 ///
 /// 3-arg convenience wrapper around [`build_responses_request_for_session`]
-/// (empty session id) for tests that don't exercise the reasoning-replay
-/// cache fallback; every production call site knows its session and calls
+/// (empty session id) for tests that don't look at the `prompt_cache_key`;
+/// every production call site knows its session and calls
 /// [`build_responses_request_for_session`] directly.
 #[cfg(test)]
 pub(crate) fn build_responses_request(
@@ -65,11 +64,7 @@ pub(crate) fn build_responses_request(
     build_responses_request_for_session(request, instructions, stream, "")
 }
 
-/// Like [`build_responses_request`], scoping the reasoning-replay cache
-/// fallback (see [`reasoning_for_call`]) to `session_id` — used by the
-/// production call sites, which know the client's session. Callers that
-/// don't exercise the cache fallback (most existing tests) use the 3-arg
-/// [`build_responses_request`], which passes an empty session id.
+/// The request of a session, which its `prompt_cache_key` names.
 pub(crate) fn build_responses_request_for_session(
     request: &MessageRequest,
     instructions: &str,
@@ -136,7 +131,7 @@ pub(crate) fn build_responses_body(
     };
     let mut input = Vec::new();
     for message in &request.messages {
-        append_input_items(&mut input, message, session_id, supports_vision);
+        append_input_items(&mut input, message, supports_vision);
     }
 
     let (model_id, fast) = chatgpt_model_and_speed(&request.model);
@@ -487,77 +482,83 @@ fn usage_cached_tokens(usage: Option<&Value>) -> u32 {
         .min(usage_field(usage, "input_tokens"))
 }
 
-/// Reasoning items to replay immediately before `call_id`'s `function_call`
-/// input item. Priority: (1) the message's own attached `reasoning_replay`
-/// field — the root fix, populated on every turn produced after this change
-/// and persisted with the session so it survives process restarts and
-/// sub-agent fanout; (2) the session-scoped replay cache (`reasoning_for_call`)
-/// — a defense-in-depth fallback for history that predates the attached
-/// field.
-fn reasoning_replay_for_call(message: &InputMessage, call_id: &str, session_id: &str) -> Option<Vec<Value>> {
-    reasoning_replay_from_attached(message.reasoning_replay.as_ref(), call_id)
-        .or_else(|| reasoning_for_call(session_id, call_id))
-}
-
-/// Look up `call_id`'s reasoning items inside a message's attached
-/// `reasoning_replay` value, shaped
-/// `[{"call_id": ..., "items": [...]}, ..., {"turn_final": true, "items": [...]}]`.
-/// A turn-final entry carries no `call_id`, so it can never match here.
-fn reasoning_replay_from_attached(attached: Option<&Value>, call_id: &str) -> Option<Vec<Value>> {
-    attached?
-        .as_array()?
-        .iter()
-        .find(|entry| entry.get("call_id").and_then(Value::as_str) == Some(call_id))
-        .and_then(|entry| entry.get("items"))
-        .and_then(Value::as_array)
-        .cloned()
-}
-
-/// Marks the [`reasoning_replay_from_output`] entry whose items belong to the
-/// turn's final assistant `message` rather than to a `function_call`. A key
-/// rather than a sentinel `call_id` so that pre-existing builds — which match
-/// entries by `call_id` alone — skip it instead of ever matching it.
+/// Marks the [`reasoning_replay_from_output`] entry of the text that ends an
+/// answer, where the other entries name the `call_id` they lead to. A key rather
+/// than a sentinel `call_id` so that pre-existing builds — which match entries by
+/// `call_id` alone — skip it instead of ever matching it.
 const TURN_FINAL_REPLAY_KEY: &str = "turn_final";
 
-/// Reasoning items to replay immediately before the turn's final assistant
-/// `message` input item — the position they occupied in the original response.
-///
-/// There is no session-cache fallback leg here (unlike
-/// [`reasoning_replay_for_call`]): the cache is keyed by `call_id` and a
-/// turn-final group has no call to key on, and no synthetic key exists on the
-/// wire (an assistant [`InputMessage`] carries no response/item id). The
-/// attached field alone is sufficient — see the module note on
-/// [`ReasoningReplayStore`]: the cache only ever holds entries this process
-/// recorded, and any turn this process recorded also carries the attached
-/// field, since both come from the same [`reasoning_replay_from_output`] call.
-fn turn_final_reasoning_replay(message: &InputMessage) -> Option<Vec<Value>> {
-    message
-        .reasoning_replay
-        .as_ref()?
-        .as_array()?
-        .iter()
-        .find(|entry| entry.get(TURN_FINAL_REPLAY_KEY).and_then(Value::as_bool) == Some(true))
-        .and_then(|entry| entry.get("items"))
-        .and_then(Value::as_array)
-        .cloned()
+/// How many of a call's reasoning items came before the text that stands in
+/// front of the call; none without the key.
+const BEFORE_TEXT_REPLAY_KEY: &str = "before_text";
+
+/// The replay entry of `message` whose `key` is `value`.
+fn replay_entry<'a>(message: &'a InputMessage, key: &str, value: &Value) -> Option<&'a Value> {
+    let entries = message.reasoning_replay.as_ref()?.as_array()?;
+    entries.iter().find(|entry| entry.get(key) == Some(value))
 }
 
-/// The assistant part of [`append_input_items`].
+/// Put `text` and the reasoning items of its replay `entry` back in the order the
+/// model made them, the text under the `phase` it was written in. From the first
+/// item that differs from what it made, the API takes every later reasoning item
+/// out of the input (`input_transformations`, reason `prefix_mismatch`), and both
+/// the place of an item and the `phase` of a message count.
 ///
-/// Reasoning replay is *append-only*: every tool call whose reasoning items
-/// are still available (message-attached field first, session-scoped cache
-/// fallback second) replays them, as does the turn-final group before the
-/// closing assistant `message`, with no recency window or anchor. Any
-/// deterministic bound expressed in this layer must eventually *drop* replay
-/// items from an old message as the history grows, and that drop is a
-/// mid-history mutation that invalidates the provider's prefix cache for the
-/// whole suffix — the previous stride-16 staircase anchor re-billed the last
-/// 1–2 strides of transcript on every jump (observed live 07-20: warm sol
+/// The ablation arm looks the items up and then drops them, so a decline counts
+/// a replay suppressed and not a block visited.
+fn append_text_and_reasoning(
+    input: &mut Vec<Value>,
+    text: &mut String,
+    entry: Option<&Value>,
+    feature: telemetry::HarnessFeature,
+) {
+    let mut items = entry
+        .and_then(|entry| entry["items"].as_array())
+        .map_or(&[][..], Vec::as_slice);
+    if !items.is_empty() {
+        if telemetry::attest_ablated(feature) {
+            items = &[];
+        } else {
+            telemetry::attest_fired(feature);
+        }
+    }
+    let before_text = match entry {
+        Some(entry) if entry.get(TURN_FINAL_REPLAY_KEY).is_none() => entry[BEFORE_TEXT_REPLAY_KEY]
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0),
+        _ => items.len(),
+    };
+    let (before, after) = items.split_at(before_text.min(items.len()));
+    input.extend_from_slice(before);
+    if !text.is_empty() {
+        let mut message = json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": std::mem::take(text) }],
+        });
+        if let Some(phase) = entry.and_then(|entry| entry.get("phase")) {
+            message["phase"] = phase.clone();
+        }
+        input.push(message);
+    }
+    input.extend_from_slice(after);
+}
+
+/// Translate one assistant message into `message` items (text) and
+/// `function_call` items (tool calls), with the reasoning that came with them.
+///
+/// Reasoning replay is *append-only*: every entry of the message goes back, with
+/// no recency window or anchor. Any deterministic bound expressed in this layer
+/// must eventually *drop* replay items from an old message as the history grows,
+/// and that drop is a mid-history mutation that invalidates the provider's prefix
+/// cache for the whole suffix — the previous stride-16 staircase anchor re-billed
+/// the last 1–2 strides of transcript on every jump (observed live 07-20: warm sol
 /// requests re-sending 60–100k uncached at each anchor advance). Replay
 /// volume is bounded upstream instead: the runtime's compaction band rewrites
 /// the history — dropping summarized messages and their attached replay with
 /// them — at exactly the moments the prefix cache is invalidated anyway.
-fn append_assistant_input_items(input: &mut Vec<Value>, message: &InputMessage, session_id: &str) {
+fn append_assistant_input_items(input: &mut Vec<Value>, message: &InputMessage) {
     let mut text = String::new();
     for block in &message.content {
         match block {
@@ -573,26 +574,12 @@ fn append_assistant_input_items(input: &mut Vec<Value>, message: &InputMessage, 
                 else {
                     unreachable!("tool use block must project to tool use ledger view");
                 };
-                if !text.is_empty() {
-                    input.push(assistant_message(&text));
-                    text.clear();
-                }
-                // Reasoning replay (Codex CLI parity): the stateless Codex
-                // backend keeps multi-turn reasoning continuity only when
-                // the client re-sends the reasoning items (encrypted
-                // content included) that preceded this tool call. Without
-                // them gpt-5.5 re-reasons from scratch on every tool
-                // result — slower and weaker than codex desktop.
-                // The ablation arm looks the items up and then drops them,
-                // so the decline counts replay OPPORTUNITIES suppressed
-                // rather than assistant blocks visited — the lookup is a
-                // pure read of what the message already carries.
-                if let Some(items) = reasoning_replay_for_call(message, id, session_id) {
-                    if !telemetry::attest_ablated(telemetry::HarnessFeature::ReasoningReplayCall) {
-                        telemetry::attest_fired(telemetry::HarnessFeature::ReasoningReplayCall);
-                        input.extend(items);
-                    }
-                }
+                append_text_and_reasoning(
+                    input,
+                    &mut text,
+                    replay_entry(message, "call_id", &json!(id)),
+                    telemetry::HarnessFeature::ReasoningReplayCall,
+                );
                 input.push(json!({
                     "type": "function_call",
                     "call_id": id,
@@ -610,23 +597,15 @@ fn append_assistant_input_items(input: &mut Vec<Value>, message: &InputMessage, 
             | InputContentBlock::RedactedThinking { .. } => {}
         }
     }
+    // Only with a text: a reasoning item is legal in `input` when the item it
+    // preceded follows it, and here that item is the text.
     if !text.is_empty() {
-        // Turn-boundary reasoning replay: reasoning that preceded the
-        // turn's final text is replayed here, the position it held in the
-        // original response. Without it a turn that ends in text (a plain
-        // answer, a plan, an EXEC attempt that stopped to explain) throws
-        // its reasoning away and the model re-derives it on every later
-        // turn — the same defect the per-call replay above fixes, on the
-        // other side of the turn boundary. Gated on non-empty text on
-        // purpose: these items are only legal in `input` when the item
-        // they preceded follows them, and that item is this message.
-        if let Some(items) = turn_final_reasoning_replay(message) {
-            if !telemetry::attest_ablated(telemetry::HarnessFeature::ReasoningReplayTurnFinal) {
-                telemetry::attest_fired(telemetry::HarnessFeature::ReasoningReplayTurnFinal);
-                input.extend(items);
-            }
-        }
-        input.push(assistant_message(&text));
+        append_text_and_reasoning(
+            input,
+            &mut text,
+            replay_entry(message, TURN_FINAL_REPLAY_KEY, &json!(true)),
+            telemetry::HarnessFeature::ReasoningReplayTurnFinal,
+        );
     }
 }
 
@@ -638,11 +617,10 @@ fn append_assistant_input_items(input: &mut Vec<Value>, message: &InputMessage, 
 fn append_input_items(
     input: &mut Vec<Value>,
     message: &InputMessage,
-    session_id: &str,
     supports_vision: bool,
 ) {
     if message.role == "assistant" {
-        append_assistant_input_items(input, message, session_id);
+        append_assistant_input_items(input, message);
         return;
     }
 
@@ -702,14 +680,6 @@ fn append_input_items(
         }
     }
     flush_responses_user_message(input, &mut pending_message_blocks, supports_vision);
-}
-
-fn assistant_message(text: &str) -> Value {
-    json!({
-        "type": "message",
-        "role": "assistant",
-        "content": [{ "type": "output_text", "text": text }],
-    })
 }
 
 fn flush_responses_user_message(
@@ -826,123 +796,6 @@ fn chatgpt_model_and_speed(model: &str) -> (String, bool) {
     (super::catalog_family_id(&base).unwrap_or(base), fast)
 }
 
-/// How many `(call_id, reasoning items)` pairs one session's replay cache
-/// queue retains. Widened from the old process-global 64 now that the cache
-/// is partitioned per session (see [`ReasoningReplayStore`]) instead of
-/// shared FIFO-evicted across every concurrent sub-agent/session in the
-/// process — a single session can afford a deeper queue since it no longer
-/// competes with unrelated sessions for the same slots.
-const REASONING_REPLAY_CAP: usize = 256;
-
-/// How many distinct sessions [`ReasoningReplayStore`] retains before
-/// evicting the oldest session's whole queue. Bounds total process memory
-/// across a long-running process that opens many sessions (sub-agent
-/// fanout, `--resume`, headless batch runs), the exact scenario that used to
-/// evict the *main* conversation's cache entries out of the old
-/// process-global FIFO.
-/// Sized to 8 to respect low-end RAM ceilings and realistic concurrent sessions.
-const REASONING_REPLAY_MAX_SESSIONS: usize = 8;
-
-/// FIFO entries of one session's reasoning replay cache: `(call_id, reasoning items)`.
-type ReasoningReplayEntries = VecDeque<(String, Vec<Value>)>;
-
-/// Session-scoped replay store for Responses reasoning items, keyed by
-/// `session_id` then by the `call_id` of the `function_call` that followed
-/// the items in the same response.
-///
-/// The Codex backend is stateless (`store: false`): reasoning continuity
-/// across turns exists only if the client *replays* the reasoning items —
-/// `encrypted_content` included — in the next request's input, which is what
-/// Codex CLI/desktop does. This store is the defense-in-depth fallback for
-/// history that predates [`InputMessage::reasoning_replay`] (the root fix —
-/// see `append_input_items`); it used to be a single process-wide FIFO queue,
-/// which meant a sub-agent fanout's calls could evict the *main*
-/// conversation's still-needed entries. Partitioning by session id isolates
-/// each session's queue so unrelated sessions can no longer starve each
-/// other; `session_order` tracks session insertion order so once more than
-/// [`REASONING_REPLAY_MAX_SESSIONS`] sessions have written to the store, the
-/// oldest session's entire queue is evicted (simple whole-session FIFO, not
-/// per-entry LRU).
-#[derive(Default)]
-struct ReasoningReplayStore {
-    sessions: std::collections::HashMap<String, ReasoningReplayEntries>,
-    session_order: VecDeque<String>,
-}
-
-impl ReasoningReplayStore {
-    fn record(&mut self, session_id: &str, call_id: &str, items: Vec<Value>) {
-        if !self.sessions.contains_key(session_id) {
-            self.session_order.push_back(session_id.to_string());
-            self.sessions.insert(session_id.to_string(), VecDeque::new());
-            while self.session_order.len() > REASONING_REPLAY_MAX_SESSIONS {
-                let Some(evicted) = self.session_order.pop_front() else {
-                    break;
-                };
-                self.sessions.remove(&evicted);
-            }
-        }
-        // The session just inserted above is always the newest entry in
-        // `session_order`, so it cannot have been the one evicted by the
-        // FIFO trim; the lookup is still `Option`-guarded rather than
-        // indexed/panicking.
-        let Some(queue) = self.sessions.get_mut(session_id) else {
-            return;
-        };
-        queue.retain(|(existing, _)| existing != call_id);
-        queue.push_back((call_id.to_string(), items));
-        while queue.len() > REASONING_REPLAY_CAP {
-            queue.pop_front();
-        }
-    }
-
-    fn lookup(&self, session_id: &str, call_id: &str) -> Option<Vec<Value>> {
-        self.sessions
-            .get(session_id)?
-            .iter()
-            .find(|(existing, _)| existing == call_id)
-            .map(|(_, items)| items.clone())
-    }
-}
-
-fn reasoning_replay_store() -> &'static Mutex<ReasoningReplayStore> {
-    static STORE: OnceLock<Mutex<ReasoningReplayStore>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(ReasoningReplayStore::default()))
-}
-
-/// Record the reasoning items that preceded `call_id` in a streamed response,
-/// scoped to `session_id`. Re-recording the same `call_id` (stream restart)
-/// replaces the old entry.
-fn cache_reasoning_for_call(session_id: &str, call_id: &str, items: Vec<Value>) {
-    if call_id.is_empty() || items.is_empty() {
-        return;
-    }
-    reasoning_replay_store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .record(session_id, call_id, items);
-}
-
-/// The reasoning items to replay immediately before `call_id`'s
-/// `function_call` input item, if this process produced them for `session_id`.
-/// Legacy fallback — see [`ReasoningReplayStore`] — consulted only when the
-/// message itself carries no attached `reasoning_replay` payload.
-fn reasoning_for_call(session_id: &str, call_id: &str) -> Option<Vec<Value>> {
-    reasoning_replay_store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .lookup(session_id, call_id)
-}
-
-#[cfg(test)]
-fn remove_reasoning_for_call(session_id: &str, call_id: &str) {
-    let mut store = reasoning_replay_store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(queue) = store.sessions.get_mut(session_id) {
-        queue.retain(|(existing, _)| existing != call_id);
-    }
-}
-
 /// Incremental parser turning the ChatGPT backend's Responses SSE byte stream
 /// into event JSON values. Frames are `data: {json}` blocks separated by blank
 /// lines; each payload carries a `"type"` discriminator consumed by
@@ -1051,18 +904,10 @@ fn parse_data_frame(frame: &str) -> Option<Value> {
 #[derive(Debug)]
 pub(crate) struct ResponsesStreamState {
     model: String,
-    /// Session id the reasoning-replay cache fallback is scoped to (see
-    /// [`ReasoningReplayStore`]). Empty by default; production callers set it
-    /// via [`Self::with_session_id`] when they construct the state.
-    session_id: String,
     message_started: bool,
     finished: bool,
     started_blocks: BTreeSet<u32>,
     open_blocks: BTreeSet<u32>,
-    /// Completed `reasoning` items (full JSON, `encrypted_content` included)
-    /// not yet attributed to a tool call. When a `function_call` item
-    /// completes, these are cached under its `call_id` for next-turn replay.
-    pending_reasoning: Vec<Value>,
     /// Every completed item this turn streamed, in arrival order — the
     /// reconstruction of `output` for a backend that does not send one.
     ///
@@ -1077,8 +922,7 @@ pub(crate) struct ResponsesStreamState {
     /// preceded, so the reconstruction may only claim one when a message
     /// really did follow.
     streamed_text: bool,
-    /// Assembled `[{"call_id":..,"items":[..]}]` reasoning-replay entries for
-    /// this turn, built once at the terminal frame
+    /// The turn's [`reasoning_replay_from_output`], built once at the terminal frame
     /// ([`Self::completed_output_deltas`]) from whichever view of the turn's
     /// output is actually populated, so it reflects every `function_call` in
     /// the turn regardless of which individual `output_item.done` streaming
@@ -1097,12 +941,10 @@ impl ResponsesStreamState {
     pub(crate) fn new(model: String) -> Self {
         Self {
             model,
-            session_id: String::new(),
             message_started: false,
             finished: false,
             started_blocks: BTreeSet::new(),
             open_blocks: BTreeSet::new(),
-            pending_reasoning: Vec::new(),
             streamed_output: Vec::new(),
             streamed_text: false,
             reasoning_replay: None,
@@ -1110,15 +952,6 @@ impl ResponsesStreamState {
             input_delta_indices: BTreeSet::new(),
             failure: None,
         }
-    }
-
-    /// Scope the reasoning-replay cache fallback to `session_id`. Chainable;
-    /// production call sites set it from the client's session immediately
-    /// after construction (see [`ChatGptBackendClient::stream_message`]).
-    #[must_use]
-    pub(crate) fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
-        self.session_id = session_id.into();
-        self
     }
 
     /// Drain a terminal backend failure recorded by `ingest`
@@ -1431,35 +1264,12 @@ impl ResponsesStreamState {
         let Some(index) = output_index(event) else {
             return Vec::new();
         };
-        // Reasoning replay capture: `output_item.done` carries the complete
-        // item JSON. Hold finished `reasoning` items until the `function_call`
-        // they precede completes, then cache them under its `call_id` so the
-        // next turn's request can replay them (Codex CLI parity — see
-        // `ReasoningReplayStore`). This feeds only the session-scoped cache
-        // fallback; the authoritative per-turn `reasoning_replay` payload sent
-        // to the runtime is assembled once in `completed_output_deltas`.
+        // `output_item.done` carries the complete item, and these frames are the
+        // ONLY place a live Codex turn's reasoning items appear: the terminal
+        // frame's empty `output` is reconstructed from them.
         let item = &event["item"];
-        // Recorded before the match below consumes anything: these frames are
-        // the ONLY place a live Codex turn's reasoning items appear, so the
-        // terminal frame's empty `output` can be reconstructed from them.
-        match item.get("type").and_then(Value::as_str).unwrap_or_default() {
-            "reasoning" | "function_call" | "message" => self.streamed_output.push(item.clone()),
-            _ => {}
-        }
-        match item.get("type").and_then(Value::as_str).unwrap_or_default() {
-            "reasoning" => self.pending_reasoning.push(item.clone()),
-            "function_call" => {
-                let call_id = item
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                cache_reasoning_for_call(
-                    &self.session_id,
-                    call_id,
-                    std::mem::take(&mut self.pending_reasoning),
-                );
-            }
-            _ => {}
+        if matches!(item["type"].as_str(), Some("reasoning" | "function_call" | "message")) {
+            self.streamed_output.push(item.clone());
         }
         let mut events = match item.get("type").and_then(Value::as_str).unwrap_or_default() {
             "message" => self.message_done_delta(index, item),
@@ -1553,32 +1363,19 @@ impl ResponsesStreamState {
     /// frame's own `output` when that carries reasoning, otherwise what the
     /// stream itself delivered.
     ///
-    /// The fallback is not an edge case — it is the LIVE path, and the
-    /// condition is REASONING rather than emptiness because the live frame is
-    /// not empty. Codex sends `store: false`, so it retains no reasoning to
-    /// hand back: its terminal frame carries the turn's `message` and
-    /// `function_call` items and no `reasoning` items at all. Folding over
-    /// that yields nothing, which is why the attached payload was `None` on
-    /// every real turn while the per-call leg went on working from its session
-    /// cache and reported the feature alive.
-    ///
-    /// Testing emptiness instead was the first attempt and it changed nothing
-    /// live, precisely because a populated-but-reasoning-free frame is the
-    /// shape that actually arrives. The items are all there one layer up:
-    /// `response.output_item.done` delivers each completed item as it lands,
-    /// which is the same source the per-call cache is built from — so
-    /// whenever the cache has something to replay, so does this.
+    /// The fallback is not an edge case — it is the LIVE path. Codex sends
+    /// `store: false`, so it retains no reasoning to hand back: its terminal frame
+    /// is empty, or carries the turn's `message` and `function_call` items and no
+    /// `reasoning` at all. The items are all there one layer up, where
+    /// `response.output_item.done` delivers each as it lands.
     ///
     /// A frame that DOES carry reasoning still wins outright, the same rule
     /// [`completed_response_from_sse`] follows for the answer text: this fills
     /// a gap and never overwrites a real payload.
     fn replay_source<'a>(&'a self, output: &'a [Value]) -> std::borrow::Cow<'a, [Value]> {
-        let carries_reasoning = |items: &[Value]| {
-            items
-                .iter()
-                .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
-        };
-        if carries_reasoning(output) || !carries_reasoning(&self.streamed_output) {
+        if self.streamed_output.is_empty()
+            || output.iter().any(|item| item["type"].as_str() == Some("reasoning"))
+        {
             return std::borrow::Cow::Borrowed(output);
         }
         // A turn-final group is only legal in `input` directly before the
@@ -1606,7 +1403,7 @@ impl ResponsesStreamState {
             // and dropping them here would throw away the reasoning of every
             // turn whose terminal frame is shaped this way.
             let replay = self.replay_source(&[]).into_owned();
-            self.reasoning_replay = reasoning_replay_from_output(&replay, &self.session_id);
+            self.reasoning_replay = reasoning_replay_from_output(&replay);
             return Vec::new();
         };
         // Bound to a local so the borrow of `self` ends before the assignment
@@ -1622,15 +1419,8 @@ impl ResponsesStreamState {
                 _ => {}
             }
         }
-        // Rebuilt from the whole turn rather than the incremental
-        // `self.pending_reasoning` bucket `block_stop` maintains, so a
-        // `function_call` whose individual `output_item.done` frame was
-        // skipped or reordered is still covered (the same guarantee
-        // `message_done_delta` / `function_call_done_delta` above rely on) —
-        // reading whichever view of that turn is actually populated, since a
-        // `store: false` backend leaves this frame's `output` empty.
         let replay = self.replay_source(output).into_owned();
-        self.reasoning_replay = reasoning_replay_from_output(&replay, &self.session_id);
+        self.reasoning_replay = reasoning_replay_from_output(&replay);
         events
     }
 }
@@ -1718,9 +1508,8 @@ pub struct ChatGptBackendClient {
     /// another Codex version's down this same request path.
     user_agent: String,
     session_id: String,
-    /// Stable cache scope for `prompt_cache_key` derivation and the
-    /// reasoning-replay fallback cache — the zo session id when the host
-    /// provides one. `session_id` above is deliberately NOT used for caching:
+    /// Stable cache scope for `prompt_cache_key` derivation — the zo session id
+    /// when the host provides one. `session_id` above is deliberately NOT used for caching:
     /// it is a random per-client-instance value (Codex-parity wire header),
     /// and clients are rebuilt on every provider-route model swap (each
     /// smart-policy delegation episode) and every OAuth near-expiry rotation,
@@ -2152,8 +1941,7 @@ impl ChatGptBackendClient {
         let transport = self.open_transport(request, true).await?;
         Ok(ChatGptStream {
             transport,
-            state: ResponsesStreamState::new(request.model.clone())
-                .with_session_id(self.cache_scope().to_string()),
+            state: ResponsesStreamState::new(request.model.clone()),
             pending: VecDeque::new(),
             done: false,
             // Retry context: the stream re-issues this exact request through
@@ -2205,11 +1993,7 @@ impl ChatGptBackendClient {
         let value = completed_response_from_sse(&body).ok_or(ApiError::InvalidSseFrame(
             "Codex stream ended without a response.completed event",
         ))?;
-        Ok(parse_responses_response(
-            &value,
-            &request.model,
-            self.cache_scope(),
-        ))
+        Ok(parse_responses_response(&value, &request.model))
     }
 }
 
@@ -3149,8 +2933,7 @@ impl ChatGptStream {
         }
         debug_dump_chatgpt("transport", || "websocket-continuation-refused");
         self.transport = self.client.open_transport(&self.request, false).await?;
-        self.state = ResponsesStreamState::new(self.request.model.clone())
-            .with_session_id(self.client.cache_scope().to_string());
+        self.state = ResponsesStreamState::new(self.request.model.clone());
         self.pending.clear();
         self.done = false;
         self.arm_startup_watchdog();
@@ -3518,8 +3301,7 @@ impl ChatGptStream {
     fn resume_with(&mut self, request: MessageRequest, transport: ChatGptTransport) {
         self.request = request;
         self.transport = transport;
-        self.state = ResponsesStreamState::new(self.request.model.clone())
-            .with_session_id(self.client.cache_scope().to_string());
+        self.state = ResponsesStreamState::new(self.request.model.clone());
         self.pending.clear();
         self.done = false;
         self.no_progress_cuts.clear();
@@ -3591,8 +3373,7 @@ impl ChatGptStream {
             match self.open_bundle_connection().await {
                 Ok(transport) => {
                     self.transport = transport;
-                    self.state = ResponsesStreamState::new(self.request.model.clone())
-                        .with_session_id(self.client.cache_scope().to_string());
+                    self.state = ResponsesStreamState::new(self.request.model.clone());
                     self.pending.clear();
                     self.done = false;
                     self.arm_startup_watchdog();
@@ -3853,80 +3634,58 @@ fn last_try_label(request: &MessageRequest) -> &'static str {
     }
 }
 
-/// Assemble the aggregate reasoning-replay JSON value from a Responses
-/// `output` array and record each per-call entry in the session-scoped replay
-/// cache fallback (see [`ReasoningReplayStore`]). Shared by the streaming
-/// completed-response path ([`ResponsesStreamState::completed_output_deltas`])
-/// and the true non-streaming [`parse_responses_response`].
+/// What a message carries of a Responses `output` so that the next request can put
+/// its reasoning back where it stood: an array of two entry kinds.
+/// * `{"call_id": .., "items": [..], "before_text": 1, "phase": ".."}` — one per
+///   `function_call`, with the `reasoning` items since the call before it, how
+///   many of them came before the text that led to this call
+///   ([`BEFORE_TEXT_REPLAY_KEY`]), and that text's `phase`.
+/// * `{"turn_final": true, "items": [..], "phase": ".."}` — last, with the
+///   `reasoning` items in front of the text that ends the answer.
 ///
-/// The value is an array of two entry kinds:
-/// * `{"call_id": .., "items": [..]}` — one per `function_call`, carrying the
-///   `reasoning` items that immediately preceded it in output order.
-/// * `{"turn_final": true, "items": [..]}` — appended last, carrying the
-///   `reasoning` items that preceded the turn's final assistant `message`
-///   (i.e. the reasoning that trails the last `function_call`, or the whole
-///   turn's reasoning when the response made no call at all).
+/// `before_text` and `phase` are left out where there is nothing to say, and an
+/// entry that would say nothing is not written. A build that does not know the
+/// two keys puts all of a call's items right before the call.
 ///
-/// The turn-final entry is *additive*: it is appended after the per-call
-/// entries and identified by a key old builds never look at
-/// ([`reasoning_replay_from_attached`] matches on `call_id` only, and an entry
-/// with no `call_id` can never match), so a session written by this build
-/// replays per-call exactly as before under an older binary. Conversely a
-/// session written by an older build simply has no turn-final entry and the
-/// turn-final lookup yields `None`.
-///
-/// Capture is deliberately conservative in two places, because a `reasoning`
-/// item replayed in `input` with the item it originally preceded *absent* is a
-/// 400 (`Item 'rs_…' of type 'reasoning' was provided without its required
-/// following item`):
-/// * trailing reasoning is only captured once a `message` item is actually
-///   seen after it — a response that ends in reasoning (e.g. an `incomplete`
-///   response that spent its whole budget thinking) captures nothing;
-/// * reasoning that precedes a `message` which is itself followed by a
-///   `function_call` is dropped rather than misplaced, since replay has exactly
-///   one turn-final position (before the message flushed at the end of the
-///   assistant branch) and that mid-turn message is flushed earlier.
-fn reasoning_replay_from_output(output: &[Value], session_id: &str) -> Option<Value> {
-    let mut pending = Vec::new();
+/// Reasoning with nothing behind it (an `incomplete` response that spent its whole
+/// budget thinking) is not captured: replayed, it is a 400 (`Item 'rs_…' of type
+/// 'reasoning' was provided without its required following item`).
+fn reasoning_replay_from_output(output: &[Value]) -> Option<Value> {
     let mut entries = Vec::new();
-    let mut turn_final: Vec<Value> = Vec::new();
+    let mut items: Vec<&Value> = Vec::new();
+    let mut before_text = 0;
+    let mut phase = &Value::Null;
+    let mut keep = |mut entry: Value, items: &[&Value], phase: &Value| {
+        if phase.is_string() {
+            entry["phase"] = phase.clone();
+        } else if items.is_empty() {
+            return;
+        }
+        entry["items"] = json!(items);
+        entries.push(entry);
+    };
     for item in output {
-        match item.get("type").and_then(Value::as_str).unwrap_or_default() {
-            "reasoning" => pending.push(item.clone()),
+        match item["type"].as_str().unwrap_or_default() {
+            "reasoning" => items.push(item),
+            "message" => (before_text, phase) = (items.len(), &item["phase"]),
             "function_call" => {
-                let call_id = item
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let items = std::mem::take(&mut pending);
-                if !call_id.is_empty() && !items.is_empty() {
-                    entries.push(json!({
-                        "call_id": call_id,
-                        "items": items.clone(),
-                    }));
+                let mut entry = json!({ "call_id": item["call_id"] });
+                if before_text > 0 {
+                    entry[BEFORE_TEXT_REPLAY_KEY] = json!(before_text);
                 }
-                cache_reasoning_for_call(session_id, call_id, items);
-                // Anything attributed to an earlier `message` is no longer
-                // turn-final: that message is flushed before this call, so its
-                // reasoning has no replay position. Drop it (status quo)
-                // instead of emitting it in the wrong place.
-                turn_final.clear();
+                keep(entry, &items, phase);
+                items.clear();
+                (before_text, phase) = (0, &Value::Null);
             }
-            "message" => turn_final.append(&mut pending),
             _ => {}
         }
     }
-    if !turn_final.is_empty() {
-        entries.push(json!({
-            TURN_FINAL_REPLAY_KEY: true,
-            "items": turn_final,
-        }));
-    }
+    keep(json!({ TURN_FINAL_REPLAY_KEY: true }), &items[..before_text], phase);
     (!entries.is_empty()).then_some(Value::Array(entries))
 }
 
 /// Parse a non-streaming Responses payload into a zo [`MessageResponse`].
-pub(crate) fn parse_responses_response(value: &Value, model: &str, session_id: &str) -> MessageResponse {
+pub(crate) fn parse_responses_response(value: &Value, model: &str) -> MessageResponse {
     let mut content = Vec::new();
     if let Some(output) = value.get("output").and_then(Value::as_array) {
         for item in output {
@@ -3995,7 +3754,7 @@ pub(crate) fn parse_responses_response(value: &Value, model: &str, session_id: &
         reasoning_replay: value
             .get("output")
             .and_then(Value::as_array)
-            .and_then(|output| reasoning_replay_from_output(output, session_id)),
+            .and_then(|output| reasoning_replay_from_output(output)),
         context_management: None,
     }
 }

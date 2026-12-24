@@ -44,8 +44,7 @@ use crate::types::{EffortLevel, MessageRequest, MessageResponse, StreamEvent, Sy
 
 /// The road an API key's `/responses` answers come back on: this road and the
 /// endpoint they came from. It marks the reasoning this road puts on the
-/// session's messages, and names what this process keeps of it (the
-/// subscription keeps its own under each client's session).
+/// session's messages.
 pub(super) fn api_road(base_url: &str) -> String {
     format!("openai-api-key {}", endpoint_for_road(base_url))
 }
@@ -407,10 +406,8 @@ pub(super) fn api_response(
     base_url: &str,
 ) -> MessageResponse {
     note_the_answer(value);
-    let road = api_road(base_url);
-    let mut response =
-        crate::providers::chatgpt_backend::parse_responses_response(value, model, &road);
-    mark_road(&mut response.reasoning_replay, &road);
+    let mut response = crate::providers::chatgpt_backend::parse_responses_response(value, model);
+    mark_road(&mut response.reasoning_replay, &api_road(base_url));
     response
 }
 
@@ -439,11 +436,10 @@ pub(super) struct ResponsesDecoder {
 
 impl ResponsesDecoder {
     pub(super) fn new(model: String, base_url: &str) -> Self {
-        let road = api_road(base_url);
         Self {
             parser: ResponsesSseParser::new(),
-            state: ResponsesStreamState::new(model).with_session_id(road.clone()),
-            road,
+            state: ResponsesStreamState::new(model),
+            road: api_road(base_url),
         }
     }
 
