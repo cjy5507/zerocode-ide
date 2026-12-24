@@ -2227,7 +2227,6 @@ mod headroom_penalty_tests {
             model: &unreachable,
             score: 100,
             index: 0,
-            admitted: false,
         }];
         let request = RouteRequest::new(RouteRole::Fast, "main-model").with_context(
             RoutePolicyContext {
