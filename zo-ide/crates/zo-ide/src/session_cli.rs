@@ -97,7 +97,7 @@ pub(crate) fn fork_session(source: &Session, source_path: &Path, name: Option<&s
     // (`<stem>.tools`), so the fork is given the tools that prompt teaches.
     // The list goes first: a fork that stops between the two holds no prompt
     // beside a list it was not built for, and builds its prompt afresh.
-    for extension in [runtime::session_control::SESSION_TOOLS_EXTENSION, "system-prompt.json", "prefs.json"] {
+    for extension in [runtime::session_control::SESSION_TOOLS_EXTENSION, "system-prompt.json"] {
         let from = source_path.with_extension(extension);
         if from.is_file() {
             let data = std::fs::read(from).map_err(|e| e.to_string())?;

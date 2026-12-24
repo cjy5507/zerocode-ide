@@ -42,9 +42,6 @@ use self::parsers::{
     validate_optional_hooks_config,
 };
 
-/// Schema name advertised by generated settings files.
-pub const ZO_SETTINGS_SCHEMA_NAME: &str = "SettingsSchema";
-
 /// The project's record of the MCP servers an operator has consented to run,
 /// as a person types it. The one spelling: the parser that reads the record,
 /// the writer that records a name in it, and the message that explains the

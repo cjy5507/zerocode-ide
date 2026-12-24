@@ -77,7 +77,7 @@ pub(crate) use support::{
 };
 
 pub use doctor::{diagnose as diagnose_environment, DoctorReport, Finding as DoctorFinding};
-pub use preferences::{load as load_preferences, preferences_path, save as save_preferences};
+pub use preferences::{load as load_preferences, preferences_path};
 pub use resume::{list_recent_sessions_limited, render_recent_sessions, ResumeSession};
 pub use status_format::{
     context_usage_percent, format_context_usage, format_tokens, local_offset_seconds,

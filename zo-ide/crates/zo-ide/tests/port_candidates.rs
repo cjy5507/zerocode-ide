@@ -7,7 +7,6 @@ use std::sync::{Mutex, OnceLock};
 use runtime::Session;
 use zo_ide::doctor::{DoctorReport, Finding, Status};
 use zo_ide::effort::Effort;
-use zo_ide::preferences::{load_from_path, save_to_path};
 use zo_ide::resume::{list_recent_sessions_limited, render_recent_sessions, session_cwd_path};
 use zo_ide::status_format::{context_usage_percent, format_context_usage};
 
@@ -22,19 +21,6 @@ fn test_root(label: &str) -> PathBuf {
     *value += 1;
     fs::create_dir_all(&path).expect("create test root");
     path
-}
-
-#[test]
-fn global_preference_file_round_trips_selected_defaults() {
-    let root = test_root("preferences");
-    let path = root.join("settings.json");
-    save_to_path(&path, api::ANTHROPIC_OPUS_MODEL_ALIAS, Effort::Smart)
-        .expect("save preferences");
-    let loaded = load_from_path(&path);
-    let expected_model = api::resolve_catalog_alias(api::ANTHROPIC_OPUS_MODEL_ALIAS);
-    assert_eq!(loaded.model.as_deref(), Some(expected_model.as_str()));
-    assert_eq!(loaded.effort, Some(Effort::Smart));
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]

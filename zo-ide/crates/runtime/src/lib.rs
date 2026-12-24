@@ -144,7 +144,7 @@ pub use config::{
     McpWebSocketServerConfig, OAuthConfig, ResolvedPermissionMode, RuntimeConfig,
     RuntimeFeatureConfig, RuntimeHookConfig, RuntimePermissionRuleConfig, RuntimePluginConfig,
     RuntimeSecondBrainConfig, ScopedMcpServerConfig, UntrustedMcpServer,
-    TRUSTED_MCP_SERVERS_FILE, ZO_SETTINGS_SCHEMA_NAME,
+    TRUSTED_MCP_SERVERS_FILE,
     narrow_broad_allow_always_rules, take_allow_always_narrow_notice, AllowAlwaysNarrowing,
     take_allow_always_session_only_notice,
     NarrowedRule,
