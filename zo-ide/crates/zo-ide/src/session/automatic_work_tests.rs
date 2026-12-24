@@ -294,6 +294,28 @@ fn a_permission_change_between_turns_reaches_the_tools() {
     assert_eq!(tools_read(&session), Some(PermissionMode::WorkspaceWrite), "after it");
 }
 
+/// A helper the person continues from the overview is handed what the session
+/// hands on now: the registry follows the settings `/model` reads again.
+#[test]
+fn the_registry_hands_on_what_the_session_does_after_a_model_change_too() {
+    if isolated_process("the_registry_hands_on_what_the_session_does_after_a_model_change_too") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let turn_off = |tool: &str| {
+        fs::create_dir_all(world.cwd.join(".zo")).unwrap();
+        fs::write(world.cwd.join(".zo/tool-toggles.json"), json!({"disabled_tools": [tool]}).to_string()).unwrap();
+    };
+    turn_off("WebSearch");
+    let mut session = world.open(PermissionMode::WorkspaceWrite);
+    assert_eq!(session.registry().handed_on().disabled_tools, BTreeSet::from(["WebSearch".to_string()]));
+
+    turn_off("WebFetch");
+    session.set_model("claude-opus-4-8").expect("another model");
+    assert_eq!(session.registry().handed_on().disabled_tools, BTreeSet::from(["WebFetch".to_string()]));
+}
+
 #[test]
 fn unknown_scheduled_outcome_blocks_future_automation_after_reload() {
     if isolated_process("unknown_scheduled_outcome_blocks_future_automation_after_reload") { return; }

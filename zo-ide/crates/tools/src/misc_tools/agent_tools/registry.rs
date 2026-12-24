@@ -89,6 +89,8 @@ struct RegistryState {
     /// The last roster [`AgentRegistry::note_roster`] saw, so a repeated
     /// observation of the same set bumps nothing and writes nothing.
     roster: Option<BTreeSet<String>>,
+    /// See [`AgentRegistry::set_handed_on`].
+    handed_on: crate::HandedOn,
 }
 
 /// One session's agent store: the root new children are written to, the
@@ -302,6 +304,7 @@ impl AgentRegistry {
                 last_execution_cwd: None,
                 adoption_incomplete: false,
                 roster: None,
+                handed_on: crate::HandedOn::default(),
             }),
         };
         let mut candidates: Vec<PathBuf> = Vec::new();
@@ -342,6 +345,7 @@ impl AgentRegistry {
                 last_execution_cwd: record.last_execution_cwd.map(PathBuf::from),
                 adoption_incomplete: record.adoption_incomplete,
                 roster: None,
+                handed_on: crate::HandedOn::default(),
             }),
         }
     }
@@ -375,6 +379,7 @@ impl AgentRegistry {
                 last_execution_cwd: None,
                 adoption_incomplete: false,
                 roster: None,
+                handed_on: crate::HandedOn::default(),
             }),
         })
     }
@@ -395,8 +400,22 @@ impl AgentRegistry {
                 last_execution_cwd: None,
                 adoption_incomplete: false,
                 roster: None,
+                handed_on: crate::HandedOn::default(),
             }),
         })
+    }
+
+    /// Keep what the session of this registry hands on to its helpers, for a
+    /// helper the person continues themselves: no tool context stands behind
+    /// that call. Never part of the record on disk.
+    pub fn set_handed_on(&self, handed_on: crate::HandedOn) {
+        self.lock().handed_on = handed_on;
+    }
+
+    /// What a helper the person continues now is handed.
+    #[must_use]
+    pub fn handed_on(&self) -> crate::HandedOn {
+        self.lock().handed_on.clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RegistryState> {

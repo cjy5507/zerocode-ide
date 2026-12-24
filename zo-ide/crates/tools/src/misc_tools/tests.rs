@@ -3580,6 +3580,63 @@ fn a_model_the_person_named_runs_a_fan_out_and_a_workflow() {
     }
 }
 
+/// A finished helper the person writes to (Alt+A, then `m`) goes on under the
+/// person's hooks. The provider is a local port that never answers, so the
+/// helper ends only when the test stops it.
+#[cfg(unix)]
+#[test]
+fn a_helper_the_person_writes_to_goes_on_under_the_persons_hooks() {
+    use crate::tests::Var;
+    let env = env_lock();
+    let _store = super::agent_tools::lock_completion_store_for_tests();
+    let home = crate::tests::ConfigHome::empty(&env);
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let base_url = format!("http://{}", silent.local_addr().expect("its address"));
+    let _isolated = [
+        Var::set(&env, "HOME", home.path()),
+        Var::set(&env, core_types::paths::ZO_HOME_ENV, home.path()),
+        Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
+        Var::set(&env, "ANTHROPIC_API_KEY", "test-key"),
+        Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
+        Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
+        Var::set(&env, runtime::subagent_panes::MODE_ENV, "inline"),
+    ];
+    let store = home.path().join("agents");
+    let registry = crate::AgentRegistry::at_root_for_tests("session-a", &store);
+    let mut input: super::AgentInput = serde_json::from_value(serde_json::json!({
+        "description": "survey", "prompt": "look at a.rs", "subagent_type": "Explore",
+    }))
+    .expect("agent input");
+    input.registry = Some(std::sync::Arc::clone(&registry));
+    input.parent_session_id = Some("session-a".to_string());
+    let helper = super::agent_tools::execute_agent_with_spawn(input, |_job| Ok(()))
+        .expect("start the helper");
+    super::agent_tools::persist_agent_terminal_state(&helper, "completed", Some("done"), None)
+        .expect("the helper ends");
+    let mut transcript = runtime::Session::new();
+    transcript.push_user_text("look at a.rs").expect("a transcript");
+    transcript
+        .save_to_path(store.join(format!("{}.session.jsonl", helper.agent_id)))
+        .expect("keep the transcript");
+
+    let seen = home.path().join("hook.txt");
+    registry.set_handed_on(crate::HandedOn {
+        hooks: runtime::RuntimeHookConfig::default()
+            .with_subagent_lifecycle(vec![format!("echo start > '{}'", seen.display())], Vec::new()),
+        ..Default::default()
+    });
+    let sent = super::send_agent_message_for_session(&registry, &helper.agent_id, "go on", "session-a", None);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !seen.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = super::cancel_and_salvage_agent(&registry, &helper.agent_id, "the test is over");
+    super::clear_background_agent(&helper.agent_id);
+
+    assert!(matches!(sent, super::AgentSendOutcome::Resumed { .. }), "{sent:?}");
+    assert!(seen.exists(), "the hook did not run for the helper that went on");
+}
+
 /// A helper that goes on by itself where no host brings its result back: the
 /// call promises no message and says where the result will be.
 #[test]

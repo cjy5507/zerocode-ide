@@ -3677,14 +3677,13 @@ fn install_headless_task_delivery(runtime: &BuiltRuntime, tasks: &runtime::task_
         }
  }
 
-/// Put the session's registry on the context shared by every tool clone.
+/// Put the session's registry on the context shared by every tool clone, and
+/// what that context hands on to a helper on the registry.
 fn install_agent_registry(runtime: &BuiltRuntime, registry: &Arc<tools::AgentRegistry>) {
     if let Some(runtime) = runtime.runtime.as_ref() {
-        runtime
-            .tool_executor()
-            .tool_registry()
-            .context()
-            .install_registry(Arc::clone(registry));
+        let context = runtime.tool_executor().tool_registry().context();
+        context.install_registry(Arc::clone(registry));
+        registry.set_handed_on(context.handed_on());
     }
 }
 

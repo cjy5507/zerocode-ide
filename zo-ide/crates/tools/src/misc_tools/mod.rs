@@ -3143,9 +3143,9 @@ pub enum AgentSendOutcome {
 
 /// Deliver `message` to the agent named/ided `target` on behalf of the USER —
 /// the Alt+A viewer's message box. Same steer/resume semantics as the
-/// model-facing `SendMessage` tool, minus session-context inheritance
-/// (MCP passthrough/hooks), which a user-initiated send has no handle on;
-/// the resumed agent's builtin toolset does not depend on it.
+/// model-facing `SendMessage` tool: a resumed agent keeps to what the session
+/// hands on now ([`AgentRegistry::handed_on`]). Only the session's MCP route
+/// is missing, so its MCP tools do not run in an agent resumed from here.
 /// `parent_permission_mode` is the host session's active mode — a resume
 /// re-clamps to it, so the fresh-spawn clamp is not escapable via the viewer.
 ///
@@ -3208,7 +3208,7 @@ pub fn send_agent_message_for_session(
         Some(std::sync::Arc::clone(registry)),
         &manifest,
         message,
-        None,
+        Some(&registry.handed_on()),
         None,
         parent_permission_mode,
         false,
