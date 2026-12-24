@@ -289,12 +289,13 @@ pub(in crate::session) async fn drive_render_stream(
     live_client: Arc<dyn runtime::AsyncApiClient>,
     input: String,
     images: Vec<(String, String)>,
-    // 배너가 이미 말한 모델 — 이제 이 함수는 쓰지 않는다. 호출부(plain_session)
-    // 를 건드리지 않으려고 자리만 남겨 뒀다.
+    // 세션이 고른 이름. 새 대화에서는 별칭(`anthropic-latest`)이다.
     model: &str,
     sink: RenderSink,
     prompter: Arc<dyn runtime::permission::PermissionPrompter>,
 ) -> Option<Result<runtime::TurnSummary, TurnAborted>> {
+    // 도구와 문맥 기준은 이름에서 모델의 계열과 값을 읽으므로 별칭을 풀어 준다.
+    let model = &api::resolve_model_alias(model);
     rt.tool_executor_mut()
         .tool_registry_mut()
         .context()

@@ -880,7 +880,13 @@ where
     /// after a live model switch. This is deliberately separate from
     /// [`Self::set_context_window`]: a bare number cannot safely identify the
     /// model family, so callers that know the model name must use this seam.
+    ///
+    /// The name is kept resolved: a new conversation opens on a `latest` alias,
+    /// whose spelling names no family, and the tiers, the prices and the
+    /// refusal fallbacks are all read from the name of the model itself.
     pub fn set_context_model(&mut self, model: &str) {
+        let resolved = ::api::resolve_model_alias(model);
+        let model = resolved.as_str();
         // Hosts may re-apply the selected model at every turn entry. Only a
         // value change is a new model world; an unchanged value must preserve
         // the session-scoped refusal cooldown and its one-shot notice state.

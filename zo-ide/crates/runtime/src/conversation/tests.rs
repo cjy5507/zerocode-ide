@@ -2441,6 +2441,28 @@ fn set_context_model_updates_policy_without_bare_window_inference() {
     }
 }
 
+/// A new conversation opens on the provider's `latest` alias, whose spelling
+/// names no family. Its tiers are those of the model the alias points at, and
+/// that model's name is what every reader of the prices and fallbacks gets.
+#[test]
+fn a_latest_alias_is_kept_as_the_model_it_points_at() {
+    let _env = crate::test_env_lock();
+    let restore = std::env::var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS").ok();
+    std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS");
+
+    let mut runtime = runtime_for_context_policy(None, 1_000_000);
+    assert_eq!(runtime.microcompact_input_tokens_threshold(), 442_000, "no model named yet");
+    runtime.set_context_model(::api::ANTHROPIC_LATEST_MODEL_ALIAS);
+    assert_eq!(runtime.context_model.as_deref(), Some(::api::latest_anthropic_model()));
+    assert_eq!(runtime.microcompact_input_tokens_threshold(), 416_000);
+    assert_eq!(runtime.auto_compaction_input_tokens_threshold(), 520_000);
+
+    match restore {
+        Some(value) => std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS", value),
+        None => std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS"),
+    }
+}
+
 #[test]
 fn set_context_window_uses_current_model_family_full_threshold() {
     let _env = crate::test_env_lock();
