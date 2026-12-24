@@ -1,5 +1,6 @@
 //! `@` file search — Codex 0.155.1's `codex-rs/file-search/src/lib.rs`,
-//! carried over whole, with zo's own ranking laid on top of it.
+//! carried over, with zo's own ranking laid on top of it. The blocking
+//! one-shot `run` lives with the tests, its only callers.
 //!
 //! The engine is the same pair of workers Codex runs: an `ignore` walker that
 //! honours `.gitignore`, git's global and per-repo excludes and `.ignore` files
@@ -30,7 +31,7 @@ use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -134,12 +135,6 @@ struct IndexedEntry {
     display: Arc<str>,
     root: usize,
     match_type: MatchType,
-}
-
-#[derive(Debug)]
-pub struct FileSearchResults {
-    pub matches: Vec<FileMatch>,
-    pub total_match_count: usize,
 }
 
 /// Codex `FileSearchSnapshot`, plus zo's `settled`.
@@ -289,24 +284,6 @@ pub fn create_session(
         .spawn(move || walker_worker(&walker_inner, override_matcher, &injector))?;
 
     Ok(FileSearchSession { inner })
-}
-
-/// Codex `run` — one query, answered when the walk is complete and the
-/// matcher idle. The worker threads check `cancel_flag` periodically.
-pub fn run(
-    pattern_text: &str,
-    roots: Vec<SearchRoot>,
-    options: FileSearchOptions,
-    cancel_flag: Option<Arc<AtomicBool>>,
-) -> std::io::Result<FileSearchResults> {
-    let reporter = Arc::new(RunReporter::default());
-    let session = create_session(roots, options, Arc::clone(&reporter) as Arc<dyn SessionReporter>, cancel_flag)?;
-    session.update_query(pattern_text);
-    let snapshot = reporter.wait_for_complete();
-    Ok(FileSearchResults {
-        matches: snapshot.matches,
-        total_match_count: snapshot.total_match_count,
-    })
 }
 
 struct SessionInner {
@@ -611,46 +588,6 @@ fn build_snapshot(
         scanned_file_count: snapshot.item_count() as usize,
         walk_complete,
         settled,
-    }
-}
-
-/// Codex `RunReporter` — the blocking one-shot's reporter.
-#[derive(Default)]
-struct RunReporter {
-    snapshot: RwLock<FileSearchSnapshot>,
-    completed: (Condvar, Mutex<bool>),
-}
-
-impl SessionReporter for RunReporter {
-    fn on_update(&self, snapshot: &FileSearchSnapshot) {
-        let mut guard = self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = snapshot.clone();
-    }
-
-    fn on_complete(&self) {
-        let (condvar, mutex) = &self.completed;
-        let mut completed = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *completed = true;
-        condvar.notify_all();
-    }
-}
-
-impl RunReporter {
-    fn wait_for_complete(&self) -> FileSearchSnapshot {
-        let (condvar, mutex) = &self.completed;
-        let mut completed = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !*completed {
-            completed = condvar
-                .wait(completed)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        self.snapshot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 }
 
@@ -1036,6 +973,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
 
     fn world(files: &[&str]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1049,7 +987,61 @@ mod tests {
         dir
     }
 
-    fn paths(results: &FileSearchResults) -> Vec<String> {
+    /// Codex `run` — one query, answered when the walk is complete and the
+    /// matcher idle. The worker threads check `cancel_flag` periodically.
+    fn run(
+        pattern_text: &str,
+        roots: Vec<SearchRoot>,
+        options: FileSearchOptions,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> std::io::Result<FileSearchSnapshot> {
+        let reporter = Arc::new(RunReporter::default());
+        let session = create_session(roots, options, Arc::clone(&reporter) as Arc<dyn SessionReporter>, cancel_flag)?;
+        session.update_query(pattern_text);
+        Ok(reporter.wait_for_complete())
+    }
+
+    /// Codex `RunReporter` — the blocking one-shot's reporter.
+    #[derive(Default)]
+    struct RunReporter {
+        snapshot: RwLock<FileSearchSnapshot>,
+        completed: (Condvar, Mutex<bool>),
+    }
+
+    impl SessionReporter for RunReporter {
+        fn on_update(&self, snapshot: &FileSearchSnapshot) {
+            let mut guard = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = snapshot.clone();
+        }
+
+        fn on_complete(&self) {
+            let (condvar, mutex) = &self.completed;
+            let mut completed = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *completed = true;
+            condvar.notify_all();
+        }
+    }
+
+    impl RunReporter {
+        fn wait_for_complete(&self) -> FileSearchSnapshot {
+            let (condvar, mutex) = &self.completed;
+            let mut completed = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*completed {
+                completed = condvar
+                    .wait(completed)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            self.snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    fn paths(results: &FileSearchSnapshot) -> Vec<String> {
         results
             .matches
             .iter()
