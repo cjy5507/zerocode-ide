@@ -4,19 +4,18 @@ import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import 'answer_link.dart';
+import 'app_catalog.dart' show PageExcerpt;
 import 'app_input.dart';
 import 'phone_webview.dart';
 import 'screen_controls.dart';
 import 'screen_task.dart';
 import 'words.dart';
 
-/// Only the origin of the chosen site can stay in this view.
-bool allowsSearchPage(Uri start, String? url) {
-  final link = parseAnswerLink(url);
-  return link != null && link.uri.origin == start.origin;
-}
-
 const _excerptLimit = 4096;
+
+/// What an iPhone's engine says when a move makes way for another, and when
+/// this window refuses one. The page that is showing has not failed.
+const _notFailures = {-999, 102};
 
 /// Fixed, read-only code. Neither the model nor the site supplies commands.
 /// Read text painted in the viewport, skipping form fields and frames. The
@@ -51,8 +50,9 @@ const visibleSearchText =
 ''';
 
 /// WKWebView returns a string, Android WebView may JSON-quote it again.
-String? decodeSearchText(Object result, Uri start, String? current) {
-  if (!allowsSearchPage(start, current)) return null;
+PageExcerpt? decodeSearchText(Object result, String? current) {
+  final page = parseAnswerLink(current);
+  if (page == null) return null;
   Object? data = result;
   try {
     for (var i = 0; i < 2 && data is String; i++) {
@@ -64,7 +64,7 @@ String? decodeSearchText(Object result, Uri start, String? current) {
   }
   if (data is! Map || data['url'] != current) return null;
   final text = validateAppInputText(data['text']);
-  return text != null && text.length <= _excerptLimit ? text : null;
+  return text != null && text.length <= _excerptLimit ? (host: page.host, text: text) : null;
 }
 
 class AppSearchPage extends StatefulWidget {
@@ -82,12 +82,15 @@ class AppSearchPage extends StatefulWidget {
 class _AppSearchPageState extends State<AppSearchPage> {
   final _web = newPhoneWebView();
   final _controls = GlobalKey<ScreenControlsState>();
-  bool _loading = true;
+  // The page that is showing, null while one is on its way. A site may send a
+  // phone on to other addresses and a link may lead to another site: this is
+  // the one the window names, an AI is started on and shared text comes from.
+  Uri? _page;
+  int _moves = 0;
   bool _failed = false;
   bool _reading = false;
 
   bool get _active => mounted && widget.active();
-  bool _allowed(String? url) => _active && allowsSearchPage(widget.start, url);
 
   @override
   void initState() {
@@ -99,35 +102,41 @@ class _AppSearchPageState extends State<AppSearchPage> {
     if (mounted && !_failed) setState(() => _failed = true);
   }
 
+  void _leave() {
+    if (!_active) return _fail();
+    _moves++;
+    setState(() => _page = null);
+  }
+
+  /// A move is over. Only the engine knows where: after one that was refused or
+  /// made way for another, the page it started from is still the one showing.
+  Future<void> _arrive() async {
+    final move = _moves;
+    final url = await _web.currentUrl();
+    if (move != _moves) return;
+    final page = _active ? parseAnswerLink(url)?.uri : null;
+    page == null ? _fail() : setState(() => _page = page);
+  }
+
   Future<void> _open() async {
     try {
       await restrictPhoneWebView(_web);
       await _web.setNavigationDelegate(
         NavigationDelegate(
-          onNavigationRequest: (request) {
-            if (_allowed(request.url)) return NavigationDecision.navigate;
-            if (request.isMainFrame && (_loading || widget.task != null)) _fail();
-            return NavigationDecision.prevent;
-          },
-          onPageStarted: (url) {
-            if (!_allowed(url)) return _fail();
-            setState(() => _loading = true);
-          },
-          onUrlChange: (change) {
-            if (!_allowed(change.url)) _fail();
-          },
-          onPageFinished: (url) {
-            if (!_allowed(url)) return _fail();
-            setState(() => _loading = false);
-          },
+          // A page may try to open its app. Only that is refused: it stays.
+          onNavigationRequest: (request) => _active && parseAnswerLink(request.url) != null
+              ? NavigationDecision.navigate
+              : NavigationDecision.prevent,
+          onPageStarted: (_) => _leave(),
+          onPageFinished: (_) => _arrive(),
           onWebResourceError: (error) {
-            if (error.isForMainFrame == true) _fail();
+            if (error.isForMainFrame == true) _notFailures.contains(error.errorCode) ? _arrive() : _fail();
           },
           onHttpAuthRequest: (request) => request.onCancel(),
           onSslAuthError: (error) => error.cancel(),
         ),
       );
-      if (!_allowed(widget.start.toString())) return _fail();
+      if (!_active) return _fail();
       await _web.loadRequest(widget.start);
     } catch (_) {
       _fail();
@@ -136,34 +145,32 @@ class _AppSearchPageState extends State<AppSearchPage> {
 
   Future<void> _review() async {
     if (!_active) return _fail();
-    if (_reading || _loading || _failed) return;
+    if (_reading || _page == null || _failed) return;
     setState(() => _reading = true);
-    String? text;
+    PageExcerpt? excerpt;
     try {
       final url = await _web.currentUrl();
-      if (!_allowed(url)) return _fail();
       final result = await _web.runJavaScriptReturningResult(visibleSearchText);
-      if (url == await _web.currentUrl()) text = decodeSearchText(result, widget.start, url);
+      if (url == await _web.currentUrl()) excerpt = decodeSearchText(result, url);
     } catch (_) {
       // A page may be navigating or have no readable text.
     } finally {
       if (mounted) setState(() => _reading = false);
     }
-    if (!mounted || _failed || _loading || ModalRoute.of(context)?.isCurrent != true) return;
+    if (!mounted || _failed || _page == null || ModalRoute.of(context)?.isCurrent != true) return;
     if (!_active) return _fail();
-    final excerpt = text;
-    if (excerpt == null) {
+    final read = excerpt;
+    if (read == null) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(Words.of(context)('search.empty'))));
       return;
     }
     final reviewed = await Navigator.of(context).push<String>(
       MaterialPageRoute(
-        builder: (_) =>
-            SearchTextReview(host: widget.start.host, text: excerpt, draft: widget.draft, active: widget.active),
+        builder: (_) => SearchTextReview(host: read.host, text: read.text, draft: widget.draft, active: widget.active),
       ),
     );
     if (mounted && reviewed != null && ModalRoute.of(context)?.isCurrent == true) {
-      Navigator.pop(context, _active && !_failed ? reviewed : null);
+      Navigator.pop(context, _active && !_failed ? (host: read.host, text: reviewed) : null);
     }
   }
 
@@ -172,7 +179,10 @@ class _AppSearchPageState extends State<AppSearchPage> {
     final words = Words.of(context);
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.start.host, style: Theme.of(context).textTheme.titleMedium),
+        title: Text(
+          _page?.host ?? (_failed ? widget.start.host : words('page.loading')),
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
         actions: [
           if (widget.task == null)
             IconButton(
@@ -181,10 +191,8 @@ class _AppSearchPageState extends State<AppSearchPage> {
               onPressed: _reading
                   ? null
                   : () {
-                      setState(() {
-                        _loading = true;
-                        _failed = false;
-                      });
+                      _failed = false;
+                      _leave();
                       _open();
                     },
             ),
@@ -200,7 +208,7 @@ class _AppSearchPageState extends State<AppSearchPage> {
               )
             : Column(
                 children: [
-                  if (_loading && !_failed) LinearProgressIndicator(semanticsLabel: words('page.loading')),
+                  if (_page == null && !_failed) LinearProgressIndicator(semanticsLabel: words('page.loading')),
                   Expanded(
                     child: _failed
                         ? const Center(child: Icon(Icons.link_off))
@@ -214,13 +222,13 @@ class _AppSearchPageState extends State<AppSearchPage> {
                       constraints: BoxConstraints(
                         maxHeight: (MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom) * .42,
                       ),
-                      child: ScreenControls(key: _controls, task: task, web: _web, loading: _loading, failed: _failed),
+                      child: ScreenControls(key: _controls, task: task, web: _web, page: _page, failed: _failed),
                     )
                   else
                     Padding(
                       padding: const EdgeInsets.all(12),
                       child: FilledButton.icon(
-                        onPressed: _loading || _reading ? null : _review,
+                        onPressed: _page == null || _reading ? null : _review,
                         icon: const Icon(Icons.text_snippet_outlined),
                         label: Text(words('search.read')),
                       ),

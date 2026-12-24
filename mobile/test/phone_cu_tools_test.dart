@@ -378,7 +378,7 @@ void main() {
         expect(uri.host, 'app.catchtable.co.kr');
         expect(active() && draft, isTrue);
         localReviews++;
-        return 'Local text';
+        return (host: uri.host, text: 'Local text');
       };
       bridge.receive(
         jsonEncode({

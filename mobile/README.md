@@ -446,9 +446,13 @@ the highlighted control before approving a button press, selection or
 other input. Touch the page to take over. Keep sign-in, private forms
 and payments under your own control.
 
-This works inside the selected site without a PC. A result in chat quotes
-new text seen on the page after a tap. If the outcome is unclear, check
-the site before trying again to avoid submitting a request twice.
+This works without a PC. A site may send a phone on to other addresses, and
+a link to another site shows that site's name before you approve it. The
+title always names the site you are on. The AI reads nothing on another
+site until you tap **Start** there. A result in chat quotes new text seen on
+the page after a tap, and every ending leaves a link to the page you opened.
+If the outcome is unclear, check the site before trying again to avoid
+submitting a request twice.
 
 ### Optional screen control through a PC
 
@@ -913,8 +917,9 @@ simulator needs a signed application identity for Keychain access.
   WebView denies camera, microphone and location requests. Navigation away
   from the page is blocked. An unexpected page load stops the session's
   bridge. Confirmed answer links open outside this WebView.
-- A catalog search opens a separate WebView with no app bridge. Navigation
-  stays on the selected HTTPS origin. Reading an excerpt requires a tap,
+- A catalog search or a page task opens a separate WebView with no app
+  bridge. It opens public HTTPS addresses only, never another app, and its
+  title names the site that is showing. Reading an excerpt requires a tap,
   excludes input fields, and opens an editable native preview.
 - A web search sends its terms to Exa or Parallel over HTTPS, without a key
   or an account. No other part of the conversation goes with them. Exa also

@@ -88,7 +88,7 @@ Future<void> _start(
                 await Navigator.of(context).push<ScreenReport>(
                   MaterialPageRoute(
                     builder: (_) => Scaffold(
-                      body: ScreenControls(task: task, web: web, loading: false, failed: false),
+                      body: ScreenControls(task: task, web: web, page: Uri.parse(site), failed: false),
                     ),
                   ),
                 ),
@@ -248,7 +248,7 @@ void main() {
       await post(direct, {'action': 'send', 'text': 'private context'});
       await settled(direct);
       direct.runScreenTask = (task) async {
-        final step = await task.next(ScreenSnapshot.parse(jsonEncode(page))!, []);
+        final step = await task.next(ScreenSnapshot.parse(jsonEncode(page))!, [], 'example.com');
         expect(step.needsApproval, isTrue);
         return const ScreenReport(ScreenEnd.observed, evidence: 'Result from page', pageWords: Words('ko'));
       };
@@ -289,6 +289,41 @@ void main() {
       expect(provider.asked, hasLength(1));
       expect(phone.launched, isEmpty);
     });
+    test('a card says what would be done there, and that is the goal when the last words were only "again"', () async {
+      final direct = await phoneService(provider, grantAccess: true);
+      addTearDown(direct.dispose);
+      final goals = <String>[];
+      direct.runScreenTask = (task) async {
+        goals.add(task.goal);
+        return const ScreenReport(ScreenEnd.blocked, pageWords: Words('en'));
+      };
+      const place = 'https://example.com/map(old)?q=noodles';
+      for (final (tool, args, reason, link) in [
+        (
+          'url_open',
+          {'url': place, 'goal': 'Find noodles'},
+          'Find noodles',
+          '[example.com](https://example.com/map%28old%29?q=noodles)',
+        ),
+        (
+          'app_open',
+          {'app': 'youtube', 'query': 'noodles', 'goal': 'Play one'},
+          'noodles · Play one',
+          '[www.youtube.com](https://www.youtube.com/results?search_query=noodles)',
+        ),
+      ]) {
+        provider.replies.add(chatCall('c', tool, args));
+        await post(direct, {'action': 'send', 'text': 'again'});
+        final card = (await settled(direct))['pendingAction'];
+        expect(card['reason'], reason);
+        await post(direct, {'action': 'confirmTool', 'mode': 'screen', 'actionId': card['actionId']});
+        final said = (await settled(direct))['events'].last['text'] as String;
+        expect(said, startsWith('I can’t continue here.'));
+        // They can go on there themselves.
+        expect(said, endsWith(link));
+      }
+      expect(goals, ['Find noodles', 'Play one']);
+    });
     test('a new chat surface cannot continue actions or claim results from the old screen', () async {
       final direct = await phoneService(provider, grantAccess: true);
       addTearDown(direct.dispose);
@@ -302,7 +337,7 @@ void main() {
       expect(first.active(), isTrue);
       direct.pageOpen = () => true;
       expect(first.active(), isFalse);
-      expect((await first.next(ScreenSnapshot.parse(jsonEncode(page))!, [])).action, 'manual');
+      expect((await first.next(ScreenSnapshot.parse(jsonEncode(page))!, [], 'example.com')).action, 'manual');
       report.complete(const ScreenReport(ScreenEnd.observed, evidence: 'stale receipt'));
       final result = await settled(direct);
       expect(result['events'].last['text'], isNot(contains('stale receipt')));

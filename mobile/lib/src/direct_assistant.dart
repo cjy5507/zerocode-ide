@@ -2994,7 +2994,8 @@ class DirectAssistantService extends ChangeNotifier {
       'to pair a computer for local search, or ask a desktop agent to operate the phone.';
 
   static const _surfaceHint =
-      'When the user wants steps performed on a site, offer its public HTTPS page with url_open. '
+      'When the user wants steps performed on a site, offer its public HTTPS page with url_open, '
+      'and say in goal what to do there, with any text to type word for word. '
       'If you do not know the address, look it up. They can choose Use in Zero on the card, '
       'watch the steps and approve taps on this phone. No PC or external app control is needed. '
       'Do not ask for credentials or claim success before the site confirms it.';
@@ -3679,7 +3680,7 @@ class DirectAssistantService extends ChangeNotifier {
     return _ok(null, {'opened': true, 'web': opened == launch.web});
   }
 
-  Future<String?> _browse(Uri uri, {required bool draft, required bool Function() current}) async {
+  Future<PageExcerpt?> _browse(Uri uri, {required bool draft, required bool Function() current}) async {
     final open = searchBrowser;
     final epoch = _appAccessEpoch;
     final key = _key;
@@ -3692,7 +3693,8 @@ class DirectAssistantService extends ChangeNotifier {
     try {
       final result = await open(uri, active: active, draft: draft);
       if (!active()) throw const ToolUnavailableError();
-      return result == null ? null : validateAppInputText(result);
+      final text = validateAppInputText(result?.text);
+      return text == null ? null : (host: result!.host, text: text);
     } finally {
       _browsing = false;
     }
@@ -3709,8 +3711,8 @@ class DirectAssistantService extends ChangeNotifier {
     }
     final url = appById(id)!.launch(query).web!;
     try {
-      final text = await _browse(url, draft: true, current: () => _pending == null && _status != 'working');
-      return _ok(null, {'text': ?text});
+      final read = await _browse(url, draft: true, current: () => _pending == null && _status != 'working');
+      return _ok(null, {'text': ?read?.text});
     } on ToolUnavailableError {
       return _refuse('app-access-unavailable');
     }
@@ -4304,7 +4306,9 @@ class DirectAssistantService extends ChangeNotifier {
     }
     if (run != _run) return;
     if (!current()) report = const ScreenReport(ScreenEnd.stopped);
-    _recordAnswer(report.message(_words));
+    // However it ended, they can open that page themselves.
+    final address = start.toString().replaceAll('(', '%28').replaceAll(')', '%29');
+    _recordAnswer('${report.message(_words)}\n\n[${start.host}]($address)');
     _guest = null;
     _tool = null;
     _status = 'idle';
@@ -4399,7 +4403,7 @@ class DirectAssistantService extends ChangeNotifier {
           'target': pending.card.target,
           if (pending.card.targetIsKey) 'targetKey': true,
           'name': ?pending.card.name,
-          'reason': pending.card.detail,
+          'reason': [pending.card.detail, ?pending.card.goal].where((line) => line.isNotEmpty).join(' · '),
           'screenHost': ?_screenFromCard(pending)?.host,
           if (pending.spec.wire == 'clarify') ...{
             'kind': 'clarify',
@@ -4432,7 +4436,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (body['mode'] == 'screen') {
       final link = _screenFromCard(pending);
       final actor = _agent;
-      final goal = _log.reversed.where((item) => item['role'] == 'user').firstOrNull?['text'];
+      final goal = pending.card.goal ?? _log.reversed.where((item) => item['role'] == 'user').firstOrNull?['text'];
       if (!confirm ||
           link == null ||
           actor == null ||
@@ -5254,7 +5258,7 @@ class _Runtime implements ToolRuntime {
   }
 
   @override
-  Future<String?> browse(Uri start) => _service._browse(start, draft: false, current: () => allowed);
+  Future<PageExcerpt?> browse(Uri start) => _service._browse(start, draft: false, current: () => allowed);
 
   @override
   AlertOrigin get alertOrigin => (

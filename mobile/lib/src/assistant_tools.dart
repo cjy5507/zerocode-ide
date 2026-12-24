@@ -128,7 +128,7 @@ ToolOutput say(String text, {String? photo, Map<String, int>? storage, Map<Strin
 /// exact target, a name beside it, the detail it carries, and what the run
 /// needs that the card fixed (a picked folder, a launch address).
 class ToolCard {
-  const ToolCard(this.target, {this.name, this.detail = '', this.data, this.targetIsKey = false});
+  const ToolCard(this.target, {this.name, this.detail = '', this.data, this.targetIsKey = false, this.goal});
 
   /// What it reaches, exactly; empty when it reaches no one.
   final String target;
@@ -138,11 +138,14 @@ class ToolCard {
   final String? name;
   final String detail;
   final Object? data;
+
+  /// What would be done on the page it opens.
+  final String? goal;
 }
 
 /// What a tool reaches while it runs. The service builds one per run.
 abstract class ToolRuntime {
-  Future<String?> browse(Uri start);
+  Future<PageExcerpt?> browse(Uri start);
 
   /// The page's own phone actions, one at a time, retried while busy.
   Future<Reply> device(DeviceAction action, Map<String, dynamic> body);
@@ -865,6 +868,15 @@ Future<ToolOutput> _share(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _
   return say('Opened the share sheet for the person.');
 }
 
+/// The person may leave the page to their AI from its card. Said there, this is
+/// what it works on: their last words can be no more than "again".
+const _goal = ToolParam(
+  'goal',
+  'What the person wants done on that page, if anything.',
+  required: false,
+  maxLength: 200,
+);
+
 Future<ToolCard> _appCard(Map<String, dynamic> args, ToolRuntime rt) async {
   final app = appById(args['app'] as String)!;
   if (app.id == 'shortcuts' && rt.phone.platform != TargetPlatform.iOS) {
@@ -879,20 +891,27 @@ Future<ToolCard> _appCard(Map<String, dynamic> args, ToolRuntime rt) async {
     targetIsKey: true,
     detail: query ?? '',
     data: app.launch(query),
+    goal: args['goal'] as String?,
   );
 }
 
 Future<ToolCard> _searchCard(Map<String, dynamic> args, ToolRuntime rt) async {
   final card = await _appCard(args, rt);
   final target = (card.data! as AppLaunch).web!;
-  return ToolCard(card.target, targetIsKey: true, detail: '${target.host} · ${card.detail}', data: target);
+  return ToolCard(
+    card.target,
+    targetIsKey: true,
+    detail: '${target.host} · ${card.detail}',
+    data: target,
+    goal: card.goal,
+  );
 }
 
 Future<ToolOutput> _browse(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
   final uri = card!.data! as Uri;
   final excerpt = await rt.browse(uri);
   if (excerpt == null) return say('No page text was shared. Do not assume a result or open another page.');
-  return say(jsonEncode({'source': uri.host, 'untrustedPageText': excerpt}));
+  return say(jsonEncode({'source': excerpt.host, 'untrustedPageText': excerpt.text}));
 }
 
 Future<ToolCard> _mapsCard(Map<String, dynamic> args, ToolRuntime rt) async {
@@ -905,7 +924,7 @@ Future<ToolCard> _urlCard(Map<String, dynamic> args, ToolRuntime rt) async {
   if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
     throw const ToolInputError('url must be one https address.');
   }
-  return ToolCard(uri.toString(), data: AppLaunch(uri));
+  return ToolCard(uri.toString(), data: AppLaunch(uri), goal: args['goal'] as String?);
 }
 
 Future<ToolOutput> _search(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
@@ -1764,6 +1783,7 @@ final assistantTools = <ToolSpec>[
     params: [
       ToolParam('app', 'Search provider.', choices: searchableApps),
       const ToolParam('query', 'Search terms, without private information.', maxLength: appQueryLimit),
+      _goal,
     ],
     prepare: _searchCard,
     run: _browse,
@@ -1779,6 +1799,7 @@ final assistantTools = <ToolSpec>[
     params: [
       ToolParam('app', 'App ID. Shortcuts requires iOS.', choices: [for (final app in appCatalog) app.id]),
       ToolParam('query', 'Only for ${searchableApps.join(", ")}.', required: false, maxLength: appQueryLimit),
+      _goal,
     ],
     prepare: _appCard,
     run: _launch,
@@ -1800,7 +1821,7 @@ final assistantTools = <ToolSpec>[
     tier: 2,
     confirm: true,
     description: "Opens one https web address in the phone's browser after the person confirms it.",
-    params: [ToolParam('url', 'The https address.', maxLength: 2000)],
+    params: [ToolParam('url', 'The https address.', maxLength: 2000), _goal],
     prepare: _urlCard,
     run: _launch,
   ),

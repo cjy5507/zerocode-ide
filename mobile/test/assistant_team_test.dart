@@ -1042,7 +1042,7 @@ void main() {
       expect(uri.host, 'app.catchtable.co.kr');
       expect(uri.queryParameters['keywordSearch'], 'lunch');
       reviews++;
-      return 'reviewed text';
+      return (host: uri.host, text: 'reviewed text');
     };
     anthropic.replies
       ..add([

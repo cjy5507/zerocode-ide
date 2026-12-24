@@ -196,9 +196,13 @@ class AppLaunch {
   }
 }
 
+/// Page text the person chose to share, and the site it was on.
+typedef PageExcerpt = ({String host, String text});
+
 /// The native browser accepts only a search from the installed catalog.
 /// The page sees neither the local assistant bridge nor device credentials.
-typedef SearchBrowser = Future<String?> Function(Uri start, {required bool Function() active, required bool draft});
+typedef SearchBrowser =
+    Future<PageExcerpt?> Function(Uri start, {required bool Function() active, required bool draft});
 
 /// Directions in the phone's own maps app: Apple Maps on iOS, Google Maps
 /// elsewhere, both as https addresses the app answers.

@@ -4513,7 +4513,9 @@ export async function testPhonePage(browser, ok) {
       const fixture = '<meta name="viewport" content="width=device-width"><p>좌석을 골라 주세요</p>' +
         '<input aria-label="검색어" type="search"><button id="change">검색</button>' +
         '<button id="choose" onclick="document.querySelector(\'output\').textContent=\'선택 완료\'">4인석</button>' +
-        '<a href="https://example.net/page">다른 사이트</a>' +
+        '<a href="https://example.net/page" target="_blank">다른 사이트</a>' +
+        '<a href="sample-app://open">앱 열기</a><a href="https://example.net/file" download>파일</a>' +
+        '<a href="https://' + "a".repeat(60) + "." + "b".repeat(30) + '.example.net/">긴 주소</a>' +
         '<button hidden>숨긴 버튼</button><button disabled>없는 버튼</button><output></output>';
       const phone = await appPhone(browser,{ string:fixture,channel:false,clock:false,viewport:{width:390,height:780}});
       const {page} = phone;
@@ -4524,7 +4526,7 @@ export async function testPhonePage(browser, ok) {
       try {
         const before = await read();
         ok("only visible enabled controls are addressable", before.state==="ready" &&
-          before.controls.map(item=>item.title).join() === "검색어,검색,4인석" &&
+          before.controls.map(item=>item.title).join() === "검색어,검색,4인석,다른 사이트 · example.net" &&
           !await page.evaluate(()=>!!window.ZeroIDEApp), JSON.stringify(before));
         const action = (kind,ref) => ({action:kind,ref,...before.controls[ref]});
         const filled = await step({...action("fill",0),text:"한식"});
@@ -4541,6 +4543,17 @@ export async function testPhonePage(browser, ok) {
         const replay = await step(action("tap",2));
         ok("one tap updates the screen and the same instruction cannot be replayed", tapped.state==="acted" &&
           replay.state==="changed" && (await read()).lines.includes("선택 완료"));
+        await page.setContent(`<a href="https://example.net/a">${"가게 ".repeat(60)}</a>`);
+        const far = (await read()).controls[0];
+        ok("a link to another site keeps that site's name whole however long its own is",
+          far.title.length === 96 && far.title.endsWith(" · example.net") && far.kind === "link", JSON.stringify(far));
+        await page.setContent(`<button>${"가".repeat(95)}😀</button><a href="tel:0">전화</a>` +
+          '<a href="javascript:void(document.querySelector(\'output\').textContent=\'열림\')">한 곳</a><output></output>');
+        const place = await read();
+        ok("a link that runs the page's own code is a button, one that calls is not offered, and no emoji is cut in half",
+          place.controls.map(item => item.kind + item.title).join() === `button${"가".repeat(95)},button한 곳` &&
+          (await step({ action: "tap", ref: 1, ...place.controls[1] })).state === "acted" &&
+          await page.locator("output").textContent() === "열림", JSON.stringify(place));
         await page.setContent('<select aria-label="인원"><option>2명</option><option disabled>3명</option><option>4명</option></select>');
         const pick = await read();
         const option = await step({action:"tap",ref:0,...pick.controls[0]});
@@ -6527,7 +6540,7 @@ export async function testPhonePage(browser, ok) {
           Math.abs(parseFloat(pins[0][0]) - 80 / size.width * 100) < .01 &&
           Math.abs(parseFloat(pins[1][1]) - 90 / size.height * 100) < .01,
           JSON.stringify({ size, pins }));
-        const rows = await frame.locator(".work-places-row").allInnerTexts();
+        const rows = (await frame.locator(".work-places-row").allInnerTexts()).map((one) => one.trim());
         ok("a place that is gone leaves the list, and the rest are numbered as they stand",
           rows.length === 2 && rows[0].startsWith("1") && rows[1].startsWith("2") && (await frame.boundingBox()).height <= room,
           JSON.stringify(rows));
@@ -11222,7 +11235,7 @@ export async function testPhonePage(browser, ok) {
           await answer(endpoint, 200, { ...pc, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
           const beforeTap = await actions("options");
           await page.locator(".work-private .work-options").click();
-          const listed = await sheet.locator(".work-model-list .work-choice").allInnerTexts();
+          const listed = (await sheet.locator(".work-model-list .work-choice").allInnerTexts()).map((one) => one.trim());
           const hasStatus = await sheet.locator(".work-model-status").isVisible();
           const hasRetry = await sheet.locator('[data-model-retry="true"]').count();
           await answer(endpoint, 200, { ...pc, page: null });
