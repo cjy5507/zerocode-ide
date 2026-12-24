@@ -102,10 +102,22 @@ class AssistantNative {
   /// Takes back the notification of every routine that is not among [ids].
   Future<void> keepRoutines(List<String> ids) => _call<void>('keepRoutines', {'ids': ids});
 
-  /// The words of [bytes] in an older character set, such as EUC-KR. Null when
-  /// the phone does not know that one.
-  Future<String?> decodeText(List<int> bytes, String charset) =>
-      _call<String>('decodeText', {'bytes': Uint8List.fromList(bytes), 'charset': charset});
+  // Who names one of these uses letters that Windows added to it later.
+  static const _grownInto = {'euc-kr': 'windows-949', 'gb2312': 'gb18030', 'shift_jis': 'windows-31j'};
+
+  /// The words in [bytes]. What reads as UTF-8 is UTF-8, whatever [charset]
+  /// says; an older set, such as EUC-KR, the phone reads itself.
+  Future<String> words(List<int> bytes, String? charset) async {
+    try {
+      return utf8.decode(bytes);
+    } on FormatException {
+      final set = charset?.toLowerCase();
+      final text = set == null
+          ? null
+          : await _call<String>('decodeText', {'bytes': Uint8List.fromList(bytes), 'charset': _grownInto[set] ?? set});
+      return text ?? utf8.decode(bytes, allowMalformed: true);
+    }
+  }
 
   /// Hears that the person pressed one of the notifications while the app
   /// runs; [takeAlertTap] says which.
@@ -468,9 +480,6 @@ class SafeHttp {
   static final _htmlTag = RegExp(r'</?[a-zA-Z!][^>]*>');
   static final _whitespace = RegExp(r'\s+');
   static final _charset = RegExp(r'''<meta\b[^>]*\bcharset=["']?([\w-]+)''', caseSensitive: false);
-
-  // A page that names one of these holds letters Windows added to it later.
-  static const _grownInto = {'euc-kr': 'windows-949', 'gb2312': 'gb18030', 'shift_jis': 'windows-31j'};
   static final _entity = RegExp(r'&([a-zA-Z]+|#\d+|#[xX][0-9a-fA-F]+);');
 
   static const _namedEntities = {
@@ -666,7 +675,9 @@ class SafeHttp {
       final moved = raw.moved == null || moves == 0 ? null : Uri.tryParse(raw.moved!);
       return moved == null ? null : _fetchPage(uri.resolveUri(moved), lookupHost, moves - 1);
     }
-    final body = await _words(bytes, raw.type?.charset);
+    final charset =
+        raw.type?.charset ?? _charset.firstMatch(latin1.decode(bytes.take(4096).toList()))?.group(1);
+    final body = await _native.words(bytes, charset);
     final mime = raw.type?.mimeType.toLowerCase() ?? '';
     // A binary document isn't a successfully read page. Keep the original
     // link for the system viewer and never put raw bytes in a prompt.
@@ -697,17 +708,6 @@ class SafeHttp {
       'text': text,
       'truncated': truncated,
     });
-  }
-
-  /// Whatever a page calls it, words that read as UTF-8 are UTF-8.
-  Future<String> _words(List<int> bytes, String? charset) async {
-    try {
-      return utf8.decode(bytes);
-    } on FormatException {
-      final named = (charset ?? _charset.firstMatch(latin1.decode(bytes.take(4096).toList()))?.group(1))?.toLowerCase();
-      return (named == null ? null : await _native.decodeText(bytes, _grownInto[named] ?? named)) ??
-          utf8.decode(bytes, allowMalformed: true);
-    }
   }
 
   static String _extractReadableHtml(String html) {
