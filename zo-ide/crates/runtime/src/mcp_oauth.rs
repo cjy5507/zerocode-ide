@@ -321,8 +321,9 @@ fn save_registered_client(server_name: &str, client: &RegisteredClient) -> io::R
 /// declared an `oauth` block.
 ///
 /// `scopes` are the ones the consent page is asked for, named on the command
-/// line (`zo mcp login <name> --scopes a,b`). An empty `scopes` leaves whatever
-/// the config or discovery decided.
+/// line (`zo mcp login <name> --scopes a,b`). The consent page asks for them, so
+/// no cached token stands in for it. An empty `scopes` leaves whatever the
+/// config or discovery decided.
 pub fn authenticate_mcp_server_remote_with_scopes(
     server_name: &str,
     remote: &McpRemoteServerConfig,
@@ -333,7 +334,7 @@ pub fn authenticate_mcp_server_remote_with_scopes(
     // discovery is attempted. Only the server knows of a token it took back, or
     // of the end of one it gave without a date.
     let cached = load_mcp_oauth_token(server_name, &remote.url).ok().flatten();
-    if let Some(token) = &cached {
+    if let Some(token) = cached.as_ref().filter(|_| scopes.is_empty()) {
         let refused = |token: &str| run_http(probe_oauth_challenge(&remote.url, Some(token))).is_ok();
         if !is_mcp_token_expired(token) && !refused(&token.access_token) {
             return McpAuthResult::AlreadyAuthenticated {
@@ -1833,6 +1834,27 @@ mod tests {
         let result = authenticate_mcp_server_remote_with_scopes("srv", &remote, &[], &NoBrowser);
 
         assert!(matches!(result, McpAuthResult::Failed { .. }), "{result:?}");
+    }
+
+    /// Only the consent page can grant more, so a login that names scopes goes
+    /// there although the cached token still works.
+    #[test]
+    fn a_login_that_names_scopes_does_not_stop_at_a_good_token() {
+        let home = OwnHome::new();
+        let base = spawn_mock_server(|_base| {
+            |_method: &str, _path: &str, _body: &str| -> MockResponse { MockResponse::ok_empty() }
+        });
+        let remote = a_remote_at(&format!("{base}/mcp"));
+        home.hold(&serde_json::json!({"accessToken": "a-good-one", "serverUrl": remote.url}));
+        let login = |scopes: &[String]| {
+            authenticate_mcp_server_remote_with_scopes("srv", &remote, scopes, &NoBrowser)
+        };
+
+        let result = login(&[]);
+        assert!(matches!(result, McpAuthResult::AlreadyAuthenticated { .. }), "{result:?}");
+        let result = login(&["write".to_string()]);
+        assert!(matches!(result, McpAuthResult::Failed { .. }), "{result:?}");
+        assert_eq!(home.held()["accessToken"], "a-good-one");
     }
 
     /// A server may answer a refresh with a new access token alone. What it left
