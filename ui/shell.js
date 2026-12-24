@@ -219,7 +219,7 @@ const paneLedger = new Map();
  * conversation comes back under another login. The whole list every time: pushed as it moves (`pane:choices`), and on
  * the rows the backend keeps for a window that was not listening (`pane_agents`). Such a pane is shown as one that waits
  * for the person (`shownPaneState`); its hook's own state stands as it was, since that is what a send asks. */
-const paneChoices = new Set();
+const paneChoices = paneLifecycle.set("paneChoices");
 function notePaneChoices(terms) {
   if (terms.length === paneChoices.size && terms.every((term) => paneChoices.has(term))) return;
   paneChoices.clear();
