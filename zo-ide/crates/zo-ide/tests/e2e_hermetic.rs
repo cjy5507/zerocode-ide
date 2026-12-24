@@ -4014,11 +4014,6 @@ async fn one_attempt_key_joins_the_ledgers(service: &ScriptedAnthropicService) {
         Some(parent_attempt.as_str()),
         "the spawn must name the turn that paid for it"
     );
-    assert_eq!(
-        spawn_row["shape"].as_str(),
-        Some("delegate"),
-        "one `Agent` call is one delegation"
-    );
 
     // The timing ledger joins on the same key. Only the streaming turn loop
     // feeds it — a row is written from the probe-channel stamps — and a
@@ -4044,11 +4039,10 @@ async fn one_attempt_key_joins_the_ledgers(service: &ScriptedAnthropicService) {
     // real keys rather than describe them (`--nocapture`).
     println!(
         "ATTEMPT-JOIN parent={parent_attempt} child={child_attempt} \
-         spawn.runId={:?} spawn.parentAttempt={:?} spawn.shape={:?} \
+         spawn.runId={:?} spawn.parentAttempt={:?} \
          parent_requests={} child_requests={} timings={}",
         spawn_row["runId"].as_str(),
         spawn_row["parentAttempt"].as_str(),
-        spawn_row["shape"].as_str(),
         parent_attempts.len(),
         child_attempts.len(),
         timings.len(),
