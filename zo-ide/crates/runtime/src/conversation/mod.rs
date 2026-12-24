@@ -1108,8 +1108,7 @@ pub struct ConversationRuntime<C, T> {
     /// Stable logical workspace directory for this session, used to root the
     /// durable external traces (`.zo/turns/`). `None` falls
     /// back to the live process cwd. This must be set when the process cwd can
-    /// diverge from the workspace — e.g. `EnterWorktree` calls `set_current_dir`,
-    /// and `zo serve` keeps multiple sessions alive across cwd changes — so
+    /// diverge from the workspace — `EnterWorktree` calls `set_current_dir` — so
     /// the trace *producers* write to the same `.zo/` their *readers* later
     /// read. See [`Self::set_workspace_cwd`].
     workspace_cwd: Option<std::path::PathBuf>,

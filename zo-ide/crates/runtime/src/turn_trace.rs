@@ -243,8 +243,8 @@ fn now_ms() -> u64 {
 ///
 /// `cwd` is already the authoritative trace root: callers pass
 /// `ConversationRuntime::trace_cwd()`, the single resolver that honors `ZO_TRACE_ROOT`
-/// (and the stable workspace cwd for the TUI / `zo serve`). `turn_trace` must
-/// not second-guess it with a competing project-state resolver, or the traces
+/// (and the stable workspace cwd for the TUI). `turn_trace` must not
+/// second-guess it with a competing project-state resolver, or the traces
 /// would land apart from the other state rooted at `trace_cwd`.
 fn log_path(cwd: &Path, session_id: &str) -> PathBuf {
     let stem: String = session_id

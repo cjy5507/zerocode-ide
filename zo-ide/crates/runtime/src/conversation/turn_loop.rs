@@ -162,10 +162,9 @@ where
     T: ToolExecutor,
 {
     /// Set the stable logical workspace directory used to root durable external
-    /// traces (`.zo/turns/`). Hosts whose process cwd can diverge from the
-    /// workspace — the interactive TUI (where `EnterWorktree` chdirs) and
-    /// `zo serve` (many sessions, one process) — must call this so trace
-    /// producers and their readers agree on one `.zo/`.
+    /// traces (`.zo/turns/`). A host whose process cwd can diverge from the
+    /// workspace — the interactive TUI, where `EnterWorktree` chdirs — must call
+    /// this so trace producers and their readers agree on one `.zo/`.
     pub fn set_workspace_cwd(&mut self, cwd: std::path::PathBuf) {
         self.hook_runner.set_cwd(&cwd);
         if self.last_observed_cwd.is_none() {

@@ -1043,8 +1043,7 @@ pub fn status_card(status: &StatusSnapshot, cwd: &Path) -> StatusCard {
         cwd: cwd.to_string_lossy().into_owned(),
         ctx_tokens: status.context_tokens as u64,
         context_window: api::context_window_for_model(&status.model),
-        // 이 트리에는 git 조회가 없다. `zo serve` 의 `SessionInfo` 자리를
-        // 비워 두되 필드는 지운다 — 없는 값을 지어내지 않는다.
+        // 이 트리에는 git 조회가 없다 — 없는 값을 지어내지 않는다.
         git_branch: None,
         account: crate::runtime_support::account_facts_for_model(&status.model).map(
             |facts| AccountCard {

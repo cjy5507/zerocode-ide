@@ -652,12 +652,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// `zo serve` rehydration enumerates only the in-tree `.zo/sessions/`
-    /// `*.jsonl` transcripts — never the ephemeral one-shot dir, never
-    /// non-session files. (`ZO_SESSION_ROOT` overrides the Project dir, so
-    /// this exercises the real path without touching the working tree.)
-
-
     #[test]
     fn empty_session_root_falls_back_to_scoped_zo_paths() {
         let _guard = crate::test_env_lock();
