@@ -549,8 +549,9 @@ void main() {
 
   test('what stands under an answer begins with the pages it links', () {
     String at(int page) => 'https://example.com/$page';
+    final found = [1, for (var next = 10; next < 22; next++) next];
     final evidence = WebEvidence()
-      ..add(jsonEncode({'results': [for (final page in [1, for (var next = 10; next < 22; next++) next]) {'url': at(page)}]}))
+      ..add(jsonEncode({'results': [for (final page in found) {'url': at(page), 'title': 'Page $page'}]}))
       ..add(jsonEncode({'url': at(20), 'text': 'words'}), asked: at(20));
     List<int> under(String answer) => [
       for (final row in evidence.under(answer)) int.parse(row['url']!.split('/').last),
@@ -558,10 +559,15 @@ void main() {
     expect(under('Try [one](${at(21)}) or [two](${at(12)}).'), [12, 21, 20, 1, 10, 11, 13, 14]);
     expect(under('No link.'), [20, 1, 10, 11, 12, 13, 14, 15]);
 
-    // A page that moved is one page, by whichever address the answer links it.
-    evidence.add(jsonEncode({'url': at(30), 'text': 'words'}), asked: at(11));
-    expect(under('No link.'), [20, 30, 1, 10, 12, 13, 14, 15]);
-    expect(under('Try [it](${at(11)}).'), [30, 20, 1, 10, 12, 13, 14, 15]);
+    // A page that moved is one page, by whichever address the answer links it. One that a search found
+    // stays as it was found: where it moved to may be a sign-in page.
+    evidence
+      ..add(jsonEncode({'url': at(30), 'title': 'Sign in', 'text': 'words'}), asked: at(21))
+      ..add(jsonEncode({'url': at(41), 'title': 'New home', 'text': 'words'}), asked: at(40));
+    expect(under('No link.'), [20, 21, 41, 1, 10, 11, 12, 13]);
+    expect(under('Try [it](${at(30)}).'), [21, 20, 41, 1, 10, 11, 12, 13]);
+    expect(under('Try [it](${at(40)}).'), [41, 20, 21, 1, 10, 11, 12, 13]);
+    expect([for (final row in evidence.under('').take(3)) row['title']], [null, 'Page 21', 'New home']);
   });
 
   test('only a successful tool read upgrades a result, and a local-only account reads the page too', () async {

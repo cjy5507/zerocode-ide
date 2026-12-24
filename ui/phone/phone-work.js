@@ -772,22 +772,20 @@ self.phoneWork = function phoneWork(context) {
   const atBottom = (log) => log.scrollHeight - log.clientHeight - log.scrollTop < PIN_GAP;
   function follower(log, opening) {
     let unread = 0;
-    let stayed = null;
+    // The box the log stopped at, and how far down that was.
+    let stop = null;
+    let stayed = 0;
     // How far to scroll for `box` to stand first, clear of the fade there.
-    const topOf = (box) => log.scrollTop + box.getBoundingClientRect().top - log.getBoundingClientRect().top -
-      parseFloat(getComputedStyle(log).paddingTop);
-    const start = () => {
-      const box = opening?.();
-      return box?.offsetHeight ? topOf(box) : Infinity;
-    };
+    const topOf = (box) => box?.offsetHeight ? log.scrollTop + box.getBoundingClientRect().top -
+      log.getBoundingClientRect().top - parseFloat(getComputedStyle(log).paddingTop) : Infinity;
     // Where the reader is: "start" at the opening the log stopped at, "end" at
     // the last line, false anywhere else.
-    const stands = () => stayed !== null && Math.abs(log.scrollTop - stayed) < 2 ? "start" : atBottom(log) && "end";
+    const stands = () => stop && Math.abs(log.scrollTop - stayed) < 2 ? "start" : atBottom(log) && "end";
     // "start" for one who follows and is yet to pass an opening, "end" for one
     // who went on past it to the end.
     const pinned = () => {
       const at = log.clientHeight === height ? stands() : held;
-      return at === "end" && log.scrollTop <= start() ? "start" : at;
+      return at === "end" && log.scrollTop <= topOf(opening?.()) ? "start" : at;
     };
     const end = () => {
       log.scrollTop = log.scrollHeight;
@@ -819,7 +817,7 @@ self.phoneWork = function phoneWork(context) {
     // side breaks its lines anew: a reader at its end or at an opening stays there.
     new ResizeObserver(() => {
       height = log.clientHeight;
-      const top = held === "start" ? start() : Infinity;
+      const top = held === "start" ? topOf(stop) : Infinity;
       if (held === "end") log.scrollTop = log.scrollHeight;
       else if (top < Infinity) {
         log.scrollTop = top;
@@ -839,12 +837,16 @@ self.phoneWork = function phoneWork(context) {
         seen();
       },
       settle(follows, arrived = 0) {
-        stayed = null;
+        const box = follows && opening?.(stop);
+        stop = null;
         if (follows) {
-          const top = start();
+          const top = topOf(box);
           const stays = top < log.scrollHeight - log.clientHeight && (follows !== "end" || log.scrollTop <= top);
           log.scrollTop = stays ? top : log.scrollHeight;
-          if (stays) stayed = log.scrollTop;
+          if (stays) {
+            stop = box;
+            stayed = log.scrollTop;
+          }
           unread = 0;
         } else unread += arrived;
         seen();

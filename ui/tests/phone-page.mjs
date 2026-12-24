@@ -3709,6 +3709,11 @@ export async function testPhonePage(browser, ok) {
         const done = await at();
         ok("the finished answer moves nothing and counts nothing the person has before them",
           first(done) && await down.getAttribute("aria-label") === await said(page, "work.new"), JSON.stringify(done));
+        await page.locator('.work-nav button[data-tab="list"]').click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        const found = await at();
+        ok("coming back from another tab finds the question where it stood", first(found), JSON.stringify(found));
+        await told(4, [], "", "idle");
         await ask("셋째 질문");
         await told(5, [{ role: "user", text: "셋째 질문" }], lines(20));
         await down.click();
@@ -3728,8 +3733,10 @@ export async function testPhonePage(browser, ok) {
           el.getBoundingClientRect().top - parseFloat(getComputedStyle(el).paddingTop)));
         ok("under a long question the answer itself comes first", Math.abs(under) < 2, String(under));
         await told(8, [{ role: "assistant", text: lines(30) }], "", "idle");
-        await ask("넷째 질문");
-        await told(9, [{ role: "user", text: "넷째 질문" }], lines(30));
+        // Short enough for a whole view, too long for what a turned phone or a keyboard leaves of it.
+        const middling = "넷째 질문입니다. ".repeat(6).trim();
+        await ask(middling);
+        await told(9, [{ role: "user", text: middling }], lines(30));
         // The long question above takes fewer lines on a wide screen.
         const upright = page.viewportSize();
         const turned = async (size) => {
@@ -3741,8 +3748,12 @@ export async function testPhonePage(browser, ok) {
         await told(9, [], lines(32));
         const on = await at();
         const again = await turned(upright);
-        ok("a phone turned on its side and back keeps the question it stopped at", first(wide) && first(on) && first(again),
-          JSON.stringify({ wide, on, again }));
+        const typing = await turned({ width: upright.width, height: 420 });
+        await told(9, [], lines(34));
+        const more = await at();
+        await turned(upright);
+        ok("a phone turned on its side and back, or typed on, keeps the question it stopped at while the answer goes on",
+          [wide, on, again, typing, more].every(first), JSON.stringify({ wide, on, again, typing, more }));
         await log.evaluate((el) => { el.scrollTop += 200; });
         await told(10, [{ role: "assistant", text: lines(40) }], "", "idle");
         ok("an answer read while it was written is no new record when it ends", await down.isVisible() &&
@@ -4288,6 +4299,18 @@ export async function testPhonePage(browser, ok) {
           JSON.stringify(marks) === '[true,null,null,"남의 글",true]' && !phone.faults.length, JSON.stringify([marks, phone.faults]));
 
         await menu.click();
+        await page.locator("[data-web-action]").click();
+        await field.fill("정류장");
+        await sheet.locator(".work-primary").click();
+        await answer(endpoint, 200, { ...fresh, key: `web${turn}`, sources: [{ url, kind: "search", title: "시간표" }] });
+        await sheet.locator(".work-web-source").click();
+        await answer("openLink", 503, null);
+        await sheet.locator("header .work-icon").click();
+        const unopened = page.locator(".work-private").getByText(await said(page, "link.failed"), { exact: true });
+        const told = await unopened.isVisible();
+        await menu.click();
+        ok("a found link that did not open says so once its sheet is closed, until the next press", told && !await unopened.count(),
+          String(told));
         await page.locator("[data-file-action]").click();
         await answer("pickDocument", 200, { photo: "/9j/AAAA" });
         ok("a document that is a picture is attached as one", await page.locator(".work-private .work-attachment img").isVisible() &&
@@ -5408,13 +5431,24 @@ export async function testPhonePage(browser, ok) {
         await reply("idle",[{role:"assistant",text:"두 번째가 더 저렴해요." + "\n\n배송비까지 더한 값입니다.".repeat(30)}],2);
         ok("completed work folds once without adding a duplicate activity list", !await panel.evaluate(el=>el.open) &&
           !await page.locator(".work-turn-log").count() && !phone.faults.length);
-        const top = await page.locator(".work-private .work-log").evaluate(el => Math.round(
+        const asked = () => page.locator(".work-private .work-log").evaluate(el => Math.round(
           el.querySelector('.work-message[data-role="user"]').getBoundingClientRect().top - el.getBoundingClientRect().top -
           parseFloat(getComputedStyle(el).paddingTop)));
+        const top = await asked();
         ok("the question, the folded work and the start of a long conclusion stand together", Math.abs(top) < 2, String(top));
         if (process.env.PHONE_SHOTS) await page.screenshot({path:join(process.env.PHONE_SHOTS,"adaptive-result.png")});
         await panel.locator("summary").first().click();
         ok("the original reply is one tap away", (await panel.innerText()).includes("가격을 확인했어요."));
+        await page.setViewportSize({ width: 320, height: 480 });
+        await page.waitForTimeout(200);
+        const typed = await asked();
+        await page.clock.runFor(5000);
+        await answer("/api/panes",200,{...listOf(NOW,false,[]),workVersion:2,assistant:{...agent,noted:"2.1"}});
+        await answer(path,200,{...agent,page:{status:"idle",events:[],next:2,team,noted:{id:"2.1",kept:["알뜰한 쪽을 고름"],dropped:[]}}});
+        const noted = await asked();
+        ok("neither a keyboard nor what the phone notes takes the opened work from before its reader",
+          Math.abs(typed) < 2 && Math.abs(noted) < 2 && await page.locator(".work-private .work-log .work-learned").count() === 1 &&
+          !phone.faults.length, JSON.stringify({ typed, noted, faults: phone.faults }));
       } finally { await phone.close(); }
     });
 
@@ -6539,6 +6573,28 @@ export async function testPhonePage(browser, ok) {
           pieces.length === 2 && pieces.every((piece) => piece.whole) &&
           pieces[0].text === "가".repeat(44) && pieces[1].text === "나".repeat(20) && !phone.faults.length,
           JSON.stringify({ pieces, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a press that fails before an AI is chosen says so until the next one", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const board = (...names) => ({ ...listOf(NOW, false, []), workVersion: 2,
+        assistant: { key: "pick", scope: "mine", providers: names.map((name) => ({ id: name.toLowerCase(), name })) } });
+      const choice = page.locator(".work-choices [data-provider-id]");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board("First"));
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await choice.click();
+        await answer("/api/assistant", 409, { error: "assistant-busy" });
+        const note = page.locator(".work-private").getByText(await said(page, "assistant.changed"), { exact: true });
+        const told = await note.isVisible();
+        await answer("/api/panes", 200, board("First", "Second"));
+        const kept = await choice.count() === 2 && await note.isVisible();
+        await choice.first().click();
+        ok("an AI that could not be chosen is told of, also over a list drawn anew, and until the next press",
+          told && kept && !await note.count() && !phone.faults.length, JSON.stringify({ told, kept, faults: phone.faults }));
       } finally { await phone.close(); }
     });
 

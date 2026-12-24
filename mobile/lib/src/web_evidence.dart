@@ -8,8 +8,8 @@ class WebEvidence {
   static const limit = 8;
   final _rows = <String, Map<String, String>>{};
 
-  /// What a page that has moved was asked for by.
-  final _asked = <String, String>{};
+  /// The other address of a page that has moved.
+  final _moved = <String, String>{};
 
   List<Map<String, String>> get rows => _rows.values.take(limit).toList(growable: false);
   List<String> get urls => _rows.keys.take(limit).toList(growable: false);
@@ -19,7 +19,7 @@ class WebEvidence {
   List<Map<String, String>> under(String answer) {
     bool linked(String? url) => url != null && answer.contains('($url)');
     int rank(Map<String, String> row) =>
-        linked(row['url']) || linked(_asked[row['url']]) ? 0 : (row['kind'] == 'page' ? 1 : 2);
+        linked(row['url']) || linked(_moved[row['url']]) ? 0 : (row['kind'] == 'page' ? 1 : 2);
     return [
       for (var at = 0; at < 3; at++) ..._rows.values.where((row) => rank(row) == at),
     ].take(limit).toList(growable: false);
@@ -40,10 +40,14 @@ class WebEvidence {
     if (result is! Map) return;
     if (asked != null) {
       final text = result['text'];
-      if (text is! String || text.trim().isEmpty || !_record(result, read: true)) return;
-      if (result['url'] case final String url when url != asked) {
-        _rows.remove(asked);
-        _asked[url] = asked;
+      final url = result['url'];
+      // A page that has moved stays as a search found it: it may have moved to a sign-in page.
+      final found = url == asked ? null : _rows[asked];
+      if (text is! String || text.trim().isEmpty || !_record({...result, ...?found}, read: true)) return;
+      if (url is String && url != asked) {
+        if (found != null) _rows.remove(url);
+        _moved[url] = asked;
+        _moved[asked] = url;
       }
       excerpt = text;
       truncated = result['truncated'] == true;

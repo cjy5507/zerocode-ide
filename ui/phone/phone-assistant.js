@@ -258,7 +258,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     note.hidden = !key;
   };
   // What one press could not do stays written until the person does the next
-  // thing. A `failure` set elsewhere is the conversation's own and stays longer.
+  // thing in the conversation: a sheet and the team's home cover the note.
+  // A `failure` set elsewhere is the conversation's own and stays longer.
   let missed = "";
   const fail = (key) => {
     if (!visible) return;
@@ -266,7 +267,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintInput();
   };
   addEventListener("click", (event) => {
-    if (!missed || !event.target.closest?.("button, a, input, select, summary")) return;
+    const { target } = event;
+    if (!missed || !target.closest?.("button, a, input, select, summary") || target.closest("dialog, .work-house-screen")) return;
     if (failure === missed) failure = "";
     missed = "";
     paintInput();
@@ -1113,7 +1115,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         node("h3", "", t("assistant.pick")), empty(explanation)),
         node("div", "work-choices", ...providerChoices(), ...device ? [accountChoice()] : [],
           ...!device && !available ? [button("work-primary", t("work.permissions"), permissions, "settings")] : []));
-      say("");
+      paintInput();
       return;
     }
     // Enter sends; it never stops a reply being written.
@@ -4730,10 +4732,12 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   // A long answer is read from its question on; under a long question, or
   // while a team's work stands open between them, from its own first line.
-  function opening() {
+  // Where the log has `stopped` for this question, it stays.
+  function opening(stopped) {
+    const asked = drawn.get(turns.findLast((turn) => turn.role === "user"));
+    if (stopped?.offsetHeight && !(asked?.compareDocumentPosition(stopped) & Node.DOCUMENT_POSITION_PRECEDING)) return stopped;
     const report = teamReport?.node;
     if (report?.open) return report.nextElementSibling;
-    const asked = drawn.get(turns.findLast((turn) => turn.role === "user"));
     return asked && asked.offsetHeight * 3 > log.clientHeight ? asked.nextElementSibling : asked;
   }
 
@@ -5122,7 +5126,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function paintInput() {
-    if (!editor) return;
+    if (!editor) return say(failure);
     const address = addressDraft(text);
     paintAddresses(address);
     paintPlaceholder();
