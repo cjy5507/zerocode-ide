@@ -371,8 +371,8 @@ pub(crate) fn run_bash_output(
     if input.cwd.is_none() {
         input.cwd = cwd.map(Path::to_path_buf);
     }
-    // Shared-working-tree scope guard (track 4-1): when opt-in via
-    // `ZO_WORKSPACE_GUARD`, block broad mutating commands (`cargo fmt`,
+    // Shared-working-tree scope guard (track 4-1): when it is switched on
+    // (`workspace_guard_enabled`), block broad mutating commands (`cargo fmt`,
     // `git add -A`, `git reset --hard`, …) on the shared process tree so one
     // agent cannot tangle another's uncommitted work. The guard must run before
     // a server-injected `ctx.cwd` makes the command look artificially isolated.

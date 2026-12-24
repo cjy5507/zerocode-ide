@@ -13,7 +13,8 @@
 //! command to use instead. Detection is a pure function of the command string
 //! ([`first_workspace_scope_violation`]) so it is fully unit-testable.
 //!
-//! It is **opt-in** (`ZO_WORKSPACE_GUARD=1`) and only consulted on the
+//! It is **opt-in** (`ZO_WORKSPACE_GUARD=1` or the setting
+//! `workspaceGuard.enabled`) and only consulted on the
 //! shared process tree (a worktree-isolated agent, whose `cwd` is pinned, has
 //! its own tree, so its global commands are already scoped — see
 //! [`crate::bash_tools::run_bash`]). Default-off keeps the common solo workflow
@@ -31,8 +32,8 @@ use zerocode_core::shell_rule::scope::{
     GIT_RESTORE_DOT, RUSTFMT_BROAD,
 };
 
-/// Environment variable that turns the guard on. Default-off: absent, empty, or
-/// any value other than the truthy set below leaves every command unguarded.
+/// Environment variable that decides over the setting: one of the truthy set
+/// below turns the guard on, any other value turns it off.
 const WORKSPACE_GUARD_ENV: &str = "ZO_WORKSPACE_GUARD";
 
 /// Whether the guard is enabled. Default-off so non-multi-agent workflows are

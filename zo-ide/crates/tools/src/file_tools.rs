@@ -405,7 +405,8 @@ pub(crate) fn enforce_write_lease(ctx: &ToolContext, path: &str) -> Result<(), T
             reason: format!(
                 "file `{}` is being edited by another agent (owner `{}`, pid {}); \
                  coordinate or wait for it to finish instead of overwriting its in-flight changes \
-                 (lease guard is opt-in via ZO_WORKSPACE_GUARD).",
+                 (opt-in guard: ZO_WORKSPACE_GUARD=1 or the setting workspaceGuard.enabled turns it on; \
+                 ZO_WORKSPACE_GUARD=0 turns it off over either).",
                 holder.path, holder.owner, holder.pid
             ),
         }),
