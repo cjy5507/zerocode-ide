@@ -4463,6 +4463,7 @@ pub(crate) async fn automate_press(
                 "writes": keys.writes.as_str(),
                 "press": keys,
                 "keysOnly": !crate::computer_use::confirm::enter_sends(),
+                "search": search_words(),
             });
             // As a press by selector (`press`): held on a walk.
             if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
@@ -4470,7 +4471,10 @@ pub(crate) async fn automate_press(
             }
             let reply = page_json(
                 &pane,
-                automation_script(&request, KEY_PRESS_BODY),
+                automation_script(
+                    &request,
+                    &format!("{BROWSER_MARK_HELPERS}\n{KEY_PRESS_BODY}"),
+                ),
                 BROWSER_CALLBACK_DEADLINE,
             )
             .await?;
@@ -4561,8 +4565,10 @@ if (request.writes !== "nothing" && secureField) {
 // a one-line field when the page leaves the key alone is done below: the form's
 // first submit button is pressed, or, with none and no other such field, the
 // form is sent. That button is read before the first key: on a walk, one that
-// says it pays is held as a press on it is (`zcHeldPress`). A recording's Enter
-// is its keys alone (`enter_sends`).
+// says it pays is held as a press on it is (`zcHeldPress`). A search field's own
+// button may say it submits ("Submit search"): asking a site to look sends
+// nothing of the person's away. A recording's Enter is its keys alone
+// (`enter_sends`).
 const press = request.press;
 const oneLine = (el) => String(el.tagName).toLowerCase() === "input"
   && /^(text|search|tel|url|email|password|date|month|week|time|datetime-local|number)$/.test(el.type);
@@ -4570,7 +4576,9 @@ const form = !request.keysOnly && press.key.key === "Enter" && !press.held.lengt
   ? target.form : null;
 const button = form && [...form.getRootNode().querySelectorAll("button, input")]
   .find((el) => el.form === form && /^(submit|image)$/.test(el.type));
-const heldPress = button && zcHeldPress(button, request.held);
+const looks = button && zcSearches(target, request.search)
+  && request.search.words.some((word) => `${zcNameOf(button)} ${zcSaid(button)}`.toLowerCase().includes(word));
+const heldPress = button && zcHeldPress(button, request.held && request.held.filter((row) => !looks || row.kind !== "commit"));
 if (heldPress) return heldPress;
 if (request.selector !== null) {
   target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -5530,7 +5538,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
         "field": {
             "regions": BROWSER_FIELD_REGIONS,
             "headings": BROWSER_FIELD_HEADINGS,
-            "search": { "names": BROWSER_SEARCH_NAMES, "words": BROWSER_SEARCH_WORDS },
+            "search": search_words(),
         },
         "wordCap": OBSERVED_CHAR_CAP,
         "valueCap": zerocode_core::type_value::asked().value_char_cap,
@@ -6356,6 +6364,11 @@ return zcEncode({ ok: true, value: { now: Date.now(), born, asked,
   loading: document.readyState === "loading" || (request.leaves && location.href === "about:blank"),
   arriving: zcArriving(watch.roots, watch, request.parseWait), still: Math.round(performance.now() - watch.last) } });
 "#;
+
+/// What a page calls a field that searches it (`zcSearches`).
+fn search_words() -> serde_json::Value {
+    serde_json::json!({ "names": BROWSER_SEARCH_NAMES, "words": BROWSER_SEARCH_WORDS })
+}
 
 /// An act as the wait counts it, by the wall clock: when it was sent, and when
 /// the last of it was done — the same, but for a `fill`, which writes in

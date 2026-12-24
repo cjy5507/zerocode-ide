@@ -4347,8 +4347,10 @@ const pagePress = (spec) => {
 };
 const keyScript = (spec, selector = null) => {
   const { writes, ...press } = pagePress(spec);
-  return script({ selector, writes, press }, rustBody("KEY_PRESS_BODY"));
+  return keyRequest({ selector, writes, press });
 };
+/* As `automate_press` asks: with the words a search field is known by. */
+const keyRequest = (request) => script({ ...request, search: MARKS_REQUEST.field.search }, `${MARK_HELPERS}\n${rustBody("KEY_PRESS_BODY")}`);
 const pointScript = (x, y) => script({ x, y }, rustBody("POINT_PRESS_BODY"));
 const typeInto = (selector, text) => script({ selector, text, road: "keys" }, TYPE_BODY);
 const timed = async (target, source) => {
@@ -4483,6 +4485,9 @@ await test("enter_in_a_field_sends_the_form_a_persons_enter_sends_and_a_walks_is
       <form id="away"></form><input id="far" form="away"><button id="farther" form="away">Go</button>
       <input id="loose">
       <form id="till"><input id="card"><button id="pay">결제하기</button></form>
+      <form id="seek"><input id="asked" placeholder="Search"><button id="find" aria-label="Submit search"></button></form>
+      <form id="mail"><input id="people" placeholder="Search people"><button id="post">Send</button></form>
+      <form id="paid"><input id="wanted" placeholder="Search"><button id="buy">Search and 결제</button></form>
       <script>
         window.sent = []; window.keys = 0;
         document.addEventListener("keydown", (event) => { window.keys += 1; if (event.target.id === "mine") event.preventDefault(); }, true);
@@ -4506,12 +4511,19 @@ await test("enter_in_a_field_sends_the_form_a_persons_enter_sends_and_a_walks_is
 
     // On a walk nobody is watching: held before the page hears a key, as a press on that button is.
     const { writes, ...press } = pagePress("enter");
-    const walk = (selector) => script({ selector, writes, press, held: [{ kind: "payment", words: ["결제"] }] }, rustBody("KEY_PRESS_BODY"));
+    const walk = (selector) => keyRequest({ selector, writes, press, held: [{ kind: "payment", words: ["결제"] }, { kind: "commit", words: ["submit", "send"] }] });
     const held = await sentBy("card", () => evalJson(forms, walk(null)));
     assert(!held.answer.ok && held.answer.code === "held_press" && held.answer.kind === "payment" && held.keys === 0 && held.sent === "",
       "an Enter paid on a walk nobody is watching", held);
     const free = await sentBy("only", () => evalJson(forms, walk("#q")));
     assert(free.answer.ok && free.sent === "search by go", "a walk's Enter that pays nothing was held", free);
+    // Asking a site to look is no sending, whatever its button is called; a message to a person looked up is.
+    const asked = await sentBy("asked", () => evalJson(forms, walk(null)));
+    assert(asked.answer.ok && asked.sent === "seek by find", "a search was held for its button's 「Submit search」", asked);
+    for (const [id, kind] of [["people", "commit"], ["wanted", "payment"]]) {
+      const kept = await sentBy(id, () => evalJson(forms, walk(null)));
+      assert(!kept.answer.ok && kept.answer.kind === kind && kept.sent === "", "a search field's Enter sent more than a search", { id, kept });
+    }
     return said.join(" · ");
   } finally { await forms.close(); }
 });
@@ -4529,7 +4541,7 @@ await test("a_recordings_enter_is_its_keys_alone_and_the_button_it_presses_next_
         document.addEventListener("submit", (event) => { event.preventDefault(); window.sent += 1; }, true);
       </script>`);
     const { writes, ...press } = pagePress("enter");
-    const enter = await evalJson(page, script({ selector: "#amount", writes, press, keysOnly: true }, rustBody("KEY_PRESS_BODY")));
+    const enter = await evalJson(page, keyRequest({ selector: "#amount", writes, press, keysOnly: true }));
     const afterEnter = await page.evaluate(() => ({ sent: window.sent, keys: window.keys }));
     assert(enter.ok && afterEnter.sent === 0, "a recording's Enter sent the form", { enter, afterEnter });
     assert(JSON.stringify(afterEnter.keys) === JSON.stringify(["keydown Enter", "keypress Enter", "keyup Enter"]), "its keys went unheard", afterEnter);
