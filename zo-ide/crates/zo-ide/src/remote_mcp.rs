@@ -23,6 +23,9 @@ use runtime::subagent_panes::{ChannelCoordinates, Limits, McpRoute};
 pub struct RemoteMcp {
     channel: PathBuf,
     method: String,
+    /// How long the parent may take to answer. The parent limits the call
+    /// itself, by the server's own number, and always answers; this only ends
+    /// the wait for a parent that stands still.
     timeout: Duration,
 }
 
@@ -36,7 +39,7 @@ impl RemoteMcp {
         Some(Self {
             channel,
             method: route.method.clone(),
-            timeout: limits.channel_timeout,
+            timeout: limits.pane_quiet,
         })
     }
 
@@ -122,6 +125,35 @@ mod tests {
         let definitions = RemoteMcp::definitions(&a_route(None));
         assert_eq!(definitions[0].name, "mcp__ctx7__query");
         assert_eq!(definitions[0].required_permission, runtime::PermissionMode::ReadOnly);
+    }
+
+    /// An MCP call may take longer than the channel's other calls: the child
+    /// waits for the answer the parent is still working on.
+    #[test]
+    fn a_call_waits_longer_than_the_channels_other_calls() {
+        use std::io::{BufRead as _, Write as _};
+        let directory = tempfile::tempdir().expect("tempdir");
+        let channel = directory.path().join("zo-events-parent.addr");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        ChannelCoordinates {
+            addr: listener.local_addr().unwrap().to_string(),
+            token: None,
+            session_id: "parent".to_string(),
+        }
+        .write(&channel)
+        .expect("write channel file");
+        let limits = Limits { channel_timeout: Duration::from_millis(50), ..Limits::default() };
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the call");
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+            std::thread::sleep(limits.channel_timeout * 6);
+            let _ = writeln!(stream, r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":"a slow page"}}}}"#);
+        });
+        let remote = RemoteMcp::from_route(&a_route(Some(channel)), &limits).expect("remote");
+        let answer = remote.dispatch("mcp__ctx7__query", serde_json::json!({}));
+        served.join().unwrap();
+        assert_eq!(answer.expect("the parent answered"), "a slow page");
     }
 
     /// The call is one `mcp.call` line on the parent's channel; the parent's
