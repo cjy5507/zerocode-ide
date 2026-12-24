@@ -11277,6 +11277,12 @@ pub(super) async fn answer_browser_command(
     *control = operation
         .as_ref()
         .and_then(crate::browser_workspace::Operation::step_control);
+    #[cfg(target_os = "macos")]
+    if operation.is_some()
+        && let Some(label) = label
+    {
+        cmd::browser::keep_awake(app, label);
+    }
     let actor_app = app.clone();
     let actor_operation = match state.shell_runtime().browser_workspaces.begin_actor_target(
         pane,
@@ -11659,6 +11665,8 @@ async fn dispatch_browser_command(
                 );
             }
             pending.completed = true;
+            #[cfg(target_os = "macos")]
+            cmd::browser::keep_awake(app, &label);
             browser_said(cmd::browser::open_answer(&label, opened))
         }
         ("close", 2) => {

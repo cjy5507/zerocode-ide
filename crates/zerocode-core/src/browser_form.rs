@@ -1182,6 +1182,8 @@ const ASIDE_FIELDS: usize = 8;
 const ASIDE_LINE_CHARS: usize = 160;
 const ASIDE_NAMES: usize = 12;
 const ASIDE_NAME_CHARS: usize = 40;
+/// The most pictures it tells the words of.
+const ASIDE_PICTURES: usize = 10;
 
 /// What a page shows besides its text, read beside a read of the whole page.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -1195,6 +1197,16 @@ pub struct ReadAside {
     /// these handles is held to.
     pub fingerprint: String,
     pub actions: Vec<FormAction>,
+    pub pictures: Vec<Pictured>,
+}
+
+/// A picture that is no control and carries words: what it says, and the last
+/// words drawn before it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Pictured {
+    pub after: String,
+    pub words: String,
 }
 
 /// A button or a link that shows no words: the name `click --text` takes, and
@@ -1209,7 +1221,9 @@ pub struct Wordless {
 /// The lines a read of the whole page ends with: what its `text` leaves out.
 /// A box and a chip say their words in the text, and so does a button whose
 /// name is a line of it. Of the names the short come first: an arrow's or a
-/// magnifier's, before those of pictures.
+/// magnifier's, before those of pictures. The words of a picture come before
+/// them all, for they are the page's answer where it draws one (a formula, a
+/// chart, a result), and only where the text does not say them already.
 #[must_use]
 pub fn aside_lines(aside: &ReadAside, text: &str) -> String {
     let fold = |words: &str| {
@@ -1217,6 +1231,29 @@ pub fn aside_lines(aside: &ReadAside, text: &str) -> String {
         words.join(" ").to_lowercase()
     };
     let mut lines = String::new();
+    let whole = fold(text);
+    let mut told = std::collections::HashSet::new();
+    let pictured: Vec<&Pictured> = aside
+        .pictures
+        .iter()
+        .filter(|one| {
+            let words = fold(&one.words);
+            !words.is_empty() && !whole.contains(&words) && told.insert(words)
+        })
+        .collect();
+    if !pictured.is_empty() {
+        lines.push_str("\n그림에 딸린 글:\n");
+        for one in pictured.iter().take(ASIDE_PICTURES) {
+            let after = match one.after.as_str() {
+                "" => String::new(),
+                after => format!("{after} → "),
+            };
+            lines.push_str(&format!("  {after}{}\n", one.words));
+        }
+        if pictured.len() > ASIDE_PICTURES {
+            lines.push_str(&format!("(+{}장)\n", pictured.len() - ASIDE_PICTURES));
+        }
+    }
     let fields: Vec<String> = aside
         .fields
         .iter()

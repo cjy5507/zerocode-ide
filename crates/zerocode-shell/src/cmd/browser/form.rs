@@ -1439,7 +1439,24 @@ for (const el of zcRoots().flatMap((root) => [...root.querySelectorAll(request.m
   const name = zcWords(zcMarkName(el), request.labelCap);
   if (zcKey(name) && zcInReach(el)) wordless.set(name, (wordless.get(name) || 0) + 1);
 }
-return zcEncode({ ok: true, value: { fields: read.fields, more: read.more, fingerprint: read.print, actions: read.actions,
+// A picture that is no control and carries words: a formula, a chart, an answer
+// drawn as an image. It is told with the last words drawn before it, for a page
+// that writes "Result:" over a picture has the answer in the picture.
+const before = (el) => {
+  const root = el.getRootNode(), walk = document.createTreeWalker(root.body || root, NodeFilter.SHOW_TEXT);
+  walk.currentNode = el;
+  for (let step = 0, node; step < 40 && (node = walk.previousNode()); step += 1) {
+    if (node.nodeValue.trim() && node.parentElement && zcVisible(node.parentElement)) return zcWords(node.nodeValue, request.labelCap);
+  }
+  return "";
+};
+const pictures = [];
+for (const el of zcRoots().flatMap((root) => [...root.querySelectorAll("img[alt], [role=img][aria-label]")])) {
+  if (pictures.length === request.pictureCount) break;
+  const words = zcWords(el.getAttribute("alt") || el.getAttribute("aria-label") || "", request.pictureCap);
+  if (zcKey(words) && zcVisible(el) && !el.closest(request.markable.join(","))) pictures.push({ after: before(el), words });
+}
+return zcEncode({ ok: true, value: { fields: read.fields, more: read.more, fingerprint: read.print, actions: read.actions, pictures,
   wordless: [...wordless].map(([name, times]) => ({ name, times })) } }, request.answerCap);
 "#;
 
@@ -1558,13 +1575,16 @@ const zcDateOf = (asked) => {
 };
 // The form a field shows its dates in, from its own placeholder or title:
 // a year, a month and a day token (YYYY / YY, MM / M, DD / D, either case)
-// with whatever stands between them — "YYYY.MM.DD", "mm/dd/yyyy".
+// with whatever stands between them — "YYYY.MM.DD", "mm/dd/yyyy". What leads up
+// to it ("예) ") is not its, nor are the brackets round a part that may be left
+// out ("YYYY[-MM[-DD]]", arxiv.org).
 const zcDateTokens = /y{2,4}|m{1,2}|d{1,2}/gi;
 const zcDateFormat = (el) => {
   for (const hint of [el.getAttribute("placeholder"), el.getAttribute("aria-placeholder"), el.getAttribute("title")]) {
-    const tokens = String(hint || "").match(zcDateTokens) || [];
+    const shown = String(hint || "");
+    const tokens = shown.match(zcDateTokens) || [];
     const kinds = new Set(tokens.map((token) => token[0].toLowerCase()));
-    if (tokens.length === 3 && kinds.size === 3) return String(hint);
+    if (tokens.length === 3 && kinds.size === 3) return shown.slice(shown.search(zcDateTokens)).replace(/[[\](){}]/g, "");
   }
   return null;
 };
@@ -2557,6 +2577,9 @@ pub(crate) async fn automate_fields(
 
 /// How long a read of the whole page waits for what its text leaves out.
 const BROWSER_ASIDE_WAIT: Duration = Duration::from_secs(1);
+/// The longest words of one picture a read takes, and the most pictures.
+const BROWSER_PICTURE_CHARS: usize = 200;
+const BROWSER_PICTURES: usize = 40;
 
 /// The form a read of the whole page told of is the one its agent knows now,
 /// where it knew one: the `fill` that takes these handles is held to this page
@@ -2582,6 +2605,8 @@ pub(crate) async fn read_aside(
         let mut request = form_request();
         request["markable"] = serde_json::json!(BROWSER_MARKABLE);
         request["labelCap"] = NAMED_LABEL_CHARS.into();
+        request["pictureCap"] = BROWSER_PICTURE_CHARS.into();
+        request["pictureCount"] = BROWSER_PICTURES.into();
         let body = format!("{BROWSER_NAMED_HELPERS}\n{BROWSER_ASIDE_BODY}");
         let reply = page_json(&pane, form_script(&request, &body), BROWSER_ASIDE_WAIT).await?;
         serde_json::from_value::<ReadAside>(page_value(reply)?).map_err(|why| why.to_string())

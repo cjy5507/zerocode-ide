@@ -2894,6 +2894,7 @@ fn settle_agent_popup(
                 return;
             }
             note_new_tab(&popup.opener, &popup.label);
+            keep_awake(&queued, &popup.label);
             let term = owner.and_then(crate::hooks::term_of_pane_key);
             let _ = queued.emit_to(
                 "main",
@@ -4463,6 +4464,7 @@ pub(crate) async fn automate_press(
                 "writes": keys.writes.as_str(),
                 "press": keys,
                 "keysOnly": !crate::computer_use::confirm::enter_sends(),
+                "search": search_words(),
             });
             // As a press by selector (`press`): held on a walk.
             if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
@@ -4470,7 +4472,10 @@ pub(crate) async fn automate_press(
             }
             let reply = page_json(
                 &pane,
-                automation_script(&request, KEY_PRESS_BODY),
+                automation_script(
+                    &request,
+                    &format!("{BROWSER_MARK_HELPERS}\n{KEY_PRESS_BODY}"),
+                ),
                 BROWSER_CALLBACK_DEADLINE,
             )
             .await?;
@@ -4561,8 +4566,10 @@ if (request.writes !== "nothing" && secureField) {
 // a one-line field when the page leaves the key alone is done below: the form's
 // first submit button is pressed, or, with none and no other such field, the
 // form is sent. That button is read before the first key: on a walk, one that
-// says it pays is held as a press on it is (`zcHeldPress`). A recording's Enter
-// is its keys alone (`enter_sends`).
+// says it pays is held as a press on it is (`zcHeldPress`). A search field's own
+// button may say it submits ("Submit search"): asking a site to look sends
+// nothing of the person's away. A recording's Enter is its keys alone
+// (`enter_sends`).
 const press = request.press;
 const oneLine = (el) => String(el.tagName).toLowerCase() === "input"
   && /^(text|search|tel|url|email|password|date|month|week|time|datetime-local|number)$/.test(el.type);
@@ -4570,7 +4577,9 @@ const form = !request.keysOnly && press.key.key === "Enter" && !press.held.lengt
   ? target.form : null;
 const button = form && [...form.getRootNode().querySelectorAll("button, input")]
   .find((el) => el.form === form && /^(submit|image)$/.test(el.type));
-const heldPress = button && zcHeldPress(button, request.held);
+const looks = button && zcSearches(target, request.search)
+  && request.search.words.some((word) => `${zcNameOf(button)} ${zcSaid(button)}`.toLowerCase().includes(word));
+const heldPress = button && zcHeldPress(button, request.held && request.held.filter((row) => !looks || row.kind !== "commit"));
 if (heldPress) return heldPress;
 if (request.selector !== null) {
   target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -5488,7 +5497,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
     use zerocode_core::agent_browser::{
         BROWSER_FIELD_HEADINGS, BROWSER_FIELD_REGIONS, BROWSER_OBSERVED_CHROME,
         BROWSER_OBSERVED_CONTAINERS, BROWSER_OBSERVED_IMAGE_MIN_PX, BROWSER_OBSERVED_IMAGES,
-        BROWSER_OBSERVED_ROWS, BROWSER_SEARCH_NAMES, BROWSER_SEARCH_WORDS,
+        BROWSER_OBSERVED_ROWS,
     };
     use zerocode_core::screen_action::{OBSERVED_CHAR_CAP, Observe, snapshot};
     serde_json::json!({
@@ -5530,7 +5539,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
         "field": {
             "regions": BROWSER_FIELD_REGIONS,
             "headings": BROWSER_FIELD_HEADINGS,
-            "search": { "names": BROWSER_SEARCH_NAMES, "words": BROWSER_SEARCH_WORDS },
+            "search": search_words(),
         },
         "wordCap": OBSERVED_CHAR_CAP,
         "valueCap": zerocode_core::type_value::asked().value_char_cap,
@@ -6357,6 +6366,12 @@ return zcEncode({ ok: true, value: { now: Date.now(), born, asked,
   arriving: zcArriving(watch.roots, watch, request.parseWait), still: Math.round(performance.now() - watch.last) } });
 "#;
 
+/// What a page calls a field that searches it (`zcSearches`).
+fn search_words() -> serde_json::Value {
+    use zerocode_core::agent_browser::{BROWSER_SEARCH_NAMES, BROWSER_SEARCH_WORDS};
+    serde_json::json!({ "names": BROWSER_SEARCH_NAMES, "words": BROWSER_SEARCH_WORDS })
+}
+
 /// An act as the wait counts it, by the wall clock: when it was sent, and when
 /// the last of it was done — the same, but for a `fill`, which writes in
 /// passes until it answers.
@@ -6445,6 +6460,72 @@ pub(crate) fn spend_press(label: &str) -> bool {
         .get_mut(label)
         .and_then(|acts| acts.press.take());
     press.is_some_and(|at| at.elapsed() < BROWSER_PRESS_OPENS)
+}
+
+/// How long an agent's tab stays awake after the last command on it: a page
+/// goes on with what a press began while its agent thinks.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const BROWSER_AWAKE: Duration = Duration::from_secs(60);
+
+/// The agents' tabs that are kept awake, each with when that ends.
+#[cfg(any(target_os = "macos", test))]
+fn awake_tabs()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, tokio::time::Instant>> {
+    static AWAKE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    AWAKE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The tab is to be awake from now for [`BROWSER_AWAKE`]. Whether nobody keeps
+/// it so yet, and the caller is to ([`awake_while`]).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn note_awake(label: &str) -> bool {
+    let until = tokio::time::Instant::now() + BROWSER_AWAKE;
+    awake_tabs().insert(label.to_string(), until).is_none()
+}
+
+/// An agent works on its tab: the page is to run as one a person looks at.
+///
+/// An agent's tab stands behind the person's. Chromium gives a page nobody sees
+/// the machine's lowest priority, its timers once a second and no frames: what
+/// a page does 50 ms after a press came a second late, and on a busy machine
+/// two pages left a press unanswered for five seconds (measured 2026-12-24).
+#[cfg(target_os = "macos")]
+pub(crate) fn keep_awake(app: &AppHandle, label: &str) {
+    if !note_awake(label) {
+        return;
+    }
+    let pane = BrowserPane::new(app, label.to_string());
+    let label = label.to_string();
+    tauri::async_runtime::spawn(async move {
+        awake_while(&label, |awake| pane.stay_awake(awake)).await;
+    });
+}
+
+/// Keep the tab awake until its time is over, by `wake`. A command that comes
+/// while the page is being let go wakes it again; a tab that is gone ends it.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) async fn awake_while(label: &str, wake: impl Fn(bool) -> Result<(), String>) {
+    let ends = || awake_tabs().get(label).copied();
+    while wake(true).is_ok() {
+        while let Some(until) = ends().filter(|until| *until > tokio::time::Instant::now()) {
+            tokio::time::sleep_until(until).await;
+        }
+        let _ = wake(false);
+        let mut tabs = awake_tabs();
+        if tabs
+            .get(label)
+            .is_none_or(|until| *until <= tokio::time::Instant::now())
+        {
+            tabs.remove(label);
+            return;
+        }
+    }
+    awake_tabs().remove(label);
 }
 
 /// The act that no look has waited out yet.

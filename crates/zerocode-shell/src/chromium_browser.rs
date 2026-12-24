@@ -11,7 +11,7 @@ use base64::Engine as _;
 use cef::*;
 use serde_json::{Value, json};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ffi::CString,
     path::{Path, PathBuf},
@@ -76,6 +76,17 @@ const CEF_SWITCH_USE_MOCK_KEYCHAIN: &str = "use-mock-keychain";
 /// The trigger of the 2026-10-11 crash was not traced; the usage description
 /// covers any other road that reaches the adapter.
 ///
+/// `PMProcessPriorityPolicy` is off so that an agent's tab that is kept awake
+/// ([`BrowserPane::stay_awake`]) is let run as well. With it on, Chromium's
+/// performance manager sets the priority of every page's process by whether
+/// the tab is on the screen, over what the tab itself says
+/// (`RenderProcessHostImpl::SetPriorityOverride`): an awake page kept the
+/// lowest one, 4 (measured 2026-12-25), at which the same piece of work took
+/// 2.39 s instead of 0.42 s on a Mac with little to do (2026-12-24). Off,
+/// `RenderProcessHostImpl` goes by its own older rule: a page nobody sees and
+/// no agent works on stays at the lowest, one that is seen, awake or playing
+/// something does not.
+///
 /// `MacAppCodeSignClone` is deliberately NOT in this list (t-20243). At every
 /// start Chromium copies the whole app bundle into the per-user `X` folder
 /// (`<bundle id>.code_sign_clone`) and hard-links the running executable into
@@ -88,7 +99,8 @@ const CEF_SWITCH_USE_MOCK_KEYCHAIN: &str = "use-mock-keychain";
 /// copies nothing runs are swept instead, once the window has painted
 /// (`code_sign_clone::sweep_after_first_paint`).
 const CEF_SWITCH_DISABLE_FEATURES: &str = "disable-features";
-const CEF_DISABLED_FEATURES: &str = "HttpsUpgrades,HttpsFirstBalancedMode,WebBluetooth";
+const CEF_DISABLED_FEATURES: &str =
+    "HttpsUpgrades,HttpsFirstBalancedMode,WebBluetooth,PMProcessPriorityPolicy";
 /// Chromium's own popup blocker is off, and the window keeps its rule in
 /// [`crate::cmd::browser::admit_popup`]: one window for one press. The blocker
 /// stops a window that no person's press asked for before `on_before_popup`
@@ -627,6 +639,31 @@ impl BrowserPane {
         let callback: EvalCallback = Box::new(callback);
         on_ui(&self.app, &self.label, move |pane| {
             pane.devtools(method, params, Pending::Json(callback))
+        })
+    }
+
+    /// Let the page run as one a person looks at, though its tab stands behind
+    /// the window — its timers, its frames, the priority of its process — or
+    /// let it go again. What Playwright asks of every page it drives; Chromium
+    /// counts such a tab as one being captured
+    /// (`EmulationHandler::SetFocusEmulationEnabled`). The priority follows only
+    /// while `PMProcessPriorityPolicy` is off ([`CEF_DISABLED_FEATURES`]).
+    ///
+    /// Chromium holds back what a page would play until somebody has looked at
+    /// it, and an awake page counts as looked at: until a person does, its
+    /// sound is off.
+    pub(crate) fn stay_awake(&self, awake: bool) -> Result<(), String> {
+        on_ui(&self.app, &self.label, move |pane| {
+            if !pane.seen.get()
+                && let Some(host) = pane.browser.host()
+            {
+                host.set_audio_muted(1);
+            }
+            pane.devtools(
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": awake }),
+                Pending::Eval(Box::new(|_| {})),
+            )
         })
     }
 
@@ -1230,6 +1267,8 @@ struct NativePane {
     /// The view the window stands over the pane while the person watches it
     /// (t-66513); it goes with the pane.
     shield: shield::Shield,
+    /// Whether anybody has looked at it yet ([`BrowserPane::stay_awake`]).
+    seen: Cell<bool>,
 }
 
 /// A Chromium pane's native moves for one placement (t-66513), in the order
@@ -1424,7 +1463,14 @@ impl NativePane {
     }
 
     fn set_hidden(&self, hidden: bool) -> Result<(), String> {
-        set_browser_hidden(&self.browser, hidden)
+        set_browser_hidden(&self.browser, hidden)?;
+        if !hidden
+            && !self.seen.replace(true)
+            && let Some(host) = self.browser.host()
+        {
+            host.set_audio_muted(0);
+        }
+        Ok(())
     }
 
     fn native_view(&self) -> Result<*mut objc2::runtime::AnyObject, String> {
@@ -2033,6 +2079,7 @@ fn native_pane(
         pending,
         navigations,
         shield: shield::Shield::default(),
+        seen: Cell::new(false),
     })
 }
 
@@ -3419,5 +3466,18 @@ mod tests {
                 "`{feature}` is not turned off in the engine's command line: {CEF_DISABLED_FEATURES}"
             );
         }
+    }
+
+    /// A tab that is kept awake is let run as fast as one that is seen: the
+    /// engine's performance manager, which goes by the screen alone, does not
+    /// set the priority of its process.
+    #[test]
+    fn the_engine_starts_without_the_policy_that_holds_an_awake_tab_at_the_lowest_priority() {
+        assert!(
+            CEF_DISABLED_FEATURES
+                .split(',')
+                .any(|feature| feature == "PMProcessPriorityPolicy"),
+            "an awake tab stays at the lowest priority: {CEF_DISABLED_FEATURES}"
+        );
     }
 }
