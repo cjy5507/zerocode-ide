@@ -9,7 +9,7 @@
 
 use super::{
     is_edit_or_write_tool, ApiClient, ContentBlock, ConversationMessage, ConversationRuntime,
-    ToolExecutor, TurnContinuity, TurnStopSignal,
+    ToolExecutor, TurnContinuity,
 };
 
 /// Default soft (advisory) threshold: the number of consecutive verify-class
@@ -162,7 +162,7 @@ where
         self.verify_treadmill_run = self.verify_treadmill_run.saturating_add(1);
         let run = self.verify_treadmill_run;
         if run >= hard {
-            let continuity = self.resolve_heuristic_stop(TurnStopSignal::VerifyTreadmill);
+            let continuity = self.resolve_heuristic_stop();
             if continuity == TurnContinuity::Nudge {
                 // Spared: rewind to the soft threshold so the guard re-arms and
                 // the SAME climb can stop the turn a second time. The nudge

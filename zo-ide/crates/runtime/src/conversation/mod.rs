@@ -93,10 +93,9 @@ use tool::{
     unblock_tool_execute, ToldCall,
 };
 use repetition::{SurfaceRepetitionState, ToolBatchRepetitionHardStops};
-// Turn-stop policy (cost breaker vs behavior heuristic). Shared with the
-// benchmark harness through `decision-core`, so the live loops cannot drift into
-// a second copy of the rule. Child modules reach these through `super::`.
-use decision_core::{decide_turn_continuity, TurnContinuity, TurnStopSignal};
+// Turn-stop policy for the behavior heuristics, one rule for both live loops.
+// Child modules reach `TurnContinuity` through `super::`.
+use decision_core::{decide_turn_continuity, TurnContinuity};
 // Verification-treadmill guard: the loop-boundary predicate the sync + streaming
 // turn loops call to classify a tool batch. `note_verify_treadmill` (the counter
 // + advisory) is an inherent-impl method, reachable without an import.
@@ -1547,12 +1546,11 @@ impl<C, T> ConversationRuntime<C, T> {
     /// an orchestrator that delegates every edit looks exactly like a treadmill.
     /// So a heuristic that fires on a turn which has produced fresh objective
     /// progress spends the turn's single nudge and keeps going; everything else
-    /// stops. Resource breakers never route through here (`decision_core` rejects
-    /// them outright), so the wall clock and the token budgets stay absolute.
-    pub(super) fn resolve_heuristic_stop(&mut self, signal: TurnStopSignal) -> TurnContinuity {
+    /// stops. Resource breakers end the turn without asking here, so the wall
+    /// clock and the token budgets stay absolute.
+    pub(super) fn resolve_heuristic_stop(&mut self) -> TurnContinuity {
         let progressed = self.turn_progress_results > self.progress_marker_at_last_signal;
         let continuity = decide_turn_continuity(
-            signal,
             progressed,
             self.heuristic_stop_nudges,
             HEURISTIC_STOP_MAX_NUDGES,
