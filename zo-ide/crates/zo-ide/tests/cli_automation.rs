@@ -48,12 +48,12 @@ impl Fixture {
         }
         command
     }
-    async fn run(&self, args: &[&str], stdin: &str, service: Option<&ScriptedAnthropicService>) -> Output {
+    async fn run(&self, args: &[&str], stdin: impl AsRef<[u8]>, service: Option<&ScriptedAnthropicService>) -> Output {
         Self::run_command(self.command(args, service), stdin).await
     }
-    async fn run_command(mut command: Command, stdin: &str) -> Output {
+    async fn run_command(mut command: Command, stdin: impl AsRef<[u8]>) -> Output {
         let mut child = command.spawn().unwrap();
-        child.stdin.take().unwrap().write_all(stdin.as_bytes()).await.unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_ref()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(90), child.wait_with_output()).await.expect("CLI timed out").unwrap()
     }
     fn seed(&self, id: &str, text: &str) -> PathBuf {
@@ -235,6 +235,8 @@ async fn positional_and_file_prompts_are_one_shot_and_stdin_stays_available() {
 
 /// `git diff | zo -p 'review this'`: what is asked, then what was piped, as one
 /// prompt — beside a prompt file too. A pipe that brings nothing adds nothing.
+/// One line in another encoding does not keep the rest from the model; a prompt
+/// that is not UTF-8 is still refused.
 #[tokio::test(flavor="multi_thread", worker_threads=2)]
 async fn text_piped_beside_a_prompt_goes_with_it() {
     let f = Fixture::new(); let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
@@ -245,10 +247,15 @@ async fn text_piped_beside_a_prompt_goes_with_it() {
     success(&f.run(&args, "one\ntwo", Some(&service)).await);
     let mut args = OPTIONS.to_vec(); args.push("nothing beside");
     success(&f.run(&args, " \n", Some(&service)).await);
+    let mut args = OPTIONS.to_vec(); args.push("read this patch");
+    success(&f.run(&args, b"+ caf\xe9\n+ tea\n", Some(&service)).await);
+    let mut args = OPTIONS.to_vec(); args.extend(["--prompt-file", "-"]);
+    failed(&f.run(&args, b"caf\xe9\n", None).await, "cannot read stdin");
     let bodies = service.request_bodies().await.join("\n");
     assert!(bodies.contains(r"review this\n\n<stdin>\n+ a line\n- a line\n</stdin>"), "{bodies}");
     assert!(bodies.contains(r"count them\n\n<stdin>\none\ntwo\n</stdin>"), "{bodies}");
     assert!(bodies.contains("nothing beside") && !bodies.contains(r"nothing beside\n\n<stdin>"), "{bodies}");
+    assert!(bodies.contains("read this patch\\n\\n<stdin>\\n+ caf\u{FFFD}\\n+ tea\\n</stdin>"), "{bodies}");
 }
 
 /// A caller that leaves the pipe open sees on stderr what the run waits for;

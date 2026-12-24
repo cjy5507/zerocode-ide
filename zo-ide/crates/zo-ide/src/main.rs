@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use zo_ide::ide::args::{self, Action};
 use zo_ide::ide::channel::capabilities::{Contract, Requested};
 use zo_ide::ide::events::{self, EventsChannel, EventsConfig};
-use zo_ide::ide::input::read_whole_stdin;
+use zo_ide::ide::input::{read_text_beside_a_prompt, read_whole_stdin};
 use zo_ide::ide::run_loop;
 use zo_ide::launch_contract;
 use zo_ide::permission_mode::interactive_default_permission_mode;
@@ -362,7 +362,7 @@ fn prepare_invocation(launch: &mut args::Launch) -> Result<(), Box<dyn std::erro
         launch.invocation.prompt = Some(prompt);
     }
     if let Some(prompt) = launch.invocation.prompt.as_mut().filter(|_| !stdin_named && !std::io::stdin().is_terminal()) {
-        let piped = read_whole_stdin()?;
+        let piped = read_text_beside_a_prompt()?;
         if !piped.trim().is_empty() { *prompt = zo_ide::automation::with_piped_text(prompt, &piped); }
     }
     if let Some(target) = &launch.review_target {
