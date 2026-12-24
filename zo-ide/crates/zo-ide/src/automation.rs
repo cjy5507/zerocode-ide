@@ -5,6 +5,9 @@ use std::sync::Arc;
 #[derive(Clone, Default)]
 pub struct Invocation {
     pub prompt: Option<String>,
+    /// `prompt` is one piped line that starts with `/`: it runs as the line it
+    /// is, a slash command included. Every other named prompt is plain text.
+    pub piped_command: bool,
     pub schema: Option<Arc<OutputSchema>>,
     /// Provider iterations across foreground turns; helpers have independent accounting.
     pub max_turns: Option<usize>,
@@ -52,6 +55,37 @@ impl OutputSchema {
 }
 
 impl Invocation {
+    /// Take a pipe that came with no prompt beside it: all of it is one prompt,
+    /// without the paste marks some callers wrap it in. A blank pipe leaves no
+    /// prompt. Several lines that open with a slash command are a script: sent
+    /// whole they would be a question about it, so they are refused. So is a
+    /// line that is only `n`: line by line it refuses a permission question,
+    /// inside a prompt it refuses nothing, and a run without a person approves
+    /// such a call. A path or a comment on the first line is only text.
+    pub fn take_pipe(&mut self, piped: &str) -> Result<(), String> {
+        use crate::tui::slash::{classify, Line};
+
+        let text = crate::ide::input::without_paste_marks(piped);
+        let text = text.trim();
+        if text.is_empty() { return Ok(()); }
+        let one_line = !text.contains('\n');
+        let script = if one_line {
+            None
+        } else if matches!(classify(text, |path| Path::new(path).exists()), Line::Command(word) if word.starts_with(char::is_alphanumeric)) {
+            Some("starts with a slash command")
+        } else if text.lines().skip(1).any(crate::ide::run_loop::is_early_pipe_deny) {
+            Some("has a line that is only `n`")
+        } else {
+            None
+        };
+        if let Some(why) = script {
+            return Err(format!("the piped text has several lines and {why}, and a pipe is one prompt: add --stdin-lines to run it line by line, or --prompt-file - to ask it as text"));
+        }
+        self.piped_command = one_line && text.starts_with('/');
+        self.prompt = Some(text.to_string());
+        Ok(())
+    }
+
     pub fn check_remaining(&self) -> Result<(), String> {
         if let Some(failure) = &self.blocked { return Err(failure.clone()); }
         if self.max_turns.is_some_and(|max| self.used_turns >= max) { return Err("invocation turn budget exhausted".into()); }

@@ -108,6 +108,16 @@ impl PasteAccumulator {
     }
 }
 
+/// `text` with every bracketed-paste envelope opened, the last one also when
+/// nothing closes it.
+#[must_use]
+pub fn without_paste_marks(text: &str) -> String {
+    let mut paste = PasteAccumulator::default();
+    let mut lines: Vec<String> = text.lines().filter_map(|line| paste.push_line(line)).collect();
+    lines.extend(paste.flush());
+    lines.join("\n")
+}
+
 /// 완성된 제출이 유휴 `handle_slash` 또는 턴 중 종료 분기에서 세션 종료를
 /// 일으킬 수 있는 후보인가.
 ///
@@ -380,7 +390,7 @@ fn stdin_to_its_end() -> io::Result<Vec<u8>> {
     let (ended, waiting) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         if waiting.recv_timeout(SAID_AFTER) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            eprintln!("zo: reading stdin until it closes (`< /dev/null` when nothing is to be read)");
+            eprintln!("zo: reading stdin until it closes (`< /dev/null` when nothing is to be read; with no prompt named, `--stdin-lines` runs each line as it comes)");
         }
     });
     let mut bytes = Vec::new();

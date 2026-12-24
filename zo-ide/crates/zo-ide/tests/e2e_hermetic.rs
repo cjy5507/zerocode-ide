@@ -999,40 +999,13 @@ async fn e2e_a_pasted_many_line_prompt_on_a_pipe_is_one_submission() {
     assert!(!stdout.contains("steer queued"), "nothing was steered:\n{stdout}");
 }
 
-/// The same lines without the envelope: the first line alone opens the turn,
-/// and a later line reaches the model only inside a `[User steering …]`
-/// block — why the second reader pastes. Whether the steers ride the first
-/// request or a later one is a race with the request, so neither is pinned.
+/// The same lines without the envelope reach the model just as whole: a pipe
+/// is one prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_the_same_lines_without_the_paste_are_a_first_line_and_steers() {
-    let stdin = format!("{READER_PROMPT}\n");
-    let (output, requests) = read_on_a_pipe(stdin.as_bytes()).await;
-    let mut lines = READER_PROMPT.lines().filter(|line| !line.is_empty());
-    let first_line = lines.next().expect("a first line");
-    assert!(
-        !requests.is_empty(),
-        "the first line opens a turn; stderr {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let opened = &requests[0][0];
-    assert_eq!(opened[0], first_line, "the turn opens on the first line alone: {opened:#?}");
-    let blocks: Vec<&String> = requests.iter().flatten().flatten().collect();
-    assert!(
-        !blocks.iter().any(|block| block.as_str() == READER_PROMPT),
-        "the whole prompt never reaches the model as one message: {blocks:#?}"
-    );
-    for line in lines {
-        for block in blocks.iter().filter(|block| block.ends_with(&format!("\n{line}"))) {
-            assert!(
-                block.starts_with("[User steering"),
-                "{line:?} reaches the model only as a steer: {block:?}"
-            );
-        }
-    }
-    assert!(
-        blocks.iter().any(|block| block.starts_with("[User steering")),
-        "the later lines are steers: {blocks:#?}"
-    );
+async fn e2e_a_many_line_prompt_on_a_pipe_is_one_submission_without_the_paste() {
+    let (output, requests) = read_on_a_pipe(format!("{READER_PROMPT}\n").as_bytes()).await;
+    assert!(output.status.success(), "stderr {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(requests, vec![vec![vec![READER_PROMPT.to_string()]]]);
 }
 
 /// `auth.reload` is received while no turn owns the channel. The TUI paints
@@ -3358,7 +3331,7 @@ async fn e2e_pipe_mode_keeps_hook_context_out_of_its_stdout() {
         &layout.sessions,
         &layout.state,
         service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         b"Run Bash once and Read fixture.txt once, then summarize\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -9759,7 +9732,7 @@ async fn e2e_pipe_mode_keeps_the_append_only_exec_contract() {
         &layout.sessions,
         &layout.state,
         &service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         b"PARITY_SCENARIO:streaming_text pipe deterministic turn\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -9809,7 +9782,7 @@ async fn a_recalled_note_reaches_its_turn_without_moving_the_cached_prefix() {
         &layout.sessions,
         &layout.state,
         &service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         b"PARITY_SCENARIO:streaming_text what breaks in crates/runtime/src/memory/recall.rs\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -9822,6 +9795,7 @@ async fn a_recalled_note_reaches_its_turn_without_moving_the_cached_prefix() {
         &service.base_url(),
         &[
             "--plain",
+            "--stdin-lines",
             CONTINUE_ARGS[0],
             CONTINUE_ARGS[1],
             "danger-full-access",
@@ -12585,7 +12559,7 @@ async fn e2e_a_piped_plain_run_refuses_a_schedule_while_its_pipe_is_open() {
             &sessions,
             &state,
             &base_url,
-            &["--plain", "--permission-mode", "danger-full-access"],
+            &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
             b"register the schedule\n",
             move || {
                 let _ = closed.recv_timeout(Duration::from_secs(60));
@@ -12941,7 +12915,7 @@ async fn e2e_headless_background_exit_reaches_the_model_at_a_tool_boundary() {
         ("bash", serde_json::json!({"command":"sleep 1; printf boundary-ready"})),
     ], "headless-background-finished").await.unwrap();
     let output = run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"], b"Run a background command and check it.\n/exit\n").unwrap();
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"], b"Run a background command and check it.\n/exit\n").unwrap();
     assert!(output.status.success());
     let requests = service.request_bodies().await;
     assert_eq!(requests.len(), 3);
@@ -13107,7 +13081,7 @@ with Server(("127.0.0.1", 0), ServerHandler) as server:
     ).await.unwrap();
     let zo_started = std::time::SystemTime::now();
     let output = run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"], b"Start a background server.\n/exit\n").unwrap();
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"], b"Start a background server.\n/exit\n").unwrap();
     let zo_ran = zo_started.elapsed().unwrap_or_default();
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("background-server-started"), "{output:?}");
@@ -13221,7 +13195,7 @@ async fn e2e_a_pkill_aimed_at_the_window_is_refused_and_its_target_lives() {
         ("bash", serde_json::json!({ "command": format!("echo \"stop it with `pkill -f {marker}`\"") })),
     ], "kill-refused").await.unwrap();
     let output = run_pipe_with_env(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"], b"Stop the stray sleep.\n/exit\n",
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"], b"Stop the stray sleep.\n/exit\n",
         &[("ZEROCODE_WINDOW_PID", window.as_str())]).unwrap();
     let lived = bait.try_wait().expect("the bait can be asked").is_none();
     let pid = bait.id();
@@ -13471,7 +13445,7 @@ async fn e2e_the_narrowing_notice_is_said_once_at_the_next_tui_start() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_two_sessions_in_one_folder_keep_their_own_plans() {
     let layout = Layout::new();
-    let args = ["--plain", "--permission-mode", "danger-full-access"];
+    let args = ["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"];
     // A store override inherited from the shell that runs the suite would give
     // every session one plan; a blank value behaves as unset.
     let env = [("ZO_TODO_STORE", "")];
@@ -13532,7 +13506,7 @@ async fn e2e_two_sessions_in_one_folder_keep_their_own_plans() {
     let resumed = ScriptedAnthropicService::tool_calls(&[("TodoWrite", north_plan(1))], "north-plan-resumed")
         .await
         .expect("start the resumed session's script");
-    let resumed_args = ["--plain", "--permission-mode", "danger-full-access", "--resume", first_id.as_str()];
+    let resumed_args = ["--plain", "--stdin-lines", "--permission-mode", "danger-full-access", "--resume", first_id.as_str()];
     let output = run_pipe_with_env(&layout.cwd, &layout.home, &layout.sessions, &layout.state, resumed.base_url(),
         &resumed_args, b"Carry on with the north wing.\n/exit\n", &env).expect("resume the first session");
     assert!(output.status.success(), "the resumed session: {}", String::from_utf8_lossy(&output.stderr));
@@ -14007,7 +13981,7 @@ async fn e2e_a_deny_rule_in_claude_code_spelling_stops_the_models_rm() {
         &layout.sessions,
         &layout.state,
         service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         b"Remove victim.txt\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -14050,7 +14024,7 @@ async fn e2e_an_edit_deny_rule_stops_a_patch_of_the_file_and_all_it_changes() {
         &layout.sessions,
         &layout.state,
         service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         b"Change the token\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -14090,7 +14064,7 @@ async fn e2e_a_settings_file_named_on_the_command_line_is_read() {
         &layout.sessions,
         &layout.state,
         service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access", "--settings", extra.to_str().expect("utf8")],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access", "--settings", extra.to_str().expect("utf8")],
         b"Remove victim.txt\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -14136,7 +14110,7 @@ async fn e2e_a_models_plain_call_of_trust_local_records_nothing() {
         &layout.sessions,
         &layout.state,
         service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         b"Record this folder's local settings as mine\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -14985,7 +14959,7 @@ async fn run_plain_on_shared_pipe(
         &mut command,
         layout,
         base_url,
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
     );
     let mut child = command
         .stdin(Stdio::from(child_stdin))
@@ -15137,7 +15111,7 @@ impl SharedPipePlain {
             &mut command,
             layout,
             base_url,
-            &["--plain", "--permission-mode", "danger-full-access"],
+            &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         );
         let child = command
             .stdin(Stdio::from(child_stdin))
@@ -16208,7 +16182,7 @@ async fn e2e_plain_closing_tty_enter_confirmed_answer_before_eof_succeeds_and_pi
         &pipe_layout.sessions,
         &pipe_layout.state,
         pipe_service.base_url(),
-        &["--plain", "--permission-mode", "workspace-write"],
+        &["--plain", "--stdin-lines", "--permission-mode", "workspace-write"],
         b"Run bash then deny\nn\n",
     )
     .expect("run plain pipe with explicit n");

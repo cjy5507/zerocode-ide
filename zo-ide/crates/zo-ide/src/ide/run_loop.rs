@@ -602,7 +602,7 @@ pub async fn run_with_last_message(
     )
 }
 
-/// Run the first stdin prompt through the shared bounded loop engine.
+/// Run the invocation's prompt through the shared bounded loop engine.
 pub async fn run_headless_loop(
     session: PlainSession,
     flags: RenderFlags,
@@ -674,13 +674,17 @@ async fn run_frontend(
         );
     }
 
-    let literal_prompt = session.invocation.prompt.is_some();
+    let literal_prompt = session.invocation.prompt.is_some() && !session.invocation.piped_command;
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(16);
     if let Some(prompt) = session.take_initial_prompt() {
-        // A named prompt is one headless invocation. Stdin keeps its existing
-        // line/paste behavior when no prompt was named.
+        // A named prompt, or a whole pipe, is one headless invocation. Stdin is
+        // read line by line on a terminal, under `--stdin-lines` and beside an
+        // events channel.
         input_tx.send(InputEvent::submit(prompt)).await?;
         input_tx.send(InputEvent::Eof).await?;
+        // A piped `/goal` or `/loop` reads the end during its own turns. The
+        // closed channel says it again to the wait after them.
+        drop(input_tx);
     } else {
         // Measured before the pump's first read can be pending: on Windows
         // the check waits behind that read, and a turn asks it again
@@ -1551,7 +1555,7 @@ fn handle_turn_submission<W: Write>(
     )
 }
 
-fn is_early_pipe_deny(line: &str) -> bool {
+pub(crate) fn is_early_pipe_deny(line: &str) -> bool {
     line.trim().eq_ignore_ascii_case("n")
 }
 

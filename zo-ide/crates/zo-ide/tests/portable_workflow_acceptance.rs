@@ -56,7 +56,7 @@ impl Workspace {
             if let Some(value) = std::env::var_os(name) { command.env(name, value); }
         }
         command
-            .args(["--plain", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access"])
+            .args(["--plain", "--stdin-lines", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access"])
             .current_dir(&self.cwd)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)

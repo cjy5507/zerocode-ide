@@ -49,7 +49,7 @@ async fn e2e_context_in_the_pipe_prints_what_fills_the_window() {
         &layout.state,
         service.base_url(),
         &["--plain", "--permission-mode", "danger-full-access"],
-        b"/context\n/exit\n",
+        b"/context\n",
     )
     .expect("run zo in pipe mode");
     assert!(output.status.success(), "pipe exited with {:?}", output.status);

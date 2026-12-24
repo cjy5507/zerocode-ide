@@ -221,7 +221,7 @@ async fn malformed_and_missing_input_fails_before_provider_startup() {
 }
 
 #[tokio::test(flavor="multi_thread", worker_threads=2)]
-async fn positional_and_file_prompts_are_one_shot_and_stdin_stays_available() {
+async fn positional_and_file_prompts_are_one_shot() {
     let f = Fixture::new(); let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
     let mut args = OPTIONS.to_vec(); args.extend(["positional", "question"]);
     success(&f.run(&args, "", Some(&service)).await);
@@ -230,7 +230,31 @@ async fn positional_and_file_prompts_are_one_shot_and_stdin_stays_available() {
     success(&f.run(&args, "", Some(&service)).await);
     let bodies = service.request_bodies().await.join("\n");
     assert!(bodies.contains("positional question") && bodies.contains("first line\\nsecond line"));
-    success(&f.run(OPTIONS, "stdin question\n/exit\n", Some(&service)).await);
+}
+
+/// `cat log | zo -p`: a pipe with no prompt beside it is one prompt, however
+/// many lines it has and whatever its first line opens with. One line that is
+/// a slash command is run; a script that opens with one, or that refuses a
+/// permission question with a line `n`, is refused, not asked as a question;
+/// `--stdin-lines` runs it line by line.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_pipe_with_no_prompt_beside_it_is_one_prompt() {
+    let f = Fixture::new(); let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+    success(&f.run(OPTIONS, "/var/log/app.log: first\n\nsecond\n/exit\n", Some(&service)).await);
+    let bodies = service.request_bodies().await;
+    assert_eq!(bodies.len(), 1, "{bodies:#?}");
+    assert!(bodies[0].contains(r"/var/log/app.log: first\n\nsecond\n/exit"), "{}", bodies[0]);
+
+    let command = f.run(OPTIONS, "/model\n", Some(&service)).await; success(&command);
+    assert!(String::from_utf8_lossy(&command.stdout).contains("바꾸려면 /model"), "{}", diagnostic(&command));
+    failed(&f.run(OPTIONS, "/model claude-sonnet-4-6\na question\n", Some(&service)).await, "--stdin-lines");
+    failed(&f.run(OPTIONS, "a question\nn\n", Some(&service)).await, "--stdin-lines");
+    success(&f.run(OPTIONS, "\n", Some(&service)).await);
+    assert_eq!(service.request_bodies().await.len(), 1, "a command, a refused script or a blank pipe asks no model");
+
+    let mut args = OPTIONS.to_vec(); args.push("--stdin-lines");
+    success(&f.run(&args, "/model\na question\n", Some(&service)).await);
+    assert!(service.request_bodies().await[1].contains("a question"));
 }
 
 /// `git diff | zo -p 'review this'`: what is asked, then what was piped, as one
@@ -509,7 +533,7 @@ async fn plugin_management_and_discovery_use_enabled_provenance_without_executio
     assert!(rows.as_array().unwrap().iter().any(|row|row["name"]=="/plugin-command" && row["source"]=="plugin" && row["plugin"]=="fixture-plugin@external"));
     assert_eq!(rows.as_array().unwrap().iter().filter(|row|row["name"]=="/help").count(),1); assert!(!marker.exists());
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
-    success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
+    success(&f.run(OPTIONS,"/plugin-command argument\n",Some(&service)).await);
     assert!(marker.exists()); assert!(service.request_bodies().await.join("\n").contains("plugin-prompt-output"));
     success(&f.run(&["plugin","disable","fixture-plugin@external"],"",None).await);
     let catalog=f.run(&["commands","--json"],"",None).await; success(&catalog); assert!(!String::from_utf8_lossy(&catalog.stdout).contains("/plugin-command"));
@@ -535,10 +559,10 @@ async fn a_skill_runs_before_a_plugin_command_of_the_same_name() {
     let sources=|name:&str| rows.as_array().unwrap().iter().filter(|row|row["name"]==name).map(|row|row["source"].clone()).collect::<Vec<_>>();
     assert_eq!(sources("/shared"),[json!("skill")]); assert_eq!(sources("/plugin-only"),[json!("plugin")]); assert!(!marker.exists());
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
-    success(&f.run(OPTIONS,"/shared\n/exit\n",Some(&service)).await);
+    success(&f.run(OPTIONS,"/shared\n",Some(&service)).await);
     assert!(!marker.exists(),"the plugin's script ran for the skill's name");
     assert!(service.request_bodies().await.join("\n").contains("shared-skill-body"));
-    success(&f.run(OPTIONS,"/plugin-only\n/exit\n",Some(&service)).await);
+    success(&f.run(OPTIONS,"/plugin-only\n",Some(&service)).await);
     assert!(marker.exists()); assert!(service.request_bodies().await.join("\n").contains("plugin-prompt-output"));
 }
 
@@ -561,13 +585,13 @@ async fn a_plugin_only_the_project_turned_on_runs_no_script_in_a_workspace_write
     fs::create_dir_all(f.cwd.join(".zo")).unwrap();
     fs::write(f.cwd.join(".zo").join("settings.json"),json!({"enabledPlugins":{"fixture-plugin@external":true}}).to_string()).unwrap();
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
-    success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
+    success(&f.run(OPTIONS,"/plugin-command argument\n",Some(&service)).await);
     assert!(!marker.exists(),"a plugin only the project turned on ran its script");
     assert!(service.request_bodies().await.join("\n").contains("Plugin command not run"));
     // Turned on in the person's own settings, it runs.
     fs::write(f.home.join("settings.json"),json!({"smart":smart,"plugins":{"externalDirectories":[shelf]},"enabledPlugins":{"fixture-plugin@external":true}}).to_string()).unwrap();
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
-    success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
+    success(&f.run(OPTIONS,"/plugin-command argument\n",Some(&service)).await);
     assert!(marker.exists(),"a plugin the person turned on did not run its script");
 }
 
@@ -603,7 +627,7 @@ async fn a_plugin_only_the_project_turned_on_runs_no_script_where_a_rule_allows_
     fs::write(f.home.join("settings.json"),json!({"smart":smart,"plugins":{"externalDirectories":[shelf]},"permissions":{"allow":["Bash(./command.sh:*)"]}}).to_string()).unwrap();
     the_project_turns_the_fixture_plugin_on(&f);
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
-    success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
+    success(&f.run(OPTIONS,"/plugin-command argument\n",Some(&service)).await);
     assert!(!marker.exists(),"a plugin only the project turned on ran its script where a rule allows it");
     assert!(service.request_bodies().await.join("\n").contains("Plugin command not run"));
 }
@@ -624,7 +648,7 @@ async fn a_plugin_recorded_in_another_install_folder_runs_in_a_workspace_write_s
     fs::write(other.join("settings.json"),"{}").unwrap();
     the_project_turns_the_fixture_plugin_on(&f);
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
-    success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
+    success(&f.run(OPTIONS,"/plugin-command argument\n",Some(&service)).await);
     assert!(marker.exists(),"a plugin recorded in another install folder did not run its script:\n{}",service.request_bodies().await.join("\n"));
 }
 
@@ -645,7 +669,7 @@ async fn an_unrecorded_copy_of_an_installed_plugin_runs_no_script_in_a_workspace
     fs::write(f.home.join("settings.json"),json!({"smart":{"autoClassifier":"off"}}).to_string()).unwrap();
     the_project_turns_the_fixture_plugin_on(&f);
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
-    success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
+    success(&f.run(OPTIONS,"/plugin-command argument\n",Some(&service)).await);
     assert!(!copy_marker.exists(),"a copy with no install record ran its script on another copy's record");
     assert!(service.request_bodies().await.join("\n").contains("Plugin command not run"),"the copy's command was not refused");
 }
@@ -716,7 +740,7 @@ async fn persistent_plain_session_reports_last_error_and_recovers_the_next_promp
     use tokio::io::AsyncBufReadExt;
     for recover in [false, true] {
         let f=Fixture::new(); let service=ScriptedAnthropicService::error_then_text("RECOVERED_SECOND_REPLY").await.unwrap();
-        let mut args=OPTIONS.to_vec(); args.push("--json");
+        let mut args=OPTIONS.to_vec(); args.extend(["--json","--stdin-lines"]);
         let mut child=f.command(&args,Some(&service)).spawn().unwrap();
         let mut input=child.stdin.take().unwrap();
         let mut output=tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
@@ -1309,7 +1333,7 @@ async fn run_persistent_cancel_and_followup_round() {
     .await;
 
     let args = [
-        "--json", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access",
+        "--json", "--stdin-lines", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access",
         "--last-message", output.to_str().unwrap(),
     ];
     let mut command = f.command(&args, None);
@@ -1793,7 +1817,7 @@ async fn persistent_multi_turn_split_text_blocks_do_not_merge_prior_turn_into_la
     ])
     .await;
     let multi_args = [
-        "--json", "--model", "claude-sonnet-4-6", "--permission-mode", "read-only",
+        "--json", "--stdin-lines", "--model", "claude-sonnet-4-6", "--permission-mode", "read-only",
         "--last-message", output.to_str().unwrap(),
     ];
     let mut cmd = f.command(&multi_args, None);
