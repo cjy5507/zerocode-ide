@@ -13,10 +13,9 @@ use crate::session::{ContentBlock, ConversationMessage, DeclineKind};
 
 use super::{
     ApiClient, ApiRequest, AssistantEvent, AsyncApiClient, Attendance, ClassifierFallback,
-    ConversationRuntime, ModelSwitch, RuntimeError, ToolExecutor,
+    ConversationRuntime, RuntimeError, ToolExecutor,
     DEFAULT_STREAMING_CHANNEL_CAPACITY,
 };
-use crate::model_router::SwitchTrigger;
 
 /// The SAME-provider model the catalog routes a refusal on `model` in
 /// `category` to — the first candidate on `model`'s own provider that is not
@@ -836,7 +835,6 @@ where
                         SwitchGate::Ask => return RefusalDecision::Ask { to },
                         SwitchGate::Go => {}
                     }
-                    self.note_model_switch(SwitchTrigger::Refusal, &model, &to);
                     self.refusal_fallback_model = Some(to);
                     self.mark_refusal_turn_hit(category);
                     return RefusalDecision::Retry;
@@ -867,7 +865,6 @@ where
                     // never ride the cross-provider client (it has its own model).
                     self.refusal_fallback_model = None;
                     self.escalation_model_override = None;
-                    self.note_model_switch(SwitchTrigger::Refusal, &model, &to);
                     self.mark_refusal_turn_hit(category);
                     return RefusalDecision::CrossProvider;
                 }
@@ -935,7 +932,6 @@ where
         // ride the other provider's client.
         self.refusal_fallback_model = None;
         self.escalation_model_override = None;
-        self.note_model_switch(SwitchTrigger::NoAnswer, &from, &to);
         Some((from, to))
     }
 
@@ -1676,7 +1672,6 @@ where
                 let lighter = ::api::resolve_model_alias(&lighter);
                 self.overload_demoted_this_turn = true;
                 self.overload_demotion_model = Some(lighter.clone());
-                self.note_model_switch(SwitchTrigger::Starvation, &shed, &lighter);
                 return QuotaEscape::Lighter(lighter);
             }
         }
@@ -1699,8 +1694,6 @@ where
         self.escalation_model_override = None;
         let cooldown = quota_fallback_cooldown(retry_after);
         self.quota_dry_until = Some(std::time::Instant::now() + cooldown);
-        let walled = self.context_model.clone().unwrap_or_default();
-        self.note_model_switch(SwitchTrigger::Quota, &walled, &model);
         QuotaEscape::Fallback(model)
     }
 
@@ -1724,26 +1717,6 @@ where
             return block_on_async_client(client, request);
         }
         self.api_client.stream(request)
-    }
-}
-
-impl<C, T> ConversationRuntime<C, T> {
-    /// Tell the installed [`super::SwitchObserver`] that the wire is moving
-    /// from `from` to `to` through `trigger`. Silent with no observer, and
-    /// silent when the two are the same model. The observer must not fail the
-    /// turn, so nothing here returns an error.
-    pub(super) fn note_model_switch(&self, trigger: SwitchTrigger, from: &str, to: &str) {
-        let Some(observer) = self.switch_observer.as_ref() else {
-            return;
-        };
-        if from == to {
-            return;
-        }
-        observer(&ModelSwitch {
-            trigger,
-            from: from.to_string(),
-            to: to.to_string(),
-        });
     }
 }
 

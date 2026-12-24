@@ -73,16 +73,6 @@ where
         self
     }
 
-    /// Install (or clear with `None`) the observer told each model switch —
-    /// the quota and refusal fallbacks and the overload demotion (see
-    /// [`super::ModelSwitch`]). The host sets-or-clears it on every turn
-    /// entry, so an observer built for one turn cannot outlive it. The
-    /// observer runs on the turn's thread at the moment of the switch; it must
-    /// be cheap and must never fail the turn.
-    pub fn set_switch_observer(&mut self, observer: Option<super::SwitchObserver>) {
-        self.switch_observer = observer;
-    }
-
     /// Take all pending steering messages, leaving the queue empty (FIFO). A
     /// poisoned lock degrades to "no steering this step" rather than panicking
     /// the turn.

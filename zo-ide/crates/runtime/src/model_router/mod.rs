@@ -15,7 +15,6 @@ mod inventory;
 mod outcome;
 mod policy;
 mod selector;
-mod switch;
 mod target;
 mod tiering;
 
@@ -64,7 +63,6 @@ pub use calibration::{
     ComplexityCalibration, CALIBRATION_FAILURE_SHARE, CALIBRATION_MIN_SAMPLES,
 };
 pub use selector::{RoleOverride, RoleSelector};
-pub use switch::SwitchTrigger;
 pub use target::{
     BuiltinSubagentProfile, RouteRole, RoutingTarget, SubagentProfileId, SubagentProfileKind,
 };

@@ -162,7 +162,7 @@ pub use config::{
     write_local_settings_for_a_tool, local_settings_record_stamp, LocalSettingsWrite, LOCAL_RECORD_FILE,
     RECORDED_LOCAL_FILES,
 };
-pub use conversation::{adjustable_mode_skip, is_fan_out_tool, ModelSwitch, SteeringObserver, SteeringQueue, SwitchObserver, WindowNotices};
+pub use conversation::{adjustable_mode_skip, is_fan_out_tool, SteeringObserver, SteeringQueue, WindowNotices};
 pub use conversation::{
     step_questions, step_request, step_state, EffortStep,
     RungMove, StepAsk, StepAskContext, StepBatch, StepDecision, StepEffortConfig,
@@ -278,7 +278,6 @@ pub use model_router::{
     weakest_decision_kind, weighted_feedback_hint_for_route_key, AccuracyReport, AgentRouteStat,
     BuiltinSubagentProfile, CompletionStep, DecisionKind,
     OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED,
-    SwitchTrigger,
     DecisionOutcomeStat, EffortCeiling, FreshnessPolicy, LaneRouteMetadata,
     VerdictBasis, VerdictSubject, VerifyMetrics,
     ACCURACY_MIN_DECISIVE, CONFIDENT_DECISIVE_SAMPLES,

@@ -44,7 +44,6 @@ use super::repetition::{fingerprint_tool_call, legacy_repetition_call, TOOL_REPE
 use super::tool::is_concurrency_safe;
 use super::{ApiClient, ContentBlock, ConversationMessage, ConversationRuntime, ToolExecutor};
 use crate::model_router::{RouteTaskComplexity, RubricAxis, COMPLEXITY_AXIS, INTENT_AXIS, RISK_AXIS};
-use crate::SwitchTrigger;
 
 /// Every this many steps the seat is asked once, signals or no signals — the
 /// `k` of the design: one judgment per five requests keeps the seat's cost
@@ -929,7 +928,7 @@ where
         let planned = state.plan(wire.as_deref(), &attempt);
         let observer = state.config.observer.clone();
         let seat = state.config.seat.clone();
-        self.apply_step_move(wire.as_deref(), planned.moved_to, planned.return_home);
+        self.apply_step_move(planned.moved_to, planned.return_home);
         if let Some(observer) = observer.as_ref() {
             if let Some(label) = planned.label {
                 observer(&StepEvent::Label(label));
@@ -951,21 +950,11 @@ where
         }
     }
 
-    /// Move the wire model through the runtime's own same-provider override
-    /// — which the next turn's begin clears — and tell the switch observer, as
-    /// every other door does.
-    fn apply_step_move(&mut self, wire: Option<&str>, moved_to: Option<String>, return_home: bool) {
-        if let Some(to) = moved_to {
-            if let Some(from) = wire {
-                self.note_model_switch(SwitchTrigger::Step, from, &to);
-            }
-            self.escalation_model_override = Some(to);
-        } else if return_home {
-            let home = self.context_model.clone();
-            if let (Some(from), Some(home)) = (wire, home.as_deref()) {
-                self.note_model_switch(SwitchTrigger::Step, from, home);
-            }
-            self.escalation_model_override = None;
+    /// Move the wire model through the runtime's own same-provider override,
+    /// which the next turn's begin clears.
+    fn apply_step_move(&mut self, moved_to: Option<String>, return_home: bool) {
+        if moved_to.is_some() || return_home {
+            self.escalation_model_override = moved_to;
         }
     }
 }

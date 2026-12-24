@@ -224,31 +224,6 @@ where
         pushed
     }
 
-    /// The attempt the NEXT turn will be spent on, without starting it.
-    ///
-    /// A host that classifies a turn before handing it over — the routing
-    /// probe runs before the first request leaves — needs the key that turn
-    /// will carry, so the tax it records lands on the attempt that paid it.
-    /// The ordinal the turn start claims when nothing reshapes the transcript
-    /// between the two calls: the session gives it out at the turn's start,
-    /// and the user message is pushed after that. (A compaction in between
-    /// can move it when user messages pushed inside a turn — a turn-end
-    /// notice, the person's steering — had run the count past the last number
-    /// given; through v1.1.160 a compaction in between always moved it.)
-    ///
-    /// The session keeps the count (`Session::claim_turn_ordinal`), in its
-    /// file as well, so a `/resume` picks the sequence back up where the
-    /// session left it, and a compaction, a rewind or a rolled-back turn —
-    /// each of which shortens the transcript the ordinal used to be counted
-    /// off — does not hand a later turn a key already on disk.
-    #[must_use]
-    pub fn next_attempt(&self) -> String {
-        match &self.inherited_attempt {
-            Some(inherited) => inherited.clone(),
-            None => crate::turn_attempt_key(&self.session.session_id, self.session.next_turn_ordinal()),
-        }
-    }
-
     pub(super) fn record_turn_started(&self, user_input: &str) {
         let Some(session_tracer) = &self.session_tracer else {
             return;

@@ -1656,79 +1656,6 @@ fn the_main_turn_caps_capacity_retries_only_when_an_escape_exists() {
     );
 }
 
-/// Every switch the turn makes reaches the switch observer with its door:
-/// the overload demotion (starvation), the cross-provider quota fallback
-/// (quota), and the refusal fallback (refusal) — each naming the model it
-/// left and the one it went to. The deciders' answers do not change with an
-/// observer installed.
-#[test]
-fn every_switch_the_turn_makes_reaches_the_switch_observer_with_its_door() {
-    use crate::{ModelSwitch, SwitchTrigger};
-
-    let seen: Arc<Mutex<Vec<ModelSwitch>>> = Arc::new(Mutex::new(Vec::new()));
-    let observer: crate::SwitchObserver = {
-        let seen = Arc::clone(&seen);
-        Arc::new(move |switch: &ModelSwitch| seen.lock().unwrap().push(switch.clone()))
-    };
-
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        NoopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    runtime.set_context_model("claude-opus-5");
-    // The route without a question (t-7153): this test counts switches.
-    runtime.set_classifier_fallback(crate::ClassifierFallback::Auto);
-    runtime.set_quota_fallback_client(Some((
-        Arc::new(NoopAsyncApiClient),
-        "gpt-5.6-sol".to_string(),
-    )));
-    runtime
-        .session
-        .push_user_text("a question long enough to have a context estimate".to_string())
-        .unwrap();
-    runtime.set_switch_observer(Some(Arc::clone(&observer)));
-    let overloaded = RuntimeError::with_provider_error_class(
-        "provider stream: transport error: api stream error (overloaded_error): Overloaded",
-        api::ProviderErrorClass::provider_overloaded(None),
-    );
-    // One tier down the same provider, then the cross-provider fallback.
-    let QuotaEscape::Lighter(lighter) = runtime.decide_quota_escape_with_gate(&overloaded, |_| false)
-    else {
-        panic!("expected the tier ladder first");
-    };
-    assert!(matches!(
-        runtime.decide_quota_escape_with_gate(&overloaded, |_| false),
-        QuotaEscape::Fallback(model) if model == "gpt-5.6-sol"
-    ));
-    {
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "{seen:?}");
-        assert_eq!(
-            (seen[0].trigger, seen[0].from.as_str(), seen[0].to.as_str()),
-            (SwitchTrigger::Starvation, "claude-opus-5", lighter.as_str())
-        );
-        assert_eq!(
-            (seen[1].trigger, seen[1].from.as_str(), seen[1].to.as_str()),
-            (SwitchTrigger::Quota, "claude-opus-5", "gpt-5.6-sol")
-        );
-    }
-
-    // The refusal fallback, on a turn that has begun.
-    let mut refusing = refusal_dry_test_runtime("claude-fable-5");
-    refusing.set_switch_observer(Some(observer));
-    begin_public_refusal_test_turn(&mut refusing, "turn one");
-    decline_to_the_route(&mut refusing);
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 3, "the same-model retry is no switch: {seen:?}");
-    let refusal = &seen[2];
-    assert_eq!(refusal.trigger, SwitchTrigger::Refusal);
-    assert_eq!(refusal.from, "claude-fable-5");
-    assert_eq!(refusal.to, CYBER_ROUTE, "the refusal goes where its category routes");
-}
-
 /// A fresh measured reading below the swap threshold proves the main
 /// provider's wall is down — the session must return to the main model at the
 /// next turn instead of serving out the rest of the recorded cooldown on the
@@ -3461,18 +3388,15 @@ fn the_main_turn_attempt_is_the_session_and_a_rising_turn_ordinal() {
 
 /// What shortens a transcript — a compaction, a rewind, a failed turn taken
 /// back, a session read back from its file — does not hand a later turn a key
-/// an earlier turn was spent under, and every turn runs under the key a host
-/// peeked for it. The ordinal used to be the user messages left in the
-/// transcript plus one, so the turn after a compaction took the key of the
-/// session's second or third turn, and the ledgers that join on the key
-/// joined the two.
+/// an earlier turn was spent under. The ordinal used to be the user messages
+/// left in the transcript plus one, so the turn after a compaction took the
+/// key of the session's second or third turn, and the ledgers that join on
+/// the key joined the two.
 #[test]
 fn a_turn_key_is_not_given_again_after_the_transcript_is_shortened() {
     fn take_turn(runtime: &mut ConversationRuntime<PlainAnswerClient, StaticToolExecutor>, words: &str) -> String {
-        let peeked = runtime.next_attempt();
         runtime.run_turn(words, None).expect("turn");
-        assert_eq!(runtime.attempt(), peeked, "a turn runs under the key a host priced it under");
-        peeked
+        runtime.attempt().to_string()
     }
 
     let session = Session::new();
@@ -17878,12 +17802,9 @@ fn run_turn_records_fallback_when_empty_recovery_also_exhausts() {
 
 /// The headless loop walks the same ladder: a model whose every answer the
 /// provider called malformed hands the turn to the other provider's client,
-/// where the switch needs no question and one is installed — and the switch
-/// observer is told through which door.
+/// where the switch needs no question and one is installed.
 #[test]
 fn run_turn_hands_a_turn_of_malformed_answers_to_the_other_provider() {
-    use crate::ModelSwitch;
-
     struct AlwaysMalformedApi {
         calls: usize,
     }
@@ -17928,12 +17849,6 @@ fn run_turn_hands_a_turn_of_malformed_answers_to_the_other_provider() {
     runtime.set_context_model("gemini-4-neon");
     runtime.set_classifier_fallback(crate::ClassifierFallback::Auto);
     runtime.set_quota_fallback_client(Some((Arc::new(OtherAnswers), "gpt-5.6-sol".to_string())));
-    let seen: Arc<Mutex<Vec<ModelSwitch>>> = Arc::new(Mutex::new(Vec::new()));
-    let observer: crate::SwitchObserver = {
-        let seen = Arc::clone(&seen);
-        Arc::new(move |switch: &ModelSwitch| seen.lock().unwrap().push(switch.clone()))
-    };
-    runtime.set_switch_observer(Some(observer));
 
     let summary = runtime
         .run_turn("please answer", None)
@@ -17941,14 +17856,6 @@ fn run_turn_hands_a_turn_of_malformed_answers_to_the_other_provider() {
 
     assert_eq!(summary.iterations, 6, "five asks of the model, one of the other");
     assert_eq!(runtime.api_client.calls, 5);
-    {
-        let seen = seen.lock().unwrap();
-        let doors: Vec<(&str, &str, &str)> = seen
-            .iter()
-            .map(|switch| (switch.trigger.as_str(), switch.from.as_str(), switch.to.as_str()))
-            .collect();
-        assert_eq!(doors, [("no-answer", "gemini-4-neon", "gpt-5.6-sol")]);
-    }
     let last = runtime.session().messages.last().expect("session has messages");
     assert!(matches!(
         &last.blocks[0],

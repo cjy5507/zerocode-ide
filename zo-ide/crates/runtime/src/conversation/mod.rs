@@ -943,10 +943,6 @@ pub struct ConversationRuntime<C, T> {
     /// moves from `queued` to `consumed` here and nowhere else). `None` for
     /// every host that does not report receipts.
     steering_observer: Option<SteeringObserver>,
-    /// Told each model switch this runtime makes (see
-    /// [`ModelSwitch`]). Set-or-cleared by the host at every turn entry;
-    /// `None` means nobody is keeping score.
-    switch_observer: Option<SwitchObserver>,
     /// Background-agent completions staged for mid-turn delivery while a turn
     /// is in flight. Drained at the same tool-result boundary as `steering`
     /// and folded as extra text blocks (CC's task-notification contract), so a
@@ -1656,23 +1652,6 @@ impl WindowNotices {
 /// by a host that reports receipts ([`ConversationRuntime::with_steering_observer`]).
 pub type SteeringObserver = Arc<dyn Fn(&[String]) + Send + Sync>;
 
-/// One model change on the wire, as the runtime saw it happen: which door it
-/// came through, which model it left and which it went to. Told to the
-/// [`SwitchObserver`] a host installs
-/// ([`ConversationRuntime::set_switch_observer`]); the runtime records
-/// nothing itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelSwitch {
-    pub trigger: crate::SwitchTrigger,
-    pub from: String,
-    pub to: String,
-}
-
-/// Told each model switch the runtime makes — the quota and refusal fallbacks
-/// and the overload demotion. Installed set-or-clear at every turn entry by
-/// the host that labels the turn's route; `None` for every other host.
-pub type SwitchObserver = Arc<dyn Fn(&ModelSwitch) + Send + Sync>;
-
 /// What a staged [`AgentNotification`] actually reports. The two kinds share
 /// one inbox so the ORDER a sub-agent's mid-run messages and its final
 /// completion reach the main model is the order they happened.
@@ -1860,7 +1839,6 @@ where
             steering: Arc::new(Mutex::new(Vec::new())),
             window_notices: WindowNotices::default(),
             steering_observer: None,
-            switch_observer: None,
             agent_notifications: Arc::new(Mutex::new(Vec::new())),
             autonomous_surface: false,
             streaming_promise_check_enabled: true,
