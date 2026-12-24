@@ -201,22 +201,22 @@ impl Choice {
     }
 }
 
-/// A 「끝나면」 armed: which road, since when, and what its line last said
-/// (commands running, workers unread, whole minutes waited).
+/// A 「끝나면」 armed: which road, since when, and the line it last said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Wait {
     asking: Asking,
     since_ms: i64,
-    told: Option<(usize, usize, i64)>,
+    told: Option<WaitLine>,
     /// Whether the log has said this wait's census went unanswered
     /// (t-49062): said once, until a census answers it again.
     unread_said: bool,
 }
 
-/// The line a wait stands on the screen as: what still runs, what nobody
-/// could read, how many whole minutes it has waited and the most it will.
-/// Said again when any of them moves — at most once a minute while nothing
-/// else does — so the window keeps no clock of its own.
+/// The line a wait stands on the screen as: what still runs, the turns under
+/// way it waits out (a restart waits out no worker's turn), what nobody could
+/// read, how many whole minutes it has waited and the most it will. Said again
+/// when any of them moves — at most once a minute while nothing else does — so
+/// the window keeps no clock of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WaitLine {
@@ -224,6 +224,9 @@ pub(crate) struct WaitLine {
     pub(crate) road: &'static str,
     pub(crate) running: usize,
     pub(crate) unknown: usize,
+    pub(crate) turning: usize,
+    pub(crate) conversations: usize,
+    pub(crate) unheard_conversations: usize,
     pub(crate) waited_min: i64,
     pub(crate) wait_min: i64,
 }
@@ -242,6 +245,13 @@ impl WaitLine {
             road: asking.word(),
             running: busy.running,
             unknown: busy.unknown,
+            turning: if asking == Asking::Close {
+                busy.turning
+            } else {
+                0
+            },
+            conversations: busy.conversations,
+            unheard_conversations: busy.unheard_conversations,
             waited_min: waited_ms / MINUTE_MS,
             wait_min: asking.patience().gap_wait_ms / MINUTE_MS,
         }
@@ -593,6 +603,27 @@ pub(crate) fn leave_now(
     state.by = Some((asking, crate::cmd::board::window_word(by)));
     settle(&mut state, asking, choice);
     Ok(())
+}
+
+/// 「지금」 pressed by `by` on the line a wait stands as: the road it goes by
+/// is the one that wait remembers, not one the page says, and the caller goes.
+/// A wait that has ended or been replaced takes no press.
+pub(crate) fn leave_waiting(wait_id: u64, by: Option<&str>) -> Result<Asking, String> {
+    leave_wait(&mut exiting(), wait_id, by)
+}
+
+/// [`leave_waiting`], on the way out `state` holds.
+fn leave_wait(state: &mut Exiting, wait_id: u64, by: Option<&str>) -> Result<Asking, String> {
+    let asking = state
+        .wait
+        .as_ref()
+        .filter(|_| state.request == wait_id && state.road.is_none() && !state.confirmed)
+        .map(|wait| wait.asking)
+        .ok_or("이미 끝난 종료 요청입니다")?;
+    next_request(state);
+    state.by = Some((asking, crate::cmd::board::window_word(by)));
+    settle(state, asking, Choice::Now);
+    Ok(asking)
 }
 
 /// A wait can become a question or a notice without changing its ID.
@@ -1033,8 +1064,12 @@ impl Drop for Reading {
     }
 }
 
-/// Only waits and restart notices need the beat.
+/// Only waits and restart notices need the beat. While one stands, mail opens
+/// no turn either: the window does not wake what it is waiting to see at rest.
 pub(crate) fn watching() -> bool {
+    if crate::exit_wait::here() {
+        return true;
+    }
     let state = exiting();
     state.wait.is_some() || state.notice.is_some()
 }
@@ -1162,12 +1197,11 @@ fn step(
         busy,
         now_ms.saturating_sub(wait.since_ms),
     );
-    let told = (line.running, line.unknown, line.waited_min);
-    if wait.told == Some(told) {
+    if wait.told == Some(line) {
         return ExitBeat::Nothing;
     }
     if let Some(held) = state.wait.as_mut() {
-        held.told = Some(told);
+        held.told = Some(line);
     }
     ExitBeat::Tell(line)
 }
@@ -1278,6 +1312,9 @@ mod tests {
                 road: "restart",
                 running: 2,
                 unknown: 0,
+                turning: 0,
+                conversations: 0,
+                unheard_conversations: 0,
                 waited_min: 0,
                 wait_min: 30,
             })
@@ -1512,6 +1549,92 @@ mod tests {
             step(&mut restart, MINUTE, Some(worker)),
             ExitBeat::Notice(_)
         ));
+    }
+
+    #[test]
+    fn a_close_waits_line_says_every_turn_it_waits_out_and_moves_with_them() {
+        let talking = |conversations| Busy {
+            busy: true,
+            workers: 1,
+            turning: 1,
+            conversations,
+            unheard_conversations: 1,
+            gap: false,
+            ..Busy::default()
+        };
+        let line = |conversations| {
+            ExitBeat::Tell(WaitLine {
+                request_id: 0,
+                road: "close",
+                running: 0,
+                unknown: 0,
+                turning: 1,
+                conversations,
+                unheard_conversations: 1,
+                waited_min: 0,
+                wait_min: 10,
+            })
+        };
+        let mut close = waiting_on(Asking::Close);
+        assert_eq!(step(&mut close, 1_000, Some(talking(2))), line(2));
+        // The same census again: the line stands as it is.
+        assert_eq!(step(&mut close, 2_000, Some(talking(2))), ExitBeat::Nothing);
+        // Only the conversations moved, with nothing running: said again.
+        assert_eq!(step(&mut close, 3_000, Some(talking(1))), line(1));
+        assert_eq!(
+            step(&mut close, 4_000, Some(Busy::default())),
+            ExitBeat::Leave(Asking::Close)
+        );
+        // A restart waits out no worker's turn, so its line says none.
+        let restart = WaitLine::of(0, Asking::Restart(None), talking(2), 0);
+        assert_eq!(
+            (
+                restart.turning,
+                restart.conversations,
+                restart.unheard_conversations
+            ),
+            (0, 2, 1)
+        );
+    }
+
+    /// 「지금」 on a wait's line goes by the road that wait remembers. A number
+    /// from before it, one pressed after 「취소」 and a second press take
+    /// nothing and leave the way out as it was.
+    #[test]
+    fn now_on_a_waits_line_leaves_by_that_waits_road_once() {
+        for asking in [
+            Asking::Close,
+            Asking::Restart(Some(RestartDoor::UpdateToast)),
+        ] {
+            let mut state = waiting_on(asking);
+            state.request = 7;
+            let standing = state.wait.clone();
+            assert!(leave_wait(&mut state, 6, Some("person click")).is_err());
+            assert_eq!(state.request, 7);
+            assert_eq!(state.wait, standing);
+            assert_eq!(state.choice, Choice::Unasked);
+            assert!(!state.confirmed && state.by.is_none());
+
+            assert_eq!(leave_wait(&mut state, 7, Some("person click")), Ok(asking));
+            assert!(state.confirmed && state.wait.is_none());
+            assert_eq!(state.choice, Choice::Now);
+            assert_eq!(state.by, Some((asking, "person click".to_string())));
+
+            let (request, by) = (state.request, state.by.clone());
+            assert!(leave_wait(&mut state, 7, None).is_err());
+            assert!(leave_wait(&mut state, request, None).is_err());
+            assert_eq!((state.request, state.by.clone()), (request, by));
+            assert!(state.confirmed && state.choice == Choice::Now);
+
+            let mut cancelled = waiting_on(asking);
+            cancel_request(&mut cancelled, None, Some(0), None);
+            let request = cancelled.request;
+            assert!(leave_wait(&mut cancelled, 0, None).is_err());
+            assert!(leave_wait(&mut cancelled, request, None).is_err());
+            assert_eq!(cancelled.request, request);
+            assert_eq!(cancelled.choice, Choice::Unasked);
+            assert!(!cancelled.confirmed && cancelled.wait.is_none() && cancelled.by.is_none());
+        }
     }
 
     #[test]
@@ -2467,6 +2590,9 @@ mod tests {
                 road: "restart",
                 running: 0,
                 unknown: 1,
+                turning: 0,
+                conversations: 0,
+                unheard_conversations: 0,
                 waited_min: 1,
                 wait_min: 30,
             }),

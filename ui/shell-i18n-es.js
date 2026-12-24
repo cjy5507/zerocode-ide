@@ -3216,7 +3216,7 @@ registerI18nCatalog("es", {
     "exit.waitingRestart": "Se reiniciará al terminar · {{state}}",
     "exit.running": "{{n}} comando(s) en ejecución",
     "exit.waited": "{{minutes}} min de espera",
-    "exit.overdue": "Se esperaron {{minutes}} min y aún hay comandos en ejecución.",
+    "exit.overdue": "Se esperaron {{minutes}} min y aún queda trabajo en curso.",
     "exit.closeTitle": "Cerrar ahora corta el trabajo en curso",
     "exit.closeNote": "«Salir al terminar» espera a que todos los workers y las conversaciones estén en reposo y no haya comandos en ejecución. Si aún queda trabajo después de {{minutes}} minutos, volveremos a preguntar.",
     "exit.whenIdleClose": "Salir al terminar",

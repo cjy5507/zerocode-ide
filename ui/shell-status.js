@@ -4603,21 +4603,25 @@ function toast(words, kind = "", { action = null, sticky = false, aux = "", tip 
   // {{version}}」 (t-3237) — inside the words' node, so the button is still
   // its own thing and the sentence is still read first.
   const dim = String(aux ?? "").trim();
-  if (action) {
-    // A toast that offers a way out carries one button beside its words —
-    // Sonner's `action` — and the words get their own node so the button is
-    // not part of the sentence a screen reader hears.
+  const actions = [action ?? []].flat();
+  if (actions.length > 0) {
+    // A toast that offers a way out carries its buttons beside its words, in
+    // the order given — Sonner's `action` — and the words get their own node so
+    // a button is not part of the sentence a screen reader hears.
     note.classList.add("toast--acting");
     const text = document.createElement("span");
     text.className = "toast-text";
     speakWithAux(text, said, dim, "toast-aux");
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "btn toast-action";
-    button.textContent = action.label;
-    if (action.tip) button.dataset.tip = action.tip;
-    button.addEventListener("click", () => action.run());
-    note.append(text, button);
+    note.append(text);
+    for (const offered of actions) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn toast-action";
+      button.textContent = offered.label;
+      if (offered.tip) button.dataset.tip = offered.tip;
+      button.addEventListener("click", () => offered.run());
+      note.append(button);
+    }
   } else {
     speakWithAux(note, said, dim, "toast-aux");
   }

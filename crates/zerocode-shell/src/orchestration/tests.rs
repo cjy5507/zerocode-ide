@@ -15754,6 +15754,71 @@ fn mail_behind_a_persons_draft_is_offered_once_per_watermark_until_the_draft_goe
     crate::orchestration_pointer_mailbox::forget_term(LEADER);
 }
 
+/// A window waiting to leave wakes nobody: beats over waiting mail offer the
+/// coordinator no line while it waits, and the one line once it stops.
+#[test]
+fn a_window_waiting_to_leave_offers_no_pointer_until_the_wait_is_over() {
+    const LEADER: u32 = 22_389;
+    const WORKER: u32 = 22_390;
+    const BEATS: usize = 60;
+    let _window = the_window();
+    let _turn = one_beat_at_a_time();
+    let team = format!("team-waiting-{LEADER}");
+    let (_run_id, worker, pane) = a_worker_carrying_work(&team, LEADER, WORKER);
+    super::pane_turn_began(WORKER, clock());
+    crate::human_input::forget_term(LEADER);
+    let host = BesideADraft {
+        term: LEADER,
+        offered: Mutex::new(Vec::new()),
+        told: Mutex::new(Vec::new()),
+        cleared: Mutex::new(Vec::new()),
+        empty_screen: None,
+    };
+    let held = crate::agent_teams::current_pane_capability(&team, &pane)
+        .expect("the split minted the worker a capability");
+    let beats = |count: usize| {
+        for _ in 0..count {
+            super::tick(&host, &[], clock());
+        }
+    };
+
+    // The coordinator's turn ended at rest, and the window waits to leave.
+    super::pane_turn_began(LEADER, clock());
+    super::pane_turn_ended(LEADER, clock(), false, clock());
+    let waiting = crate::exit_wait::wait_here();
+    let posted = run(
+        &host,
+        Vec::new(),
+        &team,
+        &pane,
+        &held,
+        &words(&format!(
+            "send --type status --body waiting --retry-request waiting-{worker}"
+        )),
+        clock(),
+    );
+    assert_eq!(posted.exit_code, 0, "{}", posted.stderr);
+    beats(BEATS);
+    assert_eq!(
+        host.offers(),
+        (0, 0),
+        "a waiting window woke its coordinator"
+    );
+
+    drop(waiting);
+    beats(BEATS);
+    assert_eq!(
+        host.offers(),
+        (1, 0),
+        "the mail was not offered once when the wait was over"
+    );
+
+    super::pane_turn_began(LEADER, clock());
+    crate::agent_teams::forget_term(LEADER);
+    crate::agent_teams::forget_term(WORKER);
+    crate::orchestration_pointer_mailbox::forget_term(LEADER);
+}
+
 /// A pane whose last answer was already its login wall is not typed at
 /// when mail comes — not even once — and is told the moment it answers
 /// again (t-6560).
