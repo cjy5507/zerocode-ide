@@ -1641,6 +1641,8 @@ mod tests {
         for other in [spent(529, "busy"), spent(500, "failed: req_4291")] {
             assert!(!other.contains("Rate limited."), "{other}");
         }
+        let fault = api_error(StatusCode::INTERNAL_SERVER_ERROR, None, None, "failed: req_4291", true);
+        assert_eq!(fault.provider_error_class(), ProviderErrorClass::Transient);
     }
 
     /// The reported failure: an `overloaded_error` SSE frame on an HTTP 200

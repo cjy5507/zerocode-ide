@@ -98,6 +98,12 @@ impl RetrySignal {
     }
 }
 
+/// Whether `text` holds `code` as a word of its own. The same digits inside a
+/// request id or a longer number are no status.
+fn names_status(text: &str, code: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == code)
+}
+
 /// True when the lowercased error text says **this account's** window is
 /// squeezed: HTTP 429, or "rate limit" / "too many requests" wording.
 ///
@@ -107,7 +113,7 @@ impl RetrySignal {
 /// [`classify_error_text`], which lowercases once and reuses the result).
 #[must_use]
 pub fn is_account_rate_limit_text(lower: &str) -> bool {
-    lower.contains("429")
+    names_status(lower, "429")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
@@ -134,7 +140,7 @@ pub fn is_usage_limit_text(lower: &str) -> bool {
 /// `lower` MUST already be ASCII-lowercased by the caller.
 #[must_use]
 pub fn is_overloaded_text(lower: &str) -> bool {
-    lower.contains("529") || lower.contains("overloaded")
+    names_status(lower, "529") || lower.contains("overloaded")
 }
 
 /// True when the lowercased error text carries *either* capacity signal — the
@@ -969,6 +975,18 @@ mod tests {
                 "{msg:?} must not be charged to this account's window"
             );
         }
+    }
+
+    /// A server's fault whose request id holds the digits of a status is still
+    /// the server's fault, and a relay that names the status is still read.
+    #[test]
+    fn the_digits_of_a_request_id_are_no_status() {
+        for id in ["req_4291", "8c429f", "req_5290"] {
+            let text = format!("api returned 500 Internal Server Error: failed ({id})");
+            assert_eq!(classify_error_text(&text), RetrySignal::Transient, "{text}");
+        }
+        assert_eq!(classify_error_text("upstream answered: status 429"), RetrySignal::RateLimit);
+        assert_eq!(classify_error_text("upstream error (529)"), RetrySignal::Overloaded);
     }
 
     /// Both vocabularies in one string resolves to the account window: swapping
