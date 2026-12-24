@@ -62,6 +62,12 @@ pub(crate) fn kill_calls(command: &str) -> Vec<KillCall> {
     calls
 }
 
+/// The words of each statement of `command`, the first the program it runs.
+pub(crate) fn programs(command: &str) -> Vec<Vec<String>> {
+    let words = |statement: Statement| statement.words.into_iter().map(|word| word.text).collect();
+    statements(command).into_iter().map(words).collect()
+}
+
 /// A program's name as `PowerShell` resolves it: the last part of a path,
 /// without `.exe`, in lower case.
 fn program_name(word: &str) -> String {

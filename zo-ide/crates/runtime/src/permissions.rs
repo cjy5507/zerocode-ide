@@ -18,6 +18,7 @@ use crate::BuiltinSubagentProfile;
 pub use core_types::PermissionMode;
 
 mod files;
+mod shell;
 
 /// Hook-provided override applied before standard permission evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1096,18 +1097,24 @@ impl PermissionPolicy {
     /// independent of mode and hook overrides: the strictest they say of
     /// anything the call does ([`acts`]). One act refused refuses the call, one
     /// asked about is a question about it, and it runs unasked by a rule only
-    /// when every act may. The rules above an agent are heard beside its own, for
-    /// all but what they allow.
+    /// when every act may, or only reads beside one that may. The rules above an
+    /// agent are heard beside its own, for all but what they allow.
     fn rule_signals(&self, tool_name: &str, input: &str) -> RuleSignals {
         if self.rules.is_empty() && self.rules_above.is_empty() {
             return RuleSignals::default();
         }
         let calls = self.folder();
         let said = |rules: &RuleSet, folder: &Path| {
-            acts(tool_name, input, Folders { calls: &calls, rules: folder })
-                .iter()
-                .map(|act| rules.on(act))
-                .fold(RuleSignals { allow: true, ..RuleSignals::default() }, RuleSignals::and)
+            let mut every = RuleSignals { allow: true, ..RuleSignals::default() };
+            let mut one_allowed = false;
+            for act in acts(tool_name, input, Folders { calls: &calls, rules: folder }, rules) {
+                let mut said = rules.on(&act);
+                one_allowed |= said.allow;
+                said.allow |= act.reads;
+                every = every.and(said);
+            }
+            every.allow &= one_allowed;
+            every
         };
         self.rules_above
             .iter()
@@ -1146,6 +1153,12 @@ impl RuleSet {
 
     fn is_empty(&self) -> bool {
         self.ordered.is_empty() && [&self.allow, &self.deny, &self.ask].iter().all(|rules| rules.is_empty())
+    }
+
+    /// Whether a rule names a command of the shell tool `tool`.
+    fn name_a_command_of(&self, tool: &str) -> bool {
+        let ordered = self.ordered.iter().map(|ordered| &ordered.rule);
+        [&self.allow, &self.deny, &self.ask].into_iter().flatten().chain(ordered).any(|rule| rule.tool_name == tool && rule.shell.is_some())
     }
 
     /// What the rules say of one act, under any name it goes by.
@@ -1232,6 +1245,9 @@ struct Act<'a> {
     /// Every name a rule may know it by, from the nearest, what the call is
     /// called, to the most general.
     names: Vec<ActName<'a>>,
+    /// Whether it is proven to only read: beside an act a rule allows it runs
+    /// unasked as well.
+    reads: bool,
 }
 
 /// One name of an [`Act`]: a tool, and what the act is about under it.
@@ -1247,6 +1263,9 @@ struct ActName<'a> {
     /// Whether what is refused or asked about under it holds only by the path of
     /// the file, and says nothing about the act when the rule names the tool alone.
     by_path: bool,
+    /// The program of a shell line it is, which a rule that names a command is
+    /// compared with in place of `about`.
+    ran: Option<shell::Ran>,
 }
 
 /// The texts a rule's subject is matched against.
@@ -1261,13 +1280,15 @@ struct About<'a> {
 
 /// What a call does, act by act, read as its tool reads it, so that what is
 /// judged is what runs. Each file a patch changes is an act of its own, and so
-/// is each helper a `SpawnMultiAgent` starts. Every other call is one act.
-fn acts<'a>(tool_name: &str, input: &'a str, folders: Folders<'_>) -> Vec<Act<'a>> {
+/// is each helper a `SpawnMultiAgent` starts and, where one of the `rules` names
+/// a command, each program a shell line runs. Every other call is one act.
+fn acts<'a>(tool_name: &str, input: &'a str, folders: Folders<'_>, rules: &RuleSet) -> Vec<Act<'a>> {
     let tool = tool_key(tool_name);
     let arguments = arguments_as_read(tool_name, input).unwrap_or_default();
     let several = match tool.as_str() {
         APPLY_PATCH => files_patched(tool_name, &arguments, input, folders),
         SPAWN_MULTI_AGENT => helpers_started(tool_name, &arguments, input),
+        tool if rules.name_a_command_of(tool) => shell::programs_run(tool_name, &arguments),
         _ => Vec::new(),
     };
     if !several.is_empty() {
@@ -1277,7 +1298,7 @@ fn acts<'a>(tool_name: &str, input: &'a str, folders: Folders<'_>) -> Vec<Act<'a
         .map_or_else(|| subjects(&tool, &arguments, input), |path| files::touched(Path::new(path), folders));
     let searches = [CoreTool::Grep.handler(), CoreTool::Glob.handler()].contains(&tool.as_str());
     let held = if searches { places_searched(&tool, &arguments, folders) } else { about.clone() };
-    vec![Act { shown: tool_name.to_string(), names: names_of(&tool, about, &held) }]
+    vec![Act { shown: tool_name.to_string(), names: names_of(&tool, about, &held), reads: false }]
 }
 
 /// The names of an act of `tool`: its own, which is `about` this, and those of
@@ -1288,9 +1309,9 @@ fn names_of<'a>(tool: &str, about: About<'a>, held: &About<'a>) -> Vec<ActName<'
     let (edit, read) = (CoreTool::Edit.handler(), CoreTool::Read.handler());
     let holder = held_by(tool);
     let changes = tool == edit || holder == Some(edit);
-    let known_as = |tool: &str, by_path| ActName { tool: tool.to_string(), about: held.clone(), grants: false, by_path };
+    let known_as = |tool: &str, by_path| ActName { tool: tool.to_string(), about: held.clone(), grants: false, by_path, ran: None };
     let holders = holder.map(|holder| known_as(holder, false)).into_iter().chain(changes.then(|| known_as(read, true)));
-    std::iter::once(ActName { tool: tool.to_string(), about, grants: true, by_path: false }).chain(holders).collect()
+    std::iter::once(ActName { tool: tool.to_string(), about, grants: true, by_path: false, ran: None }).chain(holders).collect()
 }
 
 /// The tool, by its key, whose refusals hold for `tool` as well. What the
@@ -1337,10 +1358,10 @@ fn files_patched<'a>(tool_name: &str, arguments: &Value, input: &'a str, folders
         .flat_map(PatchOperation::changes)
         .map(|(amounts_to, path)| {
             let whole = About { named: vec![Cow::Borrowed(input.trim())], ..About::default() };
-            let patch = ActName { tool: APPLY_PATCH.to_string(), about: whole, grants: true, by_path: false };
+            let patch = ActName { tool: APPLY_PATCH.to_string(), about: whole, grants: true, by_path: false, ran: None };
             let file = files::touched(Path::new(path), folders);
             let change = names_of(amounts_to.handler(), file.clone(), &file);
-            Act { shown: format!("{tool_name} on {path}"), names: std::iter::once(patch).chain(change).collect() }
+            Act { shown: format!("{tool_name} on {path}"), names: std::iter::once(patch).chain(change).collect(), reads: false }
         })
         .collect()
 }
@@ -1368,6 +1389,7 @@ fn helpers_started<'a>(tool_name: &str, arguments: &Value, input: &'a str) -> Ve
             Act {
                 shown: kind.map_or_else(|| tool_name.to_string(), |kind| format!("{tool_name} for {kind}")),
                 names: names_of(SPAWN_MULTI_AGENT, about.clone(), &about),
+                reads: false,
             }
         })
         .collect()
@@ -1613,6 +1635,8 @@ struct PermissionRule {
     /// The tool the rule names, as its key (`core_types::tool_names::tool_key`).
     tool_name: String,
     matcher: PermissionRuleMatcher,
+    /// What a rule that names a command of a shell says beside its text.
+    shell: Option<shell::Named>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1642,7 +1666,8 @@ impl PermissionRule {
             (Some(domain), _) if tool_name == WEB_FETCH => host_matcher(domain),
             (_, content) => content.map_or(PermissionRuleMatcher::Any, parse_rule_matcher),
         };
-        Self { raw: trimmed.to_string(), tool_name, matcher }
+        let shell = shell::is_shell(&tool_name).then(|| shell::Named::by(&matcher)).flatten();
+        Self { raw: trimmed.to_string(), tool_name, matcher, shell }
     }
 
     /// The rule with the path it names, when it is one of a file tool, read from
@@ -1659,6 +1684,12 @@ impl PermissionRule {
     /// allow has to name what the act is about; a refusal or a question may name
     /// whatever else the call says.
     fn matches(&self, name: &ActName<'_>, action: PermissionRuleAction) -> bool {
+        if let (Some(ran), Some(named), true) = (&name.ran, &self.shell, self.tool_name == name.tool) {
+            return match action {
+                PermissionRuleAction::Allow => named.let_through(&self.matcher, ran),
+                PermissionRuleAction::Ask | PermissionRuleAction::Deny => named.hold_back(&self.matcher, ran),
+            };
+        }
         let About { named, also } = &name.about;
         let also: &[Cow<'_, str>] = if action == PermissionRuleAction::Allow { &[] } else { also };
         let any = |meets: &dyn Fn(&str) -> bool| named.iter().chain(also).any(|text| meets(text));
@@ -3213,7 +3244,7 @@ mod tests {
     }
 
     /// The narrowed rule allows the command approved and asks for the wider
-    /// one the glob let through (`cargo test build/x && cargo publish`).
+    /// one the glob lets through (`cargo test build/x --release`).
     #[test]
     fn a_narrowed_allow_rule_allows_the_approved_command_only() {
         let AllowRuleNarrowing::Narrow(narrowed) =
@@ -3231,7 +3262,7 @@ mod tests {
                 ))
         };
         let approved = serde_json::json!({ "command": "cargo test build/*" }).to_string();
-        let wider = serde_json::json!({ "command": "cargo test build/x && cargo publish" }).to_string();
+        let wider = serde_json::json!({ "command": "cargo test build/x --release" }).to_string();
         assert_eq!(policy("bash(cargo test build/*)").authorize("bash", &wider, None), PermissionOutcome::Allow);
         assert_eq!(policy(&narrowed).authorize("bash", &approved, None), PermissionOutcome::Allow);
         assert!(matches!(
@@ -3275,7 +3306,7 @@ mod tests {
         assert!(refused(decide(&after, "rm [ab]")), "rm [ab] after");
         // What the old globs let through is refused now; nothing is allowed
         // after that was refused before.
-        for command in ["rm a", "rm build/x && rm -rf ~"] {
+        for command in ["rm a", "rm build/x -rf ~"] {
             assert_eq!(decide(&before, command), PermissionOutcome::Allow, "{command} before");
             assert!(refused(decide(&after, command)), "{command} after");
         }
@@ -3816,8 +3847,8 @@ mod tests {
 
     #[test]
     fn legacy_prefix_and_exact_matchers_are_unchanged() {
-        // The `:*` suffix stays a literal prefix (no glob meaning inside it),
-        // and a plain subject stays an exact match — guarding backward compat.
+        // The `:*` suffix stays a literal start (no glob meaning inside it) that
+        // ends at a word's end, and a plain subject stays an exact match.
         let rules = RuntimePermissionRuleConfig::new(
             vec![
                 "bash(npm run test:*)".to_string(),
@@ -3832,9 +3863,13 @@ mod tests {
 
         // Prefix form.
         assert_eq!(
-            policy.authorize("bash", r#"{"command":"npm run test:unit"}"#, None),
+            policy.authorize("bash", r#"{"command":"npm run test -- unit"}"#, None),
             PermissionOutcome::Allow
         );
+        assert!(matches!(
+            policy.authorize("bash", r#"{"command":"npm run test:unit"}"#, None),
+            PermissionOutcome::Deny { .. }
+        ));
         // Exact form — only the literal command matches. (The probes must not
         // be provably read-only, or the classifier allows them without rules.)
         assert_eq!(

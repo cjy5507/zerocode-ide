@@ -524,7 +524,7 @@ mod tests {
     const BROAD: &str = "bash(cargo test build/*)";
     const NARROWED: &str = "bash(cargo test build/[*])";
     const APPROVED: &str = "cargo test build/*";
-    const WIDER: &str = "cargo test build/x && cargo publish";
+    const WIDER: &str = "cargo test build/x --release";
     /// Saved by v1.1.143 for the approved `rm [ab]`; its class meets `rm a`.
     const NEVER_MATCHED: &str = "bash(rm [ab])";
 
