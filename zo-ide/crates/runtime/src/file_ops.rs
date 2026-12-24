@@ -763,7 +763,7 @@ pub fn replace_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Follow a leaf-symlink chain (bounded like Linux `MAXSYMLINKS`) to the file
 /// replacement actually targets. Mirrors the leaf-following half of
-/// `tools`' `resolve_for_boundary_check`; parent directories resolve through
+/// `core_types::paths::resolve_for_boundary_check`; parent directories resolve through
 /// the OS during the rename itself. A cycle (or an unreadable/absurdly long
 /// chain) refuses with the `ELOOP`-style error plain `fs::write` produced,
 /// instead of renaming the temp file over the link itself.
