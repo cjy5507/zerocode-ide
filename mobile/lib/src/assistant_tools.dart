@@ -1041,7 +1041,7 @@ Future<ToolOutput> _webFetch(Map<String, dynamic> args, ToolRuntime rt, ToolCard
   if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.port != 443) {
     throw const ToolInputError('url must be a public https address.');
   }
-  final page = await rt.web.fetchPage(uri);
+  final page = await rt.web.readPage(uri);
   if (page == null) throw const ToolUnavailableError('Could not fetch that web page.');
   return say(page);
 }
@@ -1993,8 +1993,8 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.comms,
     tier: 1,
     description:
-        'Reads one public web page: its title and plain text. Use it when the passages of a search leave out '
-        'what the answer needs, such as opening hours or prices.',
+        'Reads one public web page, or a PDF that a search found: its title and plain text. Use it when the '
+        'passages of a search leave out what the answer needs, such as opening hours or prices.',
     params: [ToolParam('url', 'Address of the page.', maxLength: 500)],
     run: _webFetch,
   ),

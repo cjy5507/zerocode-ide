@@ -624,6 +624,17 @@ class SafeHttp {
     Future<List<InternetAddress>> Function(String host)? lookupHost,
   }) => _fetchPage(uri, lookupHost, 3);
 
+  /// [fetchPage], or what the search service holds of a page that it found: a
+  /// script writes the words of many, and the phone reads no PDF.
+  Future<String?> readPage(Uri uri) async {
+    final page = await fetchPage(uri);
+    if (page != null && !page.contains(_unfilled)) return page;
+    return await _search.read(uri, maxFetchChars) ?? page;
+  }
+
+  /// Where a script is yet to write, such as `{{Title}}`.
+  static final _unfilled = RegExp(r'\{\{[^{}]+\}\}');
+
   Future<String?> _fetchPage(
     Uri uri,
     Future<List<InternetAddress>> Function(String host)? lookupHost,

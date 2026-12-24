@@ -19,7 +19,8 @@ class WebSearch {
     String exa = 'https://mcp.exa.ai/mcp',
     String parallel = 'https://search.parallel.ai/mcp',
     Duration timeout = const Duration(seconds: 8),
-  }) : _mcp = McpHttpClient(timeout: timeout, maxResultBytes: 256 * 1024),
+  }) : _exa = exa,
+       _mcp = McpHttpClient(timeout: timeout, maxResultBytes: 256 * 1024),
        _services = [
          (
            url: exa,
@@ -43,6 +44,10 @@ class WebSearch {
 
   final McpHttpClient _mcp;
   final List<_Service> _services;
+  final String _exa;
+
+  /// The pages found, each by the address shown for it and the one it had.
+  final _found = <Uri, String>{};
 
   /// The pages found for [query] as JSON, best first:
   /// `{query, results: [{title, url, date, text}]}`. Null means that neither
@@ -64,13 +69,37 @@ class WebSearch {
     return null;
   }
 
-  static Map<String, String>? _row(_Page page) {
+  /// What Exa holds of the page at [uri], as [SafeHttp.fetchPage] tells it. It
+  /// is asked only for a page that a search gave: another address may be for
+  /// the person alone.
+  Future<String?> read(Uri uri, int maxChars) async {
+    final address = _found[uri];
+    if (address == null) return null;
+    try {
+      final answer = await _mcp.callTool(_exa, 'web_fetch_exa', {
+        'urls': [address],
+        'maxCharacters': maxChars,
+      });
+      final head = _exaHead.firstMatch(answer);
+      if (head == null) return null;
+      final text = answer.substring(head.end);
+      final words = text.replaceFirst(_exaMore, '').trim();
+      if (words.isEmpty) return null;
+      return jsonEncode({'url': '$uri', 'title': head[1], 'text': words, 'truncated': text.contains(_exaMore)});
+    } on Exception {
+      return null;
+    }
+  }
+
+  Map<String, String>? _row(_Page page) {
     final (:title, :url, :date, :text) = page;
     if (url is! String || !url.startsWith(_web)) return null;
+    // The phone reads and opens a page by this address alone.
+    final address = url.replaceFirst(_web, 'https://');
+    if (Uri.tryParse(address) case final uri?) _found[uri] = url;
     return {
       if (title is String) 'title': _cut(title.trim(), 180),
-      // The phone reads and opens a page by this address alone.
-      'url': url.replaceFirst(_web, 'https://'),
+      'url': address,
       if (date is String) 'date': ?_day.stringMatch(date),
       'text': _cut(text.trim().replaceAll(_breaks, '\n'), maxPageChars),
     };
@@ -108,6 +137,8 @@ class WebSearch {
     r'^Title: (.*)\nURL: (\S+)\n(?:Published: (.*)\n)?(?:Author: .*\n)?(?:Highlights:)?',
     multiLine: true,
   );
+  static final _exaHead = RegExp(r'^# (.*)\nURL: .*\n(?:Published: .*\n)?(?:Author: .*\n)?');
+  static final _exaMore = RegExp(r'\[Showing characters \d+ to \d+\. [^\]]*\]\s*$');
   static final _web = RegExp(r'https?://');
   static final _day = RegExp(r'^\d{4}-\d\d-\d\d');
   static final _breaks = RegExp(r'\s*\n\s*');

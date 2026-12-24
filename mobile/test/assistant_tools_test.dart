@@ -92,6 +92,15 @@ List<String> offeredNames(FakeProvider provider) => [
 
 String lastToolResult(FakeProvider provider) => (provider.asked.last.body['messages'] as List).last['content'] as String;
 
+/// The phone's own look at a page that a script fills in.
+class _Frames extends SafeHttp {
+  _Frames(WebSearch search) : super(search: search);
+
+  @override
+  Future<String?> fetchPage(Uri uri, {Future<List<InternetAddress>> Function(String host)? lookupHost}) async =>
+      jsonEncode({'url': '$uri', 'title': '', 'text': uri.path == '/words' ? 'Words' : '{{Title}}', 'truncated': false});
+}
+
 void main() {
   // The binding answers every HTTP request with 400; these tests talk to
   // servers of their own on this machine.
@@ -1571,6 +1580,39 @@ void main() {
       busy = '/parallel';
       final back = jsonDecode((await http.lookup('hours'))!) as Map<String, dynamic>;
       expect(back['results'].single['url'], 'https://example.com/1');
+    });
+
+    test('Exa reads a page of a search that the phone cannot, and is told of no other', () async {
+      searching((_) => [exaPage(1), exaPage(2).replaceFirst('https:', 'http:')].join('\n\n---\n\n'));
+      final http = _Frames(WebSearch(exa: baseUrl('/exa'), parallel: baseUrl('/parallel')));
+      await http.lookup('hours');
+      searching(
+        (_) =>
+            '# Museum\nURL: http://example.com/2\nPublished: 2026-12-04\n\nOpen daily.\n\n'
+            '[Showing characters 0 to 11. Call web_fetch_exa with this URL and offset=11 to read more.]',
+      );
+      asked.clear();
+      expect(jsonDecode((await http.readPage(Uri.parse('https://example.com/2')))!), {
+        'url': 'https://example.com/2',
+        'title': 'Museum',
+        'text': 'Open daily.',
+        'truncated': true,
+      });
+      expect(asked.single.params, {
+        'name': 'web_fetch_exa',
+        'arguments': {
+          'urls': ['http://example.com/2'],
+          'maxCharacters': SafeHttp.maxFetchChars,
+        },
+      });
+
+      // A page the phone reads itself, and an address the person gave.
+      expect(jsonDecode((await http.readPage(Uri.parse('https://example.com/words')))!)['text'], 'Words');
+      expect(jsonDecode((await http.readPage(Uri.parse('https://example.com/2?key=1')))!)['text'], '{{Title}}');
+      expect(asked, hasLength(1));
+
+      searching((_) => null);
+      expect(jsonDecode((await http.readPage(Uri.parse('https://example.com/1')))!)['text'], '{{Title}}');
     });
 
     test('an answer it cannot read counts as none', () async {

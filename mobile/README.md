@@ -389,8 +389,10 @@ pages, with any sign-in and no API key. The phone sends the search terms to
 [Parallel](https://parallel.ai/privacy-policy) when Exa is busy or out of
 reach. Both may use the terms to improve their services. The assistant is
 told to leave names, contacts and plans out of a search. The phone reads the
-pages itself. If neither service answers, the assistant says that the search
-did not work. It doesn't report that as "no results".
+pages itself. Exa reads a page that a search found and the phone cannot, such
+as a PDF or one that a script writes: it gets the address of that page. If
+neither service answers, the assistant says that the search did not work. It
+doesn't report that as "no results".
 
 ### Places on a map
 
@@ -913,7 +915,9 @@ simulator needs a signed application identity for Keychain access.
   stays on the selected HTTPS origin. Reading an excerpt requires a tap,
   excludes input fields, and opens an editable native preview.
 - A web search sends its terms to Exa or Parallel over HTTPS, without a key
-  or an account. No other part of the conversation goes with them.
+  or an account. No other part of the conversation goes with them. Exa also
+  gets the address of a page that a search found and the phone cannot read. It
+  never gets an address from the conversation.
 - A place search sends its words, and the spot to look around, to Apple Maps.
 - A saved conversation keeps the links under its answers. Of a place on a map
   it keeps only Apple's identifier. The phone asks Apple Maps for the rest
