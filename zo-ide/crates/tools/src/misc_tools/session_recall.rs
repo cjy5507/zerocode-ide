@@ -924,40 +924,47 @@ fn message_plain_with(msg: &ConversationMessage, include_tool_results: bool) -> 
     parts.join("\n")
 }
 
+/// What a message cut to its share of an answer ends in, and the line under
+/// such an answer that says how one is read whole.
+const CUT: &str = "… [cut]\n";
+const CUT_NOTE: &str = "\n[cut]: `seq_from` and `seq_to` both set to a message's number bring all of it.\n";
+
 /// Write the recalled messages, each a tag, its seq and itself, skipping one
 /// left with no content once tool results are omitted.
 ///
 /// They come whole while one answer holds them. Where it does not, the short
-/// ones still do, the long ones share the rest evenly, and each cut one names
-/// the call that brings it whole. A message asked alone is never cut here: the
-/// dispatch keeps one longer than an answer and names the call that reads it.
+/// ones still do, and the long ones share the rest evenly. A message asked
+/// alone is never cut here: the dispatch keeps one longer than an answer and
+/// names the call that reads it.
 fn render_messages<'m>(
     out: &mut String,
     messages: impl Iterator<Item = (&'static str, u32, &'m ConversationMessage)>,
     include_tool_results: bool,
 ) {
-    let entries: Vec<(u32, String)> = messages
+    let entries: Vec<String> = messages
         .filter_map(|(tag, seq, msg)| {
             let plain = message_plain_with(msg, include_tool_results);
             (!plain.trim().is_empty())
-                .then(|| (seq, format!("\n[{tag}{} #{seq}] {plain}\n", role_label(msg.role))))
+                .then(|| format!("\n[{tag}{} #{seq}] {plain}\n", role_label(msg.role)))
         })
         .collect();
     let share = if entries.len() > 1 {
         let cap = runtime::TruncationConfig::default().default_max_chars;
-        let lengths = entries.iter().map(|(_, entry)| entry.chars().count()).collect();
-        even_share(lengths, cap.saturating_sub(out.chars().count()))
+        let lengths = entries.iter().map(|entry| entry.chars().count()).collect();
+        even_share(lengths, cap.saturating_sub(out.chars().count() + CUT_NOTE.chars().count()))
     } else {
         usize::MAX
     };
-    for (seq, entry) in &entries {
+    for entry in &entries {
         if entry.chars().count() <= share {
             out.push_str(entry);
         } else {
-            let mark = format!("… [truncated: seq_from={seq}, seq_to={seq} brings all of it]\n");
-            out.extend(entry.chars().take(share.saturating_sub(mark.chars().count())));
-            out.push_str(&mark);
+            out.extend(entry.chars().take(share.saturating_sub(CUT.chars().count())));
+            out.push_str(CUT);
         }
+    }
+    if share < usize::MAX {
+        out.push_str(CUT_NOTE);
     }
 }
 
@@ -1977,7 +1984,7 @@ mod tests {
     }
 
     #[test]
-    fn messages_too_long_for_one_answer_share_it_and_name_their_numbers() {
+    fn messages_too_long_for_one_answer_share_it_under_their_numbers() {
         let base = temp_base("shared-answer");
         let mut messages = vec![msg(MessageRole::User, "a short question")];
         messages.extend((1..=5).map(|i| tool_msg(&format!("t{i}"), &"long result ".repeat(1_000))));
@@ -1996,10 +2003,44 @@ mod tests {
         assert!(out.contains("[user #0] a short question\n"), "the short one is whole");
         for seq in 1..=5 {
             assert!(out.contains(&format!("[tool #{seq}] ")), "message {seq} is shown");
-            assert!(
-                out.contains(&format!("… [truncated: seq_from={seq}, seq_to={seq} brings all of it]")),
-                "message {seq} says how to read the rest"
-            );
+        }
+        assert_eq!(out.matches(CUT).count(), 5, "each cut one says so");
+        assert!(out.ends_with(CUT_NOTE), "how to read one whole is said once, at the end");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Four hundred long messages are the most one answer takes. Each still
+    /// shows what it begins with; a number alone would name nothing to ask for.
+    #[test]
+    fn every_message_of_a_crowded_answer_shows_how_it_begins() {
+        let base = temp_base("crowded-answer");
+        let dir = base.join(".zo").join("sessions");
+        std::fs::create_dir_all(&dir).expect("mk sessions dir");
+        let path = dir.join("sess-crowd.jsonl");
+        let all: Vec<_> = (0..2 * MAX_RECALL_MESSAGES)
+            .map(|seq| msg(MessageRole::Assistant, &format!("answer {seq} says {}", "more and more ".repeat(50))))
+            .collect();
+        let (evicted, live) = all.split_at(MAX_RECALL_MESSAGES);
+        let mut session = Session::new();
+        session.session_id = "sess-crowd".to_owned();
+        let mut session = session.with_persistence_path(path.clone());
+        let _ = session.seal_evicted_to_vault(evicted);
+        session.messages = Arc::new(live.to_vec());
+        session.record_compaction("summary of evicted", MAX_RECALL_MESSAGES);
+        session.save_to_path(&path).expect("save");
+
+        let out = run_session_recall(
+            SessionRecallInput {
+                session_ref: Some("sess-crowd".into()),
+                last_n: Some(MAX_RECALL_MESSAGES),
+                ..Default::default()
+            },
+            &ctx_for(&base),
+        )
+        .expect("recall ok");
+        assert!(out.chars().count() <= runtime::TruncationConfig::default().default_max_chars);
+        for seq in 0..2 * MAX_RECALL_MESSAGES {
+            assert!(out.contains(&format!("assistant #{seq}] answer {seq} says")), "message {seq} shows no word");
         }
         let _ = std::fs::remove_dir_all(&base);
     }
