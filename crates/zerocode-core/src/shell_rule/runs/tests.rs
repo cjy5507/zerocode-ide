@@ -73,3 +73,56 @@ fn text_the_caller_says_no_to_is_not_read() {
     let inner_refused = programs_run("bash -c 'cliclick p'", |text| !text.starts_with("cliclick"));
     assert!(inner_refused.is_empty());
 }
+
+/// What a shell runs is found where the reader once took it for a comment, a
+/// quoted word, an argument or another command's input.
+#[test]
+fn a_program_is_found_where_a_shell_runs_it() {
+    let missed: Vec<&str> = [
+        "true \r#; mk 1",
+        "echo \"a$\\\n(mk 1)\"",
+        "echo \"a$\\\n\\\n(mk 1)\"",
+        "echo $(( $(mk 1) + 1 ))",
+        "echo $((mk 1) )",
+        "echo ${X:-{}; mk 1; echo }",
+        "echo ${ mk 1; }",
+        "echo \"${| mk 1; }\"",
+        "cat <(true)#; mk 1",
+        "FOO+=1 mk 1",
+        "a[1]=2 mk 1",
+        // Inside `\"…\"` a backtick's `\\\"` is a quote.
+        "echo \"`echo \\\"'\\\"; mk 1; echo \\\"'\\\"`\"",
+        // A `)` ends a pattern of a `case`, not the substitution.
+        "echo $(case a in a) mk 1;; esac)",
+        "echo $(case a in (a) (b) mk 1;; esac)",
+        "echo $( (case a in a) b;; esac); mk 1)",
+        // bash 3.2 ends a substitution by quotes and parentheses alone.
+        "echo \"$(cat <<'E'\na)\" ; mk 1; echo \"\nE\n)\"",
+        "echo \"$(true # '\n)\" ' )\"; mk 1; echo ' \\'",
+        "echo \"$(cat <<'E'\n# (\n)$(mk 1)\nE\n)\"",
+        // A here-document goes to the command it was written for.
+        "sh <<'E' && echo a\nmk 1\nE",
+        "sh <<E\necho \\\\'; mk 1 #'\nE",
+        // A newline right after `|` does not end the pipeline.
+        "echo 'mk 1' |\nsh",
+        "echo 'mk 1' |\n# a comment\n\nsh",
+        "cat <<EOF\\\n\n$(mk 1)\nEOF",
+        // bash's keywords, and a `for` without its `in`.
+        "function f { A=1 mk 1; }; f",
+        "if function f { mk 1; }; then f; fi",
+        "coproc mk 1",
+        "coproc N { mk 1; }",
+        "for i do mk 1; done",
+        "<<a\r# mk 1",
+    ]
+    .into_iter()
+    .filter(|command| !names(command).contains(&"mk".to_string()))
+    .collect();
+    assert!(missed.is_empty(), "no mk was found in {missed:?}");
+}
+
+/// The body of a here-document is its own command's input alone.
+#[test]
+fn a_here_document_feeds_only_the_command_it_was_written_for() {
+    assert_eq!(names("cat <<'E' && sh\nmk 1\nE"), ["cat"]);
+}

@@ -488,3 +488,102 @@ fn git_is_proven_read_only_by_no_spelling() {
         );
     }
 }
+
+/// A text one of the shells reads otherwise than this reader is not proven:
+/// each of these runs `touch` in bash 3.2 or dash, where this reader took it
+/// for a comment, a quoted word or a here-document's body, or runs a program
+/// this reader named otherwise.
+#[test]
+fn a_text_a_shell_may_read_another_way_is_not_proven() {
+    let proven: Vec<&str> = [
+        // A carriage return is a letter, so the `#` after it opens no comment.
+        "true \r#; touch x",
+        "ls\r",
+        // The shell joins the lines, and `$(` is whole.
+        "echo \"a$\\\n(touch x)\"",
+        "echo \"a$\\\n\\\n(touch x)\"",
+        "cat <<< \"a$\\\n(touch x)\"",
+        "cat <<EOF\na$\\\n(touch x)\nEOF",
+        // dash ends the quote of a `$'…'` at its `\\'`.
+        "echo $'a\\'; touch x; echo '",
+        // dash keeps the `$` as a letter, so the option takes no next word.
+        "rg -e$'' --pre=touch a",
+        "rg $'-e' --pre=touch a",
+        "sort -k$'' -o x a",
+        // An arithmetic command in bash, a subshell with a here-document in dash.
+        "((ls << 2))\ntouch x\n",
+        // A descriptor has one digit in dash; an escaped one is a word.
+        "10<f ls",
+        "\\2<f ls",
+        // The `-` ends the redirection, and what is glued to it is a word.
+        "<&-touch ls",
+        "0<& -touch ls",
+        // A quoted keyword is a program's name.
+        "\"time\" ls",
+        "'!' ls",
+        // dash keeps a backslash at the end of the text.
+        "ls\\",
+        // bash opens a connection, dash a file of that name.
+        "cat < /dev/tcp/192.0.2.1/80",
+        "cat </dev/u\"dp\"/192.0.2.1/53",
+        // dash ends a here-document at an end word of two lines.
+        "cat <<\"E\nF\"\nE\nF\ntouch x",
+        // bash ends it at the tab a `<<-` takes off, dash does not.
+        "cat <<-\"\tE\"\n\tE\ntouch x",
+        // Refused before for another reason; the reading stays refused.
+        "echo ${X:-'}'}; touch x; echo 'x'",
+        "cat <(true)#; touch x",
+        "true &>f touch x",
+        "a=(1)#; touch x",
+    ]
+    .into_iter()
+    .filter(|command| proven_read_only(command))
+    .collect();
+    assert!(proven.is_empty(), "{proven:?} were proven read-only");
+    for proven in [
+        "ls # it's a comment",
+        "(ls)#; not run",
+        "rg \"a$\" src",
+        "rg \"a$ b\" src",
+        "rg 'a\r#' src",
+        "cut -d$'\\t' -f 2 a",
+        "rg -e $'a\\tb' src",
+        "2</dev/null ls",
+        "ls <&-",
+        "! grep -q x a.txt",
+        "time ls",
+        "cat <<E |\nb\nE\nhead -n 1",
+        "cat <<EOF\ncosts \\$5\nEOF",
+        "cat <<EOF\nno end",
+    ] {
+        assert!(
+            proven_read_only(proven),
+            "{proven:?} was not proven read-only"
+        );
+    }
+}
+
+/// Unsure is for what the shells read apart, not for what is merely long: a
+/// line people and models write every day is read surely, so a rule about it
+/// can hold.
+#[test]
+fn an_everyday_line_is_read_surely() {
+    for sure in [
+        // bash 3.2 finds no end for the `$(` here and runs nothing.
+        "git commit -m \"$(cat <<'EOF'\nfix(core): don't\n\n(a) # b\nEOF\n)\"",
+        "git commit -m \"$(cat <<'EOF'\nfix(core): plain (words)\nEOF\n)\" && git push",
+        "cd x && cargo test 2>&1 | tail -20",
+        "cargo test &>/dev/null",
+        "echo \"${X:-a b}\" ${Y:-\"c d\"} ${Z:-{}}",
+        "case \"$1\" in a|b) ls;; *) rm x;; esac",
+        "for f in *.rs; do wc -l \"$f\"; done",
+        "f() { ls; }; f",
+        "[ -f a ] && [[ $x == b* ]] || { ls; }",
+        "cargo build \\\n  --release",
+        "python3 - <<'EOF'\nprint('it''s')\nEOF",
+        "echo $((1 + $(wc -l < a) * 2))",
+        "diff <(sort a) <(sort b)",
+    ] {
+        assert!(!script::read(sure).unsure, "{sure:?} was read as unsure");
+    }
+}
