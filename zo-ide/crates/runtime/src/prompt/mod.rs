@@ -111,7 +111,6 @@ pub fn frontier_model_name() -> String {
 /// a twentieth of it.
 const MAX_INSTRUCTION_FILE_CHARS: usize = 32_000;
 const MAX_TOTAL_INSTRUCTION_CHARS: usize = 48_000;
-const MAX_SKILL_INDEX_ENTRIES: usize = 32;
 /// The skill index's share of the fixed harness (r15 §2.2, made the release
 /// contract in r49): 900 tokens in the repo's `chars / 4 + 1` estimate. The
 /// bucket table in `zo_ide::prompt_input` reads this constant, so the renderer
@@ -298,7 +297,7 @@ impl ProjectContext {
         let memory_index = discover_memory_index(&cwd);
         log_prompt_boot_component("prompt/memory-index", memory_started);
         let skills_started = std::time::Instant::now();
-        let skills_index = discover_skills_index(&cwd);
+        let skills_index = discover_all_skills(&cwd);
         let skills_index_road = discover_skills_index_road(&cwd, &skills_index);
         log_prompt_boot_component("prompt/skills-index", skills_started);
         Ok(Self {
@@ -1095,20 +1094,27 @@ fn discover_memory_index(cwd: &Path) -> Option<ContextFile> {
     None
 }
 
-/// The skills the system prompt's `# Available skills` index may list: as many
-/// of [`discover_all_skills`] as that section's token budget has room for.
-fn discover_skills_index(cwd: &Path) -> Vec<SkillIndexEntry> {
-    discover_skills_up_to(cwd, MAX_SKILL_INDEX_ENTRIES)
-}
-
 /// Every active skill `cwd` can call by name (proposed drafts excluded). The
-/// prompt index's cap (`MAX_SKILL_INDEX_ENTRIES`) is the system prompt's token
-/// budget; a search, a load, a list a person scrolls (the `/` popup, `zo
-/// commands`) and a name a person types owe nothing to it. The folders are read
-/// on every call, so a skill added while a session runs is found.
+/// prompt's index lists as many of them as its token budget
+/// ([`SKILL_INDEX_BUDGET_TOKENS`]) holds and counts the rest. The folders are
+/// read on every call, so a skill added while a session runs is found.
 #[must_use]
 pub fn discover_all_skills(cwd: &Path) -> Vec<SkillIndexEntry> {
-    discover_skills_up_to(cwd, usize::MAX)
+    let mut entries = Vec::new();
+    // The catalog is the single source of trusted skill candidates in precedence
+    // order (project Zo → global Zo → the common store). Per-candidate
+    // parsing (and the proposed-draft filter) still happens here, and
+    // `push_unique_skill_entry` keeps the highest-precedence entry on a name
+    // collision.
+    for candidate in crate::skill_sources::SkillCatalog::discover(cwd).candidates() {
+        let Ok(content) = fs::read_to_string(&candidate.skill_md) else {
+            continue;
+        };
+        if let Some(entry) = parse_skill_index_entry(candidate.dir_name.clone(), candidate.skill_md.clone(), &content) {
+            push_unique_skill_entry(&mut entries, entry);
+        }
+    }
+    entries
 }
 
 /// The text of a `SKILL.md` a reader acts on: what follows its frontmatter,
@@ -1126,28 +1132,6 @@ pub fn skill_description(content: &str) -> Option<String> {
         .into_iter()
         .rfind(|(key, value)| key == "description" && !value.trim().is_empty())
         .map(|(_key, value)| value)
-}
-
-fn discover_skills_up_to(cwd: &Path, cap: usize) -> Vec<SkillIndexEntry> {
-    let mut entries = Vec::new();
-    // The catalog is the single source of trusted skill candidates in precedence
-    // order (project Zo → global Zo → the common store). Per-candidate
-    // parsing (and the proposed-draft filter) still happens here, and
-    // `push_unique_skill_entry` keeps the highest-precedence entry on a name
-    // collision.
-    for candidate in crate::skill_sources::SkillCatalog::discover(cwd).candidates() {
-        let Ok(content) = fs::read_to_string(&candidate.skill_md) else {
-            continue;
-        };
-        if let Some(entry) = parse_skill_index_entry(candidate.dir_name.clone(), candidate.skill_md.clone(), &content) {
-            push_unique_skill_entry(&mut entries, entry);
-        }
-        if entries.len() >= cap {
-            entries.truncate(cap);
-            return entries;
-        }
-    }
-    entries
 }
 
 /// Every directory skills are discovered from for `cwd`, in precedence order:

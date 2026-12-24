@@ -1527,23 +1527,23 @@ fn a_skill_with_trigger_keys_still_loads_with_its_invocation() {
     );
 }
 
-/// The prompt index stops at its cap; the list a person scrolls and the
-/// names a person types do not. A proposed draft is in neither.
+/// The prompt says how many skills there are and lists as many as its token
+/// budget holds; the list a person scrolls and the names a person types hold
+/// them all. A proposed draft is in none of them.
 #[test]
-fn every_active_skill_is_callable_past_the_prompt_index_cap() {
-    use super::{discover_all_skills, discover_skills_index, MAX_SKILL_INDEX_ENTRIES};
+fn every_active_skill_is_callable_and_counted_in_the_prompt() {
+    use super::discover_all_skills;
 
     let root = own_root().unwrap_or_else(temp_dir);
     let homes = no_global_homes(&root);
     with_root_exported(
-        "every_active_skill_is_callable_past_the_prompt_index_cap",
+        "every_active_skill_is_callable_and_counted_in_the_prompt",
         &root,
         &homes,
         false,
         |root| {
             let skills = root.join(".zo").join("skills");
-            let past_the_cap = MAX_SKILL_INDEX_ENTRIES + 3;
-            for index in 0..past_the_cap {
+            for index in 0..60 {
                 let dir = skills.join(format!("skill-{index:02}"));
                 fs::create_dir_all(&dir).expect("skill dir");
                 fs::write(dir.join("SKILL.md"), format!("---\ndescription: number {index}\n---\nBody {index}\n"))
@@ -1554,10 +1554,12 @@ fn every_active_skill_is_callable_past_the_prompt_index_cap() {
             fs::write(draft.join("SKILL.md"), "---\ndescription: a draft\nstate: proposed\n---\nDraft\n")
                 .expect("write draft");
 
-            assert_eq!(discover_skills_index(root).len(), MAX_SKILL_INDEX_ENTRIES);
+            let context = ProjectContext::discover(root, "2026-12-25").expect("context");
+            let prompt = SystemPromptBuilder::new().with_project_context(context).build().join("\n");
+            assert!(prompt.contains("Project skills discovered: 60."), "{prompt}");
+            assert!(prompt.contains("`skill-59`"), "the budget holds every short line: {prompt}");
             let all = discover_all_skills(root);
-            assert_eq!(all.len(), past_the_cap);
-            assert!(all.iter().any(|entry| entry.name == format!("skill-{:02}", past_the_cap - 1)));
+            assert_eq!(all.len(), 60);
             assert!(all.iter().all(|entry| entry.name != "zz-draft"), "a proposed draft is callable");
         },
     );
