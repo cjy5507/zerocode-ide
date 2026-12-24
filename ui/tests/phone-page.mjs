@@ -5219,7 +5219,12 @@ export async function testPhonePage(browser, ok) {
         await snap("map-dark");
         await page.locator("dialog.work-house-sheet .work-icon").last().click();
         await page.locator("dialog.work-house-sheet").waitFor({state:"detached"});
+        await screen.locator('.work-house-tabs [data-place="memory"]').click();
+        await screen.locator(".work-choice").first().click();
+        await answer("personalization",503,null);
         await page.locator('.work-nav [data-tab="assistant"]').click();
+        ok("a setting that did not open from the home is told in the chat, also to one who leaves by the tab below",!await screen.count() &&
+          await page.locator(".work-private").getByText(await said(page,"memory.openFailed"),{exact:true}).isVisible());
         const past=await page.locator(".work-chat-head .work-past").isVisible();
         await page.locator(".work-chat-more").click();
         ok("history, tools, access and new chat stay reachable, no provider is called by the room",
