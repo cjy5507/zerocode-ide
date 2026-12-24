@@ -477,6 +477,8 @@ class SafeHttp {
   static final _htmlComment = RegExp(r'<!--[\s\S]*?-->');
   static final _htmlTitle = RegExp(r'<title\b[^>]*>([\s\S]*?)</title>', caseSensitive: false);
   static final _blockBreak = RegExp(r'</?(?:h[1-6]|p|li|tr)\b[^>]*>|<br\s*/?>', caseSensitive: false);
+  static final _tableRow = RegExp(r'<tr\b[\s\S]*?(?=<tr\b|</tr\b|</table\b|$)', caseSensitive: false);
+  static final _tableCell = RegExp(r'<t[dh]\b', caseSensitive: false);
   static final _htmlTag = RegExp(r'</?[a-zA-Z!][^>]*>');
   static final _whitespace = RegExp(r'\s+');
   static final _charset = RegExp(r'''<meta\b[^>]*\bcharset=["']?([\w-]+)''', caseSensitive: false);
@@ -730,6 +732,11 @@ class SafeHttp {
       if (next == work) break;
       work = next;
     }
+    // A row of a table is one line, so that a price keeps its column.
+    work = work.replaceAllMapped(
+      _tableRow,
+      (row) => row[0]!.replaceAll(_whitespace, ' ').replaceAll(_tableCell, '| <td'),
+    );
     work = work.replaceAll(_blockBreak, '\n');
     work = work.replaceAll(_htmlTag, ' ');
     work = _decodeEntities(work);

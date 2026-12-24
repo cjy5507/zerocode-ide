@@ -89,6 +89,17 @@ void main() {
                 <h1>Main Heading</h1>
                 <p>Hello &quot;world&quot; &#39;test&#39;&nbsp;&lt;ok&gt;!</p>
                 <ul><li>First item</li><li>Second item</li></ul>
+                <table>
+                  <tr><th>Model</th>
+                      <th>Screen</th><th>Battery</th></tr>
+                  <tr>
+                    <td>One</td>
+                    <td></td>
+                    <td>
+                      146,000
+                    </td>
+                  </tr>
+                </table>
                 <footer>Copyright 2026</footer>
               </body>
             </html>
@@ -157,7 +168,9 @@ void main() {
       final text = parsed['text'] as String;
       expect(text, contains('Main Heading'));
       expect(text, contains('Hello "world" \'test\' <ok>!'));
-      expect(text, contains('First item'));
+      expect(text, contains('First item\n\nSecond item'));
+      expect(text, contains('| Model | Screen | Battery\n'));
+      expect(text, contains('| One | | 146,000'), reason: 'a price keeps its column, empty ones too');
       expect(text, isNot(contains('secret-script')));
       expect(text, isNot(contains('color: red')));
       expect(text, isNot(contains('NavLink')));
