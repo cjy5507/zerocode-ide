@@ -2894,6 +2894,7 @@ fn settle_agent_popup(
                 return;
             }
             note_new_tab(&popup.opener, &popup.label);
+            keep_awake(&queued, &popup.label);
             let term = owner.and_then(crate::hooks::term_of_pane_key);
             let _ = queued.emit_to(
                 "main",
@@ -6458,6 +6459,72 @@ pub(crate) fn spend_press(label: &str) -> bool {
         .get_mut(label)
         .and_then(|acts| acts.press.take());
     press.is_some_and(|at| at.elapsed() < BROWSER_PRESS_OPENS)
+}
+
+/// How long an agent's tab stays awake after the last command on it: a page
+/// goes on with what a press began while its agent thinks.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const BROWSER_AWAKE: Duration = Duration::from_secs(60);
+
+/// The agents' tabs that are kept awake, each with when that ends.
+#[cfg(any(target_os = "macos", test))]
+fn awake_tabs()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, tokio::time::Instant>> {
+    static AWAKE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    AWAKE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The tab is to be awake from now for [`BROWSER_AWAKE`]. Whether nobody keeps
+/// it so yet, and the caller is to ([`awake_while`]).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn note_awake(label: &str) -> bool {
+    let until = tokio::time::Instant::now() + BROWSER_AWAKE;
+    awake_tabs().insert(label.to_string(), until).is_none()
+}
+
+/// An agent works on its tab: the page is to run as one a person looks at.
+///
+/// An agent's tab stands behind the person's. Chromium gives a page nobody sees
+/// the machine's lowest priority, its timers once a second and no frames: what
+/// a page does 50 ms after a press came a second late, and on a busy machine
+/// two pages left a press unanswered for five seconds (measured 2026-12-24).
+#[cfg(target_os = "macos")]
+pub(crate) fn keep_awake(app: &AppHandle, label: &str) {
+    if !note_awake(label) {
+        return;
+    }
+    let pane = BrowserPane::new(app, label.to_string());
+    let label = label.to_string();
+    tauri::async_runtime::spawn(async move {
+        awake_while(&label, |awake| pane.stay_awake(awake)).await;
+    });
+}
+
+/// Keep the tab awake until its time is over, by `wake`. A command that comes
+/// while the page is being let go wakes it again; a tab that is gone ends it.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) async fn awake_while(label: &str, wake: impl Fn(bool) -> Result<(), String>) {
+    let ends = || awake_tabs().get(label).copied();
+    while wake(true).is_ok() {
+        while let Some(until) = ends().filter(|until| *until > tokio::time::Instant::now()) {
+            tokio::time::sleep_until(until).await;
+        }
+        let _ = wake(false);
+        let mut tabs = awake_tabs();
+        if tabs
+            .get(label)
+            .is_none_or(|until| *until <= tokio::time::Instant::now())
+        {
+            tabs.remove(label);
+            return;
+        }
+    }
+    awake_tabs().remove(label);
 }
 
 /// The act that no look has waited out yet.

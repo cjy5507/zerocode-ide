@@ -34997,6 +34997,67 @@ mod browser_look_settle_pin {
         assert!(steps.is_sorted(), "{steps:?}");
     }
 
+    /// Chromium runs a page nobody sees at the machine's lowest priority, with
+    /// its timers once a second and no frames, and an agent's tab stands behind
+    /// the person's. It is woken by the first command on it and let go a minute
+    /// after the last; a command that comes just as it is let go wakes it again.
+    #[tokio::test(start_paused = true)]
+    async fn an_agents_tab_is_awake_from_its_first_command_until_a_minute_after_its_last() {
+        use cmd::browser::{BROWSER_AWAKE, awake_while, note_awake};
+
+        let began = tokio::time::Instant::now();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let wake = |awake: bool| {
+            sent.borrow_mut().push((awake, began.elapsed().as_secs()));
+            Ok(())
+        };
+        assert!(note_awake("browser-wakes"), "the first command begins it");
+        let later = async {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            assert!(!note_awake("browser-wakes"), "one keeps it already");
+        };
+        tokio::join!(awake_while("browser-wakes", wake), later);
+        assert_eq!(BROWSER_AWAKE.as_secs(), 60);
+        assert_eq!(*sent.borrow(), [(true, 0), (false, 100)]);
+
+        // Let go, it is begun anew; a command that comes in that very moment is
+        // not left with a page that sleeps.
+        sent.borrow_mut().clear();
+        assert!(note_awake("browser-wakes"), "it was let go");
+        let mut again = std::cell::Cell::new(true);
+        awake_while("browser-wakes", |awake| {
+            if !awake && again.replace(false) {
+                assert!(!note_awake("browser-wakes"));
+            }
+            wake(awake)
+        })
+        .await;
+        assert!(!*again.get_mut());
+        assert_eq!(
+            *sent.borrow(),
+            [(true, 100), (false, 160), (true, 160), (false, 220)]
+        );
+
+        // A tab that is gone takes its place in the list with it.
+        assert!(note_awake("browser-gone"));
+        awake_while("browser-gone", |_| Err("closed".to_string())).await;
+        assert!(note_awake("browser-gone"));
+
+        // Woken: a tab an agent opens, one its page opens for it, and any of
+        // its own that it sends a command to — never a tab of the person's.
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let own = door.find("if operation.is_some()").expect("a work tab");
+        let begins = door.find(".begin_agents(").expect("its command begins");
+        let woken = door.find("cmd::browser::keep_awake(app, label)").expect("woken");
+        let sent = door.find("dispatch_browser_command(").expect("then sent");
+        assert!(begins < own && own < woken && woken < sent);
+        let opens = block_after(shipped_backend(), "async fn dispatch_browser_command(");
+        assert_eq!(opens.matches("cmd::browser::keep_awake(app, &label)").count(), 1);
+        let popup = block_after(include_str!("cmd/browser.rs"), "fn settle_agent_popup(");
+        let taken = popup.find("note_new_tab(").expect("its agent's");
+        assert!(taken < popup.find("keep_awake(&queued, &popup.label)").expect("woken"));
+    }
+
     /// The acts of one command follow each other faster than a page comes. One
     /// behind an act that may be bringing another page waits for it, before it
     /// takes the tab — a wait cut short there leaves no act of unknown outcome

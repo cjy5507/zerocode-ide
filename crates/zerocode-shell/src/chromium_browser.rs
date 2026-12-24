@@ -630,6 +630,19 @@ impl BrowserPane {
         })
     }
 
+    /// Let the page run as one a person looks at, though its tab stands behind
+    /// the window — its timers, its frames, the priority of its process — or
+    /// let it go again. What Playwright asks of every page it drives; Chromium
+    /// counts such a tab as one being captured
+    /// (`EmulationHandler::SetFocusEmulationEnabled`).
+    pub(crate) fn stay_awake(&self, awake: bool) -> Result<(), String> {
+        self.devtools_json(
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": awake }),
+            |_| (),
+        )
+    }
+
     pub(crate) fn navigate_known(
         &self,
         url: tauri::Url,
