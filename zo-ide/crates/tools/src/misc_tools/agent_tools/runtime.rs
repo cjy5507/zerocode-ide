@@ -749,7 +749,7 @@ mod tests {
             std::sync::Arc::new(|_name, _input| Ok("mcp-line detail detail detail
 ".repeat(2_000))),
         );
-        let mut allowed = BTreeSet::new();
+        let mut allowed = allowed_tools_for_subagent("Explore");
         allowed.insert("mcp__ctx7__query".to_string());
         let mut executor = crate::tests::subagent_executor_outside_cwd_windows(allowed).with_mcp_passthrough(Some(passthrough));
         // The full result is kept as an artifact: in a folder of this test's
@@ -774,6 +774,11 @@ mod tests {
 ".repeat(2_000).len(),
             "model-facing MCP passthrough output should be bounded"
         );
+        // The notice names a call, and the role has the tool for it.
+        let (_, id) = output.split_once(r#"retrieve_tool_output {"sha256": ""#).expect("the notice names the call");
+        let middle = json!({"sha256": &id[..64], "offset": 1_000, "limit": 1}).to_string();
+        let line = executor.execute("retrieve_tool_output", &middle).expect("the role has the tool");
+        assert!(line.ends_with("lines 1000-1000 of 2000\nmcp-line detail detail detail"), "{line}");
     }
 
     #[test]

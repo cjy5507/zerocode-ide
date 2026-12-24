@@ -3155,9 +3155,10 @@ fn spawn_failure_quarantines_guard_until_exact_generation_exit() {
 
 // ---- AGENT → MAIN mid-run channel ------------------------------------------
 
-/// Every sub-agent role can reach the parent conversation mid-run.
+/// Every sub-agent role can reach the parent conversation mid-run, and make
+/// the call a cut result names.
 #[test]
-fn subagent_default_toolsets_carry_the_upstream_send_message() {
+fn every_subagent_role_has_the_common_tools() {
     for kind in [
         "general-purpose",
         "Explore",
@@ -3171,10 +3172,10 @@ fn subagent_default_toolsets_carry_the_upstream_send_message() {
         "zo-guide",
         "statusline-setup",
     ] {
-        assert!(
-            super::allowed_tools_for_subagent(kind).contains("SendMessage"),
-            "`{kind}` must be able to message main mid-run"
-        );
+        let tools = super::allowed_tools_for_subagent(kind);
+        for tool in ["SendMessage", "retrieve_tool_output"] {
+            assert!(tools.contains(tool), "`{kind}` must have `{tool}`");
+        }
     }
 }
 

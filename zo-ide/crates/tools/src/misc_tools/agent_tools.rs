@@ -2976,19 +2976,22 @@ pub(crate) fn message_main_from_agent(agent_id: &str, name: &str, text: String) 
     completion::notify_agent_message(completion::agent_message_notice(agent_id, name, text))
 }
 
-/// Tools every non-trivial sub-agent gets on top of its role set.
+/// The role policy is shared by tool advertisement and the carried harness.
+pub(crate) fn inspection_shell_for_subagent(kind: &str) -> bool {
+    ["Explore", "Plan", "deep-research"].contains(&kind)
+}
+
+/// Tools every built-in sub-agent gets on top of its role set.
 ///
 /// `SendMessage` is here for the AGENT→MAIN edge only: a sub-agent's copy is
 /// hard-restricted to `to: "main"` in `run_send_message`, so it can push a
 /// finding or a blocking question to the parent conversation mid-run but can
 /// neither steer a sibling nor resume a terminal agent (the full tool stays
 /// custom-list-only).
-/// The role policy is shared by tool advertisement and the carried harness.
-pub(crate) fn inspection_shell_for_subagent(kind: &str) -> bool {
-    ["Explore", "Plan", "deep-research"].contains(&kind)
-}
-
-const SUBAGENT_UPSTREAM_TOOLS: &[&str] = &["SendMessage"];
+///
+/// `retrieve_tool_output` is the call a cut result names. It gives back a kept
+/// output by its id, and reads nothing else.
+const SUBAGENT_COMMON_TOOLS: &[&str] = &["SendMessage", "retrieve_tool_output"];
 
 #[allow(clippy::too_many_lines)] // a flat per-role tool table, clearer unsplit
 pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
@@ -3138,7 +3141,7 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
     tools
         .into_iter()
         .chain(inspection_shell_for_subagent(subagent_type).then_some("bash"))
-        .chain(SUBAGENT_UPSTREAM_TOOLS.iter().copied())
+        .chain(SUBAGENT_COMMON_TOOLS.iter().copied())
         .map(str::to_string)
         .collect()
 }
