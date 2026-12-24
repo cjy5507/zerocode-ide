@@ -5642,8 +5642,9 @@ struct AdviceHistory {
 /// until the draft goes or the watermark moves ([`Standing::HeldByADraft`]).
 /// `Lost` clears the mark so the next beat looks afresh.
 ///
-/// This runs under the team table, so a pane that has to be told is put into
-/// `unsaid` and told once the table is down ([`tell_unpointed`]).
+/// One of its callers holds the team table, so a pane that has to be told is
+/// put into `unsaid`, for the caller to tell once no lock of its own is held
+/// ([`tell_unpointed`]).
 fn advice_standing(
     host: &dyn Host,
     run: &str,
@@ -10501,14 +10502,25 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
          * but a host that answers on the spot (a `send-keys` dialect, a
          * test's fake) is settled on this very beat, exactly as the raw
          * road used to be. */
-        let standing =
-            match advice_standing(host, &key.0, &key.1, one.term, &one.newest, one.history) {
-                None => Standing::Advised {
-                    history: one.history,
-                },
-                Some(None) => continue,
-                Some(Some(standing)) => standing,
-            };
+        let mut unsaid = Vec::new();
+        let standing = match advice_standing(
+            host,
+            &key.0,
+            &key.1,
+            one.term,
+            &one.newest,
+            one.history,
+            &mut unsaid,
+        ) {
+            None => Standing::Advised {
+                history: one.history,
+            },
+            Some(None) => continue,
+            Some(Some(standing)) => standing,
+        };
+        for told in unsaid {
+            tell_unpointed(host, told);
+        }
         pointed()
             .lock()
             .unwrap_or_else(|held| held.into_inner())
