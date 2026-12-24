@@ -1,10 +1,9 @@
 //! `PluginManager` — discovery + install/update/uninstall + state I/O.
 //!
-//! Owns the [`PluginManagerConfig`] and the cached [`PluginRegistry`]
-//! (and a second one of the installed plugins alone). Every
+//! Owns the [`PluginManagerConfig`] and the cached [`PluginRegistry`]. Every
 //! observable change to `~/.zo/plugins/installed.json` or the
 //! enabled-flag in `settings.json` flows through one of this type's
-//! methods so the caches stay in sync.
+//! methods so the cache stays in sync.
 //!
 //! The manager composes helpers from the rest of the crate:
 //! [`PluginDefinition::load`] resolves a discovered root,
@@ -30,9 +29,8 @@ use super::registry::PluginDiscovery;
 use super::util::{describe_install_source, plugin_id, sanitize_plugin_id, unix_time_ms};
 use super::{
     load_plugin_from_directory, InstalledPluginRecord, InstalledPluginRegistry, PluginDefinition,
-    PluginError, PluginHooks, PluginInstallSource, PluginLoadFailure, PluginManagerConfig,
-    PluginManifest, PluginRegistry, PluginRegistryReport, PluginSummary, PluginTool,
-    RegisteredPlugin,
+    PluginError, PluginInstallSource, PluginLoadFailure, PluginManagerConfig, PluginManifest,
+    PluginRegistry, PluginRegistryReport, RegisteredPlugin,
 };
 
 pub(crate) const SETTINGS_FILE_NAME: &str = "settings.json";
@@ -41,13 +39,7 @@ pub(crate) const REGISTRY_FILE_NAME: &str = "installed.json";
 #[derive(Debug, Clone)]
 pub struct PluginManager {
     config: PluginManagerConfig,
-    cache: Arc<Mutex<PluginManagerCache>>,
-}
-
-#[derive(Debug, Default)]
-struct PluginManagerCache {
-    registry: Option<PluginRegistry>,
-    installed_registry: Option<PluginRegistry>,
+    cache: Arc<Mutex<Option<PluginRegistry>>>,
 }
 
 impl PartialEq for PluginManager {
@@ -78,7 +70,7 @@ impl PluginManager {
     pub fn new(config: PluginManagerConfig) -> Self {
         Self {
             config,
-            cache: Arc::new(Mutex::new(PluginManagerCache::default())),
+            cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -137,22 +129,6 @@ impl PluginManager {
         let external = self.discover_external_directory_plugins(&discovery.plugins)?;
         discovery.extend(external);
         Ok(self.build_registry_report(discovery))
-    }
-
-    pub fn list_plugins(&self) -> Result<Vec<PluginSummary>, PluginError> {
-        Ok(self.plugin_registry()?.summaries())
-    }
-
-    pub fn list_installed_plugins(&self) -> Result<Vec<PluginSummary>, PluginError> {
-        Ok(self.installed_plugin_registry()?.summaries())
-    }
-
-    pub fn aggregated_hooks(&self) -> Result<PluginHooks, PluginError> {
-        self.plugin_registry()?.aggregated_hooks()
-    }
-
-    pub fn aggregated_tools(&self) -> Result<Vec<PluginTool>, PluginError> {
-        self.plugin_registry()?.aggregated_tools()
     }
 
     pub fn validate_plugin_source(&self, source: &str) -> Result<PluginManifest, PluginError> {
@@ -381,19 +357,6 @@ impl PluginManager {
         Ok(discovery)
     }
 
-    pub fn installed_plugin_registry_report(&self) -> Result<PluginRegistryReport, PluginError> {
-        if let Some(registry) = self.cached_installed_registry() {
-            return Ok(PluginRegistryReport::new(registry, Vec::new()));
-        }
-
-        self.forget_missing_plugins()?;
-        let report = self.build_registry_report(self.discover_installed_plugins()?);
-        if !report.has_failures() {
-            self.store_cached_installed_registry(report.registry().clone());
-        }
-        Ok(report)
-    }
-
     fn ensure_known_plugin(&self, plugin_id: &str) -> Result<(), PluginError> {
         if self.plugin_registry()?.contains(plugin_id) {
             Ok(())
@@ -435,16 +398,6 @@ impl PluginManager {
         })
     }
 
-    fn installed_plugin_registry(&self) -> Result<PluginRegistry, PluginError> {
-        if let Some(registry) = self.cached_installed_registry() {
-            return Ok(registry);
-        }
-
-        let registry = self.installed_plugin_registry_report()?.into_registry()?;
-        self.store_cached_installed_registry(registry.clone());
-        Ok(registry)
-    }
-
     fn build_registry_report(&self, discovery: PluginDiscovery) -> PluginRegistryReport {
         PluginRegistryReport::new(
             PluginRegistry::new(
@@ -465,45 +418,26 @@ impl PluginManager {
     fn cached_registry(&self) -> Option<PluginRegistry> {
         self.cache
             .lock()
-            // Poison policy: recover — the cache is two independent
-            // Option<PluginRegistry> memo fields (single-value writes); a
-            // poisoned holder leaves at worst a stale/None entry that the
+            // Poison policy: recover — the cache is one memo, written whole;
+            // a poisoned holder leaves at worst a stale/None entry that the
             // next load recomputes. (plugins deliberately has no api dep,
             // so the shared lock_recovered helper is out of reach here.)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .registry
             .clone()
     }
 
     fn store_cached_registry(&self, registry: PluginRegistry) {
-        self.cache
+        *self
+            .cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .registry = Some(registry);
-    }
-
-    fn cached_installed_registry(&self) -> Option<PluginRegistry> {
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .installed_registry
-            .clone()
-    }
-
-    fn store_cached_installed_registry(&self, registry: PluginRegistry) {
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .installed_registry = Some(registry);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry);
     }
 
     fn invalidate_cache(&self) {
-        let mut cache = self
+        *self
             .cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.registry = None;
-        cache.installed_registry = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 

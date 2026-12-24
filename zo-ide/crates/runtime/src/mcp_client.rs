@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::config::{ConfigSource, McpOAuthConfig, McpServerConfig, ScopedMcpServerConfig};
-use crate::mcp::{mcp_server_signature, mcp_tool_prefix, normalize_name_for_mcp};
+use crate::mcp::{mcp_tool_prefix, normalize_name_for_mcp};
 
 pub const DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS: u64 = 60_000;
 
@@ -54,7 +54,6 @@ pub struct McpClientBootstrap {
     pub server_name: String,
     pub normalized_name: String,
     pub tool_prefix: String,
-    pub signature: Option<String>,
     pub transport: McpClientTransport,
     pub is_project_scoped: bool,
     /// The person's own settings file that declared the server, when the
@@ -71,7 +70,6 @@ impl McpClientBootstrap {
             server_name: server_name.to_string(),
             normalized_name: normalize_name_for_mcp(server_name),
             tool_prefix: mcp_tool_prefix(server_name),
-            signature: mcp_server_signature(&config.config),
             transport: McpClientTransport::from_config(&config.config),
             is_project_scoped: config.scope == ConfigSource::Project,
             keychain_grant: config.keychain_grant.clone(),
@@ -165,10 +163,6 @@ mod tests {
         let bootstrap = McpClientBootstrap::from_scoped_config("stdio-server", &config);
         assert_eq!(bootstrap.normalized_name, "stdio-server");
         assert_eq!(bootstrap.tool_prefix, "mcp__stdio-server__");
-        assert_eq!(
-            bootstrap.signature.as_deref(),
-            Some("stdio:[uvx|mcp-server]")
-        );
         match bootstrap.transport {
             McpClientTransport::Stdio(transport) => {
                 assert_eq!(transport.command, "uvx");
@@ -250,7 +244,6 @@ mod tests {
         }
 
         let sdk_bootstrap = McpClientBootstrap::from_scoped_config("sdk server", &sdk);
-        assert_eq!(sdk_bootstrap.signature, None);
         match sdk_bootstrap.transport {
             McpClientTransport::Sdk(transport) => {
                 assert_eq!(transport.name, "sdk-server");

@@ -409,11 +409,10 @@ mod tests {
         assert!(env["D_TOKEN"] == "fallback-text", "the default when no road answers");
         assert!(env["E_TOKEN"] == KEYCHAIN_VALUE, "a found value wins over the default");
         assert!(args == vec![format!("--token={ENV_VALUE}"), "plain".to_string()], "args resolve");
-        // The settings keep the reference: the bootstrap a session holds, and
-        // its signature, are untouched.
+        // The settings keep the reference: the bootstrap a session holds is
+        // untouched.
         let (kept, _) = stdio_env(&bootstrap);
         assert_eq!(kept["A_TOKEN"], "${FROM_ENV}");
-        assert_eq!(resolved.signature, bootstrap.signature);
     }
 
     #[test]

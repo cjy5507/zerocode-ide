@@ -9,7 +9,6 @@ pub mod auto_format;
 pub mod background_log;
 mod bash;
 pub mod bash_validation;
-mod bootstrap;
 mod compact;
 mod config;
 pub mod context_compression;
@@ -119,7 +118,6 @@ pub fn available_disk_bytes(dir: &std::path::Path) -> Option<u64> {
 pub fn low_disk_warning(dir: &std::path::Path) -> Option<String> {
     bash::low_disk_warning(dir)
 }
-pub use bootstrap::{BootstrapPhase, BootstrapPlan};
 pub use tool_guard::{CommandAsk, CommandRan, HostFraming, TextAsk, TextGuard, TextSource, ToolGuardSeat};
 pub use compact::{
     apply_compaction, compact_session, compact_session_with, compaction_system_prompt,
@@ -226,10 +224,7 @@ pub use hooks::{
     HookAbortOrigin, HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter,
     HookRunResult, HookRunner,
 };
-pub use mcp::{
-    mcp_server_signature, mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp,
-    scoped_mcp_config_hash, unwrap_ccr_proxy_url,
-};
+pub use mcp::{mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp};
 pub use mcp_client::{
     McpClientAuth, McpClientBootstrap, McpClientTransport, McpManagedProxyTransport,
     McpRemoteTransport, McpSdkTransport, McpStdioTransport,
