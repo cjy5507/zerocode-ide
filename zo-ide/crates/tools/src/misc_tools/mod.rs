@@ -3392,7 +3392,7 @@ fn wakeup_scheduler_status(session_id: Option<&str>) -> (&'static str, &'static 
     } else {
         (
             "unowned",
-            "no session is attached to this tool context, so nothing fires this wakeup; the record is kept for a headless reader",
+            "no session is attached to this tool context, so nothing fires this wakeup",
         )
     }
 }

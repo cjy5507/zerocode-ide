@@ -76,7 +76,8 @@ pub enum LoopCommand {
     StartInterval { every: DurationSpec, prompt: String },
     /// Start a polling file-watch loop: `/loop watch <glob> <prompt>`.
     StartWatch { glob: String, prompt: String },
-    /// Poll a shell condition and run a final iteration when it succeeds.
+    /// Run the prompt again and again, a shell check before each turn; the
+    /// turn whose check succeeds is the last.
     StartUntil { check: String, prompt: String },
     /// Run a loop once immediately.
     RunNow { id: Option<String> },

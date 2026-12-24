@@ -2,8 +2,9 @@
 //!
 //! The registry the `CronCreate` tool writes is per working directory
 //! (`<cwd>/.zo/registries/crons.json`) and is read by whichever zo session is
-//! idle there. Something that is not a session — the `ZeroCode` window seeding
-//! the second brain's weekly review — needs the same file written by the same
+//! idle there. Something that is not a session — a person's shell, or the
+//! `ZeroCode` window taking away the record an earlier build left for the
+//! second brain's weekly review — needs the same file written by the same
 //! writer, with the same merge, lock and tombstone rules, rather than a second
 //! spelling of the format. This is that door: three verbs, JSON receipts, and
 //! every receipt names the scheduler that will fire the record.
@@ -17,8 +18,8 @@
 //! `ensure` is idempotent ([`CronRegistry::ensure_named`]): the same words
 //! twice leave one record; other words replace it; the receipt says which.
 //!
-//! This door is the person's: the window sends `ensure` and `remove` on their
-//! click, and they may type them. So it asks nobody, and it has no floor on
+//! This door is the person's: they type its verbs, and the window sends only
+//! `remove`, for that one record. So it asks nobody, and it has no floor on
 //! how close together a schedule's runs come — both are what a schedule zo
 //! asks for or deletes goes through (`runtime::schedule_guard`), which also
 //! refuses a session's own shell command that spells `zo cron ensure` or

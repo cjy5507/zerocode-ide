@@ -135,8 +135,8 @@ health card. It shows the same table. The prose half — contradictions to
 weigh, pages to merge, what to read next — is yours.
 
 When the ZeroCode window has the weekly review switched on, this section runs
-unattended as a zo cron turn in the vault (once a week, while a zo pane opened
-on the vault is idle). That turn fixes the index and links only, leaves
+unattended as one of the window's own automations: once a week, in a zo pane
+the window opens on the vault and closes when the turn ends. That turn fixes the index and links only, leaves
 exactly one `wiki/log.md` line, and asks nothing.
 
 Example request: `주간 리뷰: 이번 주 들어온 것 요약·연결 끊긴 페이지 찾기`.

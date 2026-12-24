@@ -207,13 +207,12 @@ pub fn shortest_gap_minutes(schedule: &str) -> Result<Option<u64>, String> {
 
 /// Validate the deliberately small cron subset Zo currently registers.
 ///
-/// Automatic scheduler execution is not wired yet, so accepting arbitrary strings would
-/// create persistent records that the manual due runner cannot interpret safely. Keep
-/// this parse-only gate conservative: five Vixie-style fields with `*`, numeric
+/// An idle session fires what is registered ([`AUTOMATIC_SCHEDULER_NOTE`]), so
+/// a string it cannot read would stand as a record that never fires. Keep this
+/// gate conservative: five Vixie-style fields with `*`, numeric
 /// values, ranges, steps, comma lists, plus month/day names in the fields where
 /// cron traditionally supports them. Macros (for example `@daily`), seconds
-/// fields, and Quartz-only tokens can be added with an explicit migration when
-/// execution lands.
+/// fields, and Quartz-only tokens are refused.
 pub fn validate_cron_schedule(schedule: &str) -> Result<(), String> {
     let parsed = parse_cron_schedule(schedule)?;
     if !schedule_has_possible_calendar_date(&parsed) {

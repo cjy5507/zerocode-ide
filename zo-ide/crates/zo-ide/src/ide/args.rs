@@ -117,7 +117,8 @@ zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [-
                      paths are canonicalized; deny rules and the mode still apply
   --worktree         create or select a git worktree at this path before startup
   --loop-every       repeat the prompt at this interval
-  --loop-until       repeat it until this read-only command succeeds
+  --loop-until       repeat it until this read-only command succeeds;
+                     the command runs before each turn
   --loop-max         bound the run count (defaults to autonomy.maxLoopRuns)
   --allow-writes     let the loop's turns use the session's permission mode;
                      without it they run read-only unless it has full access

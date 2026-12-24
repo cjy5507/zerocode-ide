@@ -137,7 +137,7 @@ let settingsRefreshDeferred = false;
 let settingsHealth = "healthy";
 let settingsHealthError = null;
 let secondBrainVault = "";
-/* 주간 리뷰를 zo cron 턴으로 — 카드의 스위치. 기록 자체는 볼트의 zo 등록부에
+/* 주간 리뷰를 창의 자동화로 — 카드의 스위치. 일 자체는 창의 자동화 목록에
  * 있고 영수증은 상태 답에 실려 온다. */
 let secondBrainWeeklyReview = false;
 /* raw 받은편지함(t-43992) — 에이전트가 통째로 읽은 바깥 페이지를 볼트의 raw/에
