@@ -1218,6 +1218,33 @@ fn implicit_premium_parent_is_blocked_under_architect_even_at_large_complexity()
         .expect("an exact user-selected model stays allowed under architect");
 }
 
+/// The reserved alias follows the provider's newest release, which can be the
+/// model the router gives hard work. That pick runs. A repository's rule, and
+/// the top model that two failures open, still ask for the person.
+#[test]
+fn a_model_the_router_picks_by_its_rung_implements_though_an_alias_reserves_it() {
+    let store = TempAgentStore::new("rungs-own-choice");
+    let _guard = EnvGuard::clear(AGENT_MODEL_ENV)
+        .set_also(super::labels::AGENT_STORE_ENV, store.path.as_os_str())
+        .set_also("ZO_CONFIG_HOME", store.path.join("no-settings"))
+        .set_also("HOME", store.path.join("no-settings"))
+        .set_also("ZO_SMART_POLICY", "architect");
+    let newest = api::resolve_catalog_alias(api::OPENAI_LATEST_MODEL_ALIAS);
+    assert!(runtime::is_reserved_orchestrator_model(&newest));
+    for (source, prior_failures, runs) in [("auto", 0, true), ("auto", 2, false), ("repository-pin", 0, false)] {
+        let mut input = sample_agent_input();
+        input.description = "implement a scoped fix".to_string();
+        input.prompt = "Implement the change and run its focused test.".to_string();
+        input.route_model = Some(newest.clone());
+        input.route_role = Some("coding".to_string());
+        input.route_complexity = Some("large".to_string());
+        input.route_source = Some(source.to_string());
+        input.prior_failures = prior_failures;
+        let started = execute_agent_with_spawn_and_parent_model(input, |_| Ok(()), Some("gpt-5.6-terra"));
+        assert_eq!(started.is_ok(), runs, "{source}/{prior_failures}: {:?}", started.err());
+    }
+}
+
 #[test]
 fn coding_rate_limit_fallback_never_authorizes_reserved_or_cross_provider_models() {
     let _guard = EnvGuard::clear(AGENT_MODEL_ENV);

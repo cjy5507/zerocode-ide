@@ -953,6 +953,19 @@ fn implementation_model_refusal(model: &str, parent: Option<&str>, person_pin: b
     Some(format!("Implementation model `{model}` is {problem}. Do this work inline. Only the person's launch or settings selection authorizes this exception — an agent definition counts only from the person's own `~/.zo/agents`; do not retry this spawn with a model pin."))
 }
 
+/// Whether the router gave this implementation its model by a rung. It holds the
+/// top model back from those itself, so what it picks implements, even when it
+/// is the release a reserved alias points at today. Two failures open the top
+/// model to the router, and a count of failures is no leave to spend one.
+fn is_a_rungs_choice(input: &AgentInput, policy: runtime::SmartPolicy) -> bool {
+    policy == runtime::SmartPolicy::Architect
+        && input.prior_failures < 2
+        && input.route_model.is_some()
+        && input.route_source.as_deref()
+            == Some(super::smart_router::route_source_label(runtime::RouteDecisionSource::AutoSelector))
+        && matches!(input.route_role.as_deref(), Some("coding" | "debugging"))
+}
+
 fn route_complexity_for_gate(value: Option<&str>) -> runtime::RouteTaskComplexity {
     if value.is_some_and(|value| value.eq_ignore_ascii_case("large")) {
         runtime::RouteTaskComplexity::Large
@@ -1463,7 +1476,9 @@ where
         || persons_custom_agent_model(custom_agent.as_ref())
             .is_some_and(|pin| same_model(pin, &model))
         || std::env::var(AGENT_MODEL_ENV).ok().is_some_and(|pin| !pin.trim().is_empty());
-    if implementation_route && !input.launch.selected {
+    let rungs_choice = is_a_rungs_choice(&input, smart_policy)
+        && subagent_profile::same_provider_family(parent_model, &model);
+    if implementation_route && !input.launch.selected && !rungs_choice {
         if let Some(reason) = implementation_model_refusal(&model, parent_model, person_model_pin) {
             return Err(ToolError::Declined(reason));
         }
