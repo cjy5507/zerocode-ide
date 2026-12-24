@@ -63,7 +63,7 @@ _spec.loader.exec_module(r24)
 READ_PROGRAMS = ("cat", "head", "tail", "sed", "grep", "rg", "find", "ls", "wc")
 DELEGATION_TOOLS = ("Agent", "SpawnMultiAgent", "Workflow")
 # The three r40 marks, spelled as the harness spells them
-# (`bash_redirect::redirect_note`, `bash_redirect::auto_background_note`,
+# (`runtime::dedicated_read_note`, `bash_redirect::auto_background_note`,
 # `repetition::SERIAL_READS_NUDGE`).
 REDIRECT_MARK = "the shell is for what the dedicated tools cannot do"
 BACKGROUND_MARK = "waits on other agents, so it was started in the background"

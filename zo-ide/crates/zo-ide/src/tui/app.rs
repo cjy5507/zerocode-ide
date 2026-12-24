@@ -6650,7 +6650,7 @@ impl Ui {
                 // A shell read the runtime ran as its dedicated tool shows as
                 // that read; every other result as it came.
                 let (result_kind, shown) = match ToolKind::redirected_read(&body) {
-                    Some((kind, shown)) => (Some(kind), shown),
+                    Some(redirected) => redirected,
                     None => (ToolKind::from_result(&body), body),
                 };
                 let mut outcome = match shown {

@@ -16,8 +16,5 @@ pub(super) fn read_path(name: &str, input: &str) -> Option<String> {
     if name != crate::aliases::canonical_tool_name("Bash") {
         return None;
     }
-    match crate::bash_redirect::dedicated_read_for(input.get("command")?.as_str()?) {
-        Some(crate::bash_redirect::DedicatedRead::ReadFile { path, .. }) => Some(path),
-        _ => None,
-    }
+    crate::bash_redirect::dedicated_read_for(input.get("command")?.as_str()?).map(|read| read.path)
 }

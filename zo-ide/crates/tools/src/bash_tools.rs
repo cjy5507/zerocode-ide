@@ -196,8 +196,8 @@ pub(crate) fn dispatch_result(
                             inp.command = runtime::bash_validation::inspection::command(&inp.command)
                                 .map_err(|reason| ToolError::PermissionDenied { tool: name.to_string(), reason })?;
                         }
-                        // A shell command that IS a plain read goes through the
-                        // tool built for it — see `bash_redirect`.
+                        // A shell command that IS a plain read of a file goes
+                        // through the read tool — see `bash_redirect`.
                         if let Some(read) = crate::bash_redirect::dedicated_read_for(&inp.command) {
                             return run_bash_as_dedicated_read(&read, &inp.command, ctx, enforcer, cwd)
                                 .map(ToolExecutionResult::from);
@@ -288,9 +288,9 @@ fn mark_shell_checkpoint_if_write_intent(ctx: &ToolContext, command: &str) {
     }
 }
 
-/// A shell read, answered by the dedicated tool under that tool's own
-/// permission check, and shaped as a shell result so the cell that announced
-/// `bash` still renders — with a first line naming the door it went through.
+/// A shell read, answered by the read tool under that tool's own permission
+/// check, and shaped as a shell result so the cell that announced `bash` still
+/// renders — with a first line naming the door it went through.
 fn run_bash_as_dedicated_read(
     read: &crate::bash_redirect::DedicatedRead,
     command: &str,
@@ -298,37 +298,20 @@ fn run_bash_as_dedicated_read(
     enforcer: Option<&PermissionEnforcer>,
     cwd: Option<&Path>,
 ) -> Result<String, ToolError> {
+    let tool = crate::file_tools::READ_FILE_TOOL_NAME;
     let input = read.input();
-    maybe_enforce_permission_check(enforcer, read.tool_name(), &input)?;
-    if !runtime::file_ops::additional_workspace_roots().is_empty() { crate::file_tools::additional_root_deny_check(ctx, read.tool_name(), &input)?; }
-    let session_mode = ctx.session_permission_mode();
-    let workspace_root = ctx.workspace_root.as_deref();
-    let body = match read {
-        crate::bash_redirect::DedicatedRead::ReadFile { .. } => crate::file_tools::run_read_file(
-            &from_value(&input)?,
-            enforcer,
-            session_mode,
-            workspace_root,
-            cwd,
-            &ctx.file_reads,
-        )?,
-        crate::bash_redirect::DedicatedRead::Grep { .. } => crate::file_tools::run_grep_search(
-            &from_value(&input)?,
-            enforcer,
-            session_mode,
-            workspace_root,
-            cwd,
-        )?,
-        crate::bash_redirect::DedicatedRead::Glob { .. } => crate::file_tools::run_glob_search(
-            &from_value(&input)?,
-            enforcer,
-            session_mode,
-            workspace_root,
-            cwd,
-        )?,
-    };
+    maybe_enforce_permission_check(enforcer, tool, &input)?;
+    if !runtime::file_ops::additional_workspace_roots().is_empty() { crate::file_tools::additional_root_deny_check(ctx, tool, &input)?; }
+    let body = crate::file_tools::run_read_file(
+        &from_value(&input)?,
+        enforcer,
+        ctx.session_permission_mode(),
+        ctx.workspace_root.as_deref(),
+        cwd,
+        &ctx.file_reads,
+    )?;
     let output = BashCommandOutput {
-        stdout: format!("{}\n{body}", crate::bash_redirect::redirect_note(read, command)),
+        stdout: format!("{}\n{body}", runtime::dedicated_read_note(command, tool)),
         ..BashCommandOutput::default()
     };
     Ok(serde_json::to_string_pretty(&output)?)

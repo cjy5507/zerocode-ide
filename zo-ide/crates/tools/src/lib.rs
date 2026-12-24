@@ -63,7 +63,7 @@ pub use file_tools::sniff_image_mime;
 pub use tool_digest::{configure_tool_digest, ToolDigestMode, TOOL_DIGEST_ENV};
 pub use codegraph_tools::{codegraph_cache_path, prune_old_codegraph_caches_under};
 pub use aliases::canonical_tool_name;
-pub use bash_redirect::{dedicated_read_for, redirect_note, redirected_read, DedicatedRead};
+pub use bash_redirect::{dedicated_read_for, DedicatedRead};
 pub use computer_tools::COMPUTER_SHIM;
 pub use artifacts::{ARTIFACT_STORE_ENV, PROJECT_ARTIFACTS_DIR};
 pub use artifacts::{

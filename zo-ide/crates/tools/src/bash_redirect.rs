@@ -4,105 +4,41 @@
 //! description repeats it; a day of transcripts still showed one bash call in
 //! eight being `cat`, `sed -n`, `grep` or `find` (54 of 436, 2026-09-03).
 //! Claude Code only nudges. Here the runtime does the routing itself: a shell
-//! command that IS a plain read is run as `read_file` / `grep_search` /
-//! `glob_search` — permission-scoped, output-capped, and counted in the
-//! harness's file-state tracking — and the result says so, so the model
-//! learns the door without paying a retry.
+//! command that IS a plain read of one file is run as `read_file` —
+//! permission-scoped, output-capped, and counted in the harness's file-state
+//! tracking — and the result says so, so the model learns the door without
+//! paying a retry.
 //!
 //! Exact equivalents only. A command with any shell metacharacter (pipes,
 //! redirects, globs, substitutions, chaining), an unknown flag, or a shape the
-//! dedicated tool cannot reproduce byte-for-byte (`ls -la`, `tail`, `grep -F`,
-//! `-A/-B/-C` context) runs in the shell as written. Being too strict costs one
-//! shell run; being too loose changes what the model asked for.
+//! read tool cannot reproduce (`ls -la`, `tail`) runs in the shell as written.
+//! So does every search: `grep` and `find` read hidden and ignored files, and
+//! `grep` its own pattern language, where the search tools do not. Being too
+//! strict costs one shell run; being too loose changes what the model asked
+//! for.
 
-/// What a shell read becomes.
+/// What a shell read becomes: a call of the read tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DedicatedRead {
-    ReadFile {
-        path: String,
-        /// The first line read, counted from 1 — as the read tool's own
-        /// `offset` is, and as `sed` names it.
-        offset: Option<usize>,
-        limit: Option<usize>,
-    },
-    Grep {
-        pattern: String,
-        path: Option<String>,
-        case_insensitive: bool,
-    },
-    Glob {
-        pattern: String,
-        path: String,
-    },
+pub struct DedicatedRead {
+    pub path: String,
+    /// The first line read, counted from 1 — as the read tool's own `offset`
+    /// is, and as `sed` names it.
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
 }
 
 impl DedicatedRead {
-    /// The tool the read is done by — the name the permission check and the
-    /// model-facing note both use.
-    #[must_use]
-    pub const fn tool_name(&self) -> &'static str {
-        match self {
-            Self::ReadFile { .. } => crate::file_tools::READ_FILE_TOOL_NAME,
-            Self::Grep { .. } => "grep_search",
-            Self::Glob { .. } => "glob_search",
-        }
-    }
-
-    /// The dedicated tool's input, in the shape its own dispatch reads.
+    /// The read tool's input, in the shape its own dispatch reads.
     pub(crate) fn input(&self) -> serde_json::Value {
-        match self {
-            Self::ReadFile {
-                path,
-                offset,
-                limit,
-            } => {
-                let mut input = serde_json::json!({ "path": path });
-                if let Some(offset) = offset {
-                    input["offset"] = serde_json::json!(offset);
-                }
-                if let Some(limit) = limit {
-                    input["limit"] = serde_json::json!(limit);
-                }
-                input
-            }
-            Self::Grep {
-                pattern,
-                path,
-                case_insensitive,
-            } => {
-                let mut input = serde_json::json!({ "pattern": pattern, "-n": true });
-                if let Some(path) = path {
-                    input["path"] = serde_json::json!(path);
-                }
-                if *case_insensitive {
-                    input["-i"] = serde_json::json!(true);
-                }
-                input
-            }
-            Self::Glob { pattern, path } => serde_json::json!({ "pattern": pattern, "path": path }),
+        let mut input = serde_json::json!({ "path": self.path });
+        if let Some(offset) = self.offset {
+            input["offset"] = serde_json::json!(offset);
         }
+        if let Some(limit) = self.limit {
+            input["limit"] = serde_json::json!(limit);
+        }
+        input
     }
-}
-
-/// The line put before a redirected result, so the model sees which door its
-/// shell read went through — and that the door exists — under the name the
-/// model is shown for it ([`runtime::dedicated_read_note`]).
-#[must_use]
-pub fn redirect_note(read: &DedicatedRead, command: &str) -> String {
-    runtime::dedicated_read_note(command, read.tool_name())
-}
-
-/// A shell result the runtime answered with a dedicated read: the read, and
-/// the dedicated tool's own output with the note before it left off — for a
-/// screen, which shows a person the read and not the words meant for the
-/// model. `None` for any other output. The note is read back by the runtime
-/// that writes it ([`runtime::split_dedicated_read`]), so its wording lives
-/// in one place.
-#[must_use]
-pub fn redirected_read(stdout: &str) -> Option<(DedicatedRead, &str)> {
-    let (command, tool, body) = runtime::split_dedicated_read(stdout)?;
-    let read = dedicated_read_for(command)?;
-    (core_types::tool_names::CoreTool::of(read.tool_name()) == Some(tool)).then_some((read, body))
 }
 
 /// Characters that make a command more than one program and its arguments.
@@ -161,8 +97,6 @@ pub fn dedicated_read_for(command: &str) -> Option<DedicatedRead> {
         "cat" => cat(args),
         "head" => head(args),
         "sed" => sed(args),
-        "grep" | "rg" => grep(args),
-        "find" => find(args),
         _ => None,
     }
 }
@@ -170,7 +104,7 @@ pub fn dedicated_read_for(command: &str) -> Option<DedicatedRead> {
 /// `cat FILE`, and nothing else — flags change the bytes.
 fn cat(args: &[String]) -> Option<DedicatedRead> {
     match args {
-        [path] if !path.starts_with('-') => Some(DedicatedRead::ReadFile {
+        [path] if !path.starts_with('-') => Some(DedicatedRead {
             path: path.clone(),
             offset: None,
             limit: None,
@@ -186,7 +120,7 @@ fn head(args: &[String]) -> Option<DedicatedRead> {
         [flag, path] => (flag.strip_prefix('-')?.parse::<usize>().ok()?, path),
         _ => return None,
     };
-    (count > 0 && !path.starts_with('-')).then(|| DedicatedRead::ReadFile {
+    (count > 0 && !path.starts_with('-')).then(|| DedicatedRead {
         path: path.clone(),
         offset: None,
         limit: Some(count),
@@ -208,65 +142,10 @@ fn sed(args: &[String]) -> Option<DedicatedRead> {
         let line = range.parse::<usize>().ok()?;
         (line, line)
     };
-    (start >= 1 && end >= start).then(|| DedicatedRead::ReadFile {
+    (start >= 1 && end >= start).then(|| DedicatedRead {
         path: path.clone(),
         offset: Some(start),
         limit: Some(end - start + 1),
-    })
-}
-
-/// `grep [-rnRiEHh…] PATTERN [PATH]` and `rg` alike. Flags that change the
-/// output shape or the pattern's meaning (`-F`, `-w`, `-l`, `-c`, `-o`, `-v`,
-/// context) are not a `grep_search`, so the shell keeps them.
-fn grep(args: &[String]) -> Option<DedicatedRead> {
-    let mut case_insensitive = false;
-    let mut rest = args.iter();
-    let mut pattern = None;
-    for arg in rest.by_ref() {
-        if let Some(flags) = arg.strip_prefix('-') {
-            if flags.is_empty() || flags.starts_with('-') {
-                return None;
-            }
-            for flag in flags.chars() {
-                match flag {
-                    'r' | 'R' | 'n' | 'E' | 'H' | 'h' | 's' => {}
-                    'i' => case_insensitive = true,
-                    _ => return None,
-                }
-            }
-        } else {
-            pattern = Some(arg.clone());
-            break;
-        }
-    }
-    let pattern = pattern.filter(|pattern| !pattern.is_empty())?;
-    let path = match rest.as_slice() {
-        [] => None,
-        [path] if !path.starts_with('-') => Some(path.clone()),
-        _ => return None,
-    };
-    Some(DedicatedRead::Grep {
-        pattern,
-        path,
-        case_insensitive,
-    })
-}
-
-/// `find PATH -name NAME` / `find PATH -type f -name NAME` — the file listing
-/// `glob_search` answers under `PATH` with `**/NAME`.
-fn find(args: &[String]) -> Option<DedicatedRead> {
-    let (path, rest) = args.split_first()?;
-    if path.starts_with('-') {
-        return None;
-    }
-    let name = match rest {
-        [flag, name] if flag == "-name" => name,
-        [kind, file, flag, name] if kind == "-type" && file == "f" && flag == "-name" => name,
-        _ => return None,
-    };
-    Some(DedicatedRead::Glob {
-        pattern: format!("**/{name}"),
-        path: path.clone(),
     })
 }
 
@@ -691,41 +570,6 @@ pub(crate) fn auto_background_note(command: &str) -> String {
 }
 
 #[cfg(test)]
-mod redirected_read_tests {
-    use super::{dedicated_read_for, redirect_note, redirected_read, DedicatedRead};
-
-    #[test]
-    fn a_redirected_result_gives_back_its_read_and_the_dedicated_output() {
-        let command = "grep -n 'continue' src/parser.rs";
-        let read = dedicated_read_for(command).expect("a plain grep is a dedicated read");
-        let stdout = format!("{}\n{{\"numLines\": 1}}", redirect_note(&read, command));
-        let (found, body) = redirected_read(&stdout).expect("the note is read back");
-        assert!(matches!(found, DedicatedRead::Grep { ref pattern, .. } if pattern == "continue"));
-        assert_eq!(body, "{\"numLines\": 1}");
-    }
-
-    /// The note names the tool the model is shown (t-115139 Z2); a session
-    /// written before it holds the handler's name, and still reads back.
-    #[test]
-    fn the_note_names_the_shown_tool_and_an_older_note_still_reads_back() {
-        let command = "sed -n 1,2p a.rs";
-        let read = dedicated_read_for(command).expect("a plain sed is a read");
-        assert!(redirect_note(&read, command).contains("ran as Read "), "{}", redirect_note(&read, command));
-        let older = format!(
-            "[zo] `{command}` ran as read_file — the shell is for what the dedicated tools cannot do; call read_file directly next time.\n{{}}"
-        );
-        let (found, body) = redirected_read(&older).expect("the older note is read back");
-        assert_eq!((found, body), (read, "{}"));
-    }
-
-    #[test]
-    fn a_shell_output_that_only_looks_like_the_note_is_left_alone() {
-        assert!(redirected_read("[zo] `make` ran as grep_search — something else\nbody").is_none());
-        assert!(redirected_read("plain output\nsecond line").is_none());
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::{dedicated_read_for, is_agent_wait, is_polling_wait, DedicatedRead};
 
@@ -745,10 +589,10 @@ mod tests {
     }
 
     #[test]
-    fn plain_reads_become_the_tool_built_for_them() {
+    fn plain_reads_become_the_read_tool() {
         assert_eq!(
             dedicated_read_for("cat src/main.rs"),
-            Some(DedicatedRead::ReadFile {
+            Some(DedicatedRead {
                 path: "src/main.rs".into(),
                 offset: None,
                 limit: None
@@ -756,7 +600,7 @@ mod tests {
         );
         assert_eq!(
             dedicated_read_for("sed -n '120,160p' ui/shell.js"),
-            Some(DedicatedRead::ReadFile {
+            Some(DedicatedRead {
                 path: "ui/shell.js".into(),
                 offset: Some(120),
                 limit: Some(41)
@@ -764,55 +608,28 @@ mod tests {
         );
         assert_eq!(
             dedicated_read_for("head -n 40 Cargo.toml"),
-            Some(DedicatedRead::ReadFile {
+            Some(DedicatedRead {
                 path: "Cargo.toml".into(),
                 offset: None,
                 limit: Some(40)
             })
         );
-        assert_eq!(
-            dedicated_read_for("grep -rn \"fn main\" crates/"),
-            Some(DedicatedRead::Grep {
-                pattern: "fn main".into(),
-                path: Some("crates/".into()),
-                case_insensitive: false
-            })
-        );
-        assert_eq!(
-            dedicated_read_for("rg -i todo"),
-            Some(DedicatedRead::Grep {
-                pattern: "todo".into(),
-                path: None,
-                case_insensitive: true
-            })
-        );
-        assert_eq!(
-            dedicated_read_for("find ui -type f -name '*.css'"),
-            None,
-            "a glob in the name is a metacharacter to the shell — the shell keeps it"
-        );
-        assert_eq!(
-            dedicated_read_for("find crates -name Cargo.toml"),
-            Some(DedicatedRead::Glob {
-                pattern: "**/Cargo.toml".into(),
-                path: "crates".into()
-            })
-        );
     }
 
-    /// Anything the dedicated tool would not reproduce byte-for-byte stays a
-    /// shell command: pipes, redirects, flags that change the output, or a
-    /// shape with no equivalent.
+    /// Anything the read tool would not reproduce stays a shell command:
+    /// pipes, redirects, flags that change the output, or a shape with no
+    /// equivalent. A search is one of those: `grep -n` run as the search tool
+    /// came back with file names and no lines.
     #[test]
     fn everything_else_stays_in_the_shell() {
         for command in [
             "cat a.rs b.rs",
             "cat -n a.rs",
             "cat a.rs | head",
-            "grep -rn foo . > out.txt",
-            "grep -F 'a.b' src",
-            "grep -A3 foo src",
-            "grep -l foo src",
+            "grep -rn \"fn main\" crates/",
+            "grep -n foo src/lib.rs",
+            "rg -i todo",
+            "find crates -name Cargo.toml",
             "ls -la ui",
             "tail -n 20 log.txt",
             "sed -i 's/a/b/' x",
@@ -820,7 +637,6 @@ mod tests {
             "head x y",
             "cat \"unterminated",
             "cargo test",
-            "find . -newer x -name y",
         ] {
             assert_eq!(dedicated_read_for(command), None, "{command}");
         }

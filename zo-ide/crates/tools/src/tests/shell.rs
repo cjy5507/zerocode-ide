@@ -560,12 +560,13 @@ fn a_redirected_sed_read_reads_as_the_read_tool_itself() {
     let read = crate::bash_redirect::dedicated_read_for(command).expect("a plain sed is a read");
     let redirected = run_tool_in_cwd_outside_windows("bash", &json!({ "command": command }), &cwd)
         .expect("the read runs");
-    let direct = run_tool_in_cwd_outside_windows(read.tool_name(), &read.input(), &cwd)
+    let read_tool = crate::file_tools::READ_FILE_TOOL_NAME;
+    let direct = run_tool_in_cwd_outside_windows(read_tool, &read.input(), &cwd)
         .expect("the read tool reads");
     let _ = fs::remove_dir_all(&cwd);
     let shown = wire_tool_output(&redirected, "bash", false, WireRewrite::Lossless);
-    let as_read = wire_tool_output(&direct, read.tool_name(), false, WireRewrite::Lossless);
-    let wire_name = core_types::tool_names::wire_tool_name(read.tool_name());
+    let as_read = wire_tool_output(&direct, read_tool, false, WireRewrite::Lossless);
+    let wire_name = core_types::tool_names::wire_tool_name(read_tool);
     assert!(
         shown.contains(&format!("ran as {wire_name} ")) && !shown.contains("read_file"),
         "the note names the tool the model is shown: {shown}"
