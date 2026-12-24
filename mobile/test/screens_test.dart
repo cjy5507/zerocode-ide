@@ -2775,7 +2775,7 @@ class _SignInFlows extends OAuthFlows {
   Completer<OAuthCredential>? nextOpenRouter;
 
   @override
-  Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
+  Future<OAuthCredential> google() async {
     if (!googleConfigured) throw const OAuthError('no-client');
     googleCalls++;
     return const OAuthCredential(
