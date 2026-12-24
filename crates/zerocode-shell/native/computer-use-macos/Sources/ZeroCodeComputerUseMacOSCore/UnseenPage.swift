@@ -11,7 +11,8 @@ public enum UnseenPage {
     /// says itself whose it is, where a list of apps would miss some.
     public static let chromiumMark = "ChromeAXNodeId"
     /// What it is asked for: to be in view, which the page of a window is
-    /// already, so nothing moves. `AXIncrement` brings the words as well, but
+    /// already, so nothing moves. One that stands in another page is not asked:
+    /// the page around it would scroll to it. `AXIncrement` brings the words as well, but
     /// Chromium takes it for the person's own touch
     /// (`AXNodeObject::OnNativeIncrementAction` notifies a user activation).
     public static let ask = "AXScrollToVisible"

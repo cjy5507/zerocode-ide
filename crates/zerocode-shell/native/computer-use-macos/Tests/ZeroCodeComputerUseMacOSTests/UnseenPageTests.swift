@@ -35,14 +35,14 @@ final class UnseenPageTests: XCTestCase {
         let start = try XCTUnwrap(source.range(of: "private func buildSnapshot("))
         let end = try XCTUnwrap(source.range(of: "private func renderSnapshot(", range: start.upperBound..<source.endIndex))
         let build = String(source[start.lowerBound..<end.lowerBound])
-        let known = try XCTUnwrap(build.range(of: "askUnseenPage(known, in: capture)")), read = try XCTUnwrap(build.range(of: "WebTreeSettling.settle("))
+        let known = try XCTUnwrap(build.range(of: "askUnseenPages(known, in: capture)")), read = try XCTUnwrap(build.range(of: "WebTreeSettling.settle("))
         XCTAssertLessThan(known.lowerBound, read.lowerBound)
-        let met = try XCTUnwrap(build.range(of: "askUnseenPage(page, in: capture)", range: read.upperBound..<build.endIndex))
+        let met = try XCTUnwrap(build.range(of: "askUnseenPages(new, in: capture)", range: read.upperBound..<build.endIndex))
         XCTAssertTrue(build[met.upperBound...].contains("return walk()"), "another page than the last look's is asked once met, and read again")
-        let from = try XCTUnwrap(source.range(of: "private func askUnseenPage("))
+        let from = try XCTUnwrap(source.range(of: "private func askUnseenPages("))
         let to = try XCTUnwrap(source.range(of: "\n    }\n", range: from.upperBound..<source.endIndex))
         let ask = source[from.lowerBound..<to.lowerBound]
         XCTAssertEqual(ask.components(separatedBy: "AXUIElementPerformAction(").count, 2)
-        for part in ["isUnseen(window)", "stringAttribute(page, UnseenPage.chromiumMark) != nil", "UnseenPage.ask as CFString"] { XCTAssertTrue(ask.contains(part), part) }
+        for part in ["isUnseen(window)", "stringAttribute($0, UnseenPage.chromiumMark) != nil", "UnseenPage.ask as CFString"] { XCTAssertTrue(ask.contains(part), part) }
     }
 }

@@ -628,8 +628,8 @@ final class Provider {
     private var webAccessibilityAsked: Set<pid_t> = []
     /// When each app's web accessibility was switched on.
     private var webAccessibilityOnAt: [pid_t: Date] = [:]
-    /// The page each window showed at its last look ([`UnseenPage`]).
-    private var pages: [pid_t: [CGWindowID: AXUIElement]] = [:]
+    /// The pages each window showed when a look last met a new one ([`UnseenPage`]).
+    private var pages: [pid_t: [CGWindowID: [AXUIElement]]] = [:]
 
     private func isMarkNamespace(_ namespace: String) -> Bool {
         namespace == Self.markNamespace
@@ -2265,14 +2265,16 @@ final class Provider {
         )
     }
 
-    /// Asks the page of a window nobody sees for its words as they stand now
-    /// ([`UnseenPage`]). False for one that is seen, is gone, or is not Chromium's.
-    private func askUnseenPage(_ page: AXUIElement, in window: WindowCapture) -> Bool {
-        guard isUnseen(window), stringAttribute(page, UnseenPage.chromiumMark) != nil,
-              AXUIElementPerformAction(page, UnseenPage.ask as CFString) == .success
-        else { return false }
-        usleep(UnseenPage.onTheirWayMicros)
-        return true
+    /// Asks the pages of a window nobody sees for their words as they stand now
+    /// ([`UnseenPage`]), and answers those that told them: none of a window that
+    /// is seen, nor one that is gone or not Chromium's.
+    private func askUnseenPages(_ pages: [AXUIElement], in window: WindowCapture) -> [AXUIElement] {
+        guard !pages.isEmpty, isUnseen(window) else { return [] }
+        let told = pages.filter {
+            stringAttribute($0, UnseenPage.chromiumMark) != nil && AXUIElementPerformAction($0, UnseenPage.ask as CFString) == .success
+        }
+        if !told.isEmpty { usleep(UnseenPage.onTheirWayMicros) }
+        return told
     }
 
     private func noteWebAccessibilityOn(_ pid: pid_t) {
@@ -2441,7 +2443,7 @@ final class Provider {
         cacheLock.lock()
         let switchedOnAt = shape.surface == nil && shape.root == nil ? webAccessibilityOnAt[app.pid] : nil
         cacheLock.unlock()
-        let walk = { () -> TreeRenderer in
+        func walk() -> TreeRenderer {
             book.beginWalk()
             let renderer = TreeRenderer(
                 windowBounds: capture.bounds,
@@ -2461,20 +2463,20 @@ final class Provider {
             return renderer
         }
         // A page nobody sees tells what changed in it only when it is asked:
-        // the one this window showed last, before the walk; another one it
+        // those this window showed before, ahead of the walk; another one it
         // shows by now, once the walk has met it.
-        var asked = shape.surface == nil ? cacheLock.withLock { pages[app.pid]?[capture.windowId] } : nil
-        if let known = asked, !askUnseenPage(known, in: capture) { asked = nil }
+        let known = shape.surface == nil ? cacheLock.withLock { pages[app.pid]?[capture.windowId] } ?? [] : []
+        var asked = askUnseenPages(known, in: capture)
         let settled = WebTreeSettling.settle(
             switchedOnAt: switchedOnAt,
             now: { Date() },
             read: { () -> TreeRenderer in
                 let look = walk()
-                guard shape.surface == nil, let page = look.firstWebArea, asked.map({ CFEqual($0, page) }) != true,
-                      askUnseenPage(page, in: capture)
-                else { return look }
-                asked = page
-                cacheLock.withLock { pages[app.pid, default: [:]][capture.windowId] = page }
+                let new = shape.surface == nil ? look.pages.filter { page in !asked.contains { CFEqual($0, page) } } : []
+                let told = askUnseenPages(new, in: capture)
+                guard !told.isEmpty else { return look }
+                asked += told
+                cacheLock.withLock { pages[app.pid, default: [:]][capture.windowId] = look.pages }
                 return walk()
             },
             frameOnly: { self.showsOnlyItsFrame($0) },
@@ -6330,7 +6332,9 @@ private final class TreeRenderer {
     /// The address the walk's first web area reads (`AXURL`): the page a
     /// window shows when it names no document of its own (t-69973).
     private(set) var firstWebAreaURL: String?
-    private(set) var firstWebArea: AXUIElement?
+    /// The pages the walk met that stand in no other: a window may show more
+    /// than one (developer tools, a side panel).
+    private(set) var pages: [AXUIElement] = []
     private var metWebArea = false
     private let reader = AXSnapshotReader()
     private var rendered = 0
@@ -6443,7 +6447,9 @@ private final class TreeRenderer {
         if webAreaDepth == 0, !metWebArea {
             metWebArea = true
             firstWebAreaURL = url
-            firstWebArea = element
+        }
+        if webAreaDepth == 0, !ancestors.contains(where: { above in pages.contains { CFEqual($0, above) } }) {
+            pages.append(element)
         }
         let node = SnapshotRenderNode(
             role: role,
