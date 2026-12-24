@@ -291,8 +291,6 @@
             </div>
           </section>
 
-          <section class="bots-approvals" id="approvals-strip" hidden aria-label="승인 요청 및 질문" data-i18n-aria="bots.requests"></section>
-
           <div class="bots-transcript-wrap">
             <div class="bots-transcript-viewport" id="transcript-viewport" tabindex="0">
               <div class="bots-transcript-spacer" id="transcript-spacer">
@@ -355,14 +353,51 @@
             <ol class="bots-queue-items" id="queue-items" role="list"></ol>
           </section>
 
-          <p class="bots-field-hint bots-queue-usage" id="queue-usage" data-i18n="bots.queueUsage" hidden>대기 메시지는 순서대로 전송되며 봇 계정의 사용량이나 구독 한도에 포함됩니다.</p>
-
           <section class="bots-failed-turn-strip" id="failed-turn-strip" role="status" hidden></section>
 
+          <div class="bots-elsewhere" id="requests-elsewhere" role="group" aria-label="승인 요청 및 질문" data-i18n-aria="bots.requests" hidden></div>
+          <section class="bots-approvals" id="approvals-strip" hidden aria-label="승인 요청 및 질문" data-i18n-aria="bots.requests"></section>
+
           <form class="bots-composer" id="composer-form">
-            <p class="bots-cost-line" id="discussion-cost" role="status" hidden></p>
-            <div class="bots-composer-top">
-              <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션" data-i18n-aria="bots.quickMentionAria"></div>
+            <div class="bots-composer-attachments" id="composer-attachments" hidden role="list" aria-label="첨부된 파일" data-i18n-aria="bots.attachmentsListLabel"></div>
+            <p class="bots-cost-line" id="attachment-audience" hidden></p>
+            <div
+              class="bots-composer-field"
+              role="combobox"
+              aria-expanded="false"
+              aria-controls="mention-popup"
+              aria-label="메시지 입력 또는 @봇 선택"
+              data-i18n-aria="bots.composerPlaceholder"
+            >
+              <textarea
+                id="composer-input"
+                class="bots-textarea"
+                rows="1"
+                placeholder="메시지 입력 또는 @봇 선택"
+                data-i18n-placeholder="bots.composerPlaceholder"
+                aria-describedby="discussion-cost attachment-audience"
+                aria-autocomplete="list"
+                aria-controls="mention-popup"
+              ></textarea>
+              <div class="bots-mention-popup" id="mention-popup" role="listbox" hidden></div>
+            </div>
+            <div class="bots-composer-bar">
+              <div class="bots-ask" id="ask-choice" role="radiogroup" aria-label="누가 답하나" data-i18n-aria="bots.askChoice" hidden>
+                <button type="button" class="bots-ask-one" id="btn-ask-room" role="radio"></button>
+                <button type="button" class="bots-ask-one" id="btn-reply-all" role="radio" data-i18n="bots.askEveryone">모두에게</button>
+                <button
+                  type="button"
+                  class="bots-ask-one"
+                  id="btn-discuss"
+                  role="radio"
+                  title="방의 참여 봇들이 이 주제로 함께 의견을 나누고 결론을 정리합니다 (Ctrl/Cmd+Shift+Enter)"
+                  data-i18n="bots.startDiscussion"
+                  data-i18n-title="bots.startDiscussionTitle"
+                >
+                  주제 토론
+                </button>
+                <button type="button" class="bots-ask-one" id="btn-ask-one" role="radio"></button>
+              </div>
               <div class="bots-composer-attach-actions">
                 <button
                   type="button"
@@ -375,6 +410,9 @@
                   data-i18n-aria="bots.attachVaultTitle"
                   data-i18n-title="bots.attachVaultTitle"
                 >
+                  <svg class="bots-attach-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3.5 3.25A1.25 1.25 0 0 1 4.75 2H12.5v9.5H4.75a1.25 1.25 0 0 0-1.25 1.25m0-9.5v9.5M3.5 12.75A1.25 1.25 0 0 0 4.75 14H12.5v-2.5" />
+                  </svg>
                   <span data-i18n="bots.attachVault">볼트 참고</span>
                 </button>
                 <div
@@ -415,34 +453,6 @@
                   <span data-i18n="bots.attachFiles">파일 첨부</span>
                 </button>
               </div>
-            </div>
-            <div class="bots-composer-attachments" id="composer-attachments" hidden role="list" aria-label="첨부된 파일" data-i18n-aria="bots.attachmentsListLabel"></div>
-            <p class="bots-cost-line" id="attachment-audience" hidden></p>
-            <div
-              class="bots-composer-field"
-              role="combobox"
-              aria-expanded="false"
-              aria-controls="mention-popup"
-              aria-label="메시지 입력 또는 @봇 선택"
-              data-i18n-aria="bots.composerPlaceholder"
-            >
-              <textarea
-                id="composer-input"
-                class="bots-textarea"
-                rows="2"
-                placeholder="메시지 입력 또는 @봇 선택"
-                data-i18n-placeholder="bots.composerPlaceholder"
-                aria-describedby="discussion-cost attachment-audience"
-                aria-autocomplete="list"
-                aria-controls="mention-popup"
-              ></textarea>
-              <div class="bots-mention-popup" id="mention-popup" role="listbox" hidden></div>
-            </div>
-            <div class="bots-composer-bar">
-              <div class="bots-composer-meta">
-                <span class="bots-field-hint" id="last-compile-info" role="status"></span>
-                <button type="button" class="bots-btn bots-btn-secondary" id="btn-reload-transcript" data-i18n="bots.reload" hidden>다시 읽기</button>
-              </div>
               <div class="bots-inline-actions bots-composer-actions">
                 <button type="button" class="bots-btn bots-btn-secondary" id="btn-more-round" hidden></button>
                 <button
@@ -456,30 +466,19 @@
                 >
                   중지
                 </button>
-                <button
-                  type="button"
-                  class="bots-btn bots-btn-secondary"
-                  id="btn-discuss"
-                  hidden
-                  title="방의 참여 봇들이 이 주제로 함께 의견을 나누고 결론을 정리합니다 (Ctrl/Cmd+Shift+Enter)"
-                  data-i18n="bots.startDiscussion"
-                  data-i18n-title="bots.startDiscussionTitle"
-                >
-                  주제 토론
-                </button>
-                <button type="button" class="bots-btn bots-btn-secondary" id="btn-reply-all" hidden>
-                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="8" cy="7" r="3" />
-                    <path d="M2 17v-1a6 4 0 0 1 12 0v1M13 4.3a3 3 0 0 1 0 5.4M16 12.7q2 1 2 3.3v1" />
-                  </svg>
-                  <span></span>
-                </button>
-                <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-mode="send" data-i18n="bots.sendBtn">
+                <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-mode="send" aria-describedby="discussion-cost" data-i18n="bots.sendBtn">
                   전송
                 </button>
               </div>
             </div>
           </form>
+          <div class="bots-composer-foot">
+            <p class="bots-cost-line" id="discussion-cost" role="status" hidden></p>
+            <div class="bots-composer-meta">
+              <span class="bots-field-hint" id="last-compile-info" role="status"></span>
+              <button type="button" class="bots-btn bots-btn-secondary" id="btn-reload-transcript" data-i18n="bots.reload" hidden>다시 읽기</button>
+            </div>
+          </div>
         </main>
 
         <aside class="bots-inspector" id="bots-inspector" aria-labelledby="btn-toggle-inspector" hidden>

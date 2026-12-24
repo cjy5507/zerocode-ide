@@ -245,6 +245,8 @@ pub(crate) struct BotsBootstrapPayload {
     min_routine_interval_ms: i64,
     max_active_routines: usize,
     max_room_members: usize,
+    /// How long a request waits for the person, so its card can say until when.
+    approval_limit_ms: u64,
     room_modes: Vec<RoomModeOption>,
     pub(crate) runtime_budget: RuntimeBudgetSnapshot,
     pub(crate) endpoint_key_present: HashMap<String, bool>,
@@ -1282,6 +1284,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             min_routine_interval_ms: zerocode_core::bots::MIN_INTERVAL_MS,
             max_active_routines: zerocode_core::bots::MAX_ACTIVE_ROUTINES,
             max_room_members: zerocode_core::bots::MAX_ROOM_MEMBERS,
+            approval_limit_ms: APPROVAL_LIMIT.as_secs() * 1_000,
             room_modes: RoomMode::ALL
                 .iter()
                 .map(|&id| RoomModeOption {

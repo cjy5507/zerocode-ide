@@ -152,7 +152,7 @@ body {
 .bots-row-edit:focus-visible,
 .bots-row-delete:focus-visible,
 .bots-channel-btn:focus-visible,
-.bots-mention-chip:focus-visible,
+.bots-ask-one:focus-visible,
 .bots-room-chip:focus-visible,
 .bots-folder-display:focus-visible,
 .bots-md-table-wrap:focus-visible,
@@ -778,46 +778,6 @@ body {
   overflow-wrap: break-word;
 }
 
-.bots-mention-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-1);
-  margin-bottom: 6px;
-}
-
-.bots-mention-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  padding: var(--space-1) var(--space-2);
-  border-radius: 999px;
-  border: 1px solid var(--edge-rule);
-  background: transparent;
-  color: var(--ink-mist);
-  font: var(--type-label-12);
-  /* The line macOS draws these at, set: `normal` follows each platform's fallback face, and Windows' made the
-   * composer a pixel taller. */
-  line-height: 14px;
-  cursor: pointer;
-  transition:
-    background var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard),
-    color var(--motion-fast) var(--ease-standard);
-}
-
-.bots-mention-chip:hover {
-  background: var(--surface-raised);
-  border-color: var(--edge-mark);
-  color: var(--ink-chalk);
-}
-
-.bots-mention-chip.is-active,
-.bots-mention-chip[aria-pressed="true"] {
-  background: var(--surface-raised);
-  border-color: var(--edge-mark);
-  color: var(--ink-chalk);
-}
-
 .bots-composer-field {
   position: relative;
   display: flex;
@@ -1035,13 +995,60 @@ body {
   max-block-size: max(40%, 8lh);
   overflow-y: auto;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-4);
-  background: var(--surface-deck);
-  border-bottom: 1px solid var(--edge-rule);
 }
 
-.bots-approvals[hidden] {
+/* What waits for the person stands right over the box, on the same column. */
+.bots-approvals,
+.bots-elsewhere {
+  margin-block-start: var(--space-2);
+  margin-inline: max(var(--space-4), calc((100% - var(--reading-column-wide-4)) / 2));
+}
+
+.bots-approvals[hidden],
+.bots-approval-card[hidden],
+.bots-elsewhere[hidden] {
   display: none;
+}
+
+/* Another room's request in one line: who waits, for what, until when. */
+.bots-elsewhere-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-2);
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-deck);
+  box-shadow: var(--shadow-border);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.bots-elsewhere-line + .bots-elsewhere-line {
+  margin-block-start: var(--space-1);
+}
+
+.bots-elsewhere-line > strong {
+  color: var(--signal-you-ink);
+  font-weight: 500;
+}
+
+.bots-elsewhere-line > strong + span {
+  flex: 1 1 8rem;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bots-request-until {
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.bots-question-card .bots-request-until {
+  margin-inline-start: auto;
 }
 
 .bots-approval-card {
@@ -1209,8 +1216,7 @@ body {
   box-shadow: var(--shadow-overlay-bar);
 }
 
-.bots-jump-latest svg,
-#btn-reply-all svg {
+.bots-jump-latest svg {
   flex: none;
   width: var(--icon-size);
   height: var(--icon-size);
@@ -2014,11 +2020,6 @@ h3.bots-md-h {
   white-space: normal;
 }
 
-.bots-queue-usage {
-  margin: 0 var(--space-4) var(--space-2);
-  overflow-wrap: break-word;
-}
-
 .bots-queue-items {
   max-block-size: 144px;
   overflow: auto;
@@ -2037,7 +2038,7 @@ h3.bots-md-h {
 }
 
 .bots-queue-preview,
-.bots-queue-room {
+.bots-queue-to {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2049,10 +2050,10 @@ h3.bots-md-h {
   font: var(--type-copy-13);
 }
 
-.bots-queue-room {
+.bots-queue-to {
   max-inline-size: 30%;
   color: var(--ink-mist);
-  font: var(--type-label-12-mono);
+  font: var(--type-label-12);
 }
 
 .bots-queue-items .bots-btn {
@@ -2072,9 +2073,9 @@ h3.bots-md-h {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  margin: var(--space-2) var(--space-4) var(--space-4);
+  margin-block: var(--space-2) var(--space-1);
   margin-inline: max(var(--space-4), calc((100% - var(--reading-column-wide-4)) / 2));
-  padding: var(--space-3);
+  padding: var(--space-3) var(--space-2) var(--space-2) var(--space-3);
   background: var(--surface-deck);
   border: var(--rule-width) solid var(--edge-mark);
   border-radius: var(--radius-xl);
@@ -2085,12 +2086,15 @@ h3.bots-md-h {
 }
 
 .bots-composer:focus-within {
-  border-color: var(--signal-you);
+  border-color: var(--ink-chalk);
 }
 
 #composer-input {
-  padding: var(--space-1);
+  min-block-size: 0;
+  max-block-size: 8lh;
+  padding: 0;
   border-color: transparent;
+  resize: none;
   outline: none;
   background: transparent;
   font: var(--type-label-14);
@@ -2110,16 +2114,80 @@ h3.bots-md-h {
 
 .bots-composer-bar {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
   flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.bots-composer-actions {
+  margin-inline-start: auto;
+}
+
+/* Who the next message asks: one group, one pressed. */
+.bots-ask {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-inline-size: 0;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--surface-well);
+  box-shadow: var(--shadow-border);
+}
+
+.bots-ask[hidden],
+.bots-ask-one[hidden] {
+  display: none;
+}
+
+.bots-ask-one {
+  max-inline-size: 16rem;
+  min-block-size: var(--control-height-sm);
+  overflow: hidden;
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: calc(var(--radius-md) - 2px);
+  background: transparent;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-ask-one:hover {
+  background: var(--row-hover);
+  color: var(--ink-chalk);
+}
+
+.bots-ask-one[aria-checked="true"] {
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-border);
+  color: var(--ink-chalk);
+  font-weight: 500;
+}
+
+/* Under the box: who gets the message, and what the last action answered. */
+.bots-composer-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 var(--space-3);
+  min-block-size: 1lh;
+  margin-block-end: var(--space-3);
+  margin-inline: max(var(--space-4), calc((100% - var(--reading-column-wide-4)) / 2));
+  padding-inline: var(--space-3);
+  font: var(--type-copy-13);
 }
 
 .bots-composer-meta {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--space-3);
   flex-wrap: wrap;
 }
 
@@ -3019,17 +3087,10 @@ h3.bots-md-h {
 /* The recipient stays by the draft; the full cost breakdown lives in room details. */
 .bots-cost-line {
   margin: 0;
-  padding-block-end: var(--space-1);
-  border-block-end: var(--rule-width) solid var(--edge-rule);
   overflow-wrap: break-word;
   color: var(--ink-figure);
   font: var(--type-copy-13);
   transition: color var(--motion-fast) var(--ease-standard);
-}
-
-.bots-cost-line[data-tagged="true"] {
-  color: var(--ink-chalk);
-  font-weight: 600;
 }
 
 /* The chair's conclusion: a card of two cells — what the room concluded (with one line of what is still disputed, only
@@ -3615,19 +3676,6 @@ h3.bots-md-h {
   height: 12px;
 }
 
-.bots-composer-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-2);
-}
-
-.bots-composer-top .bots-mention-bar {
-  flex: 1 1 auto;
-  margin-bottom: 0;
-}
-
 .bots-attach-btn {
   flex: none;
   min-height: var(--control-height-sm);
@@ -4063,7 +4111,7 @@ h3.bots-md-h {
   .bots-row-delete,
   .bots-room-clear-btn,
   .bots-channel-btn,
-  .bots-mention-chip,
+  .bots-ask-one,
   .bots-room-chip,
   .bots-room-fork-badge,
   .bots-delegation-badge,
@@ -4094,7 +4142,6 @@ h3.bots-md-h {
   .bots-attach-btn,
   .bots-attachment-remove,
   .bots-composer,
-  .bots-cost-line,
   .bots-backup-option,
   .bots-vault-result {
     animation: none !important;
@@ -4162,8 +4209,15 @@ h3.bots-md-h {
     order: 0;
     flex: 1 1 10rem;
   }
-  .bots-composer {
-    margin: var(--space-1);
+  .bots-composer,
+  .bots-composer-foot,
+  .bots-approvals,
+  .bots-elsewhere {
+    margin-inline: var(--space-2);
+  }
+  /* A narrow box keeps the pictures; each button still says its name to a screen reader. */
+  .bots-attach-btn > span {
+    display: none;
   }
   .bots-transcript-viewport {
     padding-inline: var(--space-2);
@@ -4190,32 +4244,24 @@ h3.bots-md-h {
   .bots-room-bar .bots-btn {
     padding-inline: var(--space-2);
   }
-  .bots-room-members,
-  .bots-composer-top .bots-mention-bar {
+  .bots-room-members {
     max-width: 100%;
     min-width: 0;
     flex-wrap: nowrap;
     overflow-x: auto;
     padding: var(--space-1);
   }
-  .bots-room-chip,
-  .bots-mention-chip {
+  .bots-room-chip {
     flex: none;
     max-width: 100%;
     overflow-wrap: break-word;
-  }
-  .bots-composer-top .bots-mention-bar {
-    flex: 1 1 0;
   }
   .bots-composer-meta {
     max-width: 100%;
     overflow-wrap: break-word;
   }
-  .bots-composer-actions {
-    margin-inline-start: auto;
-  }
-  .bots-composer-actions:has(#btn-stop-turn:not([hidden])) :is(#btn-discuss, #btn-reply-all) {
-    display: none;
+  .bots-ask-one {
+    padding-inline: var(--space-2);
   }
   .bots-composer-actions .bots-btn {
     padding-inline: var(--space-2);
@@ -4223,17 +4269,12 @@ h3.bots-md-h {
 }
 
 @container (max-width: 26rem) {
-  /* Keep Stop and the decision visible together while a room waits for approval. */
-  .bots-stage:has(.bots-approvals:not([hidden])) .bots-composer:has(#btn-stop-turn:not([hidden])) .bots-cost-line {
-    display: none;
-  }
   .bots-autogen-row,
   .bots-picker-col,
   .bots-grid-2 {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .bots-approvals,
   .bots-approval-card {
     padding: var(--space-1) var(--space-2);
     gap: var(--space-1);
