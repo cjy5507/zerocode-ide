@@ -1328,7 +1328,7 @@ pub(in crate::session) mod tests {
                 "{model} must carry the door that makes deferral workable"
             );
 
-            let output = registry.search("select:Workflow", 3, None, None);
+            let output = registry.search("select:Workflow", 3);
             assert_eq!(output.matches, vec!["Workflow".to_string()]);
             assert_eq!(
                 advertised_tool_names(&registry, model),

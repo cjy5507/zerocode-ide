@@ -35,7 +35,6 @@ mod mcp_client;
 pub mod mcp_references;
 pub mod mcp_http;
 pub mod mcp_http_common;
-pub mod mcp_lifecycle_hardened;
 mod mcp_limits;
 pub mod mcp_oauth;
 pub mod mcp_tool_listings;
@@ -231,9 +230,6 @@ pub use mcp_http::{connect_mcp_http, McpHttpProcess};
 pub use mcp_references::{
     is_reference_name, resolve_reference_name, LaunchReferenceKeys, ReferenceKeys, ReferenceMiss,
     ReferenceSource,
-};
-pub use mcp_lifecycle_hardened::{
-    McpDegradedReport, McpErrorSurface, McpFailedServer, McpLifecyclePhase,
 };
 pub use mcp_sse::{connect_mcp_sse, McpSseProcess};
 pub use mcp_stdio::{

@@ -239,7 +239,7 @@ fn multi_edit_is_registered_inline_with_the_expected_schema() {
         .map(|definition| definition.name)
         .collect::<BTreeSet<_>>();
     assert!(!advertised.contains("MultiEdit"));
-    let found = registry.search("select:MultiEdit", 1, None, None);
+    let found = registry.search("select:MultiEdit", 1);
     assert!(found.schemas.iter().any(|schema| schema.name == "MultiEdit"));
 }
 
@@ -501,34 +501,8 @@ fn runtime_tools_extend_registry_definitions_permissions_and_search() {
         )]
     );
 
-    let search = registry.search(
-        "demo echo",
-        5,
-        Some(vec!["pending-server".to_string()]),
-        Some(runtime::McpDegradedReport::new(
-            vec!["demo".to_string()],
-            vec![runtime::McpFailedServer {
-                server_name: "pending-server".to_string(),
-                phase: runtime::McpLifecyclePhase::ToolDiscovery,
-                error: runtime::McpErrorSurface::new(
-                    runtime::McpLifecyclePhase::ToolDiscovery,
-                    Some("pending-server".to_string()),
-                    "tool discovery failed",
-                    BTreeMap::new(),
-                    true,
-                ),
-            }],
-            vec!["mcp__demo__echo".to_string()],
-            vec!["mcp__demo__echo".to_string()],
-        )),
-    );
-    let output = serde_json::to_value(search).expect("search output should serialize");
+    let output = serde_json::to_value(registry.search("demo echo", 5)).expect("search output should serialize");
     assert_eq!(output["matches"][0], "mcp__demo__echo");
-    assert_eq!(output["pending_mcp_servers"][0], "pending-server");
-    assert_eq!(
-        output["mcp_degraded"]["failed_servers"][0]["phase"],
-        "tool_discovery"
-    );
 }
 
 #[test]
@@ -768,7 +742,7 @@ fn push_notification_is_deferred_and_still_answers_by_name() {
         .map(|definition| definition.name)
         .collect();
     assert!(!advertised.contains("PushNotification"), "the wire is full; it stays deferred");
-    let found = registry.search("select:PushNotification", 3, None, None);
+    let found = registry.search("select:PushNotification", 3);
     assert!(found.schemas.iter().any(|schema| schema.name == "PushNotification"));
     let receipt = registry
         .execute(
@@ -844,7 +818,7 @@ fn jev_is_deferred_still_answers_by_name_and_is_off_until_a_person_says_so() {
     assert!(!advertised.contains("Jev"), "the wire is full; it stays deferred");
     let manifest = crate::deferred_tool_manifest_section(crate::ToolReach::everywhere());
     assert!(manifest.contains("Jev (typed judge)"), "{manifest}");
-    let found = registry.search("select:Jev", 3, None, None);
+    let found = registry.search("select:Jev", 3);
     assert!(found.schemas.iter().any(|schema| schema.name == "Jev"));
 
     let refused = registry
@@ -901,7 +875,7 @@ fn jev_schema_is_measured_and_deferred() {
 fn tool_search_leads_a_computer_answer_with_the_work_browser_when_its_shim_is_installed() {
     let found = GlobalToolRegistry::builtin()
         .with_tool_reach(crate::ToolReach::everywhere())
-        .search_with_work_browser("select:Computer", 3, None, None, || true);
+        .search_with_work_browser("select:Computer", 3, || true);
     assert_eq!(found.matches, ["Computer"]);
     let text = serde_json::to_string_pretty(&found).expect("serializable");
     let first = text.lines().nth(1).expect("a first field");
@@ -915,7 +889,7 @@ fn tool_search_leads_a_computer_answer_with_the_work_browser_when_its_shim_is_in
 fn tool_search_answer_is_unchanged_without_the_work_browser() {
     let found = GlobalToolRegistry::builtin()
         .with_tool_reach(crate::ToolReach::everywhere())
-        .search_with_work_browser("select:Computer", 3, None, None, || false);
+        .search_with_work_browser("select:Computer", 3, || false);
     assert_eq!(found.matches, ["Computer"]);
     assert_eq!(serde_json::to_string_pretty(&found).expect("serializable"), todays_tool_search_answer(&found));
 }
@@ -924,7 +898,7 @@ fn tool_search_answer_is_unchanged_without_the_work_browser() {
 /// no line.
 #[test]
 fn tool_search_answer_without_computer_carries_no_work_browser_line() {
-    let found = GlobalToolRegistry::builtin().search_with_work_browser("select:Jev", 3, None, None, || true);
+    let found = GlobalToolRegistry::builtin().search_with_work_browser("select:Jev", 3, || true);
     assert_eq!(found.matches, ["Jev"]);
     assert_eq!(serde_json::to_string_pretty(&found).expect("serializable"), todays_tool_search_answer(&found));
 }
@@ -955,16 +929,16 @@ fn computer_is_offered_only_where_its_road_is() {
     );
 
     let offered_by = |reach| GlobalToolRegistry::builtin().with_tool_reach(reach);
-    assert!(offered_by(nowhere).search("select:Computer", 3, None, None).matches.is_empty());
+    assert!(offered_by(nowhere).search("select:Computer", 3).matches.is_empty());
     for query in ["OCR", "desktop apps", "screenshot click"] {
-        let found = offered_by(nowhere).search(query, 10, None, None);
+        let found = offered_by(nowhere).search(query, 10);
         assert!(!found.matches.iter().any(|name| name == "Computer"), "{query}: {:?}", found.matches);
     }
     assert_eq!(
-        offered_by(everywhere).search_with_work_browser("select:Computer", 3, None, None, || false).matches,
+        offered_by(everywhere).search_with_work_browser("select:Computer", 3, || false).matches,
         ["Computer"]
     );
-    assert_eq!(offered_by(nowhere).search("select:Artifact", 3, None, None).matches, ["Artifact"]);
+    assert_eq!(offered_by(nowhere).search("select:Artifact", 3).matches, ["Artifact"]);
 
     assert!(offered_by(nowhere).resolvable_tool_names().contains("Computer"), "a call by name still resolves");
 
@@ -1003,13 +977,13 @@ fn a_tool_denied_outright_is_not_offered() {
 
     let registry = || GlobalToolRegistry::builtin().with_tool_reach(reach);
     let withheld = || registry().with_denied_outright(policy.clone());
-    assert_eq!(registry().search("select:WebSearch", 3, None, None).matches, ["WebSearch"]);
-    assert!(withheld().search("select:WebSearch", 3, None, None).matches.is_empty());
+    assert_eq!(registry().search("select:WebSearch", 3).matches, ["WebSearch"]);
+    assert!(withheld().search("select:WebSearch", 3).matches.is_empty());
     for query in ["web search", "search the web", "WebSearch"] {
-        let found = withheld().search(query, 10, None, None);
+        let found = withheld().search(query, 10);
         assert!(!found.matches.iter().any(|name| name == "WebSearch"), "{query}: {:?}", found.matches);
     }
-    assert_eq!(withheld().search("select:WebFetch", 3, None, None).matches, ["WebFetch"]);
+    assert_eq!(withheld().search("select:WebFetch", 3).matches, ["WebFetch"]);
     assert!(withheld().resolvable_tool_names().contains("WebSearch"), "a call by name still resolves");
 
     let typo = |registry: GlobalToolRegistry| {
@@ -1049,9 +1023,6 @@ fn todays_tool_search_answer(found: &crate::ToolSearchOutput) -> String {
         query: String,
         normalized_query: String,
         total_deferred_tools: usize,
-        pending_mcp_servers: Option<Vec<String>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        mcp_degraded: Option<runtime::McpDegradedReport>,
     }
     serde_json::to_string_pretty(&Today {
         matches: found.matches.clone(),
@@ -1059,8 +1030,6 @@ fn todays_tool_search_answer(found: &crate::ToolSearchOutput) -> String {
         query: found.query.clone(),
         normalized_query: found.normalized_query.clone(),
         total_deferred_tools: found.total_deferred_tools,
-        pending_mcp_servers: found.pending_mcp_servers.clone(),
-        mcp_degraded: found.mcp_degraded.clone(),
     })
     .expect("serializable")
 }

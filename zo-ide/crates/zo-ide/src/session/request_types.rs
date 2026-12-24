@@ -1,12 +1,6 @@
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct ToolSearchRequest {
-    pub(crate) query: String,
-    pub(crate) max_results: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
 pub(crate) struct ListMcpResourcesRequest {
     pub(crate) server: Option<String>,
 }

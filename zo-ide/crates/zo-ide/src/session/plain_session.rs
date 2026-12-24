@@ -1604,6 +1604,7 @@ impl PlainSession {
             discover_pending_mcp_tools_in_background(
                 mcp_state,
                 self.runtime.api_client().tool_registry(),
+                &sink.tx,
             );
         }
         // 저장된 OAuth 토큰이 만료 버퍼 안이면 여기서 갱신한다. `build_live_client`

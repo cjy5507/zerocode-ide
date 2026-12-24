@@ -3,8 +3,10 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use api::sync_bridge::run_blocking;
+use runtime::message_stream::{BlockIdGen, RenderBlock, SystemLevel};
 use runtime::{ManagedMcpTool, McpDiscoveryClass, McpServerManager, McpTool, PermissionMode};
 use serde_json::json;
+use tokio::sync::mpsc::{Sender, WeakSender};
 use tools::{GlobalToolRegistry, RuntimeToolDefinition};
 
 /// Out-of-band images returned by MCP tools, staged until the conversation loop
@@ -56,8 +58,13 @@ impl DiscoveryFailure {
 pub(crate) struct RuntimeMcpState {
     pub(crate) manager: McpServerManager,
     pub(crate) pending_servers: Vec<String>,
-    pub(crate) degraded_report: Option<runtime::McpDegradedReport>,
     discovery_errors: BTreeMap<String, DiscoveryFailure>,
+    /// The failed servers the person has been told of, each once
+    /// ([`Self::say_unavailable`]).
+    failures_told: BTreeSet<String>,
+    /// Where the turn that runs now shows its blocks. Held weakly: a turn ends
+    /// when nobody can send to it any more.
+    turn_blocks: Option<WeakSender<RenderBlock>>,
     discovery_in_progress: bool,
     /// Image content (`media_type`, base64) extracted from MCP tool results,
     /// staged out-of-band so the conversation loop can attach it to the tool
@@ -78,8 +85,9 @@ impl RuntimeMcpState {
         Self {
             manager: McpServerManager::from_servers(&std::collections::BTreeMap::new()),
             pending_servers: Vec::new(),
-            degraded_report: None,
             discovery_errors: BTreeMap::new(),
+            failures_told: BTreeSet::new(),
+            turn_blocks: None,
             discovery_in_progress: false,
             pending_images: Arc::new(Mutex::new(Vec::new())),
             advertised: None,
@@ -96,8 +104,9 @@ impl RuntimeMcpState {
         Self {
             manager,
             pending_servers,
-            degraded_report: None,
             discovery_errors: BTreeMap::new(),
+            failures_told: BTreeSet::new(),
+            turn_blocks: None,
             discovery_in_progress: false,
             pending_images: Arc::new(Mutex::new(Vec::new())),
             advertised: None,
@@ -124,8 +133,9 @@ impl RuntimeMcpState {
         Some(Self {
             manager,
             pending_servers,
-            degraded_report: None,
             discovery_errors: BTreeMap::new(),
+            failures_told: BTreeSet::new(),
+            turn_blocks: None,
             discovery_in_progress: false,
             pending_images: Arc::new(Mutex::new(Vec::new())),
             advertised: None,
@@ -150,10 +160,6 @@ impl RuntimeMcpState {
     /// the names of the servers stopped.
     pub(crate) fn release_unused_servers(&mut self) -> Vec<String> {
         run_blocking(self.manager.release_unused_servers())
-    }
-
-    pub(crate) fn pending_servers(&self) -> Option<Vec<String>> {
-        (!self.pending_servers.is_empty()).then(|| self.pending_servers.clone())
     }
 
     fn pending_servers_for_auto_discovery(&self) -> Option<Vec<String>> {
@@ -190,70 +196,56 @@ impl RuntimeMcpState {
         self.discovery_in_progress = false;
     }
 
-    pub(crate) fn degraded_report(&self) -> Option<runtime::McpDegradedReport> {
-        self.degraded_report.clone()
-    }
-
     fn mark_server_ready(&mut self, server: &str) {
         self.pending_servers.retain(|name| name != server);
         self.discovery_errors.remove(server);
-        self.refresh_degraded_report_from_status();
+        self.failures_told.remove(server);
+        self.say_unavailable();
     }
 
     fn record_discovery_failure(&mut self, server: &str, failure: DiscoveryFailure) {
         self.discovery_errors.insert(server.to_string(), failure);
-        self.refresh_degraded_report_from_status();
+        self.say_unavailable();
     }
 
-    fn refresh_degraded_report_from_status(&mut self) {
-        // Auth-pending servers are waiting on the user's browser OAuth, not
-        // degraded — exclude them so they neither inflate the degraded count nor
-        // surface as a runtime failure.
-        let failed_servers = self
-            .discovery_errors
-            .iter()
-            .filter(|(_, failure)| !failure.auth_pending)
-            .map(|(server, failure)| runtime::McpFailedServer {
-                server_name: server.clone(),
-                phase: runtime::McpLifecyclePhase::ToolDiscovery,
-                error: runtime::McpErrorSurface::new(
-                    runtime::McpLifecyclePhase::ToolDiscovery,
-                    Some(server.clone()),
-                    failure.message.clone(),
-                    BTreeMap::new(),
-                    true,
-                ),
-            })
-            .chain(
-                self.manager
-                    .unsupported_servers()
-                    .iter()
-                    .map(unsupported_server_to_failed_server),
-            )
-            .collect::<Vec<_>>();
-        if failed_servers.is_empty() {
-            self.degraded_report = None;
-            return;
+    /// A turn opens: what its servers have to say goes to `registry` and
+    /// `blocks`.
+    fn open_turn(&mut self, registry: GlobalToolRegistry, blocks: &Sender<RenderBlock>) {
+        self.advertise_in(registry);
+        self.turn_blocks = Some(blocks.downgrade());
+        self.say_unavailable();
+    }
+
+    /// Say which configured servers have no tools here, and why: to the model
+    /// in what `ToolSearch` answers, and to the person once for each server
+    /// that failed. One that fails while no turn runs is told of in the next.
+    fn say_unavailable(&mut self) {
+        let mut servers = self.known_server_names();
+        servers.retain(|server| self.qualified_tool_names_for_server(server).is_empty());
+        if let Some(registry) = &self.advertised {
+            registry.set_unavailable_mcp_servers(
+                servers.iter().filter_map(|server| self.server_unavailable_message(server)).collect(),
+            );
         }
-        let failed_names = failed_servers
-            .iter()
-            .map(|server| server.server_name.as_str())
-            .collect::<Vec<_>>();
-        let working_servers = self
-            .manager
-            .server_names()
-            .into_iter()
-            .filter(|server| {
-                !self.pending_servers.contains(server)
-                    && !failed_names.iter().any(|failed| failed == server)
-            })
-            .collect();
-        self.degraded_report = Some(runtime::McpDegradedReport::new(
-            working_servers,
-            failed_servers,
-            self.routed_tool_names(),
-            Vec::new(),
-        ));
+        let Some(blocks) = self.turn_blocks.as_ref().and_then(WeakSender::upgrade) else {
+            return;
+        };
+        for server in servers {
+            if self.failures_told.contains(&server) {
+                continue;
+            }
+            let Some(text) = self.server_failure_message(&server) else {
+                continue;
+            };
+            let notice = RenderBlock::System {
+                id: BlockIdGen::default().next(),
+                level: SystemLevel::Warn,
+                text,
+            };
+            if blocks.try_send(notice).is_ok() {
+                self.failures_told.insert(server);
+            }
+        }
     }
 
     pub(crate) fn server_names(&self) -> Vec<String> {
@@ -274,30 +266,36 @@ impl RuntimeMcpState {
         names.into_iter().collect()
     }
 
-    fn server_unavailable_message(&self, server_name: &str) -> Option<String> {
+    /// Why a server failed, as one short line; `None` for one that did not.
+    fn server_failure_message(&self, server_name: &str) -> Option<String> {
         if let Some(failure) = self.discovery_errors.get(server_name) {
-            return Some(format!(
-                "MCP server `{server_name}` failed discovery: {}",
-                failure.message
-            ));
+            if failure.auth_pending {
+                return Some(format!(
+                    "MCP server `{server_name}` waits for its sign-in in the browser; its tools come with the next session"
+                ));
+            }
+            // Most errors open with the server's name as well.
+            let named = format!("MCP server `{server_name}` ");
+            let reason = failure.message.strip_prefix(&named).unwrap_or(&failure.message);
+            return Some(format!("{named}did not start: {}", short_reason(reason)));
         }
-        if let Some(unsupported) = self
-            .manager
+        self.manager
             .unsupported_servers()
             .iter()
             .find(|server| server.server_name == server_name)
-        {
-            return Some(format!(
-                "MCP server `{server_name}` is unsupported: {}",
-                unsupported.reason
-            ));
-        }
-        if self.pending_servers.iter().any(|server| server == server_name) {
-            return Some(format!(
-                "MCP server `{server_name}` is still discovering; try again after discovery completes"
-            ));
-        }
-        None
+            .map(|unsupported| {
+                format!("MCP server `{server_name}` is unsupported: {}", unsupported.reason)
+            })
+    }
+
+    fn server_unavailable_message(&self, server_name: &str) -> Option<String> {
+        self.server_failure_message(server_name).or_else(|| {
+            self.pending_servers.iter().any(|server| server == server_name).then(|| {
+                format!(
+                    "MCP server `{server_name}` is still discovering; try again after discovery completes"
+                )
+            })
+        })
     }
 
     /// Refuse a request for a server the manager does not hold now, with the
@@ -309,16 +307,6 @@ impl RuntimeMcpState {
             Some(message) => Err(bounded_tool_error(message)),
             None => Ok(()),
         }
-    }
-
-    fn routed_tool_names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        for server in self.server_names() {
-            names.extend(self.qualified_tool_names_for_server(&server));
-        }
-        names.sort();
-        names.dedup();
-        names
     }
 
     /// Dispatch a runtime (MCP-surface) tool by name. The meta-tools —
@@ -594,6 +582,23 @@ impl RuntimeMcpState {
     }
 }
 
+/// A failure's `reason` on one line, short enough to be read at a glance. Of
+/// an address only the host stays: the rest of it can hold a key.
+fn short_reason(reason: &str) -> String {
+    let words = reason
+        .split_whitespace()
+        .map(|word| {
+            let Some((_, address)) = word.split_once("://") else {
+                return word;
+            };
+            let host = address.split(['/', '?', '#']).next().unwrap_or_default();
+            host.rsplit_once('@').map_or(host, |(_, host)| host)
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    core_types::text::truncate_on_char_boundary(&words, 300, "…")
+}
+
 /// One pending MCP server detached from [`RuntimeMcpState`] for off-lock
 /// concurrent discovery: its own single-server [`McpServerManager`] plus the
 /// qualified tool names it advertised before the refresh (for the registry
@@ -806,25 +811,6 @@ pub(crate) fn build_runtime_mcp_state(runtime_config: &runtime::RuntimeConfig) -
     (Some(Arc::new(Mutex::new(mcp_state))), runtime_tools)
 }
 
-fn unsupported_server_to_failed_server(
-    server: &runtime::UnsupportedMcpServer,
-) -> runtime::McpFailedServer {
-    runtime::McpFailedServer {
-        server_name: server.server_name.clone(),
-        phase: runtime::McpLifecyclePhase::ServerRegistration,
-        error: runtime::McpErrorSurface::new(
-            runtime::McpLifecyclePhase::ServerRegistration,
-            Some(server.server_name.clone()),
-            server.reason.clone(),
-            std::collections::BTreeMap::from([(
-                "transport".to_string(),
-                format!("{:?}", server.transport),
-            )]),
-            false,
-        ),
-    }
-}
-
 /// Clears a discovery pass's in-progress flag even when the pass panics.
 ///
 /// The per-unit handshakes are individually `catch_unwind`-guarded, but a
@@ -846,7 +832,12 @@ impl Drop for DiscoveryPassGuard {
 pub(crate) fn discover_pending_mcp_tools_in_background(
     mcp_state: &Arc<Mutex<RuntimeMcpState>>,
     registry: GlobalToolRegistry,
+    blocks: &Sender<RenderBlock>,
 ) {
+    mcp_state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .open_turn(registry.clone(), blocks);
     let Some(pending) = begin_pending_discovery(mcp_state) else {
         return;
     };
@@ -1674,6 +1665,62 @@ mod tests {
             .expect_err("the server is out");
         assert!(refused.to_string().contains("try again"), "{refused}");
         assert!(state.discovery_errors.is_empty(), "nothing failed");
+    }
+
+    /// A server that does not start is told of: to the person as one warning,
+    /// not at every turn that tries it again, and to the model in what
+    /// `ToolSearch` answers. No turn hears it when none runs; the next one does.
+    #[test]
+    fn a_server_that_does_not_start_is_told_to_the_person_once_and_to_the_model() {
+        use runtime::message_stream::{RenderBlock, SystemLevel};
+
+        let server = |name: &str| (name.to_string(), stdio_server("unused", &[]));
+        let mut state = RuntimeMcpState::from_manager_for_test(McpServerManager::from_servers(
+            &std::collections::BTreeMap::from([server("alpha"), server("beta")]),
+        ));
+        let registry = GlobalToolRegistry::builtin();
+        let searched = || {
+            registry
+                .execute("ToolSearch", &json!({ "query": "select:Jev" }))
+                .expect("a search answers")
+        };
+        let fail = |state: &mut RuntimeMcpState, name: &str, reason: &str| {
+            let unit = state.detach_pending_for_discovery(name).expect("a pending server");
+            state.reattach_failed_discovery(unit, DiscoveryFailure::failed(reason));
+        };
+        let told = |rx: &mut tokio::sync::mpsc::Receiver<RenderBlock>| {
+            let mut told = Vec::new();
+            while let Ok(RenderBlock::System { level: SystemLevel::Warn, text, .. }) = rx.try_recv() {
+                told.push(text);
+            }
+            told
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        state.open_turn(registry.clone(), &tx);
+        assert!(told(&mut rx).is_empty(), "nothing failed yet");
+        assert!(searched().contains("`alpha` is still discovering"), "{}", searched());
+
+        let reason = "MCP server `alpha` transport failed during initialize:\nno answer from \
+            https://dev:secret@mcp.example.com/key?token=secret";
+        fail(&mut state, "alpha", reason);
+        let line = "MCP server `alpha` did not start: transport failed during initialize: \
+            no answer from mcp.example.com";
+        assert_eq!(told(&mut rx), [line]);
+        assert!(searched().contains(line), "{}", searched());
+        assert!(searched().contains("`beta` is still discovering"), "{}", searched());
+
+        // The turn ends; another server fails where no turn hears it.
+        drop(tx);
+        fail(&mut state, "beta", "too slow");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        state.open_turn(registry.clone(), &tx);
+        fail(&mut state, "alpha", reason);
+        assert_eq!(told(&mut rx), ["MCP server `beta` did not start: too slow"]);
+
+        let unit = state.detach_pending_for_discovery("alpha").expect("a pending server");
+        state.absorb_discovered(unit, &[managed_tool("alpha", "echo")]);
+        assert!(!searched().contains("`alpha`"), "{}", searched());
     }
 
     /// A second listing that fails leaves the session the tools of the first,

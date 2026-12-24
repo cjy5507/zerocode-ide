@@ -143,7 +143,7 @@ fn the_wire_carries_what_both_clis_carry_and_defers_what_neither_offers() {
     let multi_edit = CoreTool::MultiEdit.wire();
     assert!(!claude.contains(multi_edit) && !codex.contains(multi_edit), "a CLI offers {multi_edit} again");
     assert!(!wire.contains_key(multi_edit), "{multi_edit} is still advertised");
-    let found = builtin_registry_outside_cwd_windows().search(&format!("select:{multi_edit}"), 1, None, None);
+    let found = builtin_registry_outside_cwd_windows().search(&format!("select:{multi_edit}"), 1);
     assert!(
         found.schemas.iter().any(|schema| schema.name == multi_edit),
         "{multi_edit} left the wire and cannot be found again"

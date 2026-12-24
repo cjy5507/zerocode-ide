@@ -39,7 +39,7 @@ use std::path::PathBuf;
 pub(crate) use built_runtime::{BuiltRuntime, RuntimePluginState};
 pub(crate) use agent_completion_pump::{AgentCompletionPump, AgentFollowup};
 pub(crate) use mcp_runtime::{build_runtime_mcp_state, PendingMcpImages, RuntimeMcpState};
-pub(crate) use request_types::{ListMcpResourcesRequest, ReadMcpResourceRequest, ToolSearchRequest};
+pub(crate) use request_types::{ListMcpResourcesRequest, ReadMcpResourceRequest};
 pub(crate) use runtime_builder::build_runtime_plugin_state_with_loader;
 pub(crate) use turn_harness::TurnHarness;
 

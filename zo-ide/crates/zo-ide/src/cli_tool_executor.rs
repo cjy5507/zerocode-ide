@@ -12,7 +12,7 @@ use runtime::{ResolvedToolCall, ToolExecutionResult};
 use tools::GlobalToolRegistry;
 
 use crate::cli_args::{AllowedToolSet, DisallowedToolSet};
-use crate::session::{PendingMcpImages, RuntimeMcpState, ToolSearchRequest};
+use crate::session::{PendingMcpImages, RuntimeMcpState};
 
 const TOOL_INPUT_PREVIEW_CHARS: usize = 240;
 
@@ -106,33 +106,6 @@ impl CliToolExecutor {
             }
         }
         self.mcp_pending_images.clone()
-    }
-
-    fn mcp_search_metadata(&self) -> (Option<Vec<String>>, Option<runtime::McpDegradedReport>) {
-        let Some(state) = &self.mcp_state else {
-            return (None, None);
-        };
-        match state.try_lock() {
-            Ok(state) => (state.pending_servers(), state.degraded_report()),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                let state = poisoned.into_inner();
-                (state.pending_servers(), state.degraded_report())
-            }
-            Err(std::sync::TryLockError::WouldBlock) => (None, None),
-        }
-    }
-
-    fn execute_search_tool(&self, value: serde_json::Value) -> Result<String, ToolError> {
-        let input: ToolSearchRequest = serde_json::from_value(value)
-            .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
-        let (pending_mcp_servers, mcp_degraded) = self.mcp_search_metadata();
-        serde_json::to_string_pretty(&self.tool_registry.search(
-            &input.query,
-            input.max_results.unwrap_or(5),
-            pending_mcp_servers,
-            mcp_degraded,
-        ))
-        .map_err(|error| ToolError::new(error.to_string()))
     }
 
     fn execute_runtime_tool(
@@ -328,9 +301,7 @@ impl ToolExecutor for CliToolExecutor {
         }
         check_turn_allowed_tools(&self.turn_allowed_tools, tool_name)?;
         let value = parse_tool_input_json(tool_name, input)?;
-        if tool_name == "ToolSearch" {
-            self.execute_search_tool(value).map(ToolExecutionResult::from)
-        } else if self.tool_registry.has_runtime_tool(tool_name) {
+        if self.tool_registry.has_runtime_tool(tool_name) {
             self.execute_runtime_tool(tool_name, value).map(ToolExecutionResult::from)
         } else {
             self.tool_registry
@@ -580,12 +551,6 @@ mod tests {
     #[test]
     fn tool_search_does_not_wait_for_main_mcp_state_lock() {
         let mcp_state = Arc::new(Mutex::new(RuntimeMcpState::empty()));
-        {
-            let mut state = mcp_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.pending_servers = vec!["slow-server".to_string()];
-        }
         let mut executor = CliToolExecutor::new(
             None,
             None,
@@ -608,21 +573,12 @@ mod tests {
         drop(main_lock);
         handle.join().expect("ToolSearch thread should finish");
         let output = outcome
-            .expect("ToolSearch metadata lookup must not wait for active MCP discovery")
-            .expect("ToolSearch should succeed while MCP metadata is temporarily unavailable");
+            .expect("ToolSearch must not wait for active MCP discovery")
+            .expect("ToolSearch should succeed while the MCP state is held");
         let value: Value = serde_json::from_str(&output).expect("ToolSearch output is JSON");
         assert!(
             value.get("matches").is_some(),
             "normal search results remain present"
-        );
-        assert_eq!(
-            value.get("pending_mcp_servers"),
-            Some(&Value::Null),
-            "pending MCP metadata is best-effort and omitted while the main lock is busy"
-        );
-        assert!(
-            value.get("mcp_degraded").is_none(),
-            "degraded MCP metadata is also skipped while the main lock is busy"
         );
     }
 

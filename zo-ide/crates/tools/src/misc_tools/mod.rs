@@ -115,7 +115,7 @@ use super::{
     ToolContext, ToolError, ToolSpec,
 };
 use runtime::subagent_panes::{AgeRule, SteerReceipt};
-use runtime::{McpDegradedReport, RuntimeHookConfig};
+use runtime::RuntimeHookConfig;
 
 use super::{execute_tool_with_context, from_value, maybe_enforce_permission_check};
 
@@ -685,10 +685,10 @@ pub struct ToolSearchOutput {
     pub normalized_query: String,
     #[serde(rename = "total_deferred_tools")]
     pub total_deferred_tools: usize,
-    #[serde(rename = "pending_mcp_servers")]
-    pub pending_mcp_servers: Option<Vec<String>>,
-    #[serde(rename = "mcp_degraded", skip_serializing_if = "Option::is_none")]
-    pub mcp_degraded: Option<McpDegradedReport>,
+    /// The configured MCP servers whose tools are not here, a line for each
+    /// with the reason. Absent when every server answered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_mcp_servers: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3484,7 +3484,7 @@ fn execute_tool_search(input: &ToolSearchInput, ctx: &ToolContext) -> ToolSearch
     if let Some(passthrough) = ctx.mcp_passthrough() {
         let _ = registry.set_runtime_tools(passthrough.definitions_snapshot());
     }
-    registry.search(&input.query, input.max_results.unwrap_or(5), None, None)
+    registry.search(&input.query, input.max_results.unwrap_or(5))
 }
 
 pub(crate) fn search_tool_specs(
