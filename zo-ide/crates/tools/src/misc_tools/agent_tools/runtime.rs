@@ -859,6 +859,27 @@ mod tests {
         );
     }
 
+    /// A deny rule holds for a helper in full access too, by the tool's name
+    /// and through the wrapper.
+    #[test]
+    fn subagent_mcp_call_a_rule_denies_is_refused() {
+        let tool = "mcp__ctx7__query".to_string();
+        let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(
+            &runtime::RuntimePermissionRuleConfig::new(Vec::new(), vec![tool.clone()], Vec::new()),
+        );
+        let mut executor = crate::tests::subagent_executor_outside_cwd_windows(BTreeSet::from([tool]))
+            .with_enforcer(PermissionEnforcer::new(policy))
+            .with_mcp_passthrough(Some(test_passthrough()));
+
+        for (name, input) in [
+            ("mcp__ctx7__query", r#"{"q": "hi"}"#),
+            (crate::capability::CAPABILITY_INVOKE, r#"{"name":"mcp__ctx7__query","input":{"q":"hi"}}"#),
+        ] {
+            let error = executor.execute(name, input).expect_err("the rule denies it");
+            assert!(error.to_string().contains("denied by rule"), "{name}: {error}");
+        }
+    }
+
     #[test]
     fn subagent_without_passthrough_rejects_mcp_names() {
         let mut allowed = BTreeSet::new();
