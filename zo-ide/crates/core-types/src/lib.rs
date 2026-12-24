@@ -47,6 +47,6 @@ pub use retry_signal::{
 };
 pub use sse::{IncrementalSseParser, SseEvent};
 pub use usage::{
-    ModelPricing, OutputTokensDetails, RateLimitSnapshot, RateLimitWindow, RateLimitWindowKind,
-    TokenUsage, UsageCostEstimate, UsageTracker, format_usd, pricing_for_model,
+    OutputTokensDetails, RateLimitSnapshot, RateLimitWindow, RateLimitWindowKind,
+    TokenUsage, UsageCostEstimate, UsageTracker, format_usd,
 };

@@ -223,14 +223,13 @@ pub enum RenderBlock {
     },
 
     /// A mid-turn usage snapshot, emitted once per agent iteration so the HUD
-    /// reflects *real* token / cost figures instead of a char-count estimate.
+    /// reflects *real* token figures instead of a char-count estimate.
     /// Carries no `BlockId` — it updates the live ledger, never the transcript.
     Usage {
         /// Absolute estimated context tokens after the latest model response.
         ctx_tokens: u64,
-        /// Session-cumulative token usage (input / output / cache), priced
-        /// TUI-side with the active model's [`crate::usage::ModelPricing`].
-        /// Drives the *cost* figure, which is inherently a session total.
+        /// Session-cumulative token usage (input / output / cache). Drives the
+        /// token totals a session reports.
         cumulative: TokenUsage,
         /// The latest single request's usage. Drives the `ctx` breakdown
         /// (`new` vs `cached`) so that split describes the *current* context

@@ -888,7 +888,7 @@ struct Ui {
     /// Context tokens occupied **right now**, from the latest response.
     ///
     /// Deliberately not derived from [`Self::usage`], which is the session
-    /// cumulative and drives cost. With prompt caching, cumulative
+    /// cumulative. With prompt caching, cumulative
     /// `context_tokens()` adds roughly the whole window again on every turn, so
     /// a long session reads as `0% context left` after a handful of turns.
     /// codex splits the same way — its percentage comes from `last_token_usage`

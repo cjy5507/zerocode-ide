@@ -204,11 +204,10 @@ pub use convert_messages::{
 pub use picture_budget::{
     PictureBudget, PictureShedPlan, KEEP_NEWEST_PICTURES, SHED_START_PERCENT, SHED_STEP_PERCENT,
 };
-pub use core_types::{format_usd, pricing_for_model};
 pub use core_types::{
     ContentBlock, ConversationMessage, IncrementalSseParser, JsonError, JsonValue,
     LaneEvent, LaneEventName, LaneEventStatus, LaneFailureClass, MemoryEntry,
-    MemoryHit, MemoryRetriever, MessageRole, ModelPricing, OutputTokensDetails, Session,
+    MemoryHit, MemoryRetriever, MessageRole, OutputTokensDetails, Session,
     SessionCompaction, SessionError, SessionFork, SseEvent, TokenUsage, UsageTracker,
 };
 pub use file_ops::{
