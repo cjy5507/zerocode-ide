@@ -23,7 +23,7 @@ use super::agent_completion_pump::{
     register_for_surface, AgentCompletionPump,
 };
 use super::mcp_runtime::discover_pending_mcp_tools_in_background;
-use super::model_setup::{ModelSetup, SelectionScope};
+use super::model_setup::{LeadChoice, ModelSetup, SelectionScope};
 use super::stream::{drive_render_stream, RenderSink, TurnAborted};
 use super::task_continuity::{SendWords, TaskContinuity, TurnEnd, TurnOrigin};
 use super::{BuiltRuntime, SessionHandle, TurnHarness};
@@ -2231,7 +2231,16 @@ impl PlainSession {
     /// `/model` — 같은 세션을 들고 런타임을 재빌드한다(제공자 클라이언트가
     /// 모델에 묶여 있어 라이브 교체가 불가능하다).
     pub fn set_model(&mut self, model: &str) -> Result<(), Box<dyn std::error::Error>> {
-        self.apply_selection_update(model, self.effort, self.helper_model(), None, self.selection_scope, true, false, false)
+        self.apply_model_setup(&ModelSetup {
+            chose_lead: LeadChoice::Model,
+            chose_helper: false,
+            model: model.to_owned(),
+            effort: self.effort.unwrap_or(DEFAULT_EFFORT),
+            helper: None,
+            scope: self.selection_scope,
+            chose_advisor: false,
+            advisor: None,
+        })
     }
 
     /// The session's helper model for delegated work (`helperModel`), if one is set.
@@ -2263,50 +2272,28 @@ impl PlainSession {
     }
 
     pub(crate) fn apply_model_setup(&mut self, choice: &ModelSetup) -> Result<(), Box<dyn std::error::Error>> {
-        self.apply_selection_update(
-            &choice.model,
-            Some(choice.effort),
-            choice.helper.clone(),
-            choice.advisor.as_ref(),
-            choice.scope,
-            choice.chose_lead,
-            choice.chose_helper,
-            choice.chose_advisor,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_selection_update(
-        &mut self,
-        model: &str,
-        effort: Option<Effort>,
-        helper: Option<tools::HelperModel>,
-        advisor: Option<&tools::HelperModel>,
-        scope: SelectionScope,
-        chose_lead: bool,
-        chose_helper: bool,
-        chose_advisor: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let model = crate::cli_args::resolve_model_alias(model);
         // Effort is applied when the next turn builds its live client. A
         // helper/advisor-only change also needs no new provider or transcript clone.
-        if chose_lead {
+        if choice.chose_lead == LeadChoice::Model {
+            let model = crate::cli_args::resolve_model_alias(&choice.model);
             if self.model != model || self.runtime.api_client().model() != model {
                 self.rebuild_for_model(model)?;
             }
             self.model_selection = ModelSelection::Pinned;
-            self.effort = effort;
             if let Some(inner) = self.runtime.try_runtime() {
                 inner.tool_executor().tool_registry().context().set_person_model_pin(Some(self.model.as_str()));
             }
         }
-        self.selection_scope = scope;
-        if chose_helper {
-            self.runtime.tool_executor().tool_registry().context().set_helper_model(helper);
+        if choice.chose_lead != LeadChoice::Kept {
+            self.effort = Some(choice.effort);
         }
-        if chose_advisor {
+        self.selection_scope = choice.scope;
+        if choice.chose_helper {
+            self.runtime.tool_executor().tool_registry().context().set_helper_model(choice.helper.clone());
+        }
+        if choice.chose_advisor {
             if let Some(inner) = self.runtime.try_runtime_mut() {
-                inner.tool_executor().tool_registry().context().set_advisor_model(advisor.cloned());
+                inner.tool_executor().tool_registry().context().set_advisor_model(choice.advisor.clone());
             }
             let told = self.advisor_told();
             if let Some(inner) = self.runtime.try_runtime_mut() {
@@ -2314,15 +2301,12 @@ impl PlainSession {
             }
         }
         self.publish_selection();
-        let lead = if chose_lead {
-            crate::preferences::LeadPreference::ModelAndEffort(
-                self.model.as_str(),
-                self.effort.unwrap_or(DEFAULT_EFFORT),
-            )
-        } else {
-            crate::preferences::LeadPreference::Preserve
+        let lead = match choice.chose_lead {
+            LeadChoice::Kept => crate::preferences::LeadPreference::Preserve,
+            LeadChoice::Effort => crate::preferences::LeadPreference::EffortOnly(choice.effort),
+            LeadChoice::Model => crate::preferences::LeadPreference::ModelAndEffort(self.model.as_str(), choice.effort),
         };
-        self.persist_selection(lead, chose_helper, chose_advisor).map_err(|error| std::io::Error::other(
+        self.persist_selection(lead, choice.chose_helper, choice.chose_advisor).map_err(|error| std::io::Error::other(
             format!("selection active; could not save model preferences: {error}"),
         ))?;
         self.persist()

@@ -14830,9 +14830,10 @@ async fn marks_new_chat_reads_saved_roles_independently() {
     assert!(service.request_bodies().await.is_empty());
 }
 
-/// The key that steps the effort saves the effort alone. This conversation's
-/// model came with its run (`--settings`): the default stays what the person
-/// chose, and `/harness` names what `/new` opens on in this run.
+/// The key that steps the effort saves the effort alone, and so does an
+/// effort moved in `/model`. This conversation's model came with its run
+/// (`--settings`): the default stays what the person chose, and `/harness`
+/// names what `/new` opens on in this run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_stepping_the_effort_saves_no_model() {
     let layout = Layout::new();
@@ -14850,9 +14851,22 @@ async fn e2e_stepping_the_effort_saves_no_model() {
     let sonnet = api::resolve_catalog_alias("sonnet");
     run.wait_for_screen(&format!("Lead        {sonnet} medium"), 40, TEST_TIMEOUT);
     run.wait_for_screen(&format!("New chats: {sonnet} medium"), 40, TEST_TIMEOUT);
+    let saved = || {
+        let settings: serde_json::Value = serde_json::from_slice(&fs::read(&home).unwrap()).unwrap();
+        (settings["model"].as_str().map(str::to_owned), settings["reasoningEffort"].as_str().map(str::to_owned))
+    };
+    assert_eq!(saved(), (Some("opus".to_owned()), Some("medium".to_owned())));
+    run.send(b"\x1b").expect("close the setup panel");
+    run.wait_for_screen("Ask zo to do anything", 40, TEST_TIMEOUT);
+    let picker_at = run.output_len();
+    run.send(b"/model\r").expect("open the model menu");
+    run.wait_for_after("type to search", picker_at, TEST_TIMEOUT);
+    run.send(b"\x1b[D").expect("one step down in the menu");
+    run.wait_for_screen("‹ low ›", 40, TEST_TIMEOUT);
+    run.send(b"\r").expect("apply it");
+    run.wait_for_screen("Effort low · this chat and new chats", 40, TEST_TIMEOUT);
     let _ = run.finish();
-    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&home).unwrap()).unwrap();
-    assert_eq!((saved["model"].as_str(), saved["reasoningEffort"].as_str()), (Some("opus"), Some("medium")));
+    assert_eq!(saved(), (Some("opus".to_owned()), Some("low".to_owned())));
     assert!(service.request_bodies().await.is_empty());
 }
 

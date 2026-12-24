@@ -56,7 +56,7 @@ use super::footer_hints::{EnterKey, FooterHints, HintMode};
 use super::keymap::{self, Action};
 use super::models;
 use super::model_menu::{self, ModelMenu};
-use crate::session::model_setup::{ModelSetup, SelectionScope};
+use crate::session::model_setup::{LeadChoice, ModelSetup, SelectionScope};
 use super::painter::{Painter, MIN_ROWS};
 use super::palette::OscReplyGuard;
 use super::pending_input::PendingInputs;
@@ -4321,7 +4321,7 @@ impl Ui {
             return;
         }
         let setup = ModelSetup {
-            chose_lead: false, chose_helper: false, model: self.model.clone(),
+            chose_lead: LeadChoice::Kept, chose_helper: false, model: self.model.clone(),
             effort: Effort::from_token(&self.effort).unwrap_or(crate::session::plain_session::DEFAULT_EFFORT),
             helper: self.helper_model.clone(),
             scope: self.selection_scope,
@@ -4351,6 +4351,15 @@ impl Ui {
         self.effort_tier = EffortTier::from_effort(effort);
     }
 
+    /// What of the lead `setup` picked, on the screen.
+    fn show_lead(&mut self, setup: &ModelSetup) {
+        match setup.chose_lead {
+            LeadChoice::Kept => {}
+            LeadChoice::Effort => self.show_choice(None, setup.effort),
+            LeadChoice::Model => self.show_choice(Some(&setup.model), setup.effort),
+        }
+    }
+
     fn next_effort(&self, delta: i8) -> Option<Effort> {
         let current = Effort::from_token(&self.effort)?;
         let at = Effort::ALL.iter().position(|effort| *effort == current)?;
@@ -4368,14 +4377,14 @@ impl Ui {
     }
 
     fn queue_deferred_choice(&mut self, mut setup: ModelSetup) {
-        if setup.chose_lead {
+        if setup.chose_lead != LeadChoice::Kept {
             self.deferred.retain(|work| !matches!(work, Deferred::Choice(Choice::Effort(_))));
         }
         if let Some(existing) = self.deferred.iter_mut().find_map(|work| match work {
             Deferred::Choice(Choice::Model(choice)) => Some(choice),
             _ => None,
         }) {
-            setup.chose_lead |= existing.chose_lead;
+            setup.chose_lead = setup.chose_lead.max(existing.chose_lead);
             setup.chose_helper |= existing.chose_helper;
             setup.chose_advisor |= existing.chose_advisor;
             *existing = setup;
@@ -5849,9 +5858,7 @@ impl Ui {
 
     fn choose_during_turn(&mut self, key: KeyEvent) {
         if let KeyOutcome::Chosen(setup) = self.picker_key(key) {
-            if setup.chose_lead {
-                self.show_choice(Some(&setup.model), setup.effort);
-            }
+            self.show_lead(&setup);
             self.helper_model.clone_from(&setup.helper);
             self.advisor_model.clone_from(&setup.advisor);
             self.selection_scope = setup.scope;
@@ -8763,9 +8770,7 @@ impl App {
         if let Err(error) = result {
             self.ui.note(SystemLevel::Error, &format!("model selection: {error}"));
         } else {
-            if setup.chose_lead {
-                self.ui.show_choice(Some(&setup.model), setup.effort);
-            }
+            self.ui.show_lead(setup);
             self.ui.note(SystemLevel::Info, &setup.summary());
         }
         self.resync_model_display();
@@ -23614,7 +23619,7 @@ mod tests {
         assert!(history.iter().any(|row| row.contains("Advisor(sample/top max)")), "{history:#?}");
 
         ui.deferred.push(super::Deferred::Choice(super::Choice::Model(crate::session::model_setup::ModelSetup {
-            chose_lead: false,
+            chose_lead: super::LeadChoice::Kept,
             chose_helper: false,
             model: ui.model.clone(),
             effort: crate::session::plain_session::DEFAULT_EFFORT,
@@ -23631,7 +23636,7 @@ mod tests {
         );
 
         let second = crate::session::model_setup::ModelSetup {
-            chose_lead: false,
+            chose_lead: super::LeadChoice::Kept,
             chose_helper: true,
             model: ui.model.clone(),
             effort: crate::session::plain_session::DEFAULT_EFFORT,

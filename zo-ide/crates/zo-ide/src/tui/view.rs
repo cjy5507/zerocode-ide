@@ -1266,8 +1266,10 @@ fn selection_rows(
         }
         lines
     };
+    // A cursor past the rows stands on none of them: the list shows its top.
+    let shown = if selected < rows.len() { selected } else { 0 };
     let mut visible = budget.max(1).min(rows.len());
-    let mut start = selected
+    let mut start = shown
         .saturating_sub(visible.saturating_sub(1))
         .min(rows.len().saturating_sub(visible));
     // The budget is LINES on screen, and a row whose description wraps is
@@ -1276,7 +1278,7 @@ fn selection_rows(
     // alone may still exceed the budget, and then it is shown whole.
     let mut lines: Vec<Vec<Line>> = (start..start + visible).map(render).collect();
     while visible > 1 && lines.iter().map(Vec::len).sum::<usize>() > budget.max(1) {
-        if start + visible - 1 > selected {
+        if start + visible - 1 > shown {
             lines.pop();
         } else {
             lines.remove(0);
