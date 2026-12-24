@@ -780,16 +780,18 @@ self.phoneWork = function phoneWork(context) {
       const box = opening?.();
       return box?.offsetHeight ? topOf(box) : Infinity;
     };
+    // Where the reader is: "start" at the opening the log stopped at, "end" at
+    // the last line, false anywhere else.
+    const stands = () => stayed !== null && Math.abs(log.scrollTop - stayed) < 2 ? "start" : atBottom(log) && "end";
     // "start" for one who follows and is yet to pass an opening, "end" for one
     // who went on past it to the end.
     const pinned = () => {
-      if (stayed !== null && Math.abs(log.scrollTop - stayed) < 2) return "start";
-      return atBottom(log) && (log.scrollTop <= start() ? "start" : "end");
+      const at = log.clientHeight === height ? stands() : held;
+      return at === "end" && log.scrollTop <= start() ? "start" : at;
     };
     const end = () => {
       log.scrollTop = log.scrollHeight;
-      unread = 0;
-      paint(true);
+      seen();
     };
     const down = button("work-new", t("work.new"), end, "down", true);
     down.hidden = true;
@@ -802,21 +804,27 @@ self.phoneWork = function phoneWork(context) {
       down.replaceChildren(icon("down"), words);
       down.setAttribute("aria-label", words || t("work.new"));
     };
-    let held = true;
+    let held = "end";
     let height = 0;
-    log.addEventListener("scroll", () => {
-      // A scroll that arrives with a new size is the browser clamping to
-      // it, not the person: the resize below decides.
-      if (log.clientHeight !== height) return;
+    const seen = () => {
+      held = stands();
       const bottom = atBottom(log);
-      held = bottom;
       if (bottom) unread = 0;
       paint(bottom);
-    }, { passive: true });
-    // The keyboard or a folded bar shrinks the log: a reader at its end stays there.
+    };
+    // A scroll that arrives with a new size is the browser clamping to it, not
+    // the person: the resize below decides.
+    log.addEventListener("scroll", () => { if (log.clientHeight === height) seen(); }, { passive: true });
+    // The keyboard or a folded bar shrinks the log, and a phone turned on its
+    // side breaks its lines anew: a reader at its end or at an opening stays there.
     new ResizeObserver(() => {
       height = log.clientHeight;
-      if (held) log.scrollTop = log.scrollHeight;
+      const top = held === "start" ? start() : Infinity;
+      if (held === "end") log.scrollTop = log.scrollHeight;
+      else if (top < Infinity) {
+        log.scrollTop = top;
+        stayed = log.scrollTop;
+      }
       paint(atBottom(log));
     }).observe(log);
     return {
@@ -827,9 +835,8 @@ self.phoneWork = function phoneWork(context) {
       position: () => pinned() === "start" ? null : { top: log.scrollTop, unread },
       restore(saved) {
         log.scrollTop = saved.top;
-        held = atBottom(log);
-        unread = held ? 0 : saved.unread;
-        paint(held);
+        unread = saved.unread;
+        seen();
       },
       settle(follows, arrived = 0) {
         stayed = null;
@@ -840,8 +847,7 @@ self.phoneWork = function phoneWork(context) {
           if (stays) stayed = log.scrollTop;
           unread = 0;
         } else unread += arrived;
-        held = follows && stayed === null || atBottom(log);
-        paint(held);
+        seen();
       },
     };
   }

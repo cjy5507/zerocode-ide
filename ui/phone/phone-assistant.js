@@ -257,13 +257,20 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (key === "assistant.auth" && device) note.append(button("work-link", t("assistant.accounts"), accounts));
     note.hidden = !key;
   };
-  // What went wrong stays written until the next thing is done.
+  // What one press could not do stays written until the person does the next
+  // thing. A `failure` set elsewhere is the conversation's own and stays longer.
+  let missed = "";
   const fail = (key) => {
     if (!visible) return;
-    failure = key;
-    say(key);
+    failure = missed = key;
     paintInput();
   };
+  addEventListener("click", (event) => {
+    if (!missed || !event.target.closest?.("button, a, input, select, summary")) return;
+    if (failure === missed) failure = "";
+    missed = "";
+    paintInput();
+  }, true);
 
   // What the phone learned by itself, with the press that takes it back.
   function learningReceipts() {
@@ -379,6 +386,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     listening = liveVoice = false;
     clearCaption();
     spoken = false;
+    // With the voice goes the promise to read the answer aloud.
+    if (failure === "assistant.review") failure = "";
     queue = [];
     reply = null;
     return stopping;
@@ -1170,21 +1179,11 @@ self.phoneAssistant = function phoneAssistant(context) {
         return;
       }
       event.preventDefault();
-      if (photo) {
-        failure = "apps.photoExists";
-        paintInput();
-        return;
-      }
+      if (photo) return fail("apps.photoExists");
       const start = generation;
       const expectedKey = binding?.key;
       void encodePastedImage(file).then((base64) => {
-        if (start !== generation || !visible || !editor || binding?.key !== expectedKey) return;
-        if (!base64) {
-          failure = "assistant.noPhoto";
-          paintInput();
-          return;
-        }
-        attach("photo", base64);
+        if (start === generation && visible && editor && binding?.key === expectedKey) attach("photo", base64);
       });
     });
     send = button("work-send", t("assistant.send"), once(submit), "up", true);
@@ -1470,7 +1469,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const host = new URL(url).hostname;
       const title = typeof row.title === "string" ? row.title.trim() : "";
       const open = button("work-team-source work-web-source", "", (event) =>
-        void context.openLink(url, event, say));
+        void context.openLink(url, event, (key) => key && fail(key)));
       const badge = t(row.kind === "page" ? "web.read" : "web.result");
       open.append(node("span", "", node("strong", "", title || host),
         node("small", "", title ? `${host} · ${badge}` : badge)), icon("next"));
@@ -4803,6 +4802,8 @@ self.phoneAssistant = function phoneAssistant(context) {
         if (stream && !waiting && !live && index === turns.length - 1) {
           // Commit the streamed answer in place, keeping table scroll and selected text.
           message = stream;
+          // What was written before the reader's eyes is not news.
+          if (message.getBoundingClientRect().top < log.getBoundingClientRect().bottom) arrived--;
           stream = null;
           message.classList.remove("work-stream");
           message.firstElementChild.replaceWith(head);
@@ -5292,6 +5293,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           ![binding.agent, ...(activeTeam()?.ids || [])].includes(address.targets[0].id))) {
       stopAudio();
       text = editor.value = words;
+      spoken = "reply";
       failure = "assistant.review";
       paintInput();
       return;
@@ -5632,13 +5634,14 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   // Reads a reply aloud as it arrives, and what is left once the turn ends.
   // Live voice asks for a short one and reads it all. A dictated question gets
-  // a written answer, so only its opening is read; the rest is there to see.
+  // a written answer, so only its opening is read, to its last word as soon as
+  // more follows; the rest is there to see.
   function follow(status) {
     const heard = (text) => liveVoice ? text : OPENING.exec(text)[0];
     const said = turns.slice(reply.from).filter((turn) => turn.role === "assistant").map((turn) => heard(turn.text));
     if (live) said.push(heard(live));
     const idle = status === "idle";
-    const next = pieces(said.join("\n"), reply, idle);
+    const next = pieces(said.join("\n"), reply, idle || heard(live) !== live);
     const ok = reply.spoke;
     if (status !== "working") {
       reply = null;
@@ -5667,8 +5670,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       rest = rest.slice(end);
       if (words) out.push(words);
     }
+    if (final && !state.spoke && !out.length && state.code) out.push(t("assistant.codeShown"));
     state.spoke ||= out.length > 0;
-    if (final && !state.spoke && state.code) out.push(t("assistant.codeShown"));
     return out;
   }
 
@@ -5942,14 +5945,8 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function attach(source, data) {
     const clean = validPhotoData(data);
-    if (!clean) {
-      failure = "assistant.noPhoto";
-      paintInput();
-      return false;
-    }
-    if (photo) {
-      failure = "apps.photoExists";
-      paintInput();
+    if (!clean || photo) {
+      fail(clean ? "apps.photoExists" : "assistant.noPhoto");
       return false;
     }
     if (liveVoice) stopAudio();
@@ -5963,35 +5960,18 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   async function pasteClipboardImage(report = null) {
     if (!device) return;
-    if (photo) {
-      failure = "apps.photoExists";
-      paintInput();
-      report?.(t("apps.photoExists"), true);
-      return;
-    }
+    const tell = (key) => {
+      fail(key);
+      report?.(t(key), true);
+    };
+    if (photo) return tell("apps.photoExists");
     const start = generation;
     const expectedKey = binding?.key;
     const { status, value } = await device("pasteImage", {});
     if (start !== generation || (expectedKey !== undefined && binding?.key !== expectedKey)) return;
-    if (status === 204) {
-      failure = "assistant.noClipboardImage";
-      paintInput();
-      report?.(t("assistant.noClipboardImage"), true);
-      return;
-    }
-    if (status !== 200) {
-      failure = "assistant.noPhoto";
-      paintInput();
-      report?.(t("assistant.noPhoto"), true);
-      return;
-    }
-    const clean = validPhotoData(value?.photo);
-    if (!clean) {
-      failure = "assistant.noPhoto";
-      paintInput();
-      report?.(t("assistant.noPhoto"), true);
-      return;
-    }
+    if (status === 204) return tell("assistant.noClipboardImage");
+    const clean = status === 200 && validPhotoData(value?.photo);
+    if (!clean) return tell("assistant.noPhoto");
     if (!binding || !chosen() || !ready()) {
       report?.(t("settings.assistantAccessPick"), true);
       return;
