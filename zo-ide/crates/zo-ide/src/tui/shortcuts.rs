@@ -68,7 +68,7 @@ impl Group {
 fn groups(running: bool) -> [Group; 3] {
     let entries = |group| {
         BINDINGS.iter()
-            .filter(move |binding| binding.group == group && binding.available(running))
+            .filter(move |binding| binding.group == group && binding.available(running) && binding.told())
             .map(|binding| (binding.key_label(), binding.description(running)))
     };
     [

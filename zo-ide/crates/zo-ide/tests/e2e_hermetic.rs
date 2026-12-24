@@ -5794,9 +5794,9 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
     run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the slow command\r").expect("send prompt");
     run.wait_for("sleep 3", TEST_TIMEOUT);
-    run.wait_for_screen("esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_screen("esc stop · ctrl+b background · ctrl+o details · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
     run.send(b"\x0f").expect("expand live details");
-    run.wait_for_screen("esc stop · ctrl+o fold · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_screen("esc stop · ctrl+b background · ctrl+o fold · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
     run.send(b"also check the tests").expect("type a draft mid-turn");
     run.wait_for_screen(DRAFT_HINTS, usize::from(ROWS), TEST_TIMEOUT);
     let live = settled_screen(&run.snapshot_output(), ROWS).visible();

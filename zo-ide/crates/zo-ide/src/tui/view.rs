@@ -3156,7 +3156,7 @@ mod tests {
 
         let mut status = Status::working(Duration::from_secs(3));
         let mut running_empty = frame(&composer, Some(&status));
-        running_empty.hints.mode = HintMode::Running { live_details: false };
+        running_empty.hints.mode = HintMode::Running { live_details: false, to_background: false };
         let rows = plain(&running_empty);
         assert!(rows[rows.len() - 1].contains("esc stop"), "{rows:#?}");
         assert_eq!(rows[rows.len() - 2], idle[last - 1], "the model row stays visible while running: {rows:#?}");
@@ -3287,7 +3287,7 @@ mod tests {
         let status = Status::working(Duration::from_secs(7));
         let mut s3 = frame(&empty, Some(&status));
         s3.width = 80;
-        s3.hints.mode = HintMode::Running { live_details: false };
+        s3.hints.mode = HintMode::Running { live_details: false, to_background: false };
         let r3 = render_plain(&s3);
 
         let live = vec![
@@ -3322,7 +3322,7 @@ mod tests {
         let mut s4 = frame(&empty, Some(&status));
         s4.width = 80;
         s4.max_height = 36;
-        s4.hints.mode = HintMode::Running { live_details: false };
+        s4.hints.mode = HintMode::Running { live_details: false, to_background: false };
         s4.hints.running_agents = 2;
         s4.hints.running_shells = 1;
         s4.live_tasks = &live;
@@ -3443,7 +3443,7 @@ mod tests {
             f.max_rows = height;
             f.max_height = height;
             if status.is_some() {
-                f.hints.mode = HintMode::Running { live_details: false };
+                f.hints.mode = HintMode::Running { live_details: false, to_background: false };
             }
             f.tail_owns_slot = tail_owns_slot;
             f.live_tasks = &live;

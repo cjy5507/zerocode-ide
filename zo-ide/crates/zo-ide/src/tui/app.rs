@@ -4132,7 +4132,14 @@ impl Ui {
         } else if self.quit_reminder_until().is_some() {
             HintMode::QuitReminder
         } else if self.composer.is_empty() {
-            if running { HintMode::Running { live_details: !self.compact_turns() } } else { HintMode::Empty }
+            if running {
+                HintMode::Running {
+                    live_details: !self.compact_turns(),
+                    to_background: keymap::background_key_reaches_zo() && self.tasks.has_foreground_run(),
+                }
+            } else {
+                HintMode::Empty
+            }
         } else if running && self.composer_has_input() {
             HintMode::Queue(self.enter_key_during_turn())
         } else {
@@ -6009,12 +6016,22 @@ impl Ui {
             Some(Action::CyclePermissions) => self.take_permission_mode_mid_turn(self.next_permission_mode()),
             Some(Action::QueueMessage) if self.popup().is_none() => self.queue_composer_input(),
             Some(Action::ToggleView) => self.turn_view_during_turn(),
+            Some(Action::MoveToBackground) => self.move_to_background(),
             Some(Action::RedrawScreen) => self.painter.invalidate(),
             Some(Action::StepEffortDown) => self.step_effort(-1),
             Some(Action::StepEffortUp) => self.step_effort(1),
             _ => return self.apply_composer_shortcut(action),
         }
         true
+    }
+
+    /// The running shell commands go on in the background, and the model gets
+    /// what they printed so far. A command with no such road — a helper's, or
+    /// one of `PowerShell` — runs on as it was, and one line says so.
+    fn move_to_background(&mut self) {
+        if !self.tasks.move_foreground_runs() && self.tool_cell.as_ref().is_some_and(ToolGroup::is_active) {
+            self.note(SystemLevel::Info, super::strings::NOTHING_FOR_THE_BACKGROUND);
+        }
     }
 
     fn queue_composer_input(&mut self) {
@@ -13925,6 +13942,60 @@ mod tests {
             assert!(folded.iter().any(|row| row.contains(word)), "{word}: {folded:#?}");
         }
         assert_eq!(ui.view, ConversationView::Turns);
+    }
+
+    /// Ctrl+B types nothing and does nothing while no command runs, says so
+    /// when what runs cannot move, and sends a running command on.
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_b_sends_the_running_command_to_the_background() {
+        use super::{KeyCode, KeyEvent, KeyModifiers};
+        use crate::tui::{footer_hints::hint_row, strings::NOTHING_FOR_THE_BACKGROUND};
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let press = |ui: &mut super::Ui| {
+            ui.turn_key(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), &NoopTurnControl, &mut false, None);
+            assert_eq!(ui.composer.text(), "");
+        };
+        let names_the_key = |ui: &super::Ui| hint_row(ui.footer_hints(), 100).plain().contains("ctrl+b background");
+        let mut ui = marks_turn();
+        press(&mut ui);
+        assert!(history(&ui).is_empty(), "{:#?}", history(&ui));
+
+        ui.block(tool_call(&BlockIdGen::default(), "helper", "Agent", &json!({ "description": "scout", "prompt": "look" })));
+        assert!(!names_the_key(&ui));
+        press(&mut ui);
+        let said = || history(&ui).iter().filter(|row| row.contains(NOTHING_FOR_THE_BACKGROUND)).count();
+        assert_eq!(said(), 1, "{:#?}", history(&ui));
+
+        let folder = tempfile::tempdir().expect("temporary directory");
+        let command = runtime::BashCommandInput {
+            command: "while [ ! -e go ]; do sleep 0.05; done".to_string(),
+            timeout: Some(600_000),
+            description: None,
+            run_in_background: None,
+            cwd: Some(folder.path().to_path_buf()),
+            run_as_allowed: false,
+        };
+        let tasks = std::sync::Arc::clone(&ui.tasks);
+        let run = std::thread::spawn(move || runtime::execute_bash_with_tasks(command, Some(&tasks), Some("test-session")));
+        until("the command starts", &|| names_the_key(&ui));
+        press(&mut ui);
+        let moved = run.join().expect("no panic").expect("the command runs");
+        assert_eq!(moved.backgrounded_by_user, Some(true));
+        assert!(!names_the_key(&ui));
+        assert_eq!(history(&ui).iter().filter(|row| row.contains(NOTHING_FOR_THE_BACKGROUND)).count(), 1);
+
+        std::fs::write(folder.path().join("go"), "").expect("let the command end");
+        let id = moved.background_task_id.expect("a task id");
+        until("the command ends", &|| {
+            ui.tasks.get(&id).is_some_and(|task| task.status == runtime::task_registry::TaskStatus::Completed)
+        });
     }
 
     #[test]
@@ -24851,7 +24922,7 @@ mod footer_key_tests {
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
         ui.status = Some(Status::working(std::time::Duration::ZERO));
-        assert_eq!(ui.footer_hints().mode, HintMode::Running { live_details: false });
+        assert_eq!(ui.footer_hints().mode, HintMode::Running { live_details: false, to_background: false });
         assert_eq!(row(&ui), "  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts");
 
         ui.composer.insert_str("also check the tests");

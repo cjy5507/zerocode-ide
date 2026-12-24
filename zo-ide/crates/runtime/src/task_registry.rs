@@ -266,6 +266,9 @@ pub struct TaskRegistry {
     pub(crate) promoted_groups: Arc<Mutex<crate::bash::promoted::Groups>>,
     // The Bash drainer holds only receivers; it never keeps a session alive.
     held_output_scope: tokio::sync::watch::Sender<bool>,
+    /// The person's word that the foreground Bash commands go on in the
+    /// background. Each of them holds a receiver while it runs.
+    foreground_runs: tokio::sync::watch::Sender<()>,
 }
 
 /// Closes held Bash pipes at session exit even when an explicit background
@@ -459,12 +462,30 @@ impl TaskRegistry {
             live_background_processes: Arc::default(),
             completion_only: Arc::default(),
             held_output_scope: tokio::sync::watch::Sender::default(),
+            foreground_runs: tokio::sync::watch::Sender::default(),
             promoted_groups: Arc::default(),
         }
     }
 
     pub(crate) fn held_output_scope(&self) -> tokio::sync::watch::Receiver<bool> {
         self.held_output_scope.subscribe()
+    }
+
+    pub(crate) fn foreground_run(&self) -> tokio::sync::watch::Receiver<()> {
+        self.foreground_runs.subscribe()
+    }
+
+    /// Whether a foreground Bash command runs that can go on in the background.
+    #[must_use]
+    pub fn has_foreground_run(&self) -> bool {
+        self.foreground_runs.receiver_count() > 0
+    }
+
+    /// Let every foreground Bash command that runs now go on in the
+    /// background. `false` when none runs.
+    #[must_use]
+    pub fn move_foreground_runs(&self) -> bool {
+        self.foreground_runs.send(()).is_ok()
     }
 
     /// Give the session host an owner for Bash's kept output pipes.

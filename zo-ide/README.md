@@ -40,6 +40,7 @@ zo models --refresh
 
 내장 슬래시: `/model /fast /thinking /theme /permissions /plan /new /resume /find /diff /fork /rename /export /copy /compact /rewind /goal /loop /status /context /harness /result /warnings /help /exit /clear`.
 Enter는 보내고 Ctrl+J는 새 줄을 연다. macOS·Linux의 ZeroCode 창에서는 Shift+Enter도 된다.
+모델의 셸 명령이 도는 동안 Ctrl+B를 누르면 그 명령은 뒤에서 계속 돌고, 모델은 그때까지의 출력을 받아 바로 이어 간다. Windows·Linux의 ZeroCode 창에서는 창이 이 키를 쓴다.
 추론 강도는 `/model`에서 고른다.
 설정 `helperModel`(`{"model": "<모델 id>", "effort": "low"}`)을 두면 위임한 일(`Agent` · `SpawnMultiAgent` · `Workflow`)이 그 모델로 돈다. 호출이 직접 정한 모델 · `agent`, `fork`, `model:`을 적은 사용자 에이전트, 이번 턴에 사람이 이름 부른 모델은 그대로 둔다. 비워 두면 지금처럼 라우터가 고른다.
 설정 `advisorModel`(`{"model": "auto", "effort": "high"}`)을 두면 모델이 어려운 결정 앞에서 `Advisor`를 부르고, 조언하는 모델이 대화 전체를 읽고 답한다. `auto`는 세션과 같은 공급자의 가장 높은 모델이다. 세션의 모델보다 낮은 모델을 정하면 조언을 받을 수 없으므로 모델에게 권하지 않는다. 한 번 부를 때마다 대화 전체를 읽는 값이 든다. 한 턴에 부르는 횟수는 `advisorMaxCallsPerTurn`(예: `3`)으로 묶고, 비우면 한도가 없다. `/model`의 Advisor 칸에서도 고르거나 끈다.

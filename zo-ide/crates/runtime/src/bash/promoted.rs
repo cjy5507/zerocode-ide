@@ -13,7 +13,8 @@ use super::{TaskReach, TaskRegistry, BACKGROUND_WATCH_SLICE};
 use crate::background_log::{exit_line, Capture, BACKGROUND_BASH};
 use crate::task_registry::TaskStatus;
 
-/// Wall time from handoff. Explicit background commands have their own lifetime.
+/// Wall time from handoff of a command that passed its time limit. One the
+/// person moved has none, as a command started in the background has none.
 pub(super) const TIME_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Default)]
@@ -82,9 +83,10 @@ pub(super) fn start(
     child: Child,
     pid: u32,
     prefixes: [&[u8]; 2],
-    limit: Duration,
+    limit: Option<Duration>,
 ) -> io::Result<(String, TaskReach)> {
-    let deadline = Instant::now() + limit;
+    let limit_or_zero = limit.unwrap_or_default();
+    let deadline = Instant::now() + limit_or_zero;
     let mut running = Running { child, pid, groups: Arc::clone(&registry.promoted_groups) };
     {
         let mut groups = lock_recovered(&running.groups);
@@ -116,7 +118,7 @@ pub(super) fn start(
         let ending = loop {
             tokio::select! {
                 biased;
-                () = sleep_until(deadline) => break Err(format!("[background time limit reached: {} ms]", limit.as_millis())),
+                () = sleep_until(deadline), if limit.is_some() => break Err(format!("[background time limit reached: {} ms]", limit_or_zero.as_millis())),
                 _ = scope.wait_for(|closed| *closed) => break Err("[session ended]".to_owned()),
                 result = &mut drain, if !drained => {
                     drained = true;

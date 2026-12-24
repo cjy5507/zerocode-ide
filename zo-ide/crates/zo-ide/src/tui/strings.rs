@@ -71,6 +71,7 @@ pub const SHORTCUT_PASTE_IMAGE: &str = "Paste image";
 pub const SHORTCUT_SHOW: &str = "Show shortcuts";
 pub const SHORTCUT_QUIT: &str = "Quit";
 pub const SHORTCUT_INTERRUPT: &str = "Interrupt";
+pub const SHORTCUT_BACKGROUND: &str = "Command to background";
 pub const SHORTCUT_REDRAW: &str = "Redraw screen";
 pub const SHORTCUT_STASH: &str = "Stash / restore draft";
 pub const SHORTCUT_COPY: &str = "Copy last answer";
@@ -81,6 +82,8 @@ pub const SHORTCUT_SCROLL: &str = "Scroll";
 pub const SHORTCUT_TRANSCRIPT_ENDS: &str = "Top / latest";
 
 pub const RUNNING_STOP: &str = " stop";
+pub const NOTHING_FOR_THE_BACKGROUND: &str = "what runs now cannot move to the background";
+pub const RUNNING_BACKGROUND: &str = " background";
 pub const RUNNING_DETAILS: &str = " details";
 pub const RUNNING_FOLD: &str = " fold";
 pub const RUNNING_TRANSCRIPT: &str = " transcript";

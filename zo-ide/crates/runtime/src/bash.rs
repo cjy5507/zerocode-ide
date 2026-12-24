@@ -1103,6 +1103,7 @@ async fn execute_bash_async(
     let mut foreground_group = ForegroundBashGroup::register(owner_session, child_pid);
     #[cfg(not(unix))]
     let _ = &owner_session;
+    let mut to_background = tasks.as_ref().map(TaskRegistry::foreground_run);
 
     let mut stdout_reader = child
         .stdout
@@ -1168,8 +1169,20 @@ async fn execute_bash_async(
     // stay exempt.
     let effective_timeout_ms = resolve_bash_timeout_ms(input.timeout);
     // Ended before it is read, so the read's borrows of the child, its pipes
-    // and what they delivered are given back.
-    let ended = timeout(Duration::from_millis(effective_timeout_ms), collect_all).await;
+    // and what they delivered are given back. `Err` is a run that has not
+    // ended: `true` when the person moved it to the background, `false` at
+    // the deadline.
+    let ended = tokio::select! {
+        biased;
+        ended = timeout(Duration::from_millis(effective_timeout_ms), collect_all) => ended.map_err(|_| false),
+        () = async {
+            if let Some(asked) = &mut to_background {
+                let _ = asked.changed().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => Err(true),
+    };
     let ((status, cancelled), held_output) = match ended {
         Ok(Ok(Some(status))) => (status, false),
         Ok(Err(error)) => return Err(error),
@@ -1188,7 +1201,7 @@ async fn execute_bash_async(
             }
             (status, held_output)
         }
-        Err(_) => {
+        Err(by_person) => {
             if let (Some(registry), Some(pid)) = (tasks, child_pid) {
                 // A cancel that already sent TERM still owns the group through KILL.
                 #[cfg(unix)]
@@ -1204,20 +1217,25 @@ async fn execute_bash_async(
                     let (task_id, reach) = promoted::start(
                         registry, owner_session, &input.command, child, pid,
                         [stdout_cap.prefix_for_task(&stdout), stderr_cap.prefix_for_task(&stderr)],
-                        background_limit,
+                        (!by_person).then_some(background_limit),
                     )?;
                     let advice = match reach {
                         TaskReach::TaskTools => "Read with TaskOutput(task_id), wait for completion, or stop with TaskStop.",
                         TaskReach::Completion => "Its output comes back to you when it exits.",
                     };
                     let separator = if stderr.is_empty() || stderr.ends_with('\n') { "" } else { "\n" };
+                    let moved = if by_person {
+                        format!("The person moved this command to the background. Continuing as background task {task_id}.")
+                    } else {
+                        format!("Foreground timeout of {effective_timeout_ms} ms reached. Continuing as background task {task_id} for up to {} s.", background_limit.as_secs())
+                    };
                     return Ok(BashCommandOutput {
                         stdout,
-                        stderr: format!("{stderr}{separator}Foreground timeout of {effective_timeout_ms} ms reached. Continuing as background task {task_id} for up to {} s. {advice}", background_limit.as_secs()),
+                        stderr: format!("{stderr}{separator}{moved} {advice}"),
                         raw_output_path,
                         background_task_id: Some(task_id),
-                        backgrounded_by_user: Some(false),
-                        assistant_auto_backgrounded: Some(true),
+                        backgrounded_by_user: Some(by_person),
+                        assistant_auto_backgrounded: Some(!by_person),
                         no_output_expected: Some(false),
                         sandbox_status: Some(sandbox_status),
                         ..BashCommandOutput::default()
@@ -3098,6 +3116,40 @@ mod tests {
                 assert!(task.output.contains("[background time limit reached: 200 ms]"), "{}", task.output);
             }
         }
+    }
+
+    /// The command goes on with no time limit of its own, and the model gets
+    /// its output so far, the id, and who moved it.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_the_person_moves_goes_on_without_a_limit() {
+        let cwd = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_in_memory();
+        assert!(!registry.move_foreground_runs(), "nothing runs yet");
+        let live = crate::live_output::register(None);
+        let (folder, tasks, writer) = (cwd.path().to_owned(), registry.clone(), live.writer());
+        let run = std::thread::spawn(move || {
+            super::shell_runtime().unwrap().block_on(super::execute_bash_async(
+                input("echo early; while [ ! -e go ]; do sleep 0.05; done; echo late", Some(600_000)),
+                super::sandbox_status_for_cwd(&folder),
+                folder.clone(), writer, Some(tasks), Some("moved"), Duration::ZERO,
+            ))
+        });
+        wait_for(Duration::from_secs(20), || live.tail(64).stdout_tail.contains("early").then_some(()));
+        assert!(registry.has_foreground_run());
+        assert!(registry.move_foreground_runs());
+
+        let result = run.join().unwrap().unwrap();
+        assert!(!registry.has_foreground_run());
+        assert_eq!(result.stdout, "early\n");
+        assert_eq!((result.interrupted, result.backgrounded_by_user, result.assistant_auto_backgrounded), (false, Some(true), Some(false)));
+        let id = result.background_task_id.expect("a task id");
+        assert!(result.stderr.starts_with(&format!("The person moved this command to the background. Continuing as background task {id}.")), "{}", result.stderr);
+
+        std::fs::write(cwd.path().join("go"), "").unwrap();
+        let task = wait_for(Duration::from_secs(20), || registry.get(&id).filter(ended));
+        assert_eq!(task.status, TaskStatus::Completed, "{}", task.output);
+        assert!(task.output.ends_with("early\nlate\n[exit 0]\n"), "{}", task.output);
     }
 
     #[test]
