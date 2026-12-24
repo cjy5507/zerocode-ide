@@ -1132,24 +1132,26 @@ fn limited_by_its_file(input: &AgentInput) -> bool {
 }
 
 /// Whether this launch becomes a worker of the window's ledger.
-pub(crate) fn takes_the_ledger(input: &AgentInput) -> bool {
-    ledger::available() && suits_the_ledger(input)
+pub(crate) fn takes_the_ledger(input: &AgentInput, handed_on: Option<&HandedOn>) -> bool {
+    ledger::available() && suits_the_ledger(input, handed_on)
 }
 
 /// Whether the ledger could run this launch as it was asked for.
 ///
 /// A ledger worker is a program of its own: neither this session's permissions
-/// nor the limits an agent's file sets reach it, and it works in a folder the
+/// nor the limits an agent's file sets reach it, be it the file of the agent
+/// that is started or of one above it, and it works in a folder the
 /// ledger gives it, not in one the launch brings (a workflow's
 /// `isolation: "worktree"`). Plain delegation with any of these keeps its
 /// native executor; an explicit ledger choice still goes to the ledger, which
 /// refuses it without substitution.
-fn suits_the_ledger(input: &AgentInput) -> bool {
+fn suits_the_ledger(input: &AgentInput, handed_on: Option<&HandedOn>) -> bool {
     let explicit = input.launch.agent.is_some()
         || input.launch.effort.is_some() || input.launch.worktree.is_some();
     explicit
         || (input.cwd.is_none()
             && input.parent_permission_mode.is_none_or(|mode| mode == PermissionMode::DangerFullAccess)
+            && !handed_on.is_some_and(|handed_on| handed_on.agent_rules)
             && !limited_by_its_file(input))
 }
 
@@ -1179,7 +1181,7 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
     parent_model: Option<&str>,
     handed_on: Option<&HandedOn>,
 ) -> Result<AgentOutput, ToolError> {
-    if takes_the_ledger(&input) {
+    if takes_the_ledger(&input, handed_on) {
         return ledger::execute(input, parent_model, handed_on);
     }
     if input.launch.agent.as_deref().is_some_and(|agent| agent != "zo")
@@ -1746,8 +1748,8 @@ where
         prompt,
         system_prompt,
         allowed_tools,
-        // Built-in types resolve `custom_agent` to `None`, so both stay `None`
-        // and the spawned enforcer is byte-identical to today.
+        // This agent's own file alone, so both stay `None` for a built-in
+        // type. The session's rules travel in `handed_on`.
         permission_rules: custom_agent
             .as_ref()
             .and_then(|agent| agent.permission.clone()),

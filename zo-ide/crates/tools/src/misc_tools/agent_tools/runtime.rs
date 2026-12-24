@@ -311,13 +311,20 @@ fn build_subagent_tool_executor(
     allowed_tools: BTreeSet<String>,
     permission_policy: &PermissionPolicy,
 ) -> SubagentToolExecutor {
+    let mut handed_on = job.handed_on.clone();
+    if let Some(rules) = job.permission_rules.clone() {
+        // The helpers this agent starts are held to its file as well.
+        let folder = job.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        handed_on.permission_rules.push((folder, rules));
+        handed_on.agent_rules = true;
+    }
     let mut tool_executor = SubagentToolExecutor::new(allowed_tools)
         .with_enforcer(PermissionEnforcer::new(permission_policy.clone()))
         .with_mcp_passthrough(job.mcp_passthrough.clone())
         .with_manifest_path(std::path::PathBuf::from(&job.manifest.manifest_file))
         .with_parent_session_id(job.manifest.parent_session_id.as_deref())
         .with_registry(job.registry.clone())
-        .with_handed_on(job.handed_on.clone())
+        .with_handed_on(handed_on)
         .with_parent_model(subagent_parent_model(job))
         .with_parent_model_pinned(subagent_model_pinned(job))
         .with_lease_owner(job.manifest.agent_id.clone())
@@ -458,7 +465,11 @@ pub(super) fn build_agent_runtime_on<C: runtime::ApiClient>(
         AgentJob::harness_permission_mode(&harness),
         permission_rules.as_ref(),
         job.cwd.as_deref(),
-    );
+    )
+    // What the person's rules refuse is refused here as in the conversation
+    // that started this agent. They stay out of the harness and of
+    // `job.permission_rules`, which are this agent's file alone.
+    .with_rules_above(&job.handed_on.permission_rules);
     // Register each inherited MCP tool's own permission requirement so the
     // sub-agent's enforcer grades it exactly like the main session does — an
     // unregistered name falls back to the most-restrictive default and would
@@ -1029,7 +1040,7 @@ mod tests {
         let job = started.expect("a job");
         assert!(!job.allowed_tools.contains("WebSearch") && job.allowed_tools.contains("WebFetch"));
 
-        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
         let mut executor = build_subagent_tool_executor(&job, job.allowed_tools.clone(), &policy);
         assert!(executor.context.is_tool_disabled("web_search"));
         let found = executor
@@ -1046,6 +1057,42 @@ mod tests {
         assert_eq!(nested.hooks, job.handed_on.hooks);
         assert_eq!(nested.hooks.subagent_start().len(), 1);
         assert!(nested.turns_off("WebSearch"));
+    }
+
+    /// A helper is judged by the rules of the person's session and by those of
+    /// its own file: a deny of either refuses the call. The helper it starts is
+    /// judged by both, and by its own.
+    #[test]
+    fn a_helper_is_judged_by_the_sessions_rules_and_by_its_own() {
+        struct Silent;
+        impl runtime::ApiClient for Silent {
+            fn stream(
+                &mut self,
+                _: runtime::ApiRequest,
+            ) -> Result<Vec<runtime::AssistantEvent>, runtime::RuntimeError> {
+                Ok(vec![runtime::AssistantEvent::MessageStop])
+            }
+        }
+        let deny = |rule: &str| runtime::RuntimePermissionRuleConfig::new(vec![], vec![rule.to_string()], vec![]);
+        let mut job = job_with_parent_session(None);
+        job.permission_rules = Some(deny("Bash(rm:*)"));
+        job.handed_on.permission_rules = vec![("/".into(), deny("Bash(git push:*)"))];
+        let helper = build_agent_runtime_on(&job, |_, _, _| Ok(Silent)).expect("a helper runtime");
+        let mut nested = job_with_parent_session(None);
+        nested.permission_rules = Some(deny("Bash(mv:*)"));
+        nested.handed_on = helper.tool_executor().context.handed_on();
+        assert!(nested.handed_on.agent_rules && !job.handed_on.agent_rules);
+        let nested = build_agent_runtime_on(&nested, |_, _, _| Ok(Silent)).expect("a runtime for its helper");
+        for (command, by_the_helper, by_its_helper) in [
+            ("git push origin main", false, false),
+            ("rm notes.txt", false, false),
+            ("mv a b", true, false),
+            ("ls", true, true),
+        ] {
+            let call = json!({"command": command}).to_string();
+            assert_eq!(helper.host_permission_enforcer().is_allowed("bash", &call), by_the_helper, "{command}");
+            assert_eq!(nested.host_permission_enforcer().is_allowed("bash", &call), by_its_helper, "{command}");
+        }
     }
 
     /// A helper gets no word when a command ends, and its role has no task

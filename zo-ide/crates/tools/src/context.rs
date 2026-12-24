@@ -254,9 +254,14 @@ impl ComputerSight {
 pub struct HandedOn {
     /// The person's hooks, with the settings' `env` they run under.
     pub hooks: runtime::RuntimeHookConfig,
-    /// The texts of the person's own permission rules. Never the built policy:
-    /// a helper has a mode and tools of its own.
-    pub permission_rules: runtime::RuntimePermissionRuleConfig,
+    /// The rules a helper is held to beside those of its own file: the
+    /// person's, and those in the file of each agent between them and it. Each
+    /// set comes with the folder its paths are read from. Never the built
+    /// policy: a helper has a mode and tools of its own.
+    pub permission_rules: Vec<(PathBuf, runtime::RuntimePermissionRuleConfig)>,
+    /// Whether an agent's file is among them. A worker of the window's ledger
+    /// reads the person's settings itself, and no agent's file.
+    pub agent_rules: bool,
     /// The tools turned off in `.zo/tool-toggles.json`, under their canonical
     /// names ([`ToolContext::with_handed_on`] writes them so): `web_search`
     /// turns off the same handler as `WebSearch`.

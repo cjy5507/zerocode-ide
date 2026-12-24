@@ -608,11 +608,11 @@ fn what_a_session_hands_on_reaches_the_job() {
             )
             // Main-agent-only rule: must be stripped by the sub-agent view below.
             .with_turn_end(vec!["echo stop-gate".to_string()]),
-        permission_rules: runtime::RuntimePermissionRuleConfig::new(
-            Vec::new(),
-            vec!["Bash(git push:*)".to_string()],
-            Vec::new(),
-        ),
+        permission_rules: vec![(
+            dir.clone(),
+            runtime::RuntimePermissionRuleConfig::new(Vec::new(), vec!["Bash(git push:*)".to_string()], Vec::new()),
+        )],
+        agent_rules: false,
         disabled_tools: ["WebSearch".to_string()].into(),
     };
     let captured = Arc::new(Mutex::new(None::<AgentJob>));

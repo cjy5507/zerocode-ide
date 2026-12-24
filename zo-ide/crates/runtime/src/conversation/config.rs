@@ -821,19 +821,27 @@ where
         self.system_prompt = Arc::from(sections);
     }
 
+    /// Judge every call by `own` and by the rules `above` it
+    /// ([`PermissionPolicy::with_rules_above`]): a teammate pane applying the
+    /// permission rules its parent's harness carried (t-2513 §2.1). The mode
+    /// and the tool requirements stay.
+    pub fn add_permission_rules(
+        &mut self,
+        own: &crate::RuntimePermissionRuleConfig,
+        above: &[(std::path::PathBuf, crate::RuntimePermissionRuleConfig)],
+    ) {
+        self.permission_policy = self
+            .permission_policy
+            .clone()
+            .with_permission_rules(own)
+            .with_rules_above(above);
+    }
+
     /// Swap the permission policy in place (live `/permission` or Shift+Tab
     /// cycle). The policy is the only runtime component that depends on the
     /// permission mode, so hosts can switch modes without rebuilding the
     /// runtime — a full rebuild re-spawns MCP subsystems synchronously and
     /// freezes the TUI event loop for seconds.
-    /// Add a rule set to the policy in place — a teammate pane applying the
-    /// permission rules its parent's harness carried (t-2513 §2.1), on top
-    /// of the mode and tool requirements the session was built with.
-    pub fn add_permission_rules(&mut self, rules: &crate::RuntimePermissionRuleConfig) {
-        let policy = self.permission_policy.clone().with_permission_rules(rules);
-        self.permission_policy = policy;
-    }
-
     pub fn set_permission_policy(&mut self, permission_policy: PermissionPolicy) {
         self.hook_runner
             .set_permission_mode(permission_policy.active_mode().as_str());

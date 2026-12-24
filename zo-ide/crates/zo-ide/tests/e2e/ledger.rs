@@ -210,7 +210,7 @@ async fn e2e_an_agent_files_tool_list_holds_where_a_full_access_session_reaches_
         assert!(!door.join("calls.jsonl").exists(), "a limited agent was handed to the ledger");
         assert_eq!(requested_native_task(&requests, TASK), !explicit, "{stdout}");
         if explicit {
-            assert!(stdout.contains("cannot enforce the tools or permissions this agent's file sets"), "{stdout}");
+            assert!(stdout.contains("cannot enforce the tools or permissions an agent's file sets"), "{stdout}");
             continue;
         }
         let child: Value = requests.iter()

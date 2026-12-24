@@ -114,7 +114,7 @@ pub struct TeammateHarness {
     pub system_prompt: Vec<String>,
     /// The carried local inspection shell policy.
     pub inspection_shell: bool,
-    /// A custom agent's allow/deny/ask rules, added to the permission policy.
+    /// A custom agent's allow/deny/ask rules, judged beside the settings' own.
     pub permission_rules: Option<runtime::RuntimePermissionRuleConfig>,
 }
 
@@ -193,6 +193,8 @@ pub struct PlainSession {
     /// A teammate's road to its parent's MCP runtime, kept for the rebuilds a
     /// model or account change makes (t-2513 §2.1).
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
+    /// [`TeammateHarness::permission_rules`], kept for the same rebuilds.
+    agent_rules: Option<runtime::RuntimePermissionRuleConfig>,
     /// 런치 플래그 그대로 — TUI 가 세션을 갈아 끼울 때(`/resume`) 다시 쓴다.
     disable_spawn_family: bool,
     resumed: bool,
@@ -1226,17 +1228,8 @@ impl PlainSession {
             inner.tool_executor().tool_registry().context().set_inspection_shell(
                 options.teammate_harness.as_ref().is_some_and(|harness| harness.inspection_shell));
         }
-        // The carried rules join the policy the session was built with — the
-        // same `with_permission_rules` an inline child's enforcer gets.
-        if let Some(rules) = options
-            .teammate_harness
-            .as_ref()
-            .and_then(|harness| harness.permission_rules.as_ref())
-        {
-            if let Some(inner) = runtime.try_runtime_mut() {
-                inner.add_permission_rules(rules);
-            }
-        }
+        let agent_rules = options.teammate_harness.as_ref().and_then(|harness| harness.permission_rules.clone());
+        judge_by_agent_rules(&mut runtime, agent_rules.as_ref());
         if !root {
             if let Some(inner) = runtime.try_runtime_mut() {
                 let agent_id = options
@@ -1305,6 +1298,7 @@ impl PlainSession {
             effort,
             mcp_config: options.mcp_config,
             remote_mcp: options.remote_mcp,
+            agent_rules,
             disable_spawn_family: options.disable_spawn_family,
             resumed,
             autonomy,
@@ -2350,6 +2344,7 @@ impl PlainSession {
             self.remote_mcp.clone(),
         )?;
         install_agent_registry(&new_runtime, &self.registry);
+        judge_by_agent_rules(&mut new_runtime, self.agent_rules.as_ref());
         if let Some(inner) = new_runtime.try_runtime_mut() {
             inner.set_hook_session_context(self.handle.id.clone(), Some(self.handle.path.clone()));
         }
@@ -3768,6 +3763,15 @@ fn install_fork_source(runtime: &BuiltRuntime, allowed_tools: Option<&AllowedToo
 }
 
 const ENABLE_TOOLS: bool = true;
+
+/// Judge the calls of a pane helper by the `rules` of its own file beside the
+/// settings' its policy was built with, as an inline helper's are.
+fn judge_by_agent_rules(runtime: &mut BuiltRuntime, rules: Option<&runtime::RuntimePermissionRuleConfig>) {
+    if let (Some(rules), Some(inner)) = (rules, runtime.try_runtime_mut()) {
+        let settings = inner.tool_executor().tool_registry().context().handed_on().permission_rules;
+        inner.add_permission_rules(rules, &settings);
+    }
+}
 
 /// 핵심: 레거시 stdout 직배출을 끄고 모든 출력을 `RenderBlock` 으로 통일한다.
 #[allow(clippy::too_many_arguments)]

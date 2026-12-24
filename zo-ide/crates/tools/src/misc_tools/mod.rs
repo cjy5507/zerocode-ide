@@ -1436,7 +1436,7 @@ pub(crate) fn run_spawn_multi_agent(
             // honest note), never aborting the fan-out.
             let guard_slot = worktree_provider
                 .as_ref()
-                .filter(|_| !agent_tools::takes_the_ledger(&agent_input))
+                .filter(|_| !agent_tools::takes_the_ledger(&agent_input, handed_on))
                 .and_then(|provider| {
                     use crate::workflow_tools::worktree::WorktreeProvider as _;
                     provider.create(agent_input.name.as_deref().unwrap_or("agent")).ok()

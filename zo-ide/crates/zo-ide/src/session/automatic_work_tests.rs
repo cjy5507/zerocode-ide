@@ -91,6 +91,13 @@ impl World {
     }
 
     fn open(&self, mode: PermissionMode) -> PlainSession {
+        self.open_with_rules(mode, None)
+    }
+
+    /// [`Self::open`] with the rules a helper's own file carries into its pane.
+    fn open_with_rules(
+        &self, mode: PermissionMode, permission_rules: Option<runtime::RuntimePermissionRuleConfig>,
+    ) -> PlainSession {
         PlainSession::open(OpenOptions {
             person_model_pin: Some("claude-sonnet-4-6".to_string()),
             cwd:self.cwd.clone(), model:"claude-sonnet-4-6".to_string(),
@@ -99,7 +106,7 @@ impl World {
             effort:Some(crate::effort::Effort::Off), headless:true, exact_selection:true,
             teammate_harness:Some(TeammateHarness {
                 system_prompt:vec!["A hermetic automatic-work test.".to_string()],
-                inspection_shell:false, permission_rules:None,
+                inspection_shell:false, permission_rules,
             }),
             parent_registry:None, remote_mcp:None,
         }).expect("open a real session without contacting a provider")
@@ -250,7 +257,7 @@ fn scheduled_graph_keeps_prompt_mode_ask_rules_without_calling_a_model() {
     let mut session = world.open(PermissionMode::Prompt);
     session.runtime.add_permission_rules(&runtime::RuntimePermissionRuleConfig::new(
         Vec::new(), Vec::new(), vec!["Workflow".to_string()],
-    ));
+    ), &[]);
     let entry = register_due(&session);
     let turn = session.dispatch_cron_turn().unwrap().unwrap();
     let summary = executor.block_on(execute_scheduled(&mut session, &turn.prompt)).unwrap();
@@ -292,6 +299,31 @@ fn a_permission_change_between_turns_reaches_the_tools() {
     assert_eq!(tools_read(&session), Some(PermissionMode::ReadOnly), "an unattended turn without --allow-writes");
     session.finish_autonomous_turn(saved);
     assert_eq!(tools_read(&session), Some(PermissionMode::WorkspaceWrite), "after it");
+}
+
+/// A helper in a pane reads the person's settings itself and is given the
+/// rules of its own file. It keeps both, and under the next model as well.
+#[test]
+fn a_pane_helper_keeps_the_settings_rules_beside_its_own() {
+    if isolated_process("a_pane_helper_keeps_the_settings_rules_beside_its_own") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    fs::write(crate::preferences::preferences_path(), json!({"permissions": {"deny": ["WebFetch"]}}).to_string()).unwrap();
+    let mut session = world.open_with_rules(
+        PermissionMode::DangerFullAccess,
+        Some(runtime::RuntimePermissionRuleConfig::new(Vec::new(), vec!["WebSearch".to_string()], Vec::new())),
+    );
+    for model in ["claude-sonnet-4-6", "claude-opus-4-8"] {
+        if session.model != model {
+            session.set_model(model).expect("the next model");
+        }
+        let enforcer = session.runtime.host_permission_enforcer();
+        for (tool, runs) in [("WebFetch", false), ("WebSearch", false), ("glob_search", true)] {
+            assert_eq!(enforcer.is_allowed(tool, "{}"), runs, "{model}: {tool}");
+        }
+    }
 }
 
 /// A helper the person continues from the overview is handed what the session

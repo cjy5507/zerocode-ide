@@ -57,7 +57,8 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
             .hooks()
             .clone()
             .with_env(feature_config.env().clone()),
-        permission_rules: feature_config.permission_rules().clone(),
+        permission_rules: vec![(cwd.to_path_buf(), feature_config.permission_rules().clone())],
+        agent_rules: false,
         disabled_tools,
     };
     let tool_context = tasks.map_or_else(ToolContext::new, |tasks| {

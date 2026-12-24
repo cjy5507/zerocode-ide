@@ -1670,19 +1670,25 @@ fn an_agent_is_limited_by_what_its_file_sets() {
     }
 }
 
-/// A member of an isolated workflow brings its own worktree. The ledger refuses
-/// such a launch, so it runs here unless the call asked for the ledger.
+/// A member of an isolated workflow brings its own worktree, and an agent with
+/// rules in its file holds its helpers to them. The ledger refuses either
+/// launch, so it runs here unless the call asked for the ledger.
 #[test]
 fn a_member_with_its_own_folder_stays_out_of_the_ledger() {
     let dir = tempfile::tempdir().expect("definitions");
     let _guard = EnvGuard::set("ZO_AGENT_DEFS_DIR", dir.path().to_string_lossy().as_ref());
     let mut input = sample_agent_input();
     input.parent_permission_mode = Some(PermissionMode::DangerFullAccess);
-    assert!(suits_the_ledger(&input));
+    assert!(suits_the_ledger(&input, None));
+    let of_an_agent = crate::HandedOn { agent_rules: true, ..Default::default() };
+    assert!(suits_the_ledger(&input, Some(&crate::HandedOn::default())));
+    assert!(!suits_the_ledger(&input, Some(&of_an_agent)));
     input.cwd = Some(PathBuf::from("own-worktree"));
-    assert!(!suits_the_ledger(&input));
+    assert!(!suits_the_ledger(&input, None));
     input.launch.agent = Some("codex".to_string());
-    assert!(suits_the_ledger(&input), "an explicit choice is the ledger's to refuse");
+    assert!(suits_the_ledger(&input, Some(&of_an_agent)), "an explicit choice is the ledger's to refuse");
+    let refused = ledger::execute(input, None, Some(&of_an_agent)).expect_err("the ledger refuses it");
+    assert!(refused.to_string().contains("an agent's file sets"), "{refused}");
 }
 
 /// A file whose limits cannot be read starts nobody. Its helper used to start

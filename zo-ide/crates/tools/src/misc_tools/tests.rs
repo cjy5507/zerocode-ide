@@ -3580,6 +3580,67 @@ fn a_model_the_person_named_runs_a_fan_out_and_a_workflow() {
     }
 }
 
+/// What a session hands on reaches the helper of an `Agent` call, a member of
+/// a `SpawnMultiAgent` call and the step of a `Workflow`. The three hand it on
+/// as one value, so a tool missing from the helper's list says that all of it
+/// arrived. The provider is a local port that never answers, so a helper ends
+/// only when the test stops it.
+#[test]
+fn every_road_to_a_helper_hands_on_what_the_session_does() {
+    use crate::tests::Var;
+    let env = env_lock();
+    let _store = super::agent_tools::lock_completion_store_for_tests();
+    let home = crate::tests::ConfigHome::empty(&env);
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let base_url = format!("http://{}", silent.local_addr().expect("its address"));
+    let _isolated = [
+        Var::set(&env, "HOME", home.path()),
+        Var::set(&env, core_types::paths::ZO_HOME_ENV, home.path()),
+        Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
+        Var::set(&env, "ANTHROPIC_API_KEY", "test-key"),
+        Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
+        Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
+        Var::set(&env, runtime::subagent_panes::MODE_ENV, "inline"),
+        Var::set(&env, "ZO_WORKFLOW_STORE", home.path().join("workflows")),
+    ];
+    let helper = serde_json::json!({"description": "look", "prompt": "look at a.rs", "subagent_type": "Explore"});
+    let step = serde_json::json!({"id": "a", "prompt": "look at a.rs", "subagent_type": "Explore"});
+    for (tool, input) in [
+        ("Agent", helper.clone()),
+        ("SpawnMultiAgent", serde_json::json!({"agents": [helper]})),
+        ("Workflow", serde_json::json!({"name": "look", "phases": [step]})),
+    ] {
+        let root = home.path().join(format!("agents-{tool}"));
+        let _agents = Var::set(&env, "ZO_AGENT_STORE", &root);
+        let registry = crate::AgentRegistry::unowned_from_cwd();
+        let context = ToolContext::new().with_handed_on(crate::HandedOn {
+            disabled_tools: ["WebSearch".to_string()].into(),
+            ..Default::default()
+        });
+        let call = std::thread::spawn(move || {
+            crate::dispatch::execute_tool(&context, tool, &input).map_err(|error| error.to_string())
+        });
+        let mut lists = Vec::new();
+        while !call.is_finished() {
+            for path in registry.manifest_paths() {
+                let id = path.file_stem().and_then(|stem| stem.to_str()).expect("an agent id");
+                // Written once the helper runs; until then it is not stopped.
+                if let Some(harness) = runtime::subagent_panes::ResolvedHarness::read(&root.join(id)) {
+                    lists.push(harness.allowed_tools);
+                    let _ = super::cancel_and_salvage_agent(&registry, id, "the test is over");
+                    super::clear_background_agent(id);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let answer = call.join().expect("the call ends");
+        assert!(!lists.is_empty(), "{tool}: no helper started: {answer:?}");
+        for list in lists {
+            assert!(list.contains("WebFetch") && !list.contains("WebSearch"), "{tool}: {list:?}");
+        }
+    }
+}
+
 /// A finished helper the person writes to (Alt+A, then `m`) goes on under the
 /// person's hooks. The provider is a local port that never answers, so the
 /// helper ends only when the test stops it.
