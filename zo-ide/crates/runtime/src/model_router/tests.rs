@@ -3073,7 +3073,7 @@ fn the_tier_classifier_bands_each_provider_by_its_own_signals_not_by_a_list() {
             ("deepseek-v4-pro", ModelBand::Top),
         ]
     );
-    // Rungs: hard is the second band; medium the best of the rest on the
+    // Rungs: hard is the best that costs less than the top; medium the next on the
     // current release; easy the cheapest on the current release. An older
     // release (haiku 4.5, spark 5.3, flash-lite 3.1) serves no rung. A
     // provider whose one current implementer would serve every rung (Google
@@ -3155,7 +3155,7 @@ fn implementation_walks_the_provider_ladder_by_the_tasks_complexity() {
     use RouteTaskRisk as R;
     // Architect, implementation lane (same provider as the parent, never the
     // top band): easy work lands on the cheapest current model, ordinary
-    // work on the ordinary one, large work on the second band; high risk
+    // work on the ordinary one, large work on the hard one; high risk
     // never starts easy; one failure lifts a band.
     let route = |main: &str, complexity, risk, prior_failures| {
         let inventory = top_tier_probe_inventory(main);

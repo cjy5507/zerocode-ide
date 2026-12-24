@@ -927,7 +927,7 @@ const fn implementation_capability(role: RouteRole) -> ModelCapability {
 
 /// The rungs a task's complexity walks, most wanted first: easy work on the
 /// provider's cheapest current model, ordinary work on its ordinary model,
-/// large work on its second band. High or critical risk never starts on the
+/// large work on its hard one. High or critical risk never starts on the
 /// easy rung. `Unknown` walks no rung and falls to the tier ladder.
 fn implementation_rung_ladder(risk: RouteTaskRisk, complexity: RouteTaskComplexity) -> Vec<ImplRung> {
     let risky = matches!(risk, RouteTaskRisk::High | RouteTaskRisk::Critical);
@@ -1846,9 +1846,9 @@ pub(super) fn auto_selectors_for_role(
         RouteRole::Verifier | RouteRole::Reviewer => {
             if policy == SmartPolicy::Architect {
                 // Architect contract: verification is the quality bar, so the
-                // checker ladder starts at the Deep reasoning rung (the
-                // reserved plan/verify models) and only then falls through the
-                // classic Strong/Balanced rungs. Cross-provider anchoring
+                // checker ladder starts at the Deep reasoning tier and only
+                // then falls through the classic Strong/Balanced rungs.
+                // Cross-provider anchoring
                 // (`provider_anchor_adjustment`, diversity role) still decides
                 // WHICH Deep model within the rung, so the verifier lands on a
                 // different provider than the anchor when the pool allows.
