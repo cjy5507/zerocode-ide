@@ -1811,13 +1811,14 @@ pub(crate) fn create_pane(options: CreatePane) -> Result<BrowserPane, BirthFailu
     Ok(pane)
 }
 
-/// Where a popup stands until the window places it: hidden, so these are only
-/// the size its first layout sees.
+/// Where a popup stands until the window places it, hidden. An agent's stays so
+/// at this size, which is why it is the size an agent's own tab is born at
+/// (`AGENT_PAGE_SIZE`, ui/shell-browser.js).
 const POPUP_BIRTH_SEAT: Rect = Rect {
     x: 0,
     y: 0,
-    width: 800,
-    height: 600,
+    width: 1280,
+    height: 800,
 };
 
 /// What a popup carries from `on_before_popup` to its own `on_after_created`.
