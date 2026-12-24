@@ -72,7 +72,7 @@ use super::summary::{self, SessionSummary};
 use super::thinking;
 use super::tools::{Outcome, RetryKey, Step, ToolCall, ToolGroup, ToolKind, ToolOutcomeKind, ASK_USER_QUESTION_TOOL};
 use super::view::{
-    self, Dialog, Frame, Picker, PickerRow, Popup, PopupRow, Status, StatusDetailsCapitalization,
+    self, Dialog, Frame, Picker, PickerRow, Popup, PopupRow, Status,
     STATUS_DETAILS_DEFAULT_MAX_LINES,
 };
 use crate::effort::Effort;
@@ -2380,7 +2380,7 @@ impl Ui {
         }
         if let Some(status) = self.status.as_mut() {
             status.set_details_max_lines(details.len().max(STATUS_DETAILS_DEFAULT_MAX_LINES));
-            status.set_details(details, StatusDetailsCapitalization::Preserve);
+            status.set_details(details);
             status.names_helpers = names_helpers;
         }
     }

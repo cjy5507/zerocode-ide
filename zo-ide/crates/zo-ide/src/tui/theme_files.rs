@@ -50,17 +50,6 @@ const ANSI_SLOT_NAMES: [&str; 16] = [
 /// Where one colour name of a section (`ansi` or `colors`) lands in a theme.
 type ColourField = for<'t> fn(&'t mut Theme, &str) -> Option<&'t mut Option<(u8, u8, u8)>>;
 
-/// Reads every `<slug>.json` directly inside `dir` into a theme, sorted by
-/// name, and says each mistake as one warning line. A name that starts with
-/// `.` is passed over without a word, and a missing folder is no themes and
-/// no warning. At most [`MAX_THEME_FILES`] files are read. [`load_folder`]
-/// is the same read, and counts each theme file's mistakes too.
-#[must_use]
-pub fn load_from(dir: &Path) -> (Vec<Theme>, Vec<String>) {
-    let loaded = load_folder(dir);
-    (loaded.themes, loaded.warnings)
-}
-
 /// What one read of the themes folder found.
 #[derive(Debug, Default, PartialEq)]
 pub struct Loaded {
@@ -79,15 +68,12 @@ pub struct Loaded {
     pub first_unread: Option<OsString>,
 }
 
-/// Reads the themes folder `dir` as [`load_from`] does, and counts the
-/// mistakes of each file that made a theme — what the `/theme` picker marks
-/// on that theme's row.
-#[must_use]
-pub fn load_folder(dir: &Path) -> Loaded {
-    load_folder_capped(dir, MAX_THEME_FILES)
-}
-
-/// [`load_folder`], reading at most `cap` theme files: the first `cap` by
+/// Reads every `<slug>.json` directly inside `dir` into a theme, sorted by
+/// name, and says each mistake as one warning line. A missing folder is no
+/// themes and no warning. It also counts the mistakes of each file that made a
+/// theme — what the `/theme` picker marks on that theme's row.
+///
+/// At most `cap` theme files are read: the first `cap` by
 /// name of the folder's theme files — what is left of its entries without
 /// those passed over in silence (a name that starts with `.`, another
 /// extension, a folder). A file past the cap is not opened and its size is
@@ -687,13 +673,18 @@ mod tests {
     use two_face::theme::EmbeddedThemeName;
 
     use super::{
-        load_folder, load_folder_capped, load_from, Catalog, MAX_THEME_FILES, MAX_THEME_FILE_BYTES,
+        load_folder_capped, Catalog, MAX_THEME_FILES, MAX_THEME_FILE_BYTES,
     };
     use crate::tui::ansi::Role;
-    use crate::tui::theme::find_builtin;
+    use crate::tui::theme::{find_builtin, Theme};
 
     fn write_theme(dir: &Path, name: &str, body: &str) {
         fs::write(dir.join(name), body).expect("write theme fixture");
+    }
+
+    fn load_from(dir: &Path) -> (Vec<Theme>, Vec<String>) {
+        let loaded = load_folder_capped(dir, MAX_THEME_FILES);
+        (loaded.themes, loaded.warnings)
     }
 
     #[test]
@@ -1111,11 +1102,6 @@ mod tests {
                 "cap {cap}: {warnings:?}"
             );
         }
-        assert_eq!(
-            load_folder(dir.path()),
-            load_folder_capped(dir.path(), MAX_THEME_FILES),
-            "the folder is read with the cap of {MAX_THEME_FILES}"
-        );
     }
 
     /// A catalog tells a theme file its read left unread past the cap from a
@@ -1142,7 +1128,7 @@ mod tests {
         let loaded = load_folder_capped(dir.path(), 3);
         assert_eq!(loaded.first_unread.as_deref(), Some(OsStr::new("bravo.json")));
         assert_eq!(loaded.themes.len(), 2, "{:?}", loaded.warnings);
-        assert_eq!(load_folder(dir.path()).first_unread, None, "every theme file is read");
+        assert_eq!(load_folder_capped(dir.path(), MAX_THEME_FILES).first_unread, None, "every theme file is read");
 
         let mut catalog = Catalog::capped(3);
         assert_eq!(catalog.past_cap(folder, "bravo"), None, "nothing is unread before a read");
@@ -1199,7 +1185,7 @@ mod tests {
         );
         write_theme(dir.path(), "bad-json.json", "{ not valid json");
 
-        let loaded = load_folder(dir.path());
+        let loaded = load_folder_capped(dir.path(), MAX_THEME_FILES);
         let names: Vec<&str> = loaded.themes.iter().map(|theme| theme.name.as_str()).collect();
         assert_eq!(names, ["clean", "two-wrong"]);
         assert_eq!(loaded.warnings.len(), 3, "{:?}", loaded.warnings);
@@ -1208,11 +1194,6 @@ mod tests {
             BTreeMap::from([("two-wrong".to_owned(), 2)]),
             "only the file with mistakes is counted: {:?}",
             loaded.warnings
-        );
-        assert_eq!(
-            load_from(dir.path()),
-            (loaded.themes.clone(), loaded.warnings.clone()),
-            "the read without the counts is the same read"
         );
 
         let mut catalog = Catalog::new();

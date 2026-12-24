@@ -10975,18 +10975,9 @@ async fn e2e_legacy_codex_settings_open_the_marks_header() {
     layout.set_preference("turnHintsInDivider", serde_json::json!(true));
     layout.set_preference("startScreen", serde_json::json!("line"));
     let head = format!("{}zo {PACKAGE_VERSION}", style::glyphs().thinking);
-    assert_legacy_marks_turn(&layout, &[], &head).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_legacy_codex_environment_opens_the_marks_start_page() {
-    assert_legacy_marks_turn(&Layout::new(), &[("ZO_TUI_STYLE", "codex")], strings::START_HEADING).await;
-}
-
-async fn assert_legacy_marks_turn(layout: &Layout, env: &[(&str, &str)], opening: &str) {
     let service = ScriptedAnthropicService::text("the one look").await.expect("start text script");
-    let mut run = pty_with_env(layout, service.base_url(), &interactive_args(), env);
-    run.wait_for_screen(opening, 40, TEST_TIMEOUT);
+    let mut run = pty(&layout, service.base_url(), &interactive_args());
+    run.wait_for_screen(&head, 40, TEST_TIMEOUT);
     run.send(b"say it\r").expect("send the prompt");
     run.wait_for_screen("• the one look", 40, TEST_TIMEOUT);
     let _ = run.finish();
@@ -14910,7 +14901,6 @@ fn configure_hermetic_zo_command(
         .env("ANTHROPIC_BASE_URL", base_url)
         .env("ANTHROPIC_API_KEY", "test-dummy-key")
         .env("ZO_DISABLE_KEYCHAIN", "1")
-        .env_remove("ZO_TUI_STYLE")
         .env_remove(zo_ide::tui::theme::THEME_ENV)
         .env_remove(zo_ide::tui::ground::TERMINAL_BACKGROUND_ENV)
         .env_remove(zo_ide::tui::ground::COLORFGBG_ENV)

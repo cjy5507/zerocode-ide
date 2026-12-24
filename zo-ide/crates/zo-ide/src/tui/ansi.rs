@@ -8,7 +8,7 @@
 //! 방출 규율은 codex `insert_history.rs::write_spans` + `ModifierDiff::queue`
 //! **그대로**다. 스팬마다 (1) 속성 차분을 끄는 것부터 켜는 것 순서로,
 //! (2) 그 다음 색을 `SetColors` 한 방에 낸다. `ESC[0m` 되감기는 없다 — 줄
-//! 끝에서만 한 번 나간다([`LINE_TAIL`]).
+//! 끝에서만 한 번 나간다.
 //!
 //! 그 차분에는 눈에 띄는 지문 하나가 있다: bold 를 끄는데 새 스타일이 dim 이면
 //! `ESC[22m ESC[2m` 을 내고, 이어지는 "dim 을 켠다" 가 `ESC[2m` 을 **한 번 더**
@@ -1007,11 +1007,6 @@ impl StyleWriter {
 /// SGR 0.
 pub const RESET: &str = "\u{1b}[0m";
 
-/// 히스토리 한 행의 꼬리 — codex `write_spans` 가 스팬을 다 쓰고 내는
-/// `SetForegroundColor(Reset)` · `SetBackgroundColor(Reset)` ·
-/// `SetAttribute(Reset)` 세 명령이다. `SetColors` 와 달리 묶이지 않는다.
-pub const LINE_TAIL: &str = "\u{1b}[39m\u{1b}[49m\u{1b}[0m";
-
 /// 행 머리의 `SetColors` — codex `write_history_line` 이 `ESC[K` 앞에 내는
 /// 것으로, **줄 스타일**의 전경색이다(스팬의 것이 아니다). 색이 없으면
 /// `ESC[39;49m` 이고, 표 헤더처럼 줄에 색이 있으면 그 색이 여기 나온다.
@@ -1035,7 +1030,7 @@ pub fn line_lead(line: &Line) -> String {
     out
 }
 
-/// 한 줄의 스팬을 바이트로. 줄 끝의 [`LINE_TAIL`] 은 호출자가 붙인다.
+/// 한 줄의 스팬을 바이트로. 줄 끝의 되감기는 호출자가 붙인다.
 ///
 /// 스팬 스타일은 **줄 스타일을 `patch` 한 것**이다 — codex `write_history_line`
 /// 의 "Merge line-level style into each span" 그대로다. 차분의 시작 상태는

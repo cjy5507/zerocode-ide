@@ -72,12 +72,6 @@ pub const HEADER_DWELL: Duration = Duration::from_secs(3);
 /// says so before it reads as stopped.
 pub const WAIT_NAMED_AFTER: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusDetailsCapitalization {
-    CapitalizeFirst,
-    Preserve,
-}
-
 /// 진행 중 표시. `header` 는 shimmer 가 훑는 글자다.
 #[derive(Debug, Clone)]
 pub struct Status {
@@ -508,23 +502,13 @@ impl Status {
             .or_else(|| self.phase_activity())
     }
 
-    pub fn set_details(
-        &mut self,
-        details: impl IntoIterator<Item = String>,
-        capitalization: StatusDetailsCapitalization,
-    ) {
+    pub fn set_details(&mut self, details: impl IntoIterator<Item = String>) {
         self.names_helpers = false;
         self.details = details
             .into_iter()
             .filter_map(|detail| {
                 let detail = detail.trim_start();
-                if detail.is_empty() {
-                    return None;
-                }
-                Some(match capitalization {
-                    StatusDetailsCapitalization::CapitalizeFirst => capitalize_first(detail),
-                    StatusDetailsCapitalization::Preserve => detail.to_string(),
-                })
+                (!detail.is_empty()).then(|| detail.to_string())
             })
             .collect();
     }
@@ -695,14 +679,6 @@ impl Status {
         }
         rows
     }
-}
-
-fn capitalize_first(text: &str) -> String {
-    let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    first.to_uppercase().chain(chars).collect()
 }
 
 /// 번호 선택 다이얼로그 — 권한·질문·신뢰 게이트가 모두 이 문법을 쓴다.
@@ -2972,7 +2948,7 @@ mod tests {
 
     use super::{
         build, footer, footer_location, palette, selection_rows, shortcut_card, Dialog, Frame,
-        Picker, PickerRow, Status, StatusDetailsCapitalization,
+        Picker, PickerRow, Status,
     };
     use crate::tui::ansi::{Color, Line, Style};
     use crate::tui::composer::Composer;
@@ -3210,7 +3186,7 @@ mod tests {
 
         // The working row and what hangs under it wear the look's marks.
         assert_eq!(status.line(60).plain(), "✻ Working (3s · esc to interrupt)");
-        status.set_details(["cargo test parser".to_string()], StatusDetailsCapitalization::Preserve);
+        status.set_details(["cargo test parser".to_string()]);
         assert_eq!(status.detail_lines(60)[0].plain(), "  ⎿ cargo test parser");
         // The steps an open fold has taken stand beside the clock.
         status.set_steps(7);
@@ -3471,7 +3447,6 @@ mod tests {
                 "✓ survey",
             ]
             .map(String::from),
-            StatusDetailsCapitalization::Preserve,
         );
         status.names_helpers = true;
         let composer = Composer::new();
@@ -3598,7 +3573,7 @@ mod tests {
         status.set_details([
             "scout · reading src/lib.rs · 12s".to_string(),
             "reviewer · thinking · 9s".to_string(),
-        ], StatusDetailsCapitalization::Preserve);
+        ]);
         let (rows, _) = build(&frame(&composer, Some(&status)));
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
         assert_eq!(plain[2], format!("{}scout · reading src/lib.rs · 12s", crate::tui::style::glyphs().result_first));
@@ -3611,7 +3586,6 @@ mod tests {
         let mut status = Status::working(Duration::from_secs(3));
         status.set_details(
             (1..=5).map(|number| format!("agent-{number}")),
-            StatusDetailsCapitalization::Preserve,
         );
         let (rows, _) = build(&frame(&composer, Some(&status)));
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
@@ -3679,23 +3653,11 @@ mod tests {
         let mut status = Status::working(Duration::ZERO);
         status.set_details(
             ["alpha bravo charlie delta".to_string()],
-            StatusDetailsCapitalization::Preserve,
         );
 
         let plain: Vec<String> = status.detail_lines(14).iter().map(Line::plain).collect();
 
         assert_eq!(plain, [format!("{}alpha", crate::tui::style::glyphs().result_first).as_str(), "    bravo", "    charlie…"]);
-    }
-
-    #[test]
-    fn status_detail_capitalization_is_a_surface_policy() {
-        let mut status = Status::working(Duration::ZERO);
-        status.set_details(
-            ["reading src/lib.rs".to_string()],
-            StatusDetailsCapitalization::CapitalizeFirst,
-        );
-
-        assert_eq!(status.details, ["Reading src/lib.rs"]);
     }
 
     #[test]

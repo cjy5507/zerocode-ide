@@ -1476,12 +1476,6 @@ impl ToolGroup {
         self.calls.is_empty()
     }
 
-    /// How many calls the cell holds, finished or not.
-    #[must_use]
-    pub fn call_count(&self) -> usize {
-        self.calls.len()
-    }
-
     /// The group's link and the id it carries, made on the first ask.
     fn link_pair(&self) -> &(String, Hyperlink) {
         self.disclosure.get_or_init(|| {

@@ -25,29 +25,10 @@ impl std::fmt::Display for PasteImageError {
 
 impl std::error::Error for PasteImageError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EncodedImageFormat {
-    Png,
-    Jpeg,
-    Other,
-}
-
-impl EncodedImageFormat {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Png => "PNG",
-            Self::Jpeg => "JPEG",
-            Self::Other => "IMG",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct PastedImageInfo {
     pub width: u32,
     pub height: u32,
-    pub encoded_format: EncodedImageFormat,
 }
 
 /// Capture an image from the system clipboard and encode it as PNG.
@@ -93,7 +74,6 @@ pub fn paste_image_as_png() -> Result<(Vec<u8>, PastedImageInfo), PasteImageErro
         PastedImageInfo {
             width: image.width(),
             height: image.height(),
-            encoded_format: EncodedImageFormat::Png,
         },
     ))
 }
@@ -205,7 +185,7 @@ fn normalize_windows_path(input: &str) -> Option<PathBuf> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{normalize_pasted_path, EncodedImageFormat, PasteImageError};
+    use super::{normalize_pasted_path, PasteImageError};
 
     #[test]
     fn codex_error_messages_are_human_readable() {
@@ -225,11 +205,6 @@ mod tests {
             PasteImageError::IoError("disk full".into()).to_string(),
             "io error: disk full"
         );
-    }
-
-    #[test]
-    fn png_is_the_encoded_format() {
-        assert_eq!(EncodedImageFormat::Png.label(), "PNG");
     }
 
     #[test]

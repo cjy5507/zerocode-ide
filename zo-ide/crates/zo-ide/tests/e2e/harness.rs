@@ -883,7 +883,6 @@ fn configure_command(
         // A theme the developer's pane exports is not the suite's, nor the
         // lightness its terminal says of its background: a test that wants
         // one names it.
-        .env_remove("ZO_TUI_STYLE")
         .env_remove(zo_ide::tui::theme::THEME_ENV)
         .env_remove(zo_ide::tui::ground::TERMINAL_BACKGROUND_ENV)
         .env_remove(zo_ide::tui::ground::COLORFGBG_ENV)
