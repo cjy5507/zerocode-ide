@@ -1974,7 +1974,17 @@ where
             manifest.name
         )));
     }
-    let snapshot = resume::load_agent_resume_snapshot(manifest);
+    let mut snapshot = resume::load_agent_resume_snapshot(manifest);
+    // A worktree of its own is removed once its changes are merged, or when it
+    // has none. The agent goes on in the session's working tree and is told so.
+    let gone = snapshot.cwd.take_if(|cwd| !cwd.is_dir());
+    let prompt = gone.map_or_else(
+        || message.to_string(),
+        |gone| format!(
+            "{message}\n\n[zo:worktree-gone] The folder you worked in, {}, no longer exists. zo removes a worktree once its changes are merged, or when it has none. You now work in the session's working tree. Read a file there again before you rely on it.",
+            gone.display()
+        ),
+    );
     // Re-resolve the harness exactly like a fresh spawn — either to USE it
     // (`refresh_harness`, or no stored copy) or to COMPARE it against the
     // stored copy and say `stale` when the definition moved underneath.
@@ -2089,7 +2099,7 @@ where
     let mut job = AgentJob {
         manifest: next_manifest.clone(),
         registry,
-        prompt: message.to_string(),
+        prompt,
         system_prompt,
         allowed_tools,
         permission_rules,
@@ -3726,6 +3736,48 @@ mod agent_manifest_tests {
         clear_background_agent(&resumed.agent_id);
         unregister_agent_cancel_signal(&resumed.agent_id, resumed.run_generation);
         unregister_agent_steering(&resumed.agent_id, resumed.run_generation);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A workflow removes a worktree whose changes were merged. Its member goes
+    /// on in the session's working tree; one whose folder stands goes back to it.
+    #[test]
+    fn a_member_whose_worktree_is_gone_resumes_in_the_working_tree() {
+        let dir = temp_dir("resume-worktree-gone");
+        for (name, folder_stands) in [("gone", false), ("stands", true)] {
+            let agent_id = format!("agent-resume-{name}-{}", std::process::id());
+            let manifest = seed_terminal_agent(&dir, &agent_id, true);
+            let worktree = dir.join(format!("worktree-{name}"));
+            if folder_stands {
+                std::fs::create_dir_all(&worktree).expect("worktree folder");
+            }
+            std::fs::write(
+                dir.join(format!("{agent_id}.resume.json")),
+                json!({ "cwd": worktree }).to_string(),
+            )
+            .expect("write snapshot");
+
+            let resumed = resume_agent_with_spawn(
+                None,
+                &manifest,
+                "what did you change?",
+                None,
+                None,
+                None,
+                false,
+                |job: AgentJob| {
+                    assert_eq!(job.cwd.is_some(), folder_stands, "{name}");
+                    assert!(job.prompt.starts_with("what did you change?"), "{}", job.prompt);
+                    assert_eq!(job.prompt.contains(&*worktree.to_string_lossy()), !folder_stands, "{}", job.prompt);
+                    Ok(())
+                },
+            )
+            .expect("the agent resumes")
+            .manifest;
+            clear_background_agent(&resumed.agent_id);
+            unregister_agent_cancel_signal(&resumed.agent_id, resumed.run_generation);
+            unregister_agent_steering(&resumed.agent_id, resumed.run_generation);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
