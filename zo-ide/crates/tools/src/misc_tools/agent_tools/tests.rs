@@ -20,6 +20,19 @@ fn a_model_the_person_named_outranks_the_call_and_names_what_it_overrode() {
     assert_eq!(agreed.corrected_from, None, "the same model asked by nickname is not a correction");
     assert_eq!(person_named_model(Some(fable), None).expect("pin").corrected_from, None);
 }
+
+/// A helper that the model the person named takes over from the session's helper
+/// model is no longer reported as run by that one.
+#[test]
+fn a_helper_on_the_named_model_is_not_the_sessions_sidekick() {
+    let _env = EnvGuard::clear(AGENT_MODEL_ENV);
+    let mut input = sample_agent_input();
+    let helper = crate::HelperModel { model: "gpt-5.5".to_string(), effort: None };
+    assert!(apply_helper_model_to_agent_input(&mut input, &helper) && input.sidekick);
+    run_on_the_named_model(&mut input, Some("claude-sonnet-4-6"));
+    assert_eq!(input.route_model.as_deref(), Some("claude-sonnet-4-6"));
+    assert!(!input.sidekick);
+}
 use super::subagent_profile::{
     builtin_harness_instruction, resolve_agent_model, resolve_agent_model_selection,
     try_resolve_agent_model_selection,

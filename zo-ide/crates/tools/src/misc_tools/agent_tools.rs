@@ -723,6 +723,44 @@ pub(crate) fn person_named_model(
     Some(PersonNamedModel { model, corrected_from })
 }
 
+/// Puts the model the person named in this turn on a helper, whichever tool
+/// starts it.
+///
+/// The person's own words are the strongest pin. A model they named in this
+/// turn ("fable 검토 받아") is the model that runs — over the router's
+/// choice, over the session helper model, and over the call's `model` alike
+/// (2026-09-09: a Gemini parent read Fable as a persona and asked for the
+/// default Opus; zo obeyed the call). It rides the trusted-route road, so
+/// the family gate does not re-judge what the person chose; the call's own
+/// ask stays on the manifest as `requestedModel`. A fork keeps its
+/// contract: it runs on the parent, unrouted. A helper of another CLI keeps
+/// that CLI's own model.
+pub(crate) fn run_on_the_named_model(input: &mut AgentInput, named: Option<&'static str>) {
+    let external_agent = input
+        .launch
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|agent| !agent.is_empty() && !agent.eq_ignore_ascii_case("zo"));
+    if external_agent || is_fork_type(input.subagent_type.as_deref()) {
+        return;
+    }
+    let Some(pin) = person_named_model(named, input.model.as_deref()) else {
+        return;
+    };
+    input.route_model = Some(pin.model.to_string());
+    input.route_effort = None;
+    input.route_fallback_models.clear();
+    input.route_source = Some(
+        super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned).to_string(),
+    );
+    input.route_reason = Some(match pin.corrected_from {
+        Some(asked) => format!("named by the person in this turn (the call asked for {asked})"),
+        None => "named by the person in this turn".to_string(),
+    });
+    input.sidekick = false;
+}
+
 /// Resolve a session helper's optional effort label against `resolved_model`,
 /// clamping to the highest tier that model declares/accepts. The label is read
 /// as every other effort label is ([`api::parse_effort_level`]); one it does not

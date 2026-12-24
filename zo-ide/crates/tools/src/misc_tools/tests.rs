@@ -3479,6 +3479,77 @@ fn a_background_agent_call_waits_where_no_host_brings_its_result_back() {
     assert_ne!(answer["status"], "running", "the call left before its helper ended: {answer}");
 }
 
+/// A model the person named in the turn runs the helpers of a `SpawnMultiAgent`
+/// call and of a `Workflow` too. A workflow step that names its own model keeps
+/// it. The provider is a local port that never answers, so a helper ends only
+/// when the test stops it.
+#[test]
+fn a_model_the_person_named_runs_a_fan_out_and_a_workflow() {
+    use crate::tests::Var;
+    let env = env_lock();
+    let _store = super::agent_tools::lock_completion_store_for_tests();
+    let home = crate::tests::ConfigHome::empty(&env);
+    std::fs::write(home.path().join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#)
+        .expect("settings");
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let base_url = format!("http://{}", silent.local_addr().expect("its address"));
+    let _isolated = [
+        Var::set(&env, "HOME", home.path()),
+        Var::set(&env, core_types::paths::ZO_HOME_ENV, home.path()),
+        Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
+        Var::set(&env, "ANTHROPIC_API_KEY", "test-key"),
+        Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
+        Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
+        Var::set(&env, runtime::subagent_panes::MODE_ENV, "inline"),
+        Var::set(&env, "ZO_WORKFLOW_STORE", home.path().join("workflows")),
+        Var::unset(&env, super::agent_tools::AGENT_MODEL_ENV),
+    ];
+    let newest = api::resolve_model_alias("opus");
+    let step = |model: Option<&str>| {
+        let mut step = serde_json::json!({"id": "a", "prompt": "look at a.rs", "subagent_type": "Explore"});
+        if let Some(model) = model {
+            step["model"] = serde_json::json!(model);
+        }
+        serde_json::json!({"name": "look", "phases": [step]})
+    };
+    let member = serde_json::json!({"agents": [
+        {"prompt": "look at a.rs", "subagent_type": "Explore", "model": "claude-opus-4-8"},
+    ]});
+    for (index, (tool, input, runs_on)) in [
+        ("SpawnMultiAgent", member, "claude-sonnet-4-6"),
+        ("Workflow", step(None), "claude-sonnet-4-6"),
+        ("Workflow", step(Some(&newest)), newest.as_str()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _agents = Var::set(&env, "ZO_AGENT_STORE", home.path().join(format!("agents-{index}")));
+        let registry = crate::AgentRegistry::unowned_from_cwd();
+        let context = ToolContext::new();
+        context.set_active_model("claude-opus-4-8");
+        context.set_turn_agent_policy(Some(crate::TurnAgentPolicy {
+            user_named_model: Some("claude-sonnet-4-6"),
+        }));
+        let call = std::thread::spawn(move || {
+            crate::dispatch::execute_tool(&context, tool, &input).map_err(|error| error.to_string())
+        });
+        let mut models = std::collections::BTreeSet::new();
+        while !call.is_finished() {
+            for path in registry.manifest_paths() {
+                let id = path.file_stem().and_then(|stem| stem.to_str()).expect("an agent id");
+                if let Some(manifest) = registry.manifest_by_id(id) {
+                    models.extend(manifest.model);
+                    let _ = super::cancel_and_salvage_agent(&registry, id, "the test is over");
+                    super::clear_background_agent(id);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let answer = call.join().expect("the call ends");
+        assert_eq!(models.iter().map(String::as_str).collect::<Vec<_>>(), [runs_on], "{tool}: {answer:?}");
+    }
+}
+
 /// A helper that goes on by itself where no host brings its result back: the
 /// call promises no message and says where the result will be.
 #[test]

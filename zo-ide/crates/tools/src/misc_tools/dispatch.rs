@@ -108,33 +108,7 @@ fn prepare_agent_input_routing(
         inp.route_risk = Some(choice.decision_meta.risk);
         inp.route_source = Some(choice.decision_meta.route_source);
     }
-    // The person's own words are the strongest pin. A model they named in this
-    // turn ("fable 검토 받아") is the model that runs — over the router's
-    // choice, over the session helper model, and over the call's `model` alike
-    // (2026-09-09: a Gemini parent read Fable as a persona and asked for the
-    // default Opus; zo obeyed the call). It rides the trusted-route road, so
-    // the family gate does not re-judge what the person chose; the call's own
-    // ask stays on the manifest as `requestedModel`. A fork keeps its
-    // contract: it runs on the parent, unrouted.
-    if !forking && !external_agent {
-        if let Some(pin) =
-            super::agent_tools::person_named_model(turn_named_model, inp.model.as_deref())
-        {
-            inp.route_model = Some(pin.model.to_string());
-            inp.route_effort = None;
-            inp.route_fallback_models.clear();
-            inp.route_source = Some(
-                super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned)
-                    .to_string(),
-            );
-            inp.route_reason = Some(match pin.corrected_from {
-                Some(asked) => {
-                    format!("named by the person in this turn (the call asked for {asked})")
-                }
-                None => "named by the person in this turn".to_string(),
-            });
-        }
-    }
+    super::agent_tools::run_on_the_named_model(inp, turn_named_model);
 }
 
 /// A model cannot route its own spawn: any `__zo_route_*` key it wrote into a
@@ -406,6 +380,7 @@ pub(crate) fn dispatch(
                         parent.as_deref(),
                         Some(ctx.hook_config()),
                         ctx.turn_stop().as_ref(),
+                        ctx.turn_agent_policy().and_then(|policy| policy.user_named_model),
                     )
                 })
             }),

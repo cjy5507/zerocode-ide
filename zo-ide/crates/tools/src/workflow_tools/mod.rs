@@ -363,6 +363,7 @@ pub(crate) fn run_workflow(
     parent_model: Option<&str>,
     parent_model_pinned: bool,
     helper_model: Option<crate::HelperModel>,
+    named_model: Option<&'static str>,
     hook_config: &runtime::RuntimeHookConfig,
     parent_session_id: Option<&str>,
     registry: Option<std::sync::Arc<crate::misc_tools::AgentRegistry>>,
@@ -450,6 +451,7 @@ pub(crate) fn run_workflow(
         parent_model: parent_model.map(str::to_string),
         parent_model_pinned,
         helper_model,
+        named_model,
         parent_session_id: parent_session_id.map(str::to_string),
         registry,
         // Smuggled by the runtime dispatcher into this call's execution input
@@ -815,6 +817,9 @@ struct LiveBackend {
     /// Explicitly chosen session-default helper model from the foreground
     /// [`crate::ToolContext`], applied to unpinned workflow agents when set.
     helper_model: Option<crate::HelperModel>,
+    /// The model the person named in the turn that made this call. It runs
+    /// every agent the spec gives no model.
+    named_model: Option<&'static str>,
     /// Foreground session id stamped onto workflow-spawned agent manifests so
     /// HUD/detail views do not show agents from another chat in the same cwd.
     parent_session_id: Option<String>,
@@ -1187,6 +1192,10 @@ impl AgentBackend for LiveBackend {
             self.helper_model.as_ref(),
             &mut input,
         );
+        // A step's own model stays: a workflow can have one model check another.
+        if input.model.as_deref().is_none_or(|model| model.trim().is_empty()) {
+            crate::misc_tools::run_on_the_named_model(&mut input, self.named_model);
+        }
         crate::misc_tools::execute_agent_with_parent_model_and_hooks(
             input,
             self.parent_model.as_deref(),
@@ -1919,6 +1928,7 @@ mod tests {
         LiveBackend {
             attempts: HashMap::new(), parent_model: None, parent_model_pinned: false,
             helper_model: None,
+            named_model: None,
             parent_session_id: None, registry: Some(registry), tool_call_id: None,
             mcp_passthrough: None, hook_config: runtime::RuntimeHookConfig::default(),
             parent_permission_mode: Some(PermissionMode::ReadOnly),
@@ -1978,6 +1988,7 @@ mod tests {
         let backend = LiveBackend {
             parent_model_pinned: false,
             helper_model: None,
+            named_model: None,
             parent_model: None,
             parent_session_id: None,
             registry: None,

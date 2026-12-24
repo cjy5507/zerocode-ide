@@ -68,7 +68,7 @@ pub(crate) use agent_tools::{
     custom_agent_declares_model, inspection_shell_for_subagent, cancel_and_salvage_agent,
     execute_agent_with_parent_model_and_hooks, execute_agent_with_spawn,
     execute_agent_with_spawn_and_parent_model_and_hooks, final_assistant_text,
-    normalize_subagent_type, persist_agent_terminal_state, push_output_block,
+    normalize_subagent_type, persist_agent_terminal_state, push_output_block, run_on_the_named_model,
     wait_for_agent_completions_cancellable, workflow_concurrency_limit,
     agent_activity_snapshot_by_id, AgentActivitySnapshot, AgentInput, AgentJob, AgentOutput,
     SubagentToolExecutor, AGENT_MODEL_ENV,
@@ -1105,6 +1105,7 @@ pub(crate) fn run_spawn_multi_agent(
     parent_model: Option<&str>,
     hook_config: Option<&RuntimeHookConfig>,
     turn_stop: Option<&runtime::HookAbortSignal>,
+    named_model: Option<&'static str>,
 ) -> Result<String, ToolError> {
     if input.agents.is_empty() {
         return Err(ToolError::InvalidInput(
@@ -1444,6 +1445,7 @@ pub(crate) fn run_spawn_multi_agent(
                 sees,
                 sidekick,
             };
+            agent_tools::run_on_the_named_model(&mut agent_input, named_model);
             // Per-agent isolated worktree, when auto-isolation engaged and the
             // agent runs here: the ledger gives its workers their own. A failed
             // `create` degrades just this agent to the shared cwd (counted for an

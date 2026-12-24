@@ -97,7 +97,7 @@ pub trait UserQuestionChannel: Send + Sync {
 }
 
 /// Per-turn agent-delegation policy signals, computed from the USER's turn by
-/// the host's classifiers and threaded to tool dispatch so the `Agent` spawn
+/// the host's classifiers and threaded to tool dispatch so every spawn
 /// can honor the model the person named. Set fresh at the start of every
 /// model-led turn (interactive and headless); `None` on the shared cell means
 /// "unknown" — e.g. background / non-turn dispatch — and pins nothing.
@@ -105,7 +105,8 @@ pub trait UserQuestionChannel: Send + Sync {
 pub struct TurnAgentPolicy {
     /// The one model the user named in the turn text, canonical
     /// ([`crate::user_named_model`]). A person pin: the spawn runs on it
-    /// whatever `model` the assistant's call asked for.
+    /// whatever `model` the assistant's call asked for; only a workflow step
+    /// that names its own model keeps it.
     pub user_named_model: Option<&'static str>,
 }
 
