@@ -6486,6 +6486,36 @@ mod browser_dispatch_outcome_tests {
         }
     }
 
+    /// A page that answers a read has nothing its selector names has answered:
+    /// what its agent saw last still stands, and the next act is not sent back
+    /// for one more look. A page that could not say leaves the agent to look.
+    #[test]
+    fn a_read_the_page_answered_keeps_the_look_its_agent_stands_on() {
+        fn refused(
+            dispatched: &mut Dispatch,
+            refusal: impl Into<cmd::browser::BrowserRefusal>,
+        ) -> zerocode_hookd::TeamAnswer {
+            executor_refused(dispatched, refusal.into())
+        }
+        for (code, stands) in [
+            ("selector_not_found", true),
+            ("invalid_selector", true),
+            ("frame_sealed", true),
+            ("evaluation_failed", false),
+        ] {
+            let workspaces = owned_tabs();
+            let refusal =
+                cmd::browser::parse_read_reply(json!({ "ok": false, "code": code })).unwrap_err();
+            let (answer, _) = settled(&workspaces, "read", "browser-1", |dispatched| {
+                refused(dispatched, refusal)
+            });
+            let after = workspaces.snapshot("browser-1").unwrap().unwrap();
+            assert_eq!(answer.exit_code, 1, "{code}");
+            assert_eq!(modes(&workspaces), [Mode::Agent; 2], "{code}");
+            assert_eq!(after.needs_observation, !stands, "{code}");
+        }
+    }
+
     /// A page's failure that may follow its first event (t-66200) — the
     /// script's own throw, an option missing after the focus, an input the
     /// page cancelled — stays uncertain and pauses its tab.
@@ -7231,8 +7261,11 @@ fn a_key_press_in_a_page_leaves_a_line_and_a_frame() {
 /// (1-g4 리뷰 발견 5·6).
 #[test]
 fn a_page_report_is_parsed_without_being_believed() {
-    let parse =
-        |raw: &str| cmd::browser::decode_page_json(raw).and_then(cmd::browser::parse_read_reply);
+    let parse = |raw: &str| {
+        cmd::browser::decode_page_json(raw)
+            .map_err(cmd::browser::BrowserRefusal::from)
+            .and_then(cmd::browser::parse_read_reply)
+    };
     let honest =
         r#"{"ok":true,"value":{"title":"Docs","url":"https://a/","text":"body","dom":null}}"#;
     let report = parse(honest).expect("honest page");
