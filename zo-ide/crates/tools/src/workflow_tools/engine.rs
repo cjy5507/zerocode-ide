@@ -980,9 +980,11 @@ fn run_phases(
         }
         // BUG-R4: once a phase carries unfinished stragglers, stop extending the
         // cache so the stored prefix is only ever fully-complete phases.
-        // A stop may have cut this phase short or left its changes unmerged,
-        // and a resumed run must not take it for done.
-        cacheable &= !phase_has_stragglers(&report) && !is_cancelled(opts.cancel);
+        // A stop may have cut this phase short, and a stop or a conflict may
+        // have left its changes unmerged. A resumed run must not take it for done.
+        cacheable &= !phase_has_stragglers(&report)
+            && !is_cancelled(opts.cancel)
+            && state.apply_failures.is_empty();
         // A phase whose every agent failed cannot feed the phases after it —
         // running them anyway verifies/synthesizes against work that never
         // happened (the live bug: `implement` failed on a provider error and

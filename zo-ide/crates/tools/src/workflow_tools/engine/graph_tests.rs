@@ -255,6 +255,47 @@ fn graph_worktree_creation_failure_never_falls_back_to_a_shared_spawn() {
 }
 
 #[test]
+fn a_graph_that_stops_at_a_conflict_names_the_worktree_that_holds_the_work() {
+    use crate::workflow_tools::worktree::{WorktreeGuard, WorktreeProvider};
+
+    struct Held(std::path::PathBuf);
+
+    impl WorktreeGuard for Held {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn collect_patch(&self) -> Result<Option<String>, String> {
+            Ok(Some("patch".to_string()))
+        }
+    }
+
+    struct Conflicts;
+
+    impl WorktreeProvider for Conflicts {
+        fn create(&self, _label: &str) -> Result<Box<dyn WorktreeGuard>, String> {
+            Ok(Box::new(Held("held-work".into())))
+        }
+
+        fn apply_patch(&self, _patch: &str) -> Result<(), String> {
+            Err("conflict".to_string())
+        }
+    }
+
+    let mut value = two_agents();
+    value["isolation"] = json!("worktree");
+    value["apply"] = json!("sequential");
+    let store = MemoryStore::default();
+    let opts = options(&store).with_worktree(&Conflicts);
+
+    let report = engine::run(&workflow(value), &Value::Null, &mut Backend::default(), &opts);
+
+    assert_eq!(report.status, "blocked");
+    assert_eq!(report.agents_spawned, 1);
+    assert!(report.notes.iter().any(|note| note.contains("held-work")), "notes: {:?}", report.notes);
+}
+
+#[test]
 fn structured_branch_runs_only_its_selected_successor() {
     let workflow = workflow(json!({
         "name": "route", "mode": "graph",

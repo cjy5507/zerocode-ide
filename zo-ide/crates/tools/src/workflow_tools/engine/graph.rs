@@ -259,6 +259,7 @@ pub(super) fn run(
                 // The persisted intent stays unresolved. Even a command error
                 // can mean it ran and its result was lost; never silently retry.
                 notes.push(error);
+                notes.append(&mut state.apply_failures);
                 checkpoint = intent;
                 break "blocked";
             }

@@ -1883,6 +1883,25 @@ fn apply_sequential_records_conflict_note_and_keeps_going() {
 }
 
 #[test]
+fn a_change_set_that_did_not_merge_is_named_by_its_folder_and_not_kept_as_done() {
+    let wf = workflow(&json!({
+        "name": "demo",
+        "isolation": "worktree",
+        "apply": "sequential",
+        "phases": [{ "id": "edit", "fanout": ["x", "y"], "prompt": "edit {item}" }]
+    }));
+    let mut backend = MockBackend::echo("r");
+    let provider = TempWorktreeProvider::with_conflict(Some("edit-0"));
+    let cache = MockCache::empty();
+    let opts = RunOptions { worktree: Some(&provider), ..opts_with_cache(&cache) };
+    let report = run(&wf, &Value::Null, &mut backend, &opts);
+
+    let folder = backend.spawns[0].cwd.as_ref().expect("a worktree").display().to_string();
+    assert!(report.notes.iter().any(|note| note.contains(&folder)), "notes: {:?}", report.notes);
+    assert!(cache.stored.borrow().is_empty(), "a resumed run would skip a phase whose changes are missing");
+}
+
+#[test]
 fn command_green_stops_the_repeat_loop_when_the_check_passes() {
     // The TDD loop: implement → test → repeat-until-green. The check fails
     // round 1 and passes round 2, so exactly 2 rounds run.

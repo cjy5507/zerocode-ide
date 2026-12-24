@@ -2629,6 +2629,42 @@ impl Drop for DropRecordingGuard {
     }
 }
 
+#[test]
+fn a_fan_out_member_whose_changes_did_not_merge_names_its_worktree() {
+    use crate::workflow_tools::worktree::{WorktreeGuard, WorktreeProvider};
+
+    struct Changed;
+
+    impl WorktreeGuard for Changed {
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("held-work")
+        }
+
+        fn collect_patch(&self) -> Result<Option<String>, String> {
+            Ok(Some("patch".to_string()))
+        }
+    }
+
+    struct Conflicts;
+
+    impl WorktreeProvider for Conflicts {
+        fn create(&self, _label: &str) -> Result<Box<dyn WorktreeGuard>, String> {
+            Ok(Box::new(Changed))
+        }
+
+        fn apply_patch(&self, _patch: &str) -> Result<(), String> {
+            Err("conflict".to_string())
+        }
+    }
+
+    let guards = vec![("member".to_string(), Conflicts.create("member").expect("a worktree"))];
+    let mut errors = Vec::new();
+    super::merge_back_fanout_worktrees(&Conflicts, &guards, &mut errors);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["agentId"], "member");
+    assert!(errors[0]["error"].as_str().is_some_and(|error| error.contains("held-work")), "{errors:?}");
+}
+
 /// Cooperative cancel writes a terminal `stopped` manifest immediately, but the
 /// physical worker keeps running until it observes the abort. The fan-out
 /// reclaim path must not mistake that **synthetic** terminal for a joined worker:

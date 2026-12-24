@@ -1502,23 +1502,25 @@ pub(crate) fn run_spawn_multi_agent(
         // to tear down every worktree at once — but ONLY for workers that have
         // physically exited. A cooperative cancel writes a terminal `stopped`
         // manifest immediately while the worker keeps running until it observes
-        // the abort (see `cancel_and_salvage_agent`), so the *generation-bound*
-        // `agent_worker_generation_is_live` (backed by the still-registered cancel
-        // signal for this exact run generation) is the real exit ack. Collecting
+        // the abort (see `cancel_and_salvage_agent`), so [`may_still_write`] asks
+        // for the real exit ack. Collecting
         // or dropping a still-live worker's worktree here would race a live editor
         // and remove a live worktree; those are handed to a background owner that
         // tears them down only after that exact worker generation actually exits,
         // and never merges their late change-set back (quarantine, not apply).
+        // The owner's teardown leaves a worktree with changes, which is named here.
         if let Some(provider) = worktree_provider.as_ref() {
             let mut ready: Vec<(String, Box<dyn crate::workflow_tools::worktree::WorktreeGuard>)> =
                 Vec::new();
             for (agent_id, guard) in std::mem::take(&mut all_guards) {
-                if !agent_id.is_empty()
-                    && agent_tools::agent_worker_generation_is_live(
-                        &agent_id,
-                        agent_tools::AGENT_INITIAL_RUN_GENERATION,
-                    )
-                {
+                if !agent_id.is_empty() && may_still_write(&agent_id, &completions) {
+                    errors.push(json!({
+                        "agentId": agent_id,
+                        "error": format!(
+                            "stopped while it worked, so its changes were not merged; if it made any, they are in {}",
+                            guard.path().display()
+                        ),
+                    }));
                     spawn_deferred_worktree_cleanup(
                         agent_id,
                         agent_tools::AGENT_INITIAL_RUN_GENERATION,
@@ -2103,6 +2105,41 @@ fn drive_fanout_schedule(
     order
 }
 
+/// Whether a fan-out member may still write in its worktree. A member that
+/// ended by itself publishes its completion before its worker leaves the
+/// registry, so only one that was stopped is asked for there.
+fn may_still_write(agent_id: &str, completions: &[AgentCompletion]) -> bool {
+    let ended_by_itself = completions
+        .iter()
+        .any(|completion| completion.agent_id == agent_id && completion.status != "stopped");
+    !ended_by_itself
+        && agent_tools::agent_worker_generation_is_live(agent_id, agent_tools::AGENT_INITIAL_RUN_GENERATION)
+}
+
+#[test]
+fn a_member_that_ended_by_itself_is_merged_while_its_worker_still_records() {
+    let (done, cut) = ("fan-out-member-done", "fan-out-member-cut");
+    let completion = |agent_id: &str, status: &str| AgentCompletion {
+        agent_id: agent_id.to_string(),
+        name: agent_id.to_string(),
+        status: status.to_string(),
+        result: None,
+        structured: None,
+        error: None,
+        run: core_types::helper_run::HelperRun::default(),
+    };
+    let completions = [completion(done, "completed"), completion(cut, "stopped")];
+    for id in [done, cut] {
+        agent_tools::register_agent_cancel_signal_for_tests(id, agent_tools::AGENT_INITIAL_RUN_GENERATION);
+    }
+    assert!(!may_still_write(done, &completions));
+    assert!(may_still_write(cut, &completions));
+    for id in [done, cut] {
+        agent_tools::unregister_agent_cancel_signal_for_tests(id, agent_tools::AGENT_INITIAL_RUN_GENERATION);
+    }
+    assert!(!may_still_write(cut, &completions));
+}
+
 /// Poll slice for the background worktree-cleanup owner while it waits for a
 /// still-live worker to physically exit. Matches the reclaim poll cadence.
 const DEFERRED_WORKTREE_CLEANUP_POLL: Duration = Duration::from_millis(25);
@@ -2306,9 +2343,10 @@ fn spawn_deferred_worktree_cleanup(
 /// tree (tracks 3-3 + 4-3), in spawn order, using the same collect-patch →
 /// 3-way-apply path the workflow engine uses. Best-effort: a clean worktree
 /// contributes nothing, and a patch that fails to collect or apply is recorded
-/// as a per-agent error note (left for manual resolution) rather than aborting
-/// — sibling change-sets still merge. Guards with no agent id (spawn failed
-/// after the worktree was created) are skipped.
+/// as a per-agent error note that names the worktree, which stays, rather than
+/// aborting — sibling change-sets still merge. Guards with no agent id (spawn
+/// failed after the worktree was created) are skipped. A merged worktree stays
+/// as well: in an unattended run a verifier of the member works in it next.
 fn merge_back_fanout_worktrees(
     provider: &dyn crate::workflow_tools::worktree::WorktreeProvider,
     guards: &[(
@@ -2321,21 +2359,19 @@ fn merge_back_fanout_worktrees(
         if agent_id.is_empty() {
             continue;
         }
-        match guard.collect_patch() {
-            Ok(None) => {}
-            Ok(Some(patch)) => {
-                if let Err(err) = provider.apply_patch(&patch) {
-                    errors.push(json!({
-                        "agentId": agent_id,
-                        "error": format!("worktree merge-back failed: {err}"),
-                    }));
-                }
-            }
-            Err(err) => errors.push(json!({
-                "agentId": agent_id,
-                "error": format!("collecting worktree changes failed: {err}"),
-            })),
-        }
+        let failure = match guard.collect_patch() {
+            Ok(None) => continue,
+            Ok(Some(patch)) => match provider.apply_patch(&patch) {
+                Ok(()) => continue,
+                Err(err) => format!("worktree merge-back failed: {err}"),
+            },
+            Err(err) => format!("collecting worktree changes failed: {err}"),
+        };
+        guard.settle(false);
+        errors.push(json!({
+            "agentId": agent_id,
+            "error": format!("{failure} (the work is in {})", guard.path().display()),
+        }));
     }
 }
 #[cfg(test)]
