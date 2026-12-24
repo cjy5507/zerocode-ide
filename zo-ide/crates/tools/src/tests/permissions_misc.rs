@@ -577,6 +577,35 @@ fn the_enforcer_reports_what_each_mode_permits() {
     );
 }
 
+/// A permission rule knows a call by the fields its tool reads. A tool ignores a
+/// field it does not declare, so one that a rule read instead would hide from it
+/// what the call does. A tool that declares one of these fields and has no row
+/// in the policy's `fields_read_by` fails here.
+#[test]
+fn a_rule_knows_a_call_by_the_fields_its_tool_declares() {
+    const READ_BY_RULES: [&str; 15] = [
+        "command", "path", "file_path", "filePath", "notebook_path", "notebookPath", "url", "pattern", "code",
+        "message", "action", "subagent_type", "slug", "name", "skill",
+    ];
+    for spec in mvp_tool_specs() {
+        let declared = |field: &str| spec.input_schema["properties"].get(field).is_some();
+        if !READ_BY_RULES.iter().any(|field| declared(field)) {
+            continue;
+        }
+        let deny = vec![format!("{}(marker)", spec.name)];
+        let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess)
+            .with_permission_rules(&RuntimePermissionRuleConfig::new(Vec::new(), deny, Vec::new()));
+        for field in READ_BY_RULES {
+            let sent = json!({ field: "marker" });
+            // `file_path` is the file tools' `path`; an agent's `name` is a label.
+            let read = core_types::tool_names::input_from_wire(spec.name, &sent).unwrap_or_else(|| sent.clone());
+            let known = READ_BY_RULES.iter().any(|field| declared(field) && read.get(field).is_some())
+                && (spec.name, field) != ("Agent", "name");
+            assert_eq!(policy.deny_reason(spec.name, &sent.to_string()).is_some(), known, "{} {sent}", spec.name);
+        }
+    }
+}
+
 // --- SendMessage tool tests ---
 
 #[test]
