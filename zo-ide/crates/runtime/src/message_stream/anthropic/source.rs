@@ -1,10 +1,7 @@
 //! Async event sources feeding the Anthropic `parser`.
 //!
-//! L1 only had a synchronous (pre-loaded) source: tests pushed a
-//! `Vec<StreamEvent>` through [`super::parser::parse_stream`] and the
-//! adapter drained it. L7b adds a real HTTP path on top of the same
-//! parser by routing every event through this async [`EventSource`]
-//! seam.
+//! The parser pulls every event through [`EventSource`]: from the live HTTP
+//! stream in a session, from a list in the tests.
 //!
 //! Living standard:
 //!
@@ -47,13 +44,12 @@ pub trait EventSource: Send {
 }
 
 // ============================================================================
-// In-memory iterator source (used by L1 + tests)
+// In-memory source (tests)
 // ============================================================================
 
 /// In-memory [`EventSource`] backed by a `Vec<StreamEvent>`.
 ///
-/// Used by the legacy preloaded constructor and by every fixture-based
-/// test that does not need a real HTTP transport.
+/// Used by the tests, which need no real HTTP transport.
 #[derive(Debug)]
 pub struct VecSource {
     events: std::collections::VecDeque<StreamEvent>,
@@ -88,7 +84,7 @@ impl EventSource for VecSource {
 ///
 /// Each `next_event` call awaits one decoded SSE frame. Transport and
 /// parse failures from the `api` crate are mapped onto
-/// [`StreamError::Transport`]. Cancellation is observed at the
+/// [`StreamError::ClassifiedTransport`]. Cancellation is observed at the
 /// downstream channel boundary inside the parser — when the
 /// `RenderBlock` receiver drops, the parser stops calling
 /// `next_event`, the `MessageStream` falls out of scope, and reqwest

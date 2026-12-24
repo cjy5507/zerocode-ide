@@ -502,7 +502,7 @@ pub trait ApiClient {
 
 /// Asynchronous streaming API seam used by
 /// [`super::ConversationRuntime::run_turn_streaming`] when a live provider
-/// stack (`AnthropicStream` / SSE `EventSource`) is wired in.
+/// stack (an SSE `EventSource`) is wired in.
 ///
 /// The seam exists so that a single HTTP turn can produce **both**:
 ///

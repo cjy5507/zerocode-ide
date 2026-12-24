@@ -1,9 +1,7 @@
-//! L7c-1b — seam test for `AnthropicStream::parse_source_with_events`.
+//! `parse_stream_async_with_events`: the two views one reading of the stream
+//! gives.
 //!
-//! Verifies that the new parser variant produces:
-//!
-//! 1. A `RenderBlock` stream **byte-equivalent** to the existing
-//!    `parse_source` path (the TUI feel is unchanged).
+//! 1. The `RenderBlock` stream the TUI draws.
 //! 2. The `AssistantEvent` sequence
 //!    `ConversationRuntime::run_turn_streaming`'s bookkeeping path
 //!    (`build_assistant_message`) reads.
@@ -18,7 +16,7 @@ use api::{
     MessageDelta, MessageDeltaEvent, MessageResponse, MessageStartEvent, MessageStopEvent,
     OutputContentBlock, StreamEvent, Usage,
 };
-use runtime::message_stream::anthropic::AnthropicStream;
+use runtime::message_stream::anthropic::parser::parse_stream_async_with_events;
 use runtime::message_stream::anthropic::source::VecSource;
 use runtime::message_stream::{BlockIdGen, RenderBlock};
 use runtime::{AssistantEvent, OutputTokensDetails, TokenUsage};
@@ -115,7 +113,7 @@ fn input_json_delta(index: u32, partial_json: &str) -> StreamEvent {
     })
 }
 
-/// Drive the L7c-1b helper once and collect both streams.
+/// Drive the parser once and collect both streams.
 async fn drive(events: Vec<StreamEvent>) -> (Vec<RenderBlock>, Vec<AssistantEvent>) {
     let (tx, mut rx) = mpsc::channel::<RenderBlock>(64);
     let ids = BlockIdGen::default();
@@ -126,30 +124,11 @@ async fn drive(events: Vec<StreamEvent>) -> (Vec<RenderBlock>, Vec<AssistantEven
         }
         out
     });
-    let outputs = AnthropicStream::parse_source_with_events(VecSource::new(events), tx, ids)
+    let outputs = parse_stream_async_with_events(VecSource::new(events), tx, ids)
         .await
-        .expect("parse_source_with_events");
+        .expect("parse_stream_async_with_events");
     let blocks = collector.await.expect("drain render blocks");
     (blocks, outputs.events)
-}
-
-/// Mirror collector driven through `parse_source` (RenderBlock-only).
-/// Used to assert the `RenderBlock` stream emitted by
-/// `parse_source_with_events` is byte-equivalent to the L7b path.
-async fn drive_render_only(events: Vec<StreamEvent>) -> Vec<RenderBlock> {
-    let (tx, mut rx) = mpsc::channel::<RenderBlock>(64);
-    let ids = BlockIdGen::default();
-    let collector = tokio::spawn(async move {
-        let mut out = Vec::new();
-        while let Some(block) = rx.recv().await {
-            out.push(block);
-        }
-        out
-    });
-    AnthropicStream::parse_source(VecSource::new(events), tx, ids)
-        .await
-        .expect("parse_source");
-    collector.await.expect("drain render blocks")
 }
 
 /// A non-streaming response folded into a synthetic `message_start`: the whole
@@ -267,41 +246,6 @@ async fn message_delta_thought_signature_emits_provider_state_event() {
         AssistantEvent::ProviderState(state)
             if state.as_gemini_thought_signature() == Some("SIG_STREAM")
     )));
-}
-
-#[tokio::test]
-async fn render_block_stream_is_byte_equivalent_to_parse_source() {
-    crate::trace_root::isolate();
-    let scenario = vec![
-        message_start(),
-        text_start(0),
-        text_delta(0, "Hello, "),
-        text_delta(0, "world!"),
-        block_stop(0),
-        message_delta(5),
-        StreamEvent::MessageStop(MessageStopEvent {}),
-    ];
-
-    let legacy_blocks = drive_render_only(scenario.clone()).await;
-    let (new_blocks, _events) = drive(scenario).await;
-
-    // `parse_source_with_events` additionally emits a live `RenderBlock::Usage`
-    // ctx snapshot at `message_start` — it updates the HUD ledger, never the
-    // transcript (see the type's doc comment). Filter those out: the
-    // *transcript* render stream must stay byte-identical to the L7b path.
-    let new_transcript_blocks: Vec<_> = new_blocks
-        .into_iter()
-        .filter(|block| !matches!(block, RenderBlock::Usage { .. }))
-        .collect();
-
-    // `RenderBlock` does not derive `PartialEq` (it carries
-    // provider-opaque payload variants); compare via the `Debug`
-    // projection, which is structurally exhaustive and stable.
-    assert_eq!(
-        format!("{legacy_blocks:#?}"),
-        format!("{new_transcript_blocks:#?}"),
-        "parse_source_with_events must emit a byte-equivalent transcript RenderBlock stream"
-    );
 }
 
 #[tokio::test]

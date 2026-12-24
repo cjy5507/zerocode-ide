@@ -1,7 +1,7 @@
 //! L7b — Anthropic HTTP SSE wiring tests.
 //!
 //! These tests exercise the production parser code path
-//! ([`runtime::message_stream::anthropic::parser::parse_stream_async`])
+//! ([`parse_stream_async_with_events`])
 //! by feeding fixture SSE bytes through the same `api::SseParser` the
 //! live HTTP source uses, then handing the resulting events to an
 //! [`EventSource`] implementation.
@@ -17,9 +17,9 @@
 //! 2. `bash_tool_use_promotes_to_typed_preview` — `tool_use` SSE with
 //!    `input_json_delta` chunks produces a `ToolPreview::Bash`, NOT
 //!    `ToolPreview::Generic`.
-//! 3. `unrecovered_disconnect_closes_open_blocks_before_surfacing_transport_error`
-//!    — a partial prefix followed by a failure the reconnects cannot
-//!    rescue closes the open blocks and surfaces `StreamError::Transport`.
+//! 3. `disconnect_closes_open_blocks_before_surfacing_transport_error` — a
+//!    partial prefix followed by a failure closes the open blocks and
+//!    surfaces `StreamError::Transport`.
 //! 4. `dropped_receiver_aborts_promptly` — the parser stops as soon
 //!    as the `RenderBlock` receiver is dropped, in bounded time, with
 //!    no panic.
@@ -31,8 +31,8 @@ use api::{SseParser, StreamEvent};
 use runtime::message_stream::provider::StreamError;
 use runtime::message_stream::{
     anthropic::{
+        parser::parse_stream_async_with_events,
         source::{EventSource, VecSource},
-        AnthropicStream,
     },
     BlockIdGen, RenderBlock, ToolCallStatus, ToolPreview,
 };
@@ -73,13 +73,13 @@ async fn text_only_stream_translates_to_text_render_blocks() {
     let (tx, mut rx) = mpsc::channel::<RenderBlock>(64);
     let ids = BlockIdGen::default();
     let task = tokio::spawn(async move {
-        AnthropicStream::parse_source(VecSource::new(events), tx, ids)
+        parse_stream_async_with_events(VecSource::new(events), tx, ids)
             .await
             .expect("parse should succeed")
     });
 
     let blocks = drain(&mut rx).await;
-    let summary = task.await.expect("join");
+    let summary = task.await.expect("join").summary;
     assert_eq!(summary.stop_reason.as_deref(), Some("end_turn"));
     assert_eq!(summary.input_tokens, 12);
     assert_eq!(summary.output_tokens, 7);
@@ -110,13 +110,13 @@ async fn bash_tool_use_promotes_to_typed_preview() {
     let (tx, mut rx) = mpsc::channel::<RenderBlock>(64);
     let ids = BlockIdGen::default();
     let task = tokio::spawn(async move {
-        AnthropicStream::parse_source(VecSource::new(events), tx, ids)
+        parse_stream_async_with_events(VecSource::new(events), tx, ids)
             .await
             .expect("parse should succeed")
     });
 
     let blocks = drain(&mut rx).await;
-    let summary = task.await.expect("join");
+    let summary = task.await.expect("join").summary;
     assert_eq!(summary.stop_reason.as_deref(), Some("tool_use"));
 
     let tool_calls: Vec<_> = blocks
@@ -150,9 +150,8 @@ async fn bash_tool_use_promotes_to_typed_preview() {
     }
 }
 
-/// A stream that dies mid-turn and never comes back: it yields `prefix`, then
-/// fails every later poll, so the parser's in-place reconnect budget is
-/// exhausted instead of the source quietly recovering.
+/// A stream that dies mid-turn: it yields `prefix`, then fails every later
+/// poll.
 struct NeverRecoveringSource {
     prefix: VecDeque<StreamEvent>,
 }
@@ -182,15 +181,11 @@ impl EventSource for NeverRecoveringSource {
     }
 }
 
-/// A disconnect the reconnects cannot rescue still has to leave the TUI
-/// consistent: every block open when the stream died gets its `done` sentinel
-/// before the transport error propagates, so nothing renders as a live block
-/// forever. Retry *counting* is unit-covered in `parser.rs`; this pins the
-/// end-to-end contract on fixture-derived events.
-///
-/// Runs in real time: the reconnect backoff sleeps 1s + 3s before giving up.
+/// A disconnect still has to leave the TUI consistent: every block open when
+/// the stream died gets its `done` sentinel before the transport error
+/// propagates, so nothing renders as a live block forever.
 #[tokio::test]
-async fn unrecovered_disconnect_closes_open_blocks_before_surfacing_transport_error() {
+async fn disconnect_closes_open_blocks_before_surfacing_transport_error() {
     let prefix = load_fixture("text_only.sse")
         .into_iter()
         .take(3) // message_start, content_block_start, one delta
@@ -199,7 +194,7 @@ async fn unrecovered_disconnect_closes_open_blocks_before_surfacing_transport_er
     let (tx, mut rx) = mpsc::channel::<RenderBlock>(64);
     let ids = BlockIdGen::default();
     let task = tokio::spawn(async move {
-        AnthropicStream::parse_source(NeverRecoveringSource::new(prefix), tx, ids).await
+        parse_stream_async_with_events(NeverRecoveringSource::new(prefix), tx, ids).await
     });
 
     let blocks = drain(&mut rx).await;
@@ -207,7 +202,7 @@ async fn unrecovered_disconnect_closes_open_blocks_before_surfacing_transport_er
 
     assert!(
         matches!(result, Err(StreamError::Transport(_))),
-        "reconnects are bounded, so the disconnect must propagate; got {result:?}"
+        "the disconnect must propagate; got {result:?}"
     );
     assert!(
         blocks
@@ -264,7 +259,7 @@ async fn dropped_receiver_aborts_promptly() {
     let (tx, mut rx) = mpsc::channel::<RenderBlock>(2);
     let ids = BlockIdGen::default();
     let task = tokio::spawn(async move {
-        AnthropicStream::parse_source(VecSource::new(events), tx, ids).await
+        parse_stream_async_with_events(VecSource::new(events), tx, ids).await
     });
 
     // Pull a couple of blocks then drop the receiver.

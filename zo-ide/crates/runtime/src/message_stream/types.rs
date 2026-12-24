@@ -4,8 +4,8 @@
 //! These are a verbatim implementation of the contract defined in
 //! `.zo/contracts/render_block.rs`. See `code-rules.md` R1: nothing
 //! below the `tui/` boundary may reference Anthropic- or `OpenAI`-specific
-//! wire types. All adapters (`anthropic/`, and in the future `codex/`)
-//! translate their native events into these variants.
+//! wire types. The parser in `anthropic/` translates the wire events into
+//! these variants.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

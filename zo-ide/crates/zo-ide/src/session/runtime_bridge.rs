@@ -5,7 +5,7 @@
 //! plus the per-turn parameters needed to lower a runtime
 //! [`ApiRequest`] into the provider-neutral
 //! [`api::MessageRequest`] wire shape, then drives a fresh
-//! `HttpSource` through `parse_source_with_events` so a single SSE pass
+//! `HttpSource` through `parse_stream_async_with_events` so a single SSE pass
 //! feeds both the TUI render channel **and** the runtime's
 //! `AssistantEvent` bookkeeping in one shot.
 //!
@@ -31,7 +31,7 @@ use std::pin::Pin;
 
 use api::{AuthRoute, ApiError, MessageRequest, ProviderClient, ProviderErrorClass, ToolChoice};
 use runtime::message_stream::StreamError;
-use runtime::message_stream::anthropic::AnthropicStream;
+use runtime::message_stream::anthropic::parser::parse_stream_async_with_events;
 use runtime::message_stream::anthropic::source::HttpSource;
 use runtime::message_stream::{BlockId, BlockIdGen, RenderBlock, SystemLevel};
 use runtime::{ApiRequest, AssistantEvent, AsyncApiClient, RuntimeError};
@@ -359,7 +359,7 @@ pub fn split_system_with_identity(system_text: &str) -> Vec<api::SystemBlock> {
 /// 2. Calling `client.stream_message(..)` to obtain a live
 ///    `api::MessageStream`.
 /// 3. Wrapping the stream in [`HttpSource`] and feeding it through
-///    [`AnthropicStream::parse_source_with_events`] so the same SSE
+///    [`parse_stream_async_with_events`] so the same SSE
 ///    pass populates both the TUI `render_tx` channel and the
 ///    `AssistantEvent` bookkeeping the runtime needs.
 #[derive(Clone)]
@@ -628,7 +628,7 @@ impl AsyncApiClient for LiveAsyncApiClient {
 
             let source = HttpSource::new(stream);
 
-            let mut events = AnthropicStream::parse_source_with_events(source, render_tx, ids)
+            let mut events = parse_stream_async_with_events(source, render_tx, ids)
                 .await
                 .map_err(|err| RuntimeBridgeError::from_stream_error(&err))?
                 .events;

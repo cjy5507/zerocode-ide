@@ -1,7 +1,7 @@
-//! Snapshot tests for the Anthropic `message_stream` adapter.
+//! Snapshot tests for the `message_stream` parser.
 //!
 //! Each test feeds a canned sequence of `api::StreamEvent`s into the
-//! adapter and asserts the resulting provider-neutral `RenderBlock`
+//! parser and asserts the resulting provider-neutral `RenderBlock`
 //! sequence. The tests cover:
 //!
 //! * Plain text deltas (including multi-chunk streaming).
@@ -22,20 +22,20 @@ use api::{
 };
 use runtime::message_stream::{
     anthropic::{
-        parser::render_tool_result,
+        parser::{parse_stream_async_with_events, render_tool_result},
+        source::VecSource,
         tools::{
             format_bash_result, format_edit_result, format_generic_result, format_glob_result,
             format_grep_result, format_read_result, format_tool_result, format_write_result,
             preview_tool_input,
         },
-        AnthropicStream,
     },
     BashResult, BlockIdGen, DiffLineKind, RenderBlock, ToolCallStatus, ToolPreview, ToolResultBody,
 };
 use serde_json::json;
 use tokio::sync::mpsc;
 
-/// Collect every `RenderBlock` emitted by the adapter for a given
+/// Collect every `RenderBlock` emitted by the parser for a given
 /// canned event sequence.
 async fn drive(
     events: Vec<StreamEvent>,
@@ -49,9 +49,11 @@ async fn drive(
         }
         out
     });
-    let summary = AnthropicStream::parse(events, tx, ids).await.unwrap();
+    let outputs = parse_stream_async_with_events(VecSource::new(events), tx, ids)
+        .await
+        .unwrap();
     let blocks = collector.await.unwrap();
-    (blocks, summary)
+    (blocks, outputs.summary)
 }
 
 fn fake_message_start() -> StreamEvent {
