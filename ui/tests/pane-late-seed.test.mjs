@@ -70,6 +70,7 @@ function windowAnswering(...functions) {
        owns: (term, card) => card === "term:" + term || card.startsWith("sub:" + term + ":"),
      });
      const paneAutonomy = paneLifecycle.map("paneAutonomy");
+     const paneChoices = paneLifecycle.set("paneChoices");
      const hookStamps = paneLifecycle.map("hookStamps");
      const hookStates = paneHookStates();
      const WIRE_CARD_PREFIX = "wire:";
@@ -91,18 +92,19 @@ function windowAnswering(...functions) {
 }
 
 test("a snapshot answered after a pane ended does not bring it back, even with a stamp that looks new, and the live neighbours are applied", async () => {
-  const w = windowAnswering("refreshPaneAgentSnapshot", "reconcilePaneAgentSnapshot", "rememberPaneAutonomy");
-  w.run('hookStates.set(7, "working"); hookStates.observe(7, 900); hookStamps.set(7, 1);');
+  const w = windowAnswering("refreshPaneAgentSnapshot", "reconcilePaneAgentSnapshot", "rememberPaneAutonomy", "notePaneChoices");
+  w.run('hookStates.set(7, "working"); hookStates.observe(7, 900); hookStamps.set(7, 1); notePaneChoices([7]);');
 
   const refreshing = w.context.refreshPaneAgentSnapshot();
   w.ends(7);
   assert.equal(w.run("hookStates.observedAt(7)"), 0, "disposing cleared the clock that would have refused an old stamp");
   w.answer("pane_agents", [
-    { term: 7, agent: "codex", state: "done", at: 300, state_started_at: 250 },
-    { term: 8, agent: "claude", state: "working", at: 400, state_started_at: 350 },
+    { term: 7, agent: "codex", state: "done", at: 300, state_started_at: 250, choice: true },
+    { term: 8, agent: "claude", state: "working", at: 400, state_started_at: 350, choice: true },
   ]);
   await refreshing;
 
+  assert.deepEqual(plain(w.run("[...paneChoices]")), [8], "only a pane that stands waits at its agent's choice");
   assert.equal(w.run("hookStates.get(7)"), undefined);
   assert.equal(w.run("hookStamps.get(7)"), undefined);
   assert.equal(w.run("hookStates.observedAt(7)"), 0);
@@ -116,7 +118,7 @@ test("a snapshot answered after a pane ended does not bring it back, even with a
 
 test("a snapshot's agent this window holds no tab for is still applied and still offered to adoption", async () => {
   // Never ended, never had a tab: the backend's own. Filtering by tab would lose it.
-  const w = windowAnswering("refreshPaneAgentSnapshot", "reconcilePaneAgentSnapshot", "rememberPaneAutonomy");
+  const w = windowAnswering("refreshPaneAgentSnapshot", "reconcilePaneAgentSnapshot", "rememberPaneAutonomy", "notePaneChoices");
   const refreshing = w.context.refreshPaneAgentSnapshot();
   w.answer("pane_agents", [{ term: 9, agent: "claude", state: "working", at: 500, state_started_at: 450 }]);
   await refreshing;
@@ -220,7 +222,7 @@ test("a seed whose question fails is a quiet failure, and leaves no fence open",
 });
 
 test("a snapshot that fails once may be asked again", async () => {
-  const w = windowAnswering("refreshPaneAgentSnapshot", "reconcilePaneAgentSnapshot", "rememberPaneAutonomy");
+  const w = windowAnswering("refreshPaneAgentSnapshot", "reconcilePaneAgentSnapshot", "rememberPaneAutonomy", "notePaneChoices");
   const first = w.context.refreshPaneAgentSnapshot();
   const overlapping = w.context.refreshPaneAgentSnapshot();
   w.refuse("pane_agents", new Error("closing"));

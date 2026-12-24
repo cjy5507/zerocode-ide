@@ -4170,6 +4170,9 @@ pub(super) struct BootReport {
     /// 읽기 시작한 화면을 빼앗는 것이다.
     pub(super) onboarding: zerocode_core::Onboarding,
     pub(super) last_crash: Option<crash::LastCrash>,
+    /// How many stored conversations this machine wakes at once behind the
+    /// tab in front ([`crate::low_memory::stored_wake_lanes`]).
+    pub(super) stored_wake_lanes: usize,
 }
 
 /// The checked-out branch, read from `HEAD` without spawning git.

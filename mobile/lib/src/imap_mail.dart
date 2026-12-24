@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'gmail_preview.dart' show truncateUtf8;
+import 'proactive_alerts.dart' show AssistantNative;
 import 'store.dart';
 
 /// Why a direct TLS IMAP email configuration or operation failed.
@@ -51,6 +52,9 @@ const _maxEmailLength = 254;
 const _maxHostLength = 253;
 const _maxBodyBytes = 8000;
 const _maxResponseBytes = 512 * 1024;
+
+// A mail's words come before its attachments.
+const _maxTextBytes = 128 * 1024;
 const _maxHeaderRunes = 512;
 
 final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
@@ -64,6 +68,8 @@ final _uidToken = RegExp(r'\bUID\s+(\d+)\b', caseSensitive: false);
 final _existsLine = RegExp(r'^\*\s+(\d+)\s+EXISTS\b', caseSensitive: false);
 final _rfc2047Word = RegExp(r'=\?([^?\s]+)\?([BbQq])\?([^?\s]*)\?=');
 final _adjacentRfc2047 = RegExp(r'\?=\s+=\?');
+final _folded = RegExp(r'\n[ \t]+');
+final _hexByte = RegExp(r'=([0-9A-Fa-f]{2})');
 
 bool isValidImapEmail(String email) {
   final trimmed = email.trim();
@@ -141,13 +147,6 @@ class ImapAccountConfig {
   final String email;
   final String host;
   final int port;
-
-  Map<String, Object?> toPublicJson() => {
-    'preset': preset,
-    'email': email,
-    'host': host,
-    'port': port,
-  };
 
   Map<String, Object?> toJson() => {
     'v': 1,
@@ -232,9 +231,12 @@ class ImapMailClient {
   ImapMailClient({
     Future<Socket> Function(String host, int port, Duration timeout)? connect,
     this.timeout = const Duration(seconds: 20),
-  }) : _connect = connect ?? ((host, port, timeout) => SecureSocket.connect(host, port, timeout: timeout));
+    AssistantNative native = const AssistantNative(),
+  }) : _native = native,
+       _connect = connect ?? ((host, port, timeout) => SecureSocket.connect(host, port, timeout: timeout));
 
   final Future<Socket> Function(String host, int port, Duration timeout) _connect;
+  final AssistantNative _native;
   final Duration timeout;
 
   Future<void> testConnection(ImapAccountConfig config, String password) async {
@@ -280,7 +282,7 @@ class ImapMailClient {
         final uid = item.uid;
         if (uid == null || !_uidPattern.hasMatch(uid)) continue;
         final headerBytes = item.headerBytes ?? const <int>[];
-        final headers = _parseHeaders(utf8.decode(headerBytes, allowMalformed: true));
+        final headers = await _parseHeaders(utf8.decode(headerBytes, allowMalformed: true), _native);
         rows.add({
           'uid': uid,
           'from': headers['from'] ?? '',
@@ -308,7 +310,8 @@ class ImapMailClient {
 
       final fetchTag = nextTag();
       conn.writeLine(
-        '$fetchTag UID FETCH $uid (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)] BODY.PEEK[TEXT])',
+        '$fetchTag UID FETCH $uid (BODY.PEEK[HEADER.FIELDS '
+        '(FROM SUBJECT DATE CONTENT-TYPE CONTENT-TRANSFER-ENCODING)] BODY.PEEK[TEXT]<0.$_maxTextBytes>)',
       );
       final fetch = await conn.readCommand(fetchTag);
       if (!fetch.ok) throw const ImapError('connect-failed');
@@ -316,19 +319,21 @@ class ImapMailClient {
       final item = fetch.fetches.where((f) => f.uid == uid).firstOrNull ?? fetch.fetches.firstOrNull;
       if (item == null) throw const ImapError('connect-failed');
 
-      final headers = _parseHeaders(utf8.decode(item.headerBytes ?? const <int>[], allowMalformed: true));
-      final rawText = utf8.decode(item.textBytes ?? const <int>[], allowMalformed: true);
-      final decodedBody = _decodeBody(rawText);
-      final truncatedText = truncateUtf8(decodedBody, _maxBodyBytes);
-      final truncated = utf8.encode(decodedBody).length > _maxBodyBytes;
+      final head = item.headerBytes ?? const <int>[];
+      final headers = await _parseHeaders(utf8.decode(head, allowMalformed: true), _native);
+      final body = item.textBytes ?? const <int>[];
+      final found = _textOf(_unfold(latin1.decode(head)), latin1.decode(body).replaceAll('\r\n', '\n'));
+      var text = found == null ? '' : await _native.words(found.bytes, found.charset);
+      if (_looksHtml(text)) text = _stripHtml(text);
+      text = _sanitizePlainText(text);
 
       return {
         'uid': uid,
         'from': headers['from'] ?? '',
         'subject': headers['subject'] ?? '',
         'date': headers['date'] ?? '',
-        'text': truncatedText,
-        'truncated': truncated,
+        'text': truncateUtf8(text, _maxBodyBytes),
+        'truncated': body.length >= _maxTextBytes && (found?.last ?? true) || utf8.encode(text).length > _maxBodyBytes,
       };
     });
   }
@@ -584,63 +589,52 @@ class _ImapConn {
   }
 }
 
-Map<String, String> _parseHeaders(String raw) {
-  final unfolded = raw.replaceAll('\r\n', '\n').replaceAll(RegExp(r'\n[ \t]+'), ' ');
+String _unfold(String raw) => raw.replaceAll('\r\n', '\n').replaceAll(_folded, ' ');
+
+Future<Map<String, String>> _parseHeaders(String raw, AssistantNative phone) async {
   final out = <String, String>{};
-  for (final line in unfolded.split('\n')) {
+  for (final line in _unfold(raw).split('\n')) {
     final colon = line.indexOf(':');
     if (colon <= 0) continue;
     final name = line.substring(0, colon).trim().toLowerCase();
     if (name != 'from' && name != 'subject' && name != 'date') continue;
     final rawValue = line.substring(colon + 1).trim();
-    out[name] = _sanitizeHeaderValue(_decodeRfc2047(rawValue));
+    out[name] = _sanitizeHeaderValue(await _decodeRfc2047(rawValue, phone));
   }
   return out;
 }
 
-String _decodeRfc2047(String input) {
-  final collapsed = input.replaceAll(_adjacentRfc2047, '?==?');
-  return collapsed.replaceAllMapped(_rfc2047Word, (match) {
-    final charset = match.group(1)!.toLowerCase();
-    final encoding = match.group(2)!.toUpperCase();
-    final payload = match.group(3)!;
+Future<String> _decodeRfc2047(String input, AssistantNative phone) async {
+  final text = input.replaceAll(_adjacentRfc2047, '?==?');
+  final out = StringBuffer();
+  var at = 0;
+  for (final word in _rfc2047Word.allMatches(text)) {
+    out.write(text.substring(at, word.start));
+    at = word.end;
+    final payload = word.group(3)!;
     try {
-      final Uint8List bytes;
-      if (encoding == 'B') {
-        bytes = base64.decode(base64.normalize(payload));
-      } else {
-        bytes = _decodeQWord(payload);
-      }
-      if (charset == 'iso-8859-1' || charset == 'latin1' || charset == 'latin-1') {
-        return latin1.decode(bytes);
-      }
-      return utf8.decode(bytes, allowMalformed: true);
+      final bytes = word.group(2)!.toUpperCase() == 'B' ? _base64(payload) : _quotedPrintable(payload.replaceAll('_', ' '));
+      out.write(await phone.words(bytes, word.group(1)));
     } catch (_) {
-      return match.group(0)!;
-    }
-  });
-}
-
-Uint8List _decodeQWord(String payload) {
-  final out = <int>[];
-  for (var i = 0; i < payload.length; i++) {
-    final code = payload.codeUnitAt(i);
-    if (code == 0x5F /* _ */ ) {
-      out.add(0x20);
-    } else if (code == 0x3D /* = */ && i + 2 < payload.length) {
-      final hex = int.tryParse(payload.substring(i + 1, i + 3), radix: 16);
-      if (hex != null) {
-        out.add(hex);
-        i += 2;
-      } else {
-        out.add(code);
-      }
-    } else {
-      out.add(code);
+      out.write(word.group(0));
     }
   }
-  return Uint8List.fromList(out);
+  out.write(text.substring(at));
+  return out.toString();
 }
+
+/// What was read of it: a mail may be cut anywhere.
+List<int> _base64(String text) {
+  final clean = text.replaceAll(RegExp(r'[^A-Za-z0-9+/]'), '');
+  return base64.decode(base64.normalize(clean.length % 4 == 1 ? clean.substring(0, clean.length - 1) : clean));
+}
+
+/// `=XX` is a byte, and `=` at the end of a line joins it to the next.
+List<int> _quotedPrintable(String text) => latin1.encode(
+  text
+      .replaceAll('=\n', '')
+      .replaceAllMapped(_hexByte, (byte) => String.fromCharCode(int.parse(byte.group(1)!, radix: 16))),
+);
 
 String _sanitizeHeaderValue(String value) {
   final buffer = StringBuffer();
@@ -659,98 +653,44 @@ String _sanitizeHeaderValue(String value) {
   return buffer.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
 }
 
-String _decodeBody(String raw) {
-  final normalized = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+typedef _Text = ({List<int> bytes, String? charset, bool html, bool last});
 
-  // If BODY[TEXT] holds a MIME multipart payload, try to extract text/plain
-  // (or fallback text/html) with its part transfer encoding.
-  final mimeExtracted = _extractMimeText(normalized);
-  var text = mimeExtracted ?? normalized;
-
-  if (mimeExtracted == null) {
-    if (_looksBase64(text)) {
-      final decoded = _tryDecodeBase64Text(text);
-      if (decoded != null) text = decoded;
-    } else if (_looksQuotedPrintable(text)) {
-      text = _decodeQuotedPrintable(text);
-    }
+/// The text of a mail part, one letter a byte: its own, or that of the parts
+/// inside it. Plain text goes before HTML, and an attachment has none. The
+/// [last] one runs to the end of [body], where a long mail is cut.
+_Text? _textOf(String head, String body) {
+  String? field(String name) =>
+      RegExp('^$name:\\s*([^;\\s]+)', multiLine: true, caseSensitive: false).firstMatch(head)?.group(1)?.toLowerCase();
+  String? setting(String name) {
+    final match = RegExp('\\b$name=(?:"([^"]*)"|([^;\\s]+))', caseSensitive: false).firstMatch(head);
+    return match?.group(1) ?? match?.group(2);
   }
 
-  if (_looksHtml(text)) {
-    text = _stripHtml(text);
-  }
-  return _sanitizePlainText(text);
-}
-
-String? _extractMimeText(String raw) {
-  final boundaryMatch = RegExp(r'^--([^\s-]+)\n', multiLine: true).firstMatch(raw);
-  if (boundaryMatch == null) return null;
-  final boundary = '--${boundaryMatch.group(1)!}';
-  final parts = raw.split(boundary);
-  String? htmlCandidate;
-  for (final part in parts.skip(1)) {
-    if (part.startsWith('--')) break;
-    final splitAt = part.indexOf('\n\n');
-    if (splitAt < 0) continue;
-    final headerBlock = part.substring(0, splitAt).toLowerCase();
-    var body = part.substring(splitAt + 2);
-    if (headerBlock.contains('content-disposition: attachment')) continue;
-
-    if (headerBlock.contains('content-transfer-encoding: base64')) {
-      body = _tryDecodeBase64Text(body) ?? body;
-    } else if (headerBlock.contains('content-transfer-encoding: quoted-printable')) {
-      body = _decodeQuotedPrintable(body);
+  if (field('content-disposition') == 'attachment') return null;
+  final type = field('content-type') ?? 'text/plain';
+  if (type.startsWith('multipart/')) {
+    _Text? html;
+    final parts = '\n$body'.split('\n--${setting('boundary')}');
+    for (var i = 1; i < parts.length; i++) {
+      final part = parts[i];
+      final at = part.indexOf('\n\n');
+      if (part.startsWith('--') || at < 0) continue;
+      final inner = _textOf(_unfold(part.substring(0, at)), part.substring(at + 2));
+      if (inner == null || !inner.bytes.any((byte) => byte > 32)) continue;
+      final (:bytes, :charset, html: isHtml, :last) = inner;
+      final text = (bytes: bytes, charset: charset, html: isHtml, last: last && i == parts.length - 1);
+      if (!text.html) return text;
+      html ??= text;
     }
-
-    if (headerBlock.contains('content-type: text/plain') ||
-        (!headerBlock.contains('content-type:') && !headerBlock.contains('text/html'))) {
-      return body;
-    }
-    if (headerBlock.contains('content-type: text/html') && htmlCandidate == null) {
-      htmlCandidate = body;
-    }
+    return html;
   }
-  return htmlCandidate;
-}
-
-bool _looksBase64(String text) {
-  final lines = text.trim().split('\n');
-  if (lines.isEmpty) return false;
-  final compact = lines.map((l) => l.trim()).join();
-  if (compact.length < 16 || compact.length % 4 != 0) return false;
-  return RegExp(r'^[A-Za-z0-9+/]+=*$').hasMatch(compact) && lines.every((l) => !l.contains(' '));
-}
-
-String? _tryDecodeBase64Text(String raw) {
-  final compact = raw.replaceAll(_whitespace, '');
-  if (compact.isEmpty) return null;
-  try {
-    final bytes = base64.decode(base64.normalize(compact));
-    return utf8.decode(bytes, allowMalformed: true);
-  } catch (_) {
-    return null;
-  }
-}
-
-bool _looksQuotedPrintable(String text) =>
-    text.contains('=\n') || RegExp(r'=[0-9A-Fa-f]{2}').allMatches(text).length >= 2;
-
-String _decodeQuotedPrintable(String text) {
-  final unfolded = text.replaceAll('=\n', '');
-  final bytes = <int>[];
-  for (var i = 0; i < unfolded.length; i++) {
-    final code = unfolded.codeUnitAt(i);
-    if (code == 0x3D /* = */ && i + 2 < unfolded.length) {
-      final hex = int.tryParse(unfolded.substring(i + 1, i + 3), radix: 16);
-      if (hex != null) {
-        bytes.add(hex);
-        i += 2;
-        continue;
-      }
-    }
-    bytes.addAll(utf8.encode(unfolded[i]));
-  }
-  return utf8.decode(bytes, allowMalformed: true);
+  if (type != 'text/plain' && type != 'text/html') return null;
+  final bytes = switch (field('content-transfer-encoding')) {
+    'base64' => _base64(body),
+    'quoted-printable' => _quotedPrintable(body),
+    _ => latin1.encode(body),
+  };
+  return (bytes: bytes, charset: setting('charset'), html: type == 'text/html', last: true);
 }
 
 bool _looksHtml(String text) => RegExp(r'<(?:!doctype|html|body|div|p|br|table|span)\b', caseSensitive: false).hasMatch(text);

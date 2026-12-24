@@ -215,14 +215,10 @@ class _ModelServerSheetState extends State<ModelServerSheet> {
         'format' || 'body' => words('server.errorFormat'),
         'timeout' => words('server.errorTimeout'),
         'network' => words('server.errorUnreachable'),
-        'redirect' => words('server.errorCheckFailed'),
+        'tls' => words('server.errorTls'),
         _ => words('server.errorCheckFailed'),
       };
     }
-    if (error is TimeoutException) return words('server.errorTimeout');
-    if (error is HandshakeException || error is TlsException) return words('server.errorTls');
-    if (error is SocketException) return words('server.errorUnreachable');
-    if (error is FormatException) return words('server.errorFormat');
     return words('server.errorCheckFailed');
   }
 

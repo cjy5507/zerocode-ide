@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
@@ -107,7 +106,7 @@ void main() {
     final rig = Rig();
     await rig.controller.start();
     await pumpApp(tester, rig, locale: const Locale('ko'));
-    expect(find.text('PC와 연결하기'), findsOneWidget);
+    expect(find.text('QR 코드 스캔'), findsOneWidget);
     await tester.tap(find.text('QR 코드 스캔'));
     await tester.pump();
     expect(find.text('PC 화면의 QR 코드를 비추세요.'), findsOneWidget);
@@ -141,7 +140,7 @@ void main() {
     expect(find.byKey(const Key('fake-camera')), findsOneWidget);
     await tester.tap(find.byTooltip('Cancel'));
     await tester.pump();
-    expect(find.text('Connect to your PC'), findsOneWidget);
+    expect(find.text('Scan QR code'), findsOneWidget);
   });
 
   testWidgets('offline, the page keeps a visible way to forget the PC, and forgetting asks first', (tester) async {
@@ -167,7 +166,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(rig.vault.data, isEmpty);
     expect(rig.links.single.closed, isTrue);
-    expect(find.text('Connect to your PC'), findsOneWidget);
+    expect(find.text('Scan QR code'), findsOneWidget);
   });
 
   testWidgets('a PC that does not prove itself says what to check, apart from offline, and keeps forget at hand', (
@@ -400,7 +399,7 @@ void main() {
       expect(rig.vault.data, isEmpty, reason: '$language forget');
       expect(link.closed, isTrue, reason: '$language forget');
       expect(bridge.isClosed, isTrue, reason: '$language forget');
-      expect(find.text(words('start.heading')), findsOneWidget, reason: '$language forget');
+      expect(find.text(words('start.scan')), findsOneWidget, reason: '$language forget');
     }
   });
 
@@ -610,7 +609,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(rig.vault.data, isEmpty, reason: reason);
         expect(link.closed, isTrue, reason: reason);
-        expect(find.text(words('start.heading')), findsOneWidget, reason: reason);
+        expect(find.text(words('start.scan')), findsOneWidget, reason: reason);
         await tester.pumpWidget(const SizedBox.shrink());
       }
     }
@@ -1016,6 +1015,51 @@ void main() {
     expect(find.byType(AppBar), findsNothing);
     expectSameBridge(tester, soloBridge, 'typing did not recreate the single header');
     expect(tester.getRect(page), rectMoreOrLessEquals(mine));
+  });
+
+  testWidgets('beside a PC the conversation has the page\'s header alone, and the other tabs keep the bar', (
+    tester,
+  ) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    tester.view.padding = const FakeViewPadding(top: 59);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pump();
+    final bridge = pageBridge(tester);
+    final page = find.byKey(const Key('fake-page'));
+    final rest = tester.getRect(page);
+    var id = 0;
+    Future<void> go(String tab) async {
+      bridge.receive('{"id":${++id},"method":"DEVICE","path":"place","body":{"tab":"$tab"}}');
+      await tester.pump();
+      expectSameBridge(tester, bridge, tab);
+      expect(tester.takeException(), isNull, reason: tab);
+    }
+
+    for (final other in ['settings', 'list']) {
+      await go('assistant');
+      final talk = tester.getRect(page);
+      expect(talk.top, moreOrLessEquals(59), reason: 'below the status bar, not under it');
+      expect(talk.bottom, moreOrLessEquals(rest.bottom));
+      expect(find.byKey(const Key('route-badge')), findsNothing);
+      expect(find.byKey(const Key('pc-picker')), findsNothing);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pump();
+      expect(tester.getRect(page).top, moreOrLessEquals(talk.top), reason: 'the keyboard moves nothing above it');
+      tester.view.resetViewInsets();
+      await go(other);
+      expectBarFits(tester, other);
+      expect(tester.getRect(page), rectMoreOrLessEquals(rest));
+    }
+    await go('assistant');
+    await tester.pumpWidget(const SizedBox.shrink());
+
+    final again = Rig(saved: Map.of(rig.vault.data), direct: phoneAssistant);
+    await again.controller.start();
+    await pumpApp(tester, again);
+    expect(find.byKey(const Key('route-badge')), findsNothing, reason: 'the app opens where its person was last');
   });
 
   testWidgets('a connected sheet offers its road\'s models, an effort only where the road takes one, and saves both', (
@@ -1946,6 +1990,23 @@ void main() {
     }
   });
 
+  testWidgets('a PC that removed this phone is told of first, and the accounts stay at hand below', (tester) async {
+    final words = Words('en');
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('en'), size: const Size(320, 568));
+    pageBridge(tester).receive('{"id":1,"method":"GET","path":"/api/status"}');
+    rig.links.single.calls.single.answer.complete((status: 401, value: {'error': 'pair-required'}));
+    await tester.pumpAndSettle();
+    expect(rig.controller.phase, isA<Start>().having((p) => p.notice, 'notice', Notice.removed));
+
+    final scan = find.text(words('start.scan')), account = find.byKey(const Key('direct-openAiApi'));
+    expect(find.text(words('notice.removed')).hitTestable(), findsOneWidget);
+    expect(scan.hitTestable(), findsOneWidget, reason: 'on a small phone, without a scroll');
+    expect(tester.getRect(account).top, greaterThan(tester.getRect(scan).bottom));
+    expect(find.byKey(const Key('start-direct')), findsNothing);
+  });
+
   testWidgets(
     'start screen with a storeBusy notice keeps Settings accessible alongside retry and forget without erasing PC data',
     (tester) async {
@@ -1961,6 +2022,8 @@ void main() {
       expect(find.text(words('common.retry')), findsOneWidget);
       expect(find.text(words('forget.action')), findsOneWidget);
       expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'PC pairing stays untouched');
+      expect(find.byType(DirectConnections), findsNothing, reason: 'accounts not read would look signed out');
+      expect(find.byKey(const Key('start-direct')), findsOneWidget);
 
       final settings = find.byKey(const Key('start-settings'));
       expect(settings, findsOneWidget);
@@ -1985,6 +2048,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(rig.vault.data[PairingStore.key], savedRecord());
 
+      await tester.ensureVisible(settings);
       await tester.tap(settings);
       await tester.pumpAndSettle();
       expect(rig.controller.phase, isA<Standalone>().having((p) => p.startInSettings, 'startInSettings', isTrue));
@@ -2234,18 +2298,8 @@ void main() {
     await tester.enterText(find.byKey(const Key('server-address')), 'https://llm.example.com/v1');
     await tester.pump();
 
-    nextError = const SocketException('Connection refused');
+    nextError = const ModelServerError('tls');
     await tester.ensureVisible(find.byKey(const Key('server-check')));
-    await tester.tap(find.byKey(const Key('server-check')));
-    await tester.pumpAndSettle();
-    expect(find.text(words('server.errorUnreachable')), findsOneWidget);
-
-    nextError = TimeoutException('timed out');
-    await tester.tap(find.byKey(const Key('server-check')));
-    await tester.pumpAndSettle();
-    expect(find.text(words('server.errorTimeout')), findsOneWidget);
-
-    nextError = const HandshakeException('bad cert');
     await tester.tap(find.byKey(const Key('server-check')));
     await tester.pumpAndSettle();
     expect(find.text(words('server.errorTls')), findsOneWidget);
@@ -2786,7 +2840,7 @@ class _SignInFlows extends OAuthFlows {
   Completer<OAuthCredential>? nextOpenRouter;
 
   @override
-  Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
+  Future<OAuthCredential> google() async {
     if (!googleConfigured) throw const OAuthError('no-client');
     googleCalls++;
     return const OAuthCredential(

@@ -1,13 +1,31 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/imap_mail.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
+import 'package:zeroide_mobile/src/proactive_alerts.dart' show AssistantNative;
 
 import 'direct_assistant_test.dart' show FakeDevice, FakeProvider, chatCall, chatText, post, secret, settled;
 import 'fakes.dart';
+
+/// A mail as it often comes: its text stands in a part of a part, both words
+/// (가) and subject in EUC-KR, beside a picture too large to fetch.
+final _report = (
+  head:
+      'From: Dev <dev@example.com>\r\nSubject: =?EUC-KR?B?sKE=?= report\r\n'
+      'Content-Type: multipart/mixed;\r\n boundary="----=_Part_1-2"\r\n\r\n',
+  body:
+      'Not shown.\r\n------=_Part_1-2\r\n'
+      'Content-Type: multipart/alternative; boundary=Apple-Mail=_3\r\n\r\n'
+      '--Apple-Mail=_3\r\nContent-Type: text/html\r\n\r\n<p>As a page</p>\r\n'
+      '--Apple-Mail=_3\r\nContent-Type: text/plain;\r\n\tcharset=euc-kr\r\nContent-Transfer-Encoding: Quoted-Printable\r\n\r\n'
+      '=B0=\r\n=A1\r\n--Apple-Mail=_3--\r\n'
+      '------=_Part_1-2\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n'
+      'Content-Disposition: attachment; filename=a.png\r\n\r\n${'A' * 600000}\r\n------=_Part_1-2--\r\n',
+);
 
 class _FakeImapServer {
   _FakeImapServer._(this._server);
@@ -128,13 +146,17 @@ class _FakeImapServer {
           send('$tag OK FETCH completed\r\n');
         } else if (cmd == 'UID' && parts.length >= 4 && parts[2].toUpperCase() == 'FETCH') {
           final uid = parts[3];
-          final h =
+          final limit = RegExp(r'<0\.(\d+)>').firstMatch(line);
+          final h = uid == '103' ? _report.head :
               'From: =?UTF-8?B?7ZmN6ri464+Z?= <hong@example.com>\r\n'
               'Subject: Report\r\n'
               'Date: Fri, 18 Dec 2026 09:00:00 +0900\r\n\r\n';
-          final body = uid == '101'
-              ? '<html><body><p>Hello <b>team</b>!</p><br/>Line &amp; 2</body></html>'
-              : 'Plain body ${'x' * 9000}';
+          final body = switch (uid) {
+            '101' => '<html><body><p>Hello <b>team</b>!</p><br/>Line &amp; 2</body></html>',
+            '103' => limit == null ? _report.body : _report.body.substring(0, int.parse(limit.group(1)!)),
+            '104' => '<p>Hi</p>${'<br>' * 50000}<p>End</p>'.substring(0, int.parse(limit!.group(1)!)),
+            _ => 'Plain body ${'x' * 9000}',
+          };
           final hBytes = utf8.encode(h);
           final bBytes = utf8.encode(body);
           send('* 1 FETCH (UID $uid BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {${hBytes.length}}\r\n');
@@ -179,7 +201,7 @@ void main() {
       final cfg = ImapAccountConfig.fromInput(preset: 'naver', email: 'dev@example.com');
       expect(cfg.host, 'imap.naver.com');
       expect(cfg.port, 993);
-      expect(cfg.toPublicJson().containsKey('password'), isFalse);
+      expect(cfg.toJson().containsKey('password'), isFalse);
 
       expect(
         () => ImapAccountConfig(email: 'bad-email', host: 'imap.example.com'),
@@ -239,6 +261,27 @@ void main() {
       final msg2 = await client.fetchMessage(config, 'p@ss "quote" \\slash', '102');
       expect(msg2['truncated'], isTrue);
       expect(utf8.encode(msg2['text'] as String).length, lessThanOrEqualTo(8000));
+    });
+
+    test('finds the text of a mail among its parts, in the letters it was written in', () async {
+      final server = await _FakeImapServer.start();
+      addTearDown(server.close);
+      const phone = MethodChannel('test/decode');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(phone, (call) async {
+        expect((call.arguments as Map)['charset'], 'windows-949');
+        return (call.arguments as Map)['bytes'].sublist(0, 2).toString() == '[176, 161]' ? '가' : null;
+      });
+      final client = ImapMailClient(connect: server.connectClient, native: const AssistantNative(phone));
+      final config = ImapAccountConfig(email: 'dev@example.com', host: 'imap.example.com');
+
+      final mail = await client.fetchMessage(config, 'p@ss "quote" \\slash', '103');
+      expect(mail['subject'], '가 report');
+      expect(mail['text'], '가');
+      expect(mail['truncated'], isFalse, reason: 'only the picture after it is cut');
+
+      final long = await client.fetchMessage(config, 'p@ss "quote" \\slash', '104');
+      expect(long['text'], startsWith('Hi'));
+      expect(long['truncated'], isTrue);
     });
 
     test('fails with auth-failed on bad password and invalid on non-numeric uid', () async {

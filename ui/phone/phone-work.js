@@ -12,10 +12,10 @@ self.phoneWork = function phoneWork(context) {
   const PACE = Object.freeze({
     pcPollMs: 250,
     retryMs: 1200,
-    // The phone's own assistant holds each read a moment for the next piece.
+    // The phone's own assistant holds each read until there is news, this
+    // long at most.
     directPollMs: 16,
-    directWaitMs: 120,
-    voicePollMs: 250,
+    directWaitMs: 2000,
     // Time per scene in the phone home's opt-in conversation replay.
     replayMs: 3200,
     minCharsPerFrame: 3,
@@ -760,21 +760,38 @@ self.phoneWork = function phoneWork(context) {
     if (code >= 0xD800 && code <= 0xDBFF) end++;
     one.shown = end;
     prose(box, one.text.slice(0, end), true, one.working || end < one.text.length);
-    if (pinned) one.follow.settle(true);
+    if (pinned) one.follow.settle(pinned);
     if (end < one.text.length) one.frame = requestAnimationFrame(() => reveal(box));
   }
 
   // A log follows its newest line while the person reads at its bottom.
   // Scrolled up, it stays put and offers a way down, counting what arrived.
   // A read draws once, so it follows once per read, right after the draw.
+  // By itself it never goes past `opening`, the box a long answer is read
+  // from: there it stays, until the person goes on.
   const atBottom = (log) => log.scrollHeight - log.clientHeight - log.scrollTop < PIN_GAP;
-  function follower(log) {
+  function follower(log, opening) {
     let unread = 0;
-    const down = button("work-new", t("work.new"), () => {
+    // The box the log stopped at, and how far down that was.
+    let stop = null;
+    let stayed = 0;
+    // How far to scroll for `box` to stand first, clear of the fade there.
+    const topOf = (box) => box?.offsetHeight ? log.scrollTop + box.getBoundingClientRect().top -
+      log.getBoundingClientRect().top - parseFloat(getComputedStyle(log).paddingTop) : Infinity;
+    // Where the reader is: "start" at the opening the log stopped at, "end" at
+    // the last line, false anywhere else.
+    const stands = () => stop && Math.abs(log.scrollTop - stayed) < 2 ? "start" : atBottom(log) && "end";
+    // "start" for one who follows and is yet to pass an opening, "end" for one
+    // who went on past it to the end.
+    const pinned = () => {
+      const at = log.clientHeight === height ? stands() : held;
+      return at === "end" && log.scrollTop <= topOf(opening?.()) ? "start" : at;
+    };
+    const end = () => {
       log.scrollTop = log.scrollHeight;
-      unread = 0;
-      paint(true);
-    }, "down", true);
+      seen();
+    };
+    const down = button("work-new", t("work.new"), end, "down", true);
     down.hidden = true;
     const paint = (bottom) => {
       // A greeting the keyboard leaves no room for is nothing to go down to.
@@ -785,40 +802,54 @@ self.phoneWork = function phoneWork(context) {
       down.replaceChildren(icon("down"), words);
       down.setAttribute("aria-label", words || t("work.new"));
     };
-    let held = true;
+    let held = "end";
     let height = 0;
-    log.addEventListener("scroll", () => {
-      // A scroll that arrives with a new size is the browser clamping to
-      // it, not the person: the resize below decides.
-      if (log.clientHeight !== height) return;
+    const seen = () => {
+      held = stands();
       const bottom = atBottom(log);
-      held = bottom;
       if (bottom) unread = 0;
       paint(bottom);
-    }, { passive: true });
-    // The keyboard or a folded bar shrinks the log: a reader at its end stays there.
+    };
+    // A scroll that arrives with a new size is the browser clamping to it, not
+    // the person: the resize below decides.
+    log.addEventListener("scroll", () => { if (log.clientHeight === height) seen(); }, { passive: true });
+    // The keyboard or a folded bar shrinks the log, and a phone turned on its
+    // side breaks its lines anew: a reader at its end or at an opening stays there.
     new ResizeObserver(() => {
       height = log.clientHeight;
-      if (held) log.scrollTop = log.scrollHeight;
+      const top = held === "start" ? topOf(stop) : Infinity;
+      if (held === "end") log.scrollTop = log.scrollHeight;
+      else if (top < Infinity) {
+        log.scrollTop = top;
+        stayed = log.scrollTop;
+      }
       paint(atBottom(log));
     }).observe(log);
     return {
       down,
-      pinned: () => atBottom(log),
-      position: () => atBottom(log) ? null : { top: log.scrollTop, unread },
+      end,
+      topOf,
+      pinned,
+      position: () => pinned() === "start" ? null : { top: log.scrollTop, unread },
       restore(saved) {
         log.scrollTop = saved.top;
-        held = atBottom(log);
-        unread = held ? 0 : saved.unread;
-        paint(held);
+        unread = saved.unread;
+        seen();
       },
-      settle(pinned, arrived = 0) {
-        if (pinned) {
-          log.scrollTop = log.scrollHeight;
+      settle(follows, arrived = 0) {
+        const box = follows && opening?.(stop);
+        stop = null;
+        if (follows) {
+          const top = topOf(box);
+          const stays = top < log.scrollHeight - log.clientHeight && (follows !== "end" || log.scrollTop <= top);
+          log.scrollTop = stays ? top : log.scrollHeight;
+          if (stays) {
+            stop = box;
+            stayed = log.scrollTop;
+          }
           unread = 0;
         } else unread += arrived;
-        held = pinned || atBottom(log);
-        paint(held);
+        seen();
       },
     };
   }
@@ -911,7 +942,6 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function sheet(label, ...children) {
-    const previous = document.activeElement;
     const close = button("work-icon", t("work.close"), () => leave(dialog), "close", true);
     const handle = node("div", "work-sheet-handle");
     handle.setAttribute("aria-hidden", "true");
@@ -922,11 +952,17 @@ self.phoneWork = function phoneWork(context) {
       event.preventDefault();
       leave(dialog);
     });
+    // close() itself gives the focus back, at once. Given back again here, a
+    // moment later, it was taken from the message a choice had just written in.
+    dismiss();
+    // A list drawn anew under the sheet has another button in the same place.
+    const from = document.activeElement?.dataset.setting;
     dialog.addEventListener("close", () => {
       dialog.remove();
-      if (previous?.isConnected && !document.querySelector("dialog.work-sheet[open]")) previous.focus({ preventScroll: true });
+      if (from && document.activeElement === document.body) {
+        document.querySelector(`[data-setting="${from}"]`)?.focus({ preventScroll: true });
+      }
     });
-    dismiss();
     document.body.append(dialog);
     dialog.showModal();
     draggable(dialog);
@@ -1085,7 +1121,7 @@ self.phoneWork = function phoneWork(context) {
   const current = () => panes().find((p) => identity(p) === selected);
   const canRead = () => context.supportsWork(board) && board.canReview === true;
   const accessHint = (key) => {
-    if (!context.supportsWork(board)) return t(device ? "work.updatePcWork" : "work.updatePc");
+    if (!context.supportsWork(board)) return t("work.updatePcWork");
     return t(typeof board.mobileAccess === "boolean" && key !== "work.statusOnly" ? "work.pcGrant" : key);
   };
   const empty = (s) => node("p", "work-empty", s);
@@ -1113,7 +1149,6 @@ self.phoneWork = function phoneWork(context) {
     assistant.reset();
     board = null;
     mode = "list";
-    lastPlace = null;
     selected = null;
     leaveDetail();
     opening = null;
@@ -1210,8 +1245,9 @@ self.phoneWork = function phoneWork(context) {
     }
     if (mode === "assistant" && next !== mode) assistant.hide();
     mode = next;
-    // Beside a PC the app opens where its person was last, so it hears a change.
-    const at = next === "settings" ? lastPlace : next === "assistant" ? next : "list";
+    // Beside a PC the app hears which tab is in view: its own bar leaves the
+    // conversation the room, and it opens where its person was last.
+    const at = next === "detail" ? "list" : next;
     if (device && !board.standalone && at !== lastPlace) {
       if (lastPlace) void device("place", { tab: at });
       lastPlace = at;
@@ -1267,14 +1303,18 @@ self.phoneWork = function phoneWork(context) {
   let full = 0;
   let pressed = false;
   let shrunk = false;
+  // Android's Back puts the keyboard away and leaves the field its focus.
+  let dismissed = false;
   const keyboard = (event) => {
     const height = self.visualViewport?.height ?? innerHeight;
+    const was = shrunk && innerWidth === width;
     if (innerWidth !== width || height > full) [width, full] = [innerWidth, height];
     shrunk = shrunk ? height < full - KEYBOARD_BACK_PX : height < full * 0.85;
+    dismissed = event?.type !== "focusin" && !shrunk && (was || dismissed);
     const leaving = event?.type === "focusout";
     const field = leaving ? event.relatedTarget : document.activeElement;
     const folded = document.body.classList.contains("kb-open");
-    const composer = !!field?.closest?.(".work-editor") && (typing(field) || folded && !!event?.type.startsWith("focus"));
+    const composer = !dismissed && !!field?.closest?.(".work-editor") && (typing(field) || folded && !!event?.type.startsWith("focus"));
     const open = composer || typing(field) && shrunk;
     if (folded && !open && (leaving && shrunk || pressed)) return;
     document.body.classList.toggle("kb-open", open);
@@ -1497,7 +1537,6 @@ self.phoneWork = function phoneWork(context) {
     callShortcut();
     if (first) {
       document.body.classList.add("work-mode");
-      document.getElementById("phone-list-empty").hidden = true;
       const machine = document.getElementById("phone-machine");
       machine.disabled = false;
       if (!machine.textContent) machine.textContent = t("work.permissions");
@@ -1702,7 +1741,7 @@ self.phoneWork = function phoneWork(context) {
         label: t("work.permissions"),
         state: t("settings.updateNeeded"),
         tone: "warn",
-        sub: [pcName, t(device ? "work.updatePcWork" : "work.updatePc")].filter(Boolean).join(" · "),
+        sub: [pcName, t("work.updatePcWork")].filter(Boolean).join(" · "),
         run: permissions,
       };
     }
@@ -1978,6 +2017,7 @@ self.phoneWork = function phoneWork(context) {
       const open = button("work-request-open", t("answer.pending") + " · " + total, showRequests);
       open.append(icon("next"));
       open.disabled = isOffline();
+      open.dataset.setting = "requests";
       pending.replaceChildren(open);
     } else pending.replaceChildren();
     const count = rows.filter((p) => p.group === "done").length;
@@ -2178,7 +2218,8 @@ self.phoneWork = function phoneWork(context) {
     const links = panes().filter((p) => p.id === pane.review?.parent || p.review?.parent === pane.id);
     const draft = drafts.get(pane.id);
     const order = orders.get(pane.id);
-    const notice = !pane.waiting ? "work.readOnly" : !board.canAnswer ? "answer.readOnly"
+    const notice = board.mobileAccess === false && !board.canAnswer && !pane.review?.readOnly ? "work.pcGrant"
+      : !pane.waiting ? "work.readOnly" : !board.canAnswer ? "answer.readOnly"
       : context.answered.has(pane.id) ? "answer.sent" : "work.onPc";
     const writing = pane.group === "working" && hasReply(detail.live);
     const mark = JSON.stringify([pane.group, writing, pane.waiting, draft?.questionId, notice, draft?.error,

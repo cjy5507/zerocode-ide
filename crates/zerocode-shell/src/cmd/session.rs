@@ -119,6 +119,7 @@ pub(crate) async fn pane_open_run(
 
 #[tauri::command(async)]
 pub(crate) fn boot_report(state: State<'_, AppState>) -> BootReport {
+    crate::boot_timeline::step("boot_report_asked");
     let registry = state.registry();
     let zo = state
         .supervisor()
@@ -141,6 +142,7 @@ pub(crate) fn boot_report(state: State<'_, AppState>) -> BootReport {
         window_blur_active: state.window_blur_active(),
         onboarding: stored_onboarding(state.config_root()),
         last_crash: crash::consume(state.local_data_root()),
+        stored_wake_lanes: crate::low_memory::stored_wake_lanes(),
     };
     // t-3014 §2.4: the incident the sheet is about to show is the one the
     // standing-order beat files as a ledger task — armed here, AFTER the
@@ -148,6 +150,7 @@ pub(crate) fn boot_report(state: State<'_, AppState>) -> BootReport {
     // boot's incident. The beat, not this site, presents the seat: no leader
     // pane has been cut when this report is built.
     crash_triage::arm();
+    crate::boot_timeline::step("boot_report_answered");
     report
 }
 

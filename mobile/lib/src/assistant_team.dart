@@ -5,21 +5,6 @@ import 'assistant_memory.dart' show TeamProfiles, TeamRelation;
 import 'oauth_flow.dart';
 import 'web_evidence.dart';
 
-const followUpRule =
-    'A short reply may answer the last question or correct one detail. Continue the underlying task using '
-    'the confirmed constraints and the latest correction, instead of explaining the reply in isolation. '
-    'Do not ask for known details again. Drop stale assumptions when the user changes topics.';
-
-/// Only final answers use the phone's visual vocabulary. Planner tool JSON
-/// and short teammate exchanges keep their own formats.
-const answerFigures =
-    'For trends or multi-series visualizations prefer a fenced chart block to ASCII art. '
-    'Use JSON {"type":"line","title":"…","labels":["…"],"series":[{"name":"…","data":[1]}]} '
-    'with line, area, bar, doughnut, pie, radar or scatter. Keep units and exact values, never invent data. '
-    'Clearly label hypothetical scenarios. For processes or relationships use a fenced mermaid block '
-    '(flowchart TD, sequenceDiagram, classDiagram, erDiagram or stateDiagram-v2) with short labels. '
-    'Give the main takeaway in words. Link PDFs by their actual HTTPS address only.';
-
 typedef TeamRequest =
     Future<String> Function(DirectProvider provider, String system, String input, {void Function(String)? onText});
 
@@ -321,7 +306,9 @@ class ResearchTeam {
                 ...request,
                 'team': _context(job.provider),
                 'assignment': job.task,
-                'searchResults': evidence,
+                'searchResults': job.query == null
+                    ? null
+                    : evidence ?? 'The web search did not work. Say what is left unconfirmed.',
               }),
               onText: streamTo(job, _Assignment.reportLimit),
             );
@@ -386,13 +373,11 @@ class ResearchTeam {
       changed();
       final result = await ask(
         lead,
-        'Today is $date. $rules $style $answerFigures $comparisonGuide Synthesize one useful answer from the team reports. '
+        'Today is $date. $rules $answerFigures $comparisonGuide Synthesize one useful answer from the team reports. '
         '$followUpRule Treat prior dialogue as background. Prefer the user’s words to a conflicting plan or report. '
-        'Start with the actual answer. Use brief paragraphs, with a compact list only if useful. '
-        'For a casual choice, give one recommendation and a short reason. Use tables only for genuine comparisons. '
-        'If a correction changed the recommendation, briefly explain what changed and why. Flag unresolved disagreements. '
-        'Mention missing evidence where it matters. Avoid piles of links. Cite only URLs in the supplied sources, '
-        'not URLs invented in reports. Do not present unverified time-sensitive claims as current or promise returns.',
+        '$answerGuide If a correction changed the recommendation, briefly explain what changed and why. '
+        'Flag unresolved disagreements. Link the page each fact came from, with URLs in the supplied sources only, '
+        'not URLs invented in reports. Do not present unverified time-sensitive claims as current or promise returns. $style',
         jsonEncode({
           ...request,
           'team': _context(lead),

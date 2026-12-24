@@ -502,15 +502,17 @@ pub enum Hold {
 }
 
 /// Whether the system says that its memory runs short: macOS' own pressure
-/// level at warning or critical. A build started then takes from a machine that
-/// has none left to give, as on 2026-12-23, when this one went down. Always
+/// level at critical. A build started then takes from a machine that has none
+/// left to give, as on 2026-12-23, when this one went down. The warning level
+/// below it holds nothing: on 2026-12-24 it stood for an hour with 34 to 52 % of
+/// the memory free, and no job that started in it failed for memory. Always
 /// `false` where the system has no such word.
 #[must_use]
 pub fn memory_is_short() -> bool {
     #[cfg(target_os = "macos")]
     {
-        const NORMAL: i32 = 1;
-        let (mut level, mut size) = (NORMAL, std::mem::size_of::<i32>());
+        const CRITICAL: i32 = 4;
+        let (mut level, mut size) = (0, std::mem::size_of::<i32>());
         // SAFETY: the kernel writes at most `size` bytes into `level`.
         let answered = unsafe {
             libc::sysctlbyname(
@@ -521,7 +523,7 @@ pub fn memory_is_short() -> bool {
                 0,
             )
         };
-        answered == 0 && level > NORMAL
+        answered == 0 && level >= CRITICAL
     }
     #[cfg(not(target_os = "macos"))]
     false

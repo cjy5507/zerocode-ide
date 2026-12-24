@@ -43,6 +43,20 @@ void main() {
     }
   });
 
+  test('what the page names is called the same here', () {
+    final page = File('../ui/phone/phone-i18n.js').readAsStringSync();
+    for (final language in Words.languages) {
+      final catalog = page.substring(page.indexOf('\n    $language: {\n'));
+      String there(String key) => RegExp('"${RegExp.escape(key)}": "([^"]+)"').firstMatch(catalog)![1]!;
+      final here = Words(language).call;
+      expect(here('page.miniapps'), '${there('hub.title')} → ${there('hub.tabMiniapps')}', reason: language);
+      expect(here('page.connectApps'), there('apps.connect'), reason: language);
+      for (final effort in ['auto', ...directEfforts]) {
+        expect(here('direct.effort.$effort'), there('effort.$effort'), reason: '$language $effort');
+      }
+    }
+  });
+
   test('every key the app asks for exists, and every key is asked for', () {
     final profile = File('lib/src/personalization.dart').readAsStringSync();
     final asked = <String>{

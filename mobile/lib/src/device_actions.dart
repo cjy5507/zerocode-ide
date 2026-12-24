@@ -49,11 +49,26 @@ class _Dictation {
   static Completer<String?>? pending;
   static const maxUtterance = Duration(seconds: 30);
 
+  /// The errors that speaking again does not mend: the phone's settings or a
+  /// call hold the microphone.
+  static const _blocked = {
+    'error_permission',
+    'error_audio_error',
+    'error_listen_failed',
+    'error_language_not_supported',
+    'error_language_unavailable',
+    'error_assets_not_installed',
+    'error_speech_recognizer_disabled',
+    'error_speech_recognizer_request_not_authorized',
+  };
+
   static void finish(String? words) {
     final request = pending;
     if (request != null && !request.isCompleted) request.complete(words);
   }
 
+  /// What was said, empty when no words were made out, or null when the phone
+  /// cannot listen at all.
   static Future<String?> listen(
     void Function(String)? preview, {
     required bool allowPrompt,
@@ -69,9 +84,16 @@ class _Dictation {
         onPrompted();
       }
       final ok = await speech.initialize(
-        onError: (_) => finish(null),
+        onError: (error) => finish(_blocked.contains(error.errorMsg) ? null : ''),
         onStatus: (status) {
-          if (status == SpeechToText.doneStatus) finish(speech.lastRecognizedWords);
+          if (status != SpeechToText.doneStatus) return;
+          final words = speech.lastRecognizedWords;
+          if (words.isNotEmpty) return finish(words);
+          // iOS says it is done just before it says what went wrong.
+          final request = pending;
+          Timer(const Duration(milliseconds: 200), () {
+            if (pending == request) finish('');
+          });
         },
         options: [SpeechToText.androidNoBluetooth],
       );
@@ -796,8 +818,8 @@ class DeviceActions {
           allowPrompt: !_speechPrompted,
           onPrompted: () => _speechPrompted = true,
         ))?.trim();
-        if (words == null || words.isEmpty) return _unavailable;
-        return (status: 200, value: {'text': words});
+        if (words == null) return _unavailable;
+        return words.isEmpty ? _cancelled : (status: 200, value: {'text': words});
       case DeviceAction.speak:
         final text = body['text'];
         if (text is! String || text.trim().isEmpty) return _unavailable;
@@ -853,14 +875,22 @@ class DeviceActions {
         );
       case DeviceAction.addEvent:
         final calendar = _deviceCalendar;
-        final title = body['title'] as String?;
+        DateTime? at(Object? ms) => ms is int ? DateTime.fromMillisecondsSinceEpoch(ms) : null;
+        Future<void> open() => calendar.showCreateEventModal(
+          title: body['title'] as String?,
+          startDate: at(body['start']),
+          endDate: at(body['end']),
+          isAllDay: body['allDay'] as bool?,
+          location: body['place'] as String?,
+          description: body['notes'] as String?,
+        );
         try {
-          await calendar.showCreateEventModal(title: title);
+          await open();
         } on DeviceCalendarException catch (error) {
           if (error.errorCode != DeviceCalendarError.permissionDenied) return _unavailable;
           if (!await _calendarAccess.ensureFullAccess(calendar)) return _unavailable;
           if (issued != _generation) return _cancelled;
-          await calendar.showCreateEventModal(title: title);
+          await open();
         }
         return _ok;
       case DeviceAction.photo:

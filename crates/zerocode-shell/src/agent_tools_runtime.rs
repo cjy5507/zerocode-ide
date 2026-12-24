@@ -3061,6 +3061,7 @@ pub(super) async fn federation_loop(
     app: AppHandle,
     mut calls: tokio::sync::mpsc::UnboundedReceiver<zerocode_hookd::FederationRequest>,
 ) {
+    orchestration::ledger_opens().await;
     while let Some(call) = calls.recv().await {
         let window = TeamWindow { app: app.clone() };
         let answered = tauri::async_runtime::spawn_blocking(move || {
@@ -3078,6 +3079,9 @@ pub(super) async fn teams_loop(
     app: AppHandle,
     mut requests: tokio::sync::mpsc::Receiver<zerocode_hookd::TeamRequest>,
 ) {
+    // A verb takes the team table before it asks the ledger, so it is not
+    // taken up until the ledger can answer.
+    orchestration::ledger_opens().await;
     let budget = TeamWorkBudget::new();
     while let Some(request) = requests.recv().await {
         let app = app.clone();

@@ -98,7 +98,7 @@ void main() {
       expect(unconfiguredSdk.calls, isEmpty);
     });
 
-    test('connectGoogle requests only gmail.readonly, persists separately from legacy mail_recent, and does not expose legacy connected', () async {
+    test('connectGoogle requests only gmail.readonly and keeps its own record', () async {
       final vault = FakeVault();
       final sdk = _FakeGoogleSdk();
       sdk.onAuthenticate = (_) async => const NativeGoogleUser(id: 'acct-1', email: 'mail@example.test');
@@ -116,12 +116,8 @@ void main() {
 
       expect(mail.previewConnected, isTrue);
       expect(mail.accountEmail, 'mail@example.test');
-      expect(mail.connected, isFalse, reason: 'native preview grant must not enable legacy mail_recent');
-      expect(mail.legacyConnected, isFalse);
-      await expectLater(mail.recent(), throwsStateError);
 
       expect(vault.data.containsKey(GmailSync.previewKey), isTrue);
-      expect(vault.data.containsKey(GmailSync.key), isFalse);
       expect(vault.data.containsKey(OAuthCredentialStore.key), isFalse);
 
       final stored = jsonDecode(vault.data[GmailSync.previewKey]!) as Map<String, dynamic>;
@@ -135,13 +131,11 @@ void main() {
       expect(stored.containsKey('historyId'), isFalse);
       expect(stored.containsKey('seen'), isFalse);
 
-      // Reload into a fresh instance restores preview grant without enabling legacy sync.
+      // Reload into a fresh instance restores the preview grant.
       final reloaded = GmailSync(vault, google: androidAuth(_FakeGoogleSdk()));
       await reloaded.load();
       expect(reloaded.previewConnected, isTrue);
       expect(reloaded.accountEmail, 'mail@example.test');
-      expect(reloaded.connected, isFalse);
-      expect(reloaded.legacyConnected, isFalse);
     });
 
     test('denied Gmail consent NEVER globally signs out Gemini while Gemini default signIn still signs out on denial', () async {
@@ -194,18 +188,6 @@ void main() {
       final geminiFlows = OAuthFlows(nativeGoogle: androidAuth(geminiOnlySdk));
       await expectLater(geminiFlows.google(), oauthError('denied'));
       expect(geminiOnlySdk.calls, contains('signOut'));
-    });
-
-    test('legacy connect(String) stays isolated from previewConnected and accountEmail', () async {
-      final vault = FakeVault();
-      final gmail = GmailSync(vault, google: androidAuth(_FakeGoogleSdk()));
-      await gmail.connect('legacy-token');
-
-      expect(gmail.connected, isTrue);
-      expect(gmail.legacyConnected, isTrue);
-      expect(gmail.previewConnected, isFalse);
-      expect(gmail.accountEmail, isNull);
-      await expectLater(gmail.inbox(current: () => true), oauthError('invalid_grant'));
     });
 
     test('connectGoogle maps SDK cancel and clientConfigurationError to OAuthError', () async {
@@ -806,7 +788,7 @@ void main() {
     });
   });
 
-  group('GmailSync invalidation, disconnect, stale results & legacy disconnect safety', () {
+  group('GmailSync invalidation, disconnect & stale results', () {
     late HttpServer server;
     late Future<void> Function(HttpRequest request) handler;
 
@@ -1013,12 +995,10 @@ void main() {
       // Synchronously cleared before any await.
       expect(gmail.previewConnected, isFalse);
       expect(gmail.accountEmail, isNull);
-      expect(gmail.connected, isFalse);
 
       // Vault already deleted even while clearAuthorizationToken is still pending.
       await clearStarted.future;
       expect(vault.data.containsKey(GmailSync.previewKey), isFalse);
-      expect(vault.data.containsKey(GmailSync.key), isFalse);
 
       releaseClear.complete();
       await disconnecting;
@@ -1027,59 +1007,7 @@ void main() {
       expect(sdk.calls, isNot(contains('disconnect')));
     });
 
-    test('legacy recent() and connect() stale writes never revive a disconnect', () async {
-      final vault = FakeVault();
-      final gmail = GmailSync(
-        vault,
-        google: androidAuth(_FakeGoogleSdk()),
-        http: SafeHttp(allow: (uri) => uri.host == '127.0.0.1'),
-        base: 'http://127.0.0.1:${server.port}/u',
-      );
-      await gmail.connect('legacy-tok');
-
-      final httpStarted = Completer<void>();
-      final releaseHttp = Completer<void>();
-      handler = (request) async {
-        if (request.uri.path == '/u/profile') {
-          await respondJson(request, {'historyId': '500'});
-          return;
-        }
-        if (request.uri.path == '/u/messages') {
-          if (!httpStarted.isCompleted) httpStarted.complete();
-          await releaseHttp.future;
-          await respondJson(request, {
-            'messages': [
-              {'id': 'm1'},
-            ],
-          });
-          return;
-        }
-        await respondJson(request, _metadataResponse('m1'));
-      };
-
-      final pendingRecent = gmail.recent();
-      await httpStarted.future;
-      await gmail.disconnect();
-      expect(gmail.connected, isFalse);
-      expect(vault.data.containsKey(GmailSync.key), isFalse);
-
-      releaseHttp.complete();
-      await expectLater(pendingRecent, throwsStateError);
-      expect(gmail.connected, isFalse);
-      expect(vault.data.containsKey(GmailSync.key), isFalse, reason: 'stale recent() write must not revive disconnect');
-
-      // Concurrent legacy connect() held in Vault write cannot revive a disconnect.
-      vault.holdWrite = Completer<void>();
-      final connecting = gmail.connect('late-legacy');
-      await settle();
-      final disconnecting = gmail.disconnect();
-      vault.holdWrite!.complete();
-      await Future.wait([connecting, disconnecting]);
-      expect(gmail.connected, isFalse);
-      expect(vault.data.containsKey(GmailSync.key), isFalse);
-    });
-
-    test('disconnect() with FakeVault failDelete=true overwrites preview and legacy grants with non-secret tombstone so reload does not resurrect', () async {
+    test('disconnect() with FakeVault failDelete=true overwrites the grant with a non-secret tombstone so reload does not resurrect', () async {
       final vault = FakeVault();
       final sdk = _FakeGoogleSdk();
       sdk.onAuthenticate = (_) async => const NativeGoogleUser(id: 'acct-revoked', email: 'revoked@example.test');
@@ -1093,39 +1021,29 @@ void main() {
         nowMs: () => 1000,
       );
       await gmail.connectGoogle(current: () => true);
-      await gmail.connect('legacy-secret-token');
       expect(gmail.previewConnected, isTrue);
-      expect(gmail.legacyConnected, isTrue);
 
       vault.failDelete = true;
       await gmail.disconnect();
 
       expect(gmail.previewConnected, isFalse);
       expect(gmail.accountEmail, isNull);
-      expect(gmail.legacyConnected, isFalse);
-      expect(gmail.connected, isFalse);
       expect(sdk.clearedTokens, ['ya-revoked-secret']);
       expect(sdk.calls, isNot(contains('signOut')));
       expect(sdk.calls, isNot(contains('disconnect')));
 
       final previewRaw = vault.data[GmailSync.previewKey];
-      final legacyRaw = vault.data[GmailSync.key];
       expect(GmailPreviewGrant.tryParse(previewRaw), isNull);
       if (previewRaw != null) {
         expect(previewRaw, isNot(contains('ya-revoked-secret')));
         expect(previewRaw, isNot(contains('revoked@example.test')));
         expect(previewRaw, isNot(contains('acct-revoked')));
       }
-      if (legacyRaw != null) {
-        expect(legacyRaw, isNot(contains('legacy-secret-token')));
-      }
 
-      // Reload on the same instance and on a fresh instance must not resurrect either grant.
+      // Reload on the same instance and on a fresh instance must not resurrect the grant.
       await gmail.load();
       expect(gmail.previewConnected, isFalse);
       expect(gmail.accountEmail, isNull);
-      expect(gmail.legacyConnected, isFalse);
-      expect(gmail.connected, isFalse);
 
       final reloaded = GmailSync(
         vault,
@@ -1136,9 +1054,6 @@ void main() {
       await reloaded.load();
       expect(reloaded.previewConnected, isFalse);
       expect(reloaded.accountEmail, isNull);
-      expect(reloaded.legacyConnected, isFalse);
-      expect(reloaded.connected, isFalse);
-      await expectLater(reloaded.recent(), throwsStateError);
 
       // Signing in with a new account after tombstone still works cleanly.
       sdk.onAuthenticate = (_) async => const NativeGoogleUser(id: 'acct-fresh', email: 'fresh@example.test');
@@ -1152,55 +1067,45 @@ void main() {
     });
 
     test('disconnect() throws generic StateError without original error details when both delete and tombstone overwrite fail', () async {
-      for (final legacyOnly in [false, true]) {
-        final vault = _FailingVault()
-          ..deleteError = StateError('sensitive-delete-keychain-999')
-          ..writeError = StateError('sensitive-write-keychain-888');
-        final sdk = _FakeGoogleSdk();
-        sdk.onAuthenticate = (_) async => const NativeGoogleUser(id: 'acct-fail', email: 'fail@example.test');
-        sdk.onPromptAuthorize = (_, _) async => 'ya-fail-secret';
+      final vault = _FailingVault()
+        ..deleteError = StateError('sensitive-delete-keychain-999')
+        ..writeError = StateError('sensitive-write-keychain-888');
+      final sdk = _FakeGoogleSdk();
+      sdk.onAuthenticate = (_) async => const NativeGoogleUser(id: 'acct-fail', email: 'fail@example.test');
+      sdk.onPromptAuthorize = (_, _) async => 'ya-fail-secret';
 
-        final gmail = GmailSync(
-          vault,
-          google: androidAuth(sdk),
-          http: SafeHttp(allow: (uri) => uri.host == '127.0.0.1'),
-          base: 'http://127.0.0.1:${server.port}/u',
-          nowMs: () => 1000,
-        );
-        if (legacyOnly) {
-          await gmail.connect('legacy-fail-secret');
-        } else {
-          await gmail.connectGoogle(current: () => true);
-        }
+      final gmail = GmailSync(
+        vault,
+        google: androidAuth(sdk),
+        http: SafeHttp(allow: (uri) => uri.host == '127.0.0.1'),
+        base: 'http://127.0.0.1:${server.port}/u',
+        nowMs: () => 1000,
+      );
+      await gmail.connectGoogle(current: () => true);
 
-        vault.failDelete = true;
-        vault.failWrite = true;
+      vault.failDelete = true;
+      vault.failWrite = true;
 
-        Object? caught;
-        try {
-          await gmail.disconnect();
-        } catch (error) {
-          caught = error;
-        }
-        expect(caught, isA<StateError>(), reason: legacyOnly ? 'legacy fail-both must throw' : 'preview fail-both must throw');
-        final text = caught.toString();
-        expect(text, isNot(contains('sensitive-delete-keychain-999')));
-        expect(text, isNot(contains('sensitive-write-keychain-888')));
-        expect(text, isNot(contains('ya-fail-secret')));
-        expect(text, isNot(contains('legacy-fail-secret')));
-        expect(text, isNot(contains('fail@example.test')));
-        expect(gmail.previewConnected, isFalse);
-        expect(gmail.connected, isFalse);
-        expect(sdk.calls, isNot(contains('signOut')));
-        expect(sdk.calls, isNot(contains('disconnect')));
-        if (!legacyOnly) {
-          expect(sdk.clearedTokens, ['ya-fail-secret']);
-        }
+      Object? caught;
+      try {
+        await gmail.disconnect();
+      } catch (error) {
+        caught = error;
       }
+      expect(caught, isA<StateError>());
+      final text = caught.toString();
+      expect(text, isNot(contains('sensitive-delete-keychain-999')));
+      expect(text, isNot(contains('sensitive-write-keychain-888')));
+      expect(text, isNot(contains('ya-fail-secret')));
+      expect(text, isNot(contains('fail@example.test')));
+      expect(gmail.previewConnected, isFalse);
+      expect(sdk.calls, isNot(contains('signOut')));
+      expect(sdk.calls, isNot(contains('disconnect')));
+      expect(sdk.clearedTokens, ['ya-fail-secret']);
     });
 
-    test('load() after pending disconnect() waits for serialized Vault purge and never resurrects from queued writes', () async {
-      // Case 1: disconnect() blocked in delete (with failDelete fallback); concurrent load() must wait.
+    test('load() after pending disconnect() waits for the serialized Vault purge', () async {
+      // disconnect() blocked in delete (with failDelete fallback); concurrent load() must wait.
       final vault = _FailingVault();
       final sdk = _FakeGoogleSdk();
       sdk.onAuthenticate = (_) async => const NativeGoogleUser(id: 'acct-race', email: 'race@example.test');
@@ -1214,7 +1119,6 @@ void main() {
         nowMs: () => 1000,
       );
       await gmail.connectGoogle(current: () => true);
-      await gmail.connect('legacy-race-1');
 
       vault.failDelete = true;
       vault.deleteStarted = Completer<void>();
@@ -1226,32 +1130,11 @@ void main() {
       final loading = gmail.load();
       await settle();
       expect(gmail.previewConnected, isFalse);
-      expect(gmail.connected, isFalse);
 
       vault.holdDelete!.complete();
       await Future.wait([disconnecting, loading]);
       expect(gmail.previewConnected, isFalse);
       expect(gmail.accountEmail, isNull);
-      expect(gmail.connected, isFalse);
-
-      // Case 2: queued legacy write held -> disconnect() -> load() immediately before write releases.
-      final vault2 = _FailingVault();
-      final gmail2 = GmailSync(
-        vault2,
-        google: androidAuth(_FakeGoogleSdk()),
-        http: SafeHttp(allow: (uri) => uri.host == '127.0.0.1'),
-        base: 'http://127.0.0.1:${server.port}/u',
-      );
-      vault2.holdWrite = Completer<void>();
-      final lateConnect = gmail2.connect('queued-legacy-token');
-      await settle();
-      final disc2 = gmail2.disconnect();
-      final load2 = gmail2.load();
-      await settle();
-      vault2.holdWrite!.complete();
-      await Future.wait([lateConnect, disc2, load2]);
-      expect(gmail2.connected, isFalse);
-      expect(vault2.data.containsKey(GmailSync.key), isFalse);
     });
 
     test('interrupted connectGoogle() write rolls back cleanly even under failDelete or interrupting load()', () async {

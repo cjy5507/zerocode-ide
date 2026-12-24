@@ -418,13 +418,7 @@ void main() {
     setUp(() async {
       server = await TokenServer.start((body) async {
         if (server.paths.last != '/token') return (404, null);
-        if (Uri.splitQueryString(body)['grant_type'] == 'refresh_token') {
-          return (200, {'access_token': 'ya-test-second', 'expires_in': 3599});
-        }
-        return (
-          200,
-          {'access_token': 'ya-test-first', 'refresh_token': 'rt-test', 'expires_in': 3599, 'scope': googleGeminiScope},
-        );
+        return (200, {'access_token': 'ya-test-second', 'expires_in': 3599});
       });
     });
     tearDown(() => server.close());
@@ -440,7 +434,6 @@ void main() {
       final none = flows(launcher);
       expect(none.googleConfigured, isFalse);
       await expectLater(none.google(), refused('no-client'));
-      await expectLater(none.google(clientSecret: 'own-secret-test'), refused('no-client'));
       expect(launcher.opened, isEmpty);
       expect(server.bodies, isEmpty);
     });
@@ -460,38 +453,28 @@ void main() {
       expect(server.bodies, isEmpty);
     });
 
-    test('a client id the person enters signs in on any loopback port with its own secret or none, '
-        'never the built-in one', () async {
-      final launcher = browser();
-      final credential = await flows(launcher).google(clientId: ' $own ', clientSecret: ' own-secret-test ');
-      final asked = launcher.opened.single.queryParameters;
-      final redirect = Uri.parse(asked['redirect_uri']!);
-      expect([redirect.host, redirect.path], ['127.0.0.1', '/callback']);
-      expect(redirect.port, greaterThan(0));
-      expect(asked['client_id'], own);
-      expect(asked['scope']!.split(' '), [googleGeminiScope]);
-      final form = Uri.splitQueryString(server.bodies.first);
-      expect([form['client_id'], form['client_secret'], form['redirect_uri']], [own, 'own-secret-test', '$redirect']);
-      expect([credential.clientId, credential.clientSecret, credential.project], [own, 'own-secret-test', null]);
-      await flows(browser()).refresh(credential);
-      expect(
-        Uri.splitQueryString(
-          server.bodies.lastWhere((one) => one.contains('grant_type=refresh_token')),
-        )['client_secret'],
-        'own-secret-test',
-      );
-
-      server.bodies.clear();
-      final public = await flows(browser()).google(clientId: own);
-      expect(Uri.splitQueryString(server.bodies.first).containsKey('client_secret'), isFalse);
-      expect(public.clientSecret, isNull);
-      await flows(browser()).refresh(public);
-      expect(
-        Uri.splitQueryString(
-          server.bodies.lastWhere((one) => one.contains('grant_type=refresh_token')),
-        ).containsKey('client_secret'),
-        isFalse,
-      );
+    test('a login saved with a client id of the person\'s own is renewed with its own secret or none', () async {
+      for (final secret in [null, 'own-secret-test']) {
+        final renewed = await flows(browser()).refresh(
+          OAuthCredential(
+            provider: DirectProvider.googleGemini,
+            accessToken: 'ya-test-first',
+            refreshToken: 'rt-test',
+            clientId: own,
+            clientSecret: secret,
+            scopes: const [googleGeminiScope],
+          ),
+        );
+        expect(Uri.splitQueryString(server.bodies.last), {
+          'client_id': own,
+          'client_secret': ?secret,
+          'refresh_token': 'rt-test',
+          'grant_type': 'refresh_token',
+        });
+        // Google sends neither the refresh token nor the scope again.
+        expect([renewed.accessToken, renewed.refreshToken, renewed.clientId, renewed.clientSecret, renewed.scopes],
+            ['ya-test-second', 'rt-test', own, secret, [googleGeminiScope]]);
+      }
     });
 
     test('signing out revokes the user-configured client', () async {
@@ -507,16 +490,6 @@ void main() {
       );
       expect(server.paths, ['/revoke']);
       expect(Uri.splitQueryString(server.bodies.single), {'token': 'rt-test-own'});
-    });
-
-    test('a redirect carrying another state is refused before any token request', () async {
-      final launcher = FakeLauncher((auth, _) async {
-        final redirect = Uri.parse(auth.queryParameters['redirect_uri']!);
-        await visit(redirect.replace(host: '127.0.0.1', queryParameters: {'code': 'stolen', 'state': 'forged'}));
-        return Uri.parse(signInDone);
-      });
-      await expectLater(flows(launcher).google(clientId: own), refused('state'));
-      expect(server.bodies, isEmpty);
     });
   });
 

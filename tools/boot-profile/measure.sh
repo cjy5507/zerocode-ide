@@ -36,6 +36,14 @@
 # stops with exit 4. Its cwd is then `/`, as a Dock start's is, and
 # --low-spec applies `taskpolicy -b -p` to it the moment it is found.
 #
+# --full-shape <zo binary> gives the window the whole shape of the slow start of
+# 2026-12-24 (t-221555) rather than one project and stand-ins alone: twelve more
+# projects, twenty more worktrees, and twenty conversations — ten in zo, ten in
+# the claude stand-in — running in eight workspaces, put back at every run. zo
+# is the real program, because a pane of it is waited for until it answers: it
+# resumes conversations `zo_sessions.py` wrote, with its own home, a provider
+# address nobody answers and no credential of the person's on any road.
+#
 # The Chromium helpers are not rebuilt: a bundle shim holds a copy of the
 # installed app's Frameworks (read, never written), which is all the window
 # needs to find them.
@@ -53,13 +61,19 @@ GUARD="$(cd "$(dirname "$0")" && pwd)/front_guard.py"
 POLL_INTERVAL=0.25
 # Browser tabs stored for the restore: the person's window held a few.
 BROWSER_TABS=3
+# --full-shape: the projects beside the first, the worktrees of the first, how
+# many of its workspaces hold conversations, and the size of one conversation.
+FULL_PROJECTS=12
+FULL_WORKTREES=20
+FULL_WORKSPACES=8
+FULL_SESSION_MB=8
 INSTALLED_FRAMEWORKS="/Applications/ZeroCode.app/Contents/Frameworks"
 TIMELINE_FILE="boot-timeline.json"
 APP_ID="dev.zerocode.app"
 
 binary="" profile="" out="" low=false runs=1 home_dir="" save_data="" warm_data=""
 panes="" browser_tabs=$BROWSER_TABS agent_cmd="sleep 86400" settle_s=0 then_cmd="" launch=direct
-start_timeout=$START_TIMEOUT
+start_timeout=$START_TIMEOUT zo_binary=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --binary) binary="$2"; shift 2 ;;
@@ -83,9 +97,11 @@ while [[ $# -gt 0 ]]; do
     --then) then_cmd="$2"; shift 2 ;;
     --launch) launch="$2"; shift 2 ;;
     --start-timeout) start_timeout="$2"; shift 2 ;;
+    --full-shape) zo_binary="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+[[ -z "$zo_binary" || -x "$zo_binary" ]] || { echo "--full-shape needs a zo binary" >&2; exit 2; }
 [[ -x "$binary" && -d "$profile" && "$out" = /* && ! -e "$out" ]] \
   || { echo "need --binary (executable), --profile (dir), --out (absolute, not existing)" >&2; exit 2; }
 [[ -d "$INSTALLED_FRAMEWORKS" ]] || { echo "no installed Frameworks to borrow" >&2; exit 2; }
@@ -117,7 +133,9 @@ repo="$home/work/project"
 mkdir -p "$data" "$repo"
 git -C "$repo" init -q
 git -C "$repo" -c user.name=probe -c user.email=probe@example.invalid commit -q --allow-empty -m init
-for name in a b; do
+names=(a b)
+[[ -z "$zo_binary" ]] || names=($(seq 1 "$FULL_WORKTREES"))
+for name in "${names[@]}"; do
   git -C "$repo" worktree add -q "$home/work/project-$name" -b "probe-$name"
 done
 # The conversations the layouts wake run these stand-ins, not the person's real
@@ -134,18 +152,44 @@ for agent in claude codex zo; do
 done
 printf 'export PATH="$HOME/.local/bin:$PATH"\n' > "$home/.zshenv"
 canon() { (cd "$1" && pwd -P); }
-worktrees="$(canon "$repo"):$(canon "$home/work/project-a"):$(canon "$home/work/project-b")"
+worktrees="$(canon "$repo")"
+with_panes=${#names[@]}
+[[ -z "$zo_binary" ]] || with_panes=$((FULL_WORKSPACES - 1))
+for name in "${names[@]:0:$with_panes}"; do
+  worktrees+=":$(canon "$home/work/project-$name")"
+done
 printf '%s\n' "$worktrees" > "$out/worktrees.txt"
+real_zo=""
+if [[ -n "$zo_binary" ]]; then
+  # The copied app's own zo would replace the stand-in at the start.
+  rm -f "$out/ZeroCode.app/Contents/Resources/bin/zo"
+  real_zo="$out/zo-program"
+  cp "$zo_binary" "$real_zo"
+  python3 "$(dirname "$GUARD")/zo_sessions.py" "$home/zo" "$FULL_SESSION_MB"
+  { printf '#!/bin/sh\n[ "$1" = --version ] || echo $$ >> '"'%s'"'\n' "$standin_pids"
+    printf 'exec env $(cat '"'%s'"') '"'%s'"' "$@"\n' "$home/zo/env" "$real_zo"
+  } > "$home/.local/bin/zo"
+  for n in $(seq 1 "$FULL_PROJECTS"); do
+    git init -q "$home/work/other-$n"
+    git -C "$home/work/other-$n" -c user.name=probe -c user.email=probe@example.invalid commit -q --allow-empty -m init
+  done
+fi
 
 # The window is SIGKILLed, and the stand-ins its panes started outlive it under
 # pid 1 (11 sleeps of 86400 s were left on 11-05 02:43~02:53). After each window
 # and on exit, a pid written down that is still alive AND still runs exactly the
-# agent command gets TERM, then KILL after 2 s. Never a name or pattern kill.
+# agent command — or this run's own copy of zo — gets TERM, then KILL after 2 s.
+# Never a name or pattern kill.
+is_standin() {
+  local runs
+  runs=$(ps -o command= -p "$1" 2>/dev/null) || return 1
+  [[ "$runs" = "$agent_cmd" || ( -n "$real_zo" && "$runs" = "$real_zo"* ) ]]
+}
 end_standins() {
   [[ -s "$standin_pids" ]] || return 0
   local p alive=() still
   while read -r p; do
-    [[ "$p" =~ ^[0-9]+$ && "$(ps -o command= -p "$p" 2>/dev/null)" = "$agent_cmd" ]] || continue
+    [[ "$p" =~ ^[0-9]+$ ]] && is_standin "$p" || continue
     kill -TERM "$p" 2>/dev/null && alive+=("$p")
   done < "$standin_pids"
   for _ in $(seq 1 20); do
@@ -155,7 +199,7 @@ end_standins() {
     sleep 0.1
   done
   for p in ${alive[@]+"${alive[@]}"}; do
-    [[ "$(ps -o command= -p "$p" 2>/dev/null)" = "$agent_cmd" ]] && kill -KILL "$p" 2>/dev/null
+    is_standin "$p" && kill -KILL "$p" 2>/dev/null
   done
   [[ ${#alive[@]} = 0 ]] || echo "ended ${#alive[@]} stand-in agent(s): ${alive[*]}" >&2
   : > "$standin_pids"
@@ -185,9 +229,9 @@ PY
     # Re-key the layouts onto this run's real checkouts, keeping the first
     # --panes terminals. Leaves are positional: a tab cut to one leaf keeps the
     # maps' entries for leaf 0 only.
-    python3 - "$data/pane-layouts.json" "$worktrees" "$panes" <<'PY'
+    python3 - "$data/pane-layouts.json" "$worktrees" "$panes" "$zo_binary" <<'PY'
 import json, sys
-path, named, keep = sys.argv[1], sys.argv[2].split(":"), sys.argv[3]
+path, named, keep, full = sys.argv[1], sys.argv[2].split(":"), sys.argv[3], sys.argv[4]
 held = json.load(open(path))
 tabs = [tab for rows in held.values() for tab in rows]
 if keep:
@@ -203,11 +247,33 @@ if keep:
         left -= 2 if tab["root"]["type"] == "split" else 1
         kept.append(tab)
     tabs = kept
+if full:
+    # Every leaf a conversation that was running: zo beside the claude stand-in.
+    for at, tab in enumerate(tabs):
+        held = [("zo", 2 * at), ("claude", 2 * at + 1)]
+        tab["agents"] = {str(leaf): {"agent": agent, "key": "session_id", "interrupted": False,
+                                     "id": f"00000000-0000-4000-8000-{number:012}"}
+                         for leaf, (agent, number) in enumerate(held)}
+        tab["running"] = {str(leaf): agent for leaf, (agent, _) in enumerate(held)}
+        tab["awake"] = True
 rekeyed = {}
 for index, tab in enumerate(tabs):
     rekeyed.setdefault(named[index % len(named)], []).append(tab)
 json.dump(rekeyed, open(path, "w"))
 PY
+    if [[ -n "$zo_binary" ]]; then
+      python3 - "$data/recent-projects.json" "$(canon "$repo")" "$(canon "$home/work")" "$FULL_PROJECTS" <<'PY'
+import json, sys
+path, first, work, others = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+json.dump([first] + [f"{work}/other-{n}" for n in range(1, others + 1)], open(path, "w"))
+PY
+      cp "$data/pane-layouts.json" "$out/pane-layouts.json"
+    fi
+  fi
+  # A window that is killed leaves no conversation marked as running, so the
+  # next start would put none of them back: every run starts on the same set.
+  if [[ -n "$zo_binary" && -z "$warm_data" ]]; then
+    cp "$out/pane-layouts.json" "$data/pane-layouts.json"
   fi
   $low && prefix=(taskpolicy -b)
   # The environment a Dock launch gets, and nothing of the caller's: a pane of
@@ -298,6 +364,7 @@ PY
   if [[ -n "$save_data" && "$at" = 1 ]]; then
     rm -rf "$save_data"; cp -R "$data" "$save_data"
     rm -f "$save_data/$TIMELINE_FILE"
+    [[ -z "$zo_binary" ]] || cp "$out/pane-layouts.json" "$save_data/pane-layouts.json"
   fi
   cat "$out/timeline-$at.json"; echo
 }

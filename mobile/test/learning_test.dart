@@ -653,7 +653,7 @@ void main() {
       expect((await noted(direct) as Map)['kept'], ['Has a cat named Nabi']);
       await post(direct, {'action': 'newThread'});
       expect((await noted(direct) as Map)['kept'], hasLength(1), reason: 'a new chat shows it too');
-      await post(direct, {'action': 'forgetAll'});
+      await direct.memory!.clearAll();
       expect(await noted(direct), isNull);
     });
 

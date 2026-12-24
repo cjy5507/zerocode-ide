@@ -6,15 +6,18 @@
 //! data-root variable) at that folder before it starts a window, so the
 //! window reads the synthetic files and the person's are not on any road.
 //!
-//! The sizes are the ones the slow restart of 2026-10-01 had, named below so
-//! nobody has to remember why a number is what it is.
+//! The sizes are the ones the slow restarts had — the ledger's of 2026-12-24
+//! (t-221555), the terminals' of 2026-10-01 — named below so nobody has to
+//! remember why a number is what it is. Rows and bytes were counted; nothing
+//! of what the rows say was read.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use zerocode_core::SessionKey;
-use zerocode_core::agent_teams::{LEADER_PANE, Team};
-use zerocode_core::orchestration::{Launcher, Ledger, plan, receipt_actor};
+use zerocode_core::orchestration::{
+    AckedRow, DispatchRow, InboxRow, Ledger, MessageKind, MessageRow, ServedAnswer, ServedRow,
+    TaskRow, Text, WorkerRow,
+};
 
 use crate::pane_layout::{PaneNode, SplitDirection, TabLayout, WakeAgent};
 
@@ -26,9 +29,22 @@ const PROFILE_DIR_ENV: &str = "ZEROCODE_BOOT_PROFILE_DIR";
 /// under. The harness makes them; the generator only names them in the file.
 const PROFILE_WORKTREES_ENV: &str = "ZEROCODE_BOOT_PROFILE_WORKTREES";
 
-/// Tasks in the ledger: the 2026-10-01 machine's ledger held about this many
-/// (authority.sqlite was 29 MB).
-const LEDGER_TASKS: u32 = 19_000;
+/// What the 2026-12-24 machine's ledger held: a store of 130 MB that took 0.9
+/// to 2.8 s to open. Most of it is letters, read and acknowledged long ago.
+const LEDGER_RUNS: usize = 218;
+const LEDGER_TASKS: usize = 4_445;
+const LEDGER_LETTERS: usize = 68_700;
+const LEDGER_RECEIPTS: usize = 9_970;
+
+/// Bytes in one row's longest text, on average: a letter's body, a task's
+/// spec, a worker's archived screen, a receipt's kept answer.
+const LETTER_BYTES: usize = 516;
+const SPEC_BYTES: usize = 4_100;
+const ARCHIVE_BYTES: usize = 2_500;
+const RECEIPT_BYTES: usize = 250;
+
+/// Letters one acknowledgement spent: 68,700 over the 25,900 it kept.
+const LETTERS_PER_ACK: usize = 3;
 
 /// Terminals with stored scrollback across all workspaces: the person's
 /// restart put back about twenty.
@@ -48,14 +64,6 @@ const LEAVES_PER_TAB: usize = 2;
 /// the stored text and its replay cost like the real thing.
 const SCROLLBACK_LINE: &str =
     "\u{1b}[32m✔\u{1b}[0m build step finished in 1.2s \u{1b}[2m(cached)\u{1b}[0m\r\n";
-
-struct AnyAgent;
-
-impl Launcher for AnyAgent {
-    fn command_for(&self, agent: &str, _: &str, _: &[String]) -> Result<String, String> {
-        Ok(agent.to_string())
-    }
-}
 
 fn scrollback() -> String {
     SCROLLBACK_LINE
@@ -127,32 +135,144 @@ fn layouts(worktrees: &[String]) -> HashMap<String, Vec<TabLayout>> {
     filed
 }
 
-fn ledger() -> Ledger {
+/// `at`, spelled out to `bytes` characters: every row its own text.
+fn words(at: usize, bytes: usize) -> Text {
+    Text::from(format!("{at:0>bytes$}"))
+}
+
+/// A state or a kind by the word the ledger stores it under.
+fn named<T: serde::de::DeserializeOwned>(word: &str) -> T {
+    serde_json::from_value(serde_json::Value::from(word)).expect("a word the ledger stores")
+}
+
+/// The runs, each with its finished tasks, their workers and their read mail.
+/// Laid down as rows and put through the ledger's own [`Ledger::rebuild`]: one
+/// verb for each of 90,000 of them would be minutes of planning.
+fn ledger(now_ms: i64) -> Ledger {
     let mut ledger = Ledger::new();
-    let mut team = Team::new("boot-profile", "boot-profile-capability", 1);
-    let actor = receipt_actor("claude", SessionKey::SessionId, "boot-profile");
-    let spoke = |ledger: &mut Ledger, team: &mut Team, line: &str| {
-        let argv: Vec<String> = line.split_whitespace().map(str::to_string).collect();
-        let decided = plan(ledger, team, &AnyAgent, &argv, LEADER_PANE, 0, Some(&actor));
-        assert_eq!(
-            decided.reply.exit_code, 0,
-            "{line}: {}",
-            decided.reply.stderr
-        );
-    };
-    spoke(
-        &mut ledger,
-        &mut team,
-        "run-create --name boot-profile --retry-request open-boot-profile",
-    );
-    for at in 0..LEDGER_TASKS {
-        spoke(
-            &mut ledger,
-            &mut team,
-            &format!("task-create --spec slice-{at} --retry-request task-{at}"),
-        );
+    for at in 0..LEDGER_RUNS {
+        ledger.create_run(&format!("boot-profile-{at}"), now_ms);
     }
-    ledger
+    let mut rows = ledger.export();
+    let runs: Vec<String> = rows.runs.iter().map(|run| run.id.clone()).collect();
+    let mut next = rows.next_id;
+    let mut mint = |prefix: &str| {
+        next += 1;
+        format!("{prefix}{next}")
+    };
+    for at in 0..LEDGER_TASKS {
+        let run = &runs[at % runs.len()];
+        let (task, worker, dispatch) = (mint("t-"), mint("w-"), mint("dp-"));
+        rows.tasks.push(TaskRow {
+            run: run.clone(),
+            id: task.clone(),
+            spec: words(at, SPEC_BYTES),
+            title: Text::from(format!("slice {at}")),
+            deps: Vec::new(),
+            parent: None,
+            status: named("completed"),
+            result: words(at, LETTER_BYTES),
+            failures: 0,
+            created_ms: now_ms,
+            result_author: None,
+            closed: None,
+        });
+        rows.workers.push(WorkerRow {
+            run: run.clone(),
+            id: worker.clone(),
+            team: "boot-profile".to_string(),
+            agent: "claude".to_string(),
+            pane: format!("%{}", at + 2),
+            started_by: None,
+            state: named("released"),
+            started_ms: now_ms,
+            dispatch: None,
+            model: None,
+            effort: None,
+            written_superseded: None,
+            session: None,
+            ready_by_ms: None,
+            hook_unreachable_since_ms: None,
+            pane_missing_since_ms: None,
+            taken_over: false,
+            checkout: None,
+            in_worktree: false,
+            quiet_at: None,
+            archive: Some(words(at, ARCHIVE_BYTES)),
+            adopted_by: None,
+            on_quota_wall: None,
+            quota_wait: false,
+            exit_unconfirmed: None,
+        });
+        rows.dispatches.push(DispatchRow {
+            run: run.clone(),
+            id: dispatch,
+            task,
+            worker,
+            started_ms: now_ms,
+            ended_ms: Some(now_ms),
+            succeeded: Some(true),
+            retry_of: None,
+            remote: None,
+            source: None,
+            session_history: None,
+        });
+    }
+    for (at, run) in runs.iter().enumerate() {
+        let address = format!("run:{run}");
+        let letters = LEDGER_LETTERS / LEDGER_RUNS + usize::from(at < LEDGER_LETTERS % LEDGER_RUNS);
+        let ids: Vec<String> = (0..letters).map(|_| mint("m-")).collect();
+        for (letter, id) in ids.iter().enumerate() {
+            rows.messages.push(MessageRow {
+                run: run.clone(),
+                id: id.clone(),
+                from: "worker:w-boot-profile".to_string(),
+                to: address.clone(),
+                kind: MessageKind::Status,
+                body: words(letter, LETTER_BYTES),
+                subject: Text::default(),
+                priority: Default::default(),
+                payload: Text::default(),
+                thread: None,
+                task: None,
+                dispatch: None,
+                author_seat: None,
+                from_run: None,
+                room: None,
+                created_ms: now_ms,
+            });
+        }
+        let acks = ids.chunks(LETTERS_PER_ACK).len();
+        for (seq, batch) in ids.chunks(LETTERS_PER_ACK).enumerate() {
+            rows.acked.push(AckedRow {
+                run: run.clone(),
+                address: address.clone(),
+                delivery: mint("d-"),
+                messages: Some(batch.to_vec()),
+                seq: u32::try_from(seq).expect("an acknowledgement's turn"),
+                current: seq + 1 == acks,
+            });
+        }
+        rows.inboxes.push(InboxRow {
+            run: run.clone(),
+            address,
+            pending: Vec::new(),
+            open: None,
+        });
+    }
+    for at in 0..LEDGER_RECEIPTS {
+        rows.served.push(ServedRow {
+            caller: Some(Text::from("boot-profile")),
+            request: Text::from(format!("request-{at}")),
+            answer: ServedAnswer::Inline(format!("{at:0>RECEIPT_BYTES$}")),
+            fingerprint: Some(Text::from(format!("{at:0>64}"))),
+            verb: None,
+            filed_ms: Some(now_ms),
+            expired: false,
+        });
+    }
+    rows.next_id = next + 1;
+    Ledger::rebuild(rows).expect("the synthetic ledger adds up")
 }
 
 fn target() -> Option<PathBuf> {
@@ -169,7 +289,7 @@ fn write_profile(dir: &Path, worktrees: &[String]) {
         layouts,
     )
     .expect("layouts file");
-    let ledger = serde_json::to_vec(&ledger()).expect("ledger");
+    let ledger = serde_json::to_vec(&ledger(crate::now_epoch_ms())).expect("ledger");
     std::fs::write(dir.join("orchestration.json"), ledger).expect("ledger file");
 }
 
@@ -190,6 +310,51 @@ fn writes_the_synthetic_boot_profile() {
         "{PROFILE_WORKTREES_ENV} names the checkouts"
     );
     write_profile(&dir, &worktrees);
+}
+
+/// What opening that ledger costs, step by step and without a window — and,
+/// because it needs a process whose ledger nothing else reads, the one run of
+/// the opening as the window makes it: the caller goes on at once, and who
+/// asks meanwhile is answered by the opened ledger. The first run in a folder
+/// moves the ledger file into the store; the runs after it are ordinary boots.
+#[test]
+#[ignore = "a measurement: opens the profile's ledger and prints the steps"]
+fn measures_the_ledgers_open() {
+    let dir = target().unwrap_or_else(|| panic!("{PROFILE_DIR_ENV} names the profile"));
+    super::begin();
+    super::step("open_began");
+    let (told, opened) = std::sync::mpsc::channel();
+    crate::orchestration::open_behind_the_window(&dir, crate::now_epoch_ms(), move |_| {
+        let _ = told.send(());
+    });
+    super::step("open_handed_off");
+    assert!(
+        crate::orchestration::ledger_revision().is_some(),
+        "who asked while the ledger opened was told there is none"
+    );
+    super::step("asker_answered");
+    opened.recv().expect("the opening's own last word");
+    let steps = super::recorder()
+        .timeline
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .to_json()["steps"]
+        .take();
+    assert!(
+        steps["ledger_last_window_settled"].is_number(),
+        "the profile's ledger did not open: {steps}"
+    );
+    println!("ledger-open {steps}");
+}
+
+#[test]
+fn the_ledger_is_sized_like_the_machine_it_stands_for() {
+    let ledger = ledger(1);
+    let rows = ledger.export();
+    assert_eq!(rows.runs.len(), LEDGER_RUNS);
+    assert_eq!(rows.tasks.len(), LEDGER_TASKS);
+    assert_eq!(rows.messages.len(), LEDGER_LETTERS);
+    assert_eq!(rows.served.len(), LEDGER_RECEIPTS);
 }
 
 #[test]
