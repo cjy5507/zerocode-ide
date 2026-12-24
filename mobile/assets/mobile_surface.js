@@ -5,7 +5,9 @@
   "use strict";
   const result = data => JSON.stringify(data);
   const stale = () => result({ state: "changed" });
-  if (!document.body || document.visibilityState !== "visible" || location.href !== command.page) return stale();
+  // An iPhone escapes more of an address than the page itself does.
+  const escaped = url => encodeURI(url).replace(/%25/g, "%");
+  if (!document.body || document.visibilityState !== "visible" || escaped(location.href) !== escaped(command.page)) return stale();
   // Cut to length, never through the middle of an emoji.
   const clean = (value, length = 96) =>
     String(value || "").replace(/\s+/gu, " ").trim().slice(0, length).replace(/[\uD800-\uDBFF]$/, "");

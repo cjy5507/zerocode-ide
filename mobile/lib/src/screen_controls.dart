@@ -53,6 +53,14 @@ class ScreenControlsState extends State<ScreenControls> {
   }
 
   @override
+  void didUpdateWidget(ScreenControls oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // The page went on by itself: what was proposed is not there.
+    final page = oldWidget.page == null ? widget.page : null;
+    if (page != null && page != parseAnswerLink(_page)?.uri) _proposed = null;
+  }
+
+  @override
   void dispose() {
     _generation++;
     _lifecycle.dispose();
@@ -195,7 +203,8 @@ class ScreenControlsState extends State<ScreenControls> {
   Widget build(BuildContext context) {
     final words = Words.of(context);
     final proposed = _proposed;
-    final message = widget.failed
+    final over = !_busy && _history.length >= _maxActions;
+    final message = widget.failed || over
         ? words('screen.blocked')
         : _manual && !_unasked
         ? words('screen.takeOver')
@@ -238,7 +247,7 @@ class ScreenControlsState extends State<ScreenControls> {
             Wrap(
               spacing: 10,
               children: [
-                if (!_busy && !widget.failed && _history.length < _maxActions)
+                if (!_busy && !widget.failed && !over)
                   FilledButton(onPressed: widget.page == null ? null : _run, child: Text(label)),
                 if (!widget.failed && (_busy || proposed != null))
                   OutlinedButton(onPressed: pause, child: Text(words('screen.takeControl'))),

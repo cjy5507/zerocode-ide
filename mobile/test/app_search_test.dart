@@ -24,7 +24,11 @@ class _Engine extends WebViewPlatform {
   /// The page that is showing; null until there is one.
   String? url;
 
-  Future<NavigationDecision> ask(String url) async => signals.request(NavigationRequest(url: url, isMainFrame: true));
+  /// What the window has opened by itself.
+  final loads = <String>[];
+
+  Future<NavigationDecision> ask(String url, {bool inPage = true}) async =>
+      signals.request(NavigationRequest(url: url, isMainFrame: inPage));
   void begin(String url) => signals.started(url);
   void land(String url) => signals.finished(this.url = url);
   void fail(int code, [WebResourceErrorType? type]) =>
@@ -52,7 +56,7 @@ class _Page extends PlatformWebViewController {
   @override
   Future<void> setPlatformNavigationDelegate(PlatformNavigationDelegate handler) async {}
   @override
-  Future<void> loadRequest(LoadRequestParams params) async {}
+  Future<void> loadRequest(LoadRequestParams params) async => engine.loads.add('${params.uri}');
   @override
   Future<String?> currentUrl() async => engine.url;
   @override
@@ -136,6 +140,10 @@ void main() {
       expect(decodeSearchText(valid, bad), isNull);
     }
     expect(decodeSearchText(valid, '${start.origin}/another'), isNull);
+    // One address, as the page has it and as an iPhone gives it.
+    final odd = jsonEncode({'url': '${start.origin}/find?at=a|b[1]', 'text': 'sample'});
+    expect(decodeSearchText(odd, '${start.origin}/find?at=a%7Cb%5B1%5D'), (host: start.host, text: 'sample'));
+    expect(decodeSearchText(odd, '${start.origin}/find?at=b%7Ca%5B1%5D'), isNull);
     for (final text in [null, 3, {}, ' ', 'text\u202e', 'a' * 4097]) {
       expect(decodeSearchText(jsonEncode({'url': current, 'text': text}), current), isNull);
     }
@@ -196,12 +204,14 @@ void main() {
     late _Engine engine;
     late List<Map> heard;
     late List<String> did;
+    String Function()? chosen;
     Object? left;
 
     setUp(() {
       WebViewPlatform.instance = engine = _Engine();
       heard = [];
       did = [];
+      chosen = null;
       left = null;
     });
 
@@ -248,6 +258,7 @@ void main() {
         reviewEach: false,
         choose: (_, input) async {
           heard.add(jsonDecode(input) as Map);
+          if (chosen case final next?) return next();
           return heard.length == 1 ? '{"action":"tap","ref":0}' : '{"action":"manual"}';
         },
       );
@@ -389,6 +400,85 @@ void main() {
       await tester.tap(find.text('End'));
       await tester.pumpAndSettle();
       expect((left as ScreenReport?)?.end, ScreenEnd.stopped);
+    });
+
+    testWidgets('a proposal goes with the page it was made for', (tester) async {
+      await open(tester);
+      chosen = () => '{"action":"tap","ref":0}';
+      for (final next in ['https://m.map.example.com/two', 'https://other.example.net/']) {
+        engine.land(landed);
+        await tester.pump();
+        await tester.tap(find.byType(FilledButton));
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+        await tester.pumpAndSettle();
+        // A move that comes to nothing leaves it.
+        engine.begin(next);
+        await tester.pump();
+        engine.fail(-1003);
+        await tester.pump();
+        expect(find.text('Press this button'), findsOneWidget);
+        engine.begin(next);
+        await tester.pump();
+        engine.land(next);
+        await tester.pump();
+        expect(find.text('Press this button'), findsNothing);
+      }
+      expect(canStart(tester), isTrue);
+    });
+
+    testWidgets('the last step says so instead of offering to go on', (tester) async {
+      await open(tester);
+      engine.land(landed);
+      await tester.pump();
+      final read = engine.answer;
+      var steps = 0;
+      engine.answer = (script) => script.contains('"action":"scroll"') ? '{"state":"acted"}' : read(script);
+      chosen = () => '{"action":"scroll","direction":"${steps++ % 2 == 0 ? 'down' : 'up'}"}';
+      await tester.tap(find.text('Start'));
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      for (var i = 0; i < 40; i++) {
+        await tester.pump(const Duration(milliseconds: 500));
+      }
+      expect(steps, 16);
+      expect(find.text(blocked), findsOneWidget);
+      expect(find.byType(FilledButton), findsNothing);
+      expect(find.text('End'), findsOneWidget);
+    });
+
+    testWidgets('the end of a long address stays in view: it says whose site it is', (tester) async {
+      const long = 'map.example.com.search.place.restaurant.list.account-check.other.example.net';
+      await show(tester, AppSearchPage(start: Uri.parse(asked), active: () => true, draft: false));
+      engine
+        ..answer = ((_) => jsonEncode({'url': engine.url, 'text': 'Two places'}))
+        ..land('https://$long/');
+      tester.view
+        ..physicalSize = const Size(390, 844)
+        ..devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pump();
+      void endShows() {
+        final bar = tester.getRect(
+          find.ancestor(of: find.text(long), matching: find.byType(SingleChildScrollView)).first,
+        );
+        final name = tester.getRect(find.text(long));
+        expect(name.width, greaterThan(bar.width));
+        expect(name.right, moreOrLessEquals(bar.right));
+        expect(bar.right, lessThanOrEqualTo(390));
+      }
+
+      endShows();
+      await tester.tap(find.text('Review visible text'));
+      await tester.pumpAndSettle();
+      endShows();
+    });
+
+    testWidgets('one button leads back from a followed link to the first page', (tester) async {
+      await show(tester, AppSearchPage(start: Uri.parse(asked), active: () => true, draft: false));
+      engine.land('https://place.example.com/1');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Back to the first page'));
+      await tester.pump();
+      expect(engine.loads, [asked, asked]);
     });
 
     testWidgets('shared text carries the name of the site it was read on', (tester) async {

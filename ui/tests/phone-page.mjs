@@ -4585,6 +4585,12 @@ export async function testPhonePage(browser, ok) {
         ok("reaching the end of a list stops repeated model requests", (await down()).state === "changed");
         await page.setContent('<input type="password" value="sample"><button>Sign in</button>');
         ok("a login form pauses without disclosing any text or controls",JSON.stringify(await read())==='{"state":"private"}');
+        await page.route("https://example.net/**", (route) => route.fulfill({ contentType: "text/html", body: "<p>Two seats</p>" }));
+        await page.goto("https://example.net/?at=%B0%A1|b");
+        const seen = async (at) => (await step({ action: "read", page: "https://example.net/?at=" + at })).state;
+        ok("a page is known by its address however that is escaped, and no other page is taken for it",
+          [await seen("%B0%A1|b"), await seen("%B0%A1%7Cb"), await seen("b%7C%B0%A1"), await seen("%B0%A1%257Cb")].join() ===
+            "ready,ready,changed,changed");
       } finally {await phone.close();}
     });
 

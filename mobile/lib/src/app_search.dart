@@ -58,10 +58,18 @@ PageExcerpt? decodeSearchText(Object result, String? current) {
   } on FormatException {
     return null;
   }
-  if (data is! Map || data['url'] != current) return null;
+  // An iPhone escapes more of an address than the page itself does.
+  if (data is! Map || parseAnswerLink('${data['url']}')?.uri != page.uri) return null;
   final text = validateAppInputText(data['text']);
   return text != null && text.length <= _excerptLimit ? (host: page.host, text: text) : null;
 }
+
+/// The end of an address says whose site it is, so that part always shows.
+Widget _siteTitle(BuildContext context, String site) => SingleChildScrollView(
+  scrollDirection: Axis.horizontal,
+  reverse: true,
+  child: Text(site, style: Theme.of(context).textTheme.titleMedium),
+);
 
 class AppSearchPage extends StatefulWidget {
   const AppSearchPage({super.key, required this.start, required this.active, required this.draft, this.task});
@@ -119,7 +127,8 @@ class _AppSearchPageState extends State<AppSearchPage> {
       await restrictPhoneWebView(_web);
       await _web.setNavigationDelegate(
         NavigationDelegate(
-          // A page may try to open its app. Only that is refused: it stays.
+          // A page may try to open its app. That is refused, and the page stays. An
+          // iPhone still hands a pressed link to the app of the site it leads to.
           onNavigationRequest: (request) => _active && parseAnswerLink(request.url) != null
               ? NavigationDecision.navigate
               : NavigationDecision.prevent,
@@ -177,15 +186,12 @@ class _AppSearchPageState extends State<AppSearchPage> {
     final words = Words.of(context);
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          _page?.host ?? (_failed ? widget.start.host : words('page.loading')),
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
+        title: _siteTitle(context, _page?.host ?? (_failed ? widget.start.host : words('page.loading'))),
         actions: [
           if (widget.task == null)
             IconButton(
-              tooltip: words('page.reload'),
-              icon: const Icon(Icons.refresh),
+              tooltip: words('search.first'),
+              icon: const Icon(Icons.restart_alt),
               onPressed: _reading
                   ? null
                   : () {
@@ -269,7 +275,7 @@ class _SearchTextReviewState extends State<SearchTextReview> {
   Widget build(BuildContext context) {
     final words = Words.of(context);
     return Scaffold(
-      appBar: AppBar(title: Text(widget.host, style: Theme.of(context).textTheme.titleMedium)),
+      appBar: AppBar(title: _siteTitle(context, widget.host)),
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.all(16),

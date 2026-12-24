@@ -425,6 +425,7 @@ and Android without a PC.
 
 Scroll to the result, choose **Review visible text** and remove any private
 details. **Add to draft** appends the text so you can edit it before sending.
+The button at the top leads from a link you followed back to the first page.
 Closing the search discards the preview.
 
 When the assistant asks to search, check the site and query on its card.
@@ -918,9 +919,11 @@ simulator needs a signed application identity for Keychain access.
   from the page is blocked. An unexpected page load stops the session's
   bridge. Confirmed answer links open outside this WebView.
 - A catalog search or a page task opens a separate WebView with no app
-  bridge. It opens public HTTPS addresses only, never another app, and its
-  title names the site that is showing. Reading an excerpt requires a tap,
-  excludes input fields, and opens an editable native preview.
+  bridge. It opens public HTTPS addresses only, and its title names the site
+  that is showing. A page cannot start another app. An iPhone still hands a
+  pressed link to another site to that site's app, when one is installed and
+  claims the address. Reading an excerpt requires a tap, excludes input fields,
+  and opens an editable native preview.
 - A web search sends its terms to Exa or Parallel over HTTPS, without a key
   or an account. No other part of the conversation goes with them. Exa also
   gets the address of a page that a search found and the phone cannot read. It
