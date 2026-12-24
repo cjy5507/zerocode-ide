@@ -20,12 +20,11 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::source::EventSource;
-use super::tools::{format_tool_result, preview_tool_input, tool_input_print};
+use super::tools::{preview_tool_input, tool_input_print};
 use crate::conversation::{redacted_thinking_data_to_string, AssistantEvent, ProviderStateBlob};
 use crate::message_stream::provider::{StreamError, TurnSummary};
 use crate::message_stream::types::{
     BlockId, BlockIdGen, RenderBlock, SystemLevel, ToolCallId, ToolCallStatus, ToolPreview,
-    ToolResultBody,
 };
 use crate::usage::TokenUsage;
 
@@ -277,10 +276,9 @@ fn flush_pending_tools(
     }
 }
 
-/// Translate one Anthropic [`StreamEvent`] into the equivalent
-/// [`AssistantEvent`] push(es). Tool-use blocks are keyed by content-block
-/// `index` so parallel/interleaved calls (OpenAI Responses backend) keep their
-/// arguments separate instead of splicing into one malformed call.
+/// Whether the answer so far is kept when the provider reports that its stream
+/// failed for good: it holds text, and no tool call that would be left without
+/// a result.
 fn terminal_stream_failure_can_preserve_partial_text(
     err: &StreamError,
     events: &[AssistantEvent],
@@ -312,6 +310,10 @@ fn terminal_stream_failure_can_preserve_partial_text(
     has_text && !has_tool_use
 }
 
+/// Translate one Anthropic [`StreamEvent`] into the equivalent
+/// [`AssistantEvent`] push(es). Tool-use blocks are keyed by content-block
+/// `index` so parallel/interleaved calls (OpenAI Responses backend) keep their
+/// arguments separate instead of splicing into one malformed call.
 fn collect_assistant_event(
     event: &StreamEvent,
     events: &mut Vec<AssistantEvent>,
@@ -921,14 +923,6 @@ async fn finish_block(
         BlockState::Inert => {}
     }
     Ok(())
-}
-
-/// Build a typed result body from an Anthropic `tool_result` content
-/// block. Called by the agent loop once it has matched the result to
-/// its originating `tool_use`.
-#[must_use]
-pub fn render_tool_result(name: &str, output: &Value, is_error: bool) -> ToolResultBody {
-    format_tool_result(name, output, is_error)
 }
 
 fn preview_summary(preview: &ToolPreview) -> String {

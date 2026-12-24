@@ -3865,8 +3865,8 @@ pub(crate) fn push_assistant_text(collected: &mut String, block: &str) {
 ///
 /// Blocks are joined by `\n`; JSON blocks are serialized; image blocks degrade
 /// to a `[image <media-type>]` placeholder rather than being dropped silently.
-/// Shared by the OpenAI-compatible, ChatGPT/Responses, and Gemini Code Assist
-/// backends so the flattening stays byte-identical across them.
+/// Shared by the OpenAI-compatible and ChatGPT/Responses backends so the
+/// flattening stays byte-identical across them.
 pub(crate) fn flatten_tool_result_content(
     content: &[crate::types::ToolResultContentBlock],
 ) -> String {
@@ -3975,7 +3975,7 @@ pub(crate) fn should_restart(
 }
 
 /// Default total wall-clock ceiling over a pre-commit restart sequence,
-/// shared by the OpenAI-compatible and Gemini Code Assist streams (the
+/// shared by the Anthropic and OpenAI-compatible streams (the
 /// ChatGPT/Responses backend keeps its own equal `MAX_RESTART_WALLCLOCK`).
 /// Attempt counting alone lets a *silent* backend hold the turn for
 /// idle-timeout × restarts; this bounds the whole sequence by elapsed time.
@@ -4028,7 +4028,7 @@ pub(crate) fn crosses_restart_commit_boundary(event: &StreamEvent) -> bool {
 
 /// Shared sink for mid-stream restart notices, held by every streaming
 /// backend that performs transparent pre-commit restarts (ChatGPT, the
-/// OpenAI-compatible adapter, Gemini Code Assist).
+/// OpenAI-compatible adapter).
 ///
 /// A transparent restart never returns an error the establish-time retry
 /// layer could render, so without a notice the turn just freezes for the

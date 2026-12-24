@@ -22,7 +22,7 @@ use api::{
 };
 use runtime::message_stream::{
     anthropic::{
-        parser::{parse_stream_async_with_events, render_tool_result},
+        parser::parse_stream_async_with_events,
         source::VecSource,
         tools::{
             format_bash_result, format_edit_result, format_generic_result, format_glob_result,
@@ -599,8 +599,8 @@ async fn tools_format_tool_result_error_is_text() {
     }
 }
 
-#[tokio::test]
-async fn parser_render_tool_result_routes_by_name() {
-    let body = render_tool_result("bash", &json!({"exit_code": 0, "stdout": "ok"}), false);
+#[test]
+fn format_tool_result_routes_by_name() {
+    let body = format_tool_result("bash", &json!({"exit_code": 0, "stdout": "ok"}), false);
     assert!(matches!(body, ToolResultBody::Bash(_)));
 }

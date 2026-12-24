@@ -561,7 +561,7 @@ impl AsyncApiClient for LiveAsyncApiClient {
             // establishment, before any block is rendered, so the retry never
             // double-renders. Recovery is per-provider: the Anthropic client
             // swaps its bearer in place, while OAuth-backed non-Anthropic
-            // clients (Gemini Code Assist / ChatGPT) capture their bearer at
+            // clients (ChatGPT) capture their bearer at
             // construction and only rotate by rebuilding — a plain
             // `with_anthropic_auth` swap is a no-op for them and would retry
             // with the identical stale token and 401 again.
@@ -613,7 +613,7 @@ impl AsyncApiClient for LiveAsyncApiClient {
             // pre-commit stall re-opens the upstream connection transparently and
             // never returns an error the establish-time retry layer above could
             // render, so the turn would otherwise just freeze for the backoff).
-            // Covers ChatGPT, OpenAI-compatible, and Gemini Code Assist streams;
+            // Covers ChatGPT and OpenAI-compatible streams, Gemini's among them;
             // the Anthropic stream's restart is deliberately silent. Mirrors the
             // establish-time Anthropic notice wording.
             let restart_ids = ids.clone();
