@@ -117,9 +117,10 @@ person's row or the model question sets one.
 
 On a row of the list, a model its provider refuses now gives way to the next
 harder row's, never to one the person wrote; where none is left it still runs.
-The reply names the refused ones in `refusedModels`, whichever model runs.
-Only zo and Codex say why a turn failed, so no other agent's model is ever
-there.
+The reply names the refused ones in `refusedModels`, whichever model runs, and
+so does the agent's row of `agent-list`: a model you name yourself runs even
+when it is refused, so look there first. Only zo and Codex say why a turn
+failed, so no other agent's model is ever there.
 
 A dial you name always wins, and a model named alone leaves the effort to its
 CLI's default. Name one only when the person did — a ban counts: pin a model

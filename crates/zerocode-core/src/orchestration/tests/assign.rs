@@ -572,6 +572,26 @@ fn a_model_refused_under_its_alias_is_refused_under_its_id() {
     );
 }
 
+/// A summons that names a refused model is held to it, so the list says which
+/// models are refused before one is named, until a worker on it answers.
+#[test]
+fn agent_list_names_the_models_refused_now() {
+    let (mut bench, _) = refused_on("claude", "model-b");
+    let refused = |bench: &mut Bench, agent: &str, at: i64| {
+        let said = reply_at(bench, &unsure(), "agent-list", at);
+        row_for(&said, agent)["refusedModels"].clone()
+    };
+    assert_eq!(
+        refused(&mut bench, "claude", 9_200),
+        serde_json::json!(["model-b"])
+    );
+    assert!(refused(&mut bench, "codex", 9_200).is_null());
+    bench.clock = 9_300;
+    let (_, pane) = seat_on(&mut bench, "claude", "model-b");
+    bench.json_at(&pane, "send --type status --body reading");
+    assert!(refused(&mut bench, "claude", 9_400).is_null());
+}
+
 /// Which failed turns are the provider refusing the account or the model: the
 /// errors Codex and zo ended a turn on here, their ids and hosts left out.
 #[test]
@@ -582,6 +602,14 @@ fn a_dropped_connection_refuses_no_model_and_a_plan_does() {
         ("api returned 404 Not Found", true),
         ("last status: 429 Too Many Requests", true),
         ("You've hit your usage limit.", true),
+        (
+            "auth error: the ChatGPT login expired and holds no refresh token",
+            true,
+        ),
+        (
+            "missing Anthropic credentials; sign in before calling the Anthropic API",
+            true,
+        ),
         (
             "Antigravity could not complete the request. Check the selected account and model in agy.",
             true,

@@ -20489,14 +20489,17 @@ pub const TURN_FAILED_WORDS: usize = 200;
 const REFUSED_STATUSES: [&str; 5] = ["401", "402", "403", "404", "429"];
 
 /// The same refusals where the error says them in words: a provider's own two,
-/// and zo's three about an Antigravity account (zo-ide
-/// `api/src/providers/antigravity.rs`).
-const REFUSED_WORDS: [&str; 5] = [
+/// zo's three about an Antigravity account (zo-ide
+/// `api/src/providers/antigravity.rs`), and its two about a login that is gone
+/// or was never there (`api/src/error.rs`).
+const REFUSED_WORDS: [&str; 7] = [
     "rate_limit",
     "usage limit",
     "TOS_VIOLATION",
     "requires sign-in",
     "Check the selected account and model",
+    "auth error",
+    "credentials",
 ];
 
 /// Whether `error`, what a failed turn ended on, is its provider refusing the
@@ -25296,6 +25299,17 @@ fn plan_inner(
                         crate::cli_models::Ids::Preview
                     };
                     row["models"] = crate::cli_models::json(spec.id, models.as_ref(), now_ms, ids);
+                    // The models their provider refuses now, as they were
+                    // launched: a summons that names one is held to it, so
+                    // whoever is about to name one reads it here.
+                    let refused = if seen.is_none_or(|row| row.installed) {
+                        ledger.refused_models(spec.id, now_ms, str::to_string)
+                    } else {
+                        std::collections::BTreeSet::new()
+                    };
+                    if !refused.is_empty() {
+                        row["refusedModels"] = serde_json::json!(refused);
+                    }
                     row
                 })
                 .collect();
