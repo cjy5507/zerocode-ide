@@ -383,8 +383,10 @@ pub(crate) fn finish_successful_tool_output(
     let truncated = truncate_tool_output(text.unwrap_or(&enriched), canonical_ref, global_truncation_config());
     // A read that was cut is read again, as its note says: the file is there,
     // and its lines have one count. A copy kept here would start at the line
-    // the read started at, and count that one as its first.
-    if !truncated.was_truncated || canonical_ref == crate::file_tools::READ_FILE_TOOL_NAME {
+    // the read started at, and count that one as its first. An answer of
+    // `retrieve_tool_output` is asked for again too: what it reads is kept, and
+    // a copy of the answer would count its header as line 1.
+    if !truncated.was_truncated || matches!(canonical_ref, crate::file_tools::READ_FILE_TOOL_NAME | "retrieve_tool_output") {
         return truncated.content;
     }
 
@@ -1629,6 +1631,35 @@ mod auto_format_guard_tests {
         assert_eq!(again.content.trim_end(), "row 1200 of a file\nrow 1201 of a file");
         assert_eq!(std::fs::read_dir(&kept_in).expect("the store").count(), 1, "the run alone is kept");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// An answer past the cap is not kept a second time: the numbers of its
+    /// header are those of the text the first id names.
+    #[test]
+    fn a_cut_answer_of_a_kept_output_is_asked_for_by_the_id_it_came_from() {
+        use std::fmt::Write as _;
+        let store = unique_temp_path("kept-once");
+        let kept_again = unique_temp_path("kept-again");
+        let _env = crate::tests::EnvGuard::set(crate::artifacts::ARTIFACT_STORE_ENV, &store.to_string_lossy());
+        let rows = (1..=2_000).fold(String::new(), |mut rows, n| {
+            let _ = writeln!(rows, "row {n} of a long output");
+            rows
+        });
+        let id = crate::artifacts::keep_cut_output(Some(&store), &rows).expect("the output is kept");
+
+        let content = super::execute_tool_with_context_and_artifact_dir(
+            &crate::ToolContext::new(),
+            None,
+            "retrieve_tool_output",
+            &serde_json::json!({ "sha256": id }),
+            Some(&kept_again),
+        )
+        .expect("the output is there");
+        let _ = std::fs::remove_dir_all(&store);
+
+        assert!(content.starts_with(&format!("[artifact {}…] lines 1-2000 of 2000\nrow 1 of", &id[..12])), "{content}");
+        assert!(content.contains("output middle elided"), "{content}");
+        assert!(!kept_again.exists() && !content.contains("[full output preserved"), "{content}");
     }
 
     /// A read whose text fits is not told that a rest was kept: its envelope is
