@@ -59,6 +59,7 @@ class _PhonePageState extends State<PhonePage> {
   bool _openingLink = false;
   bool _takenBack = false;
   VoidCallback? _home;
+  VoidCallback? _computers;
 
   @override
   void initState() {
@@ -66,6 +67,7 @@ class _PhonePageState extends State<PhonePage> {
     _web = newPhoneWebView();
     _bridge = widget.attach(_web.runJavaScript);
     _home = _bridge.onHome;
+    _computers = _bridge.openComputers;
     _bridge.hasUnsentInput = () async {
       if (!_shown || _stopped) return false;
       final response = await _web.runJavaScriptReturningResult('window.zeroideHasUnsentInput()');
@@ -212,6 +214,7 @@ class _PhonePageState extends State<PhonePage> {
               const SizedBox(height: 16),
               OutlinedButton(onPressed: widget.onReload, child: Text(words('page.reload'))),
               if (_home != null) TextButton(onPressed: _home, child: Text(words('standalone.close'))),
+              if (_computers != null) TextButton(onPressed: _computers, child: Text(words('pc.list'))),
             ],
           ),
         ),

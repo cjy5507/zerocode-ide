@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart';
 import 'package:zeroide_mobile/src/assistant_skills.dart';
+import 'package:zeroide_mobile/src/assistant_tools.dart' show webTools;
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/claude_billing.dart';
@@ -34,6 +35,9 @@ class FakeProvider {
   final HttpServer _server;
   final asked = <Asked>[];
   int responseStatus = HttpStatus.ok;
+
+  /// How it refuses a request with tools: the status and its words.
+  (int, String)? refusesTools;
 
   /// What it answers in place of a stream, as an AI words an error.
   Map<String, Object?>? error;
@@ -75,13 +79,15 @@ class FakeProvider {
       _waiting.remove(waiting);
       waiting.complete();
     }
-    final reply = replies.isEmpty ? const <String>[] : replies.removeAt(0);
-    request.response.statusCode = responseStatus;
+    final refused = body.containsKey('tools') ? refusesTools : null;
+    final reply = refused != null || replies.isEmpty ? const <String>[] : replies.removeAt(0);
+    request.response.statusCode = refused?.$1 ?? responseStatus;
     request.response.headers.contentType = ContentType('text', 'event-stream', charset: 'utf-8');
     // A buffered response keeps a flushed event from the client.
     request.response.bufferOutput = false;
     try {
-      if (error != null) request.response.write(jsonEncode({'error': error}));
+      final said = refused == null ? error : {'message': refused.$2};
+      if (said != null) request.response.write(jsonEncode({'error': said}));
       for (final data in reply) {
         if (data == hold) {
           await request.response.flush();
@@ -1079,7 +1085,7 @@ void main() {
         (action, body) => switch (action) {
           DeviceAction.contact => (
             status: 200,
-            value: {'name': 'Example Cafe', 'number': '2025550101', 'international': '+1 202-555-0101'},
+            value: {'name': 'Example Cafe', 'number': '2025550101'},
           ),
           DeviceAction.dial => (status: 200, value: null),
           _ => (status: 503, value: null),
@@ -1369,7 +1375,7 @@ void main() {
         link.calls.last.answer.complete((status: 200, value: granted));
         await settle();
         expect(direct.tools.automation, isNull);
-        expect(direct.tools.offered(), isEmpty);
+        expect({for (final spec in direct.tools.offered()) spec.wire}, webTools);
         expect(board(rig, 2)['mobileAccess'], isTrue, reason: 'work permission still passes through');
         expect(board(rig, 2)['assistant']['direct'], isTrue);
         expect(board(rig, 2)['assistant']['providers'], [
@@ -1434,6 +1440,16 @@ void main() {
       lists().last.answer.complete((status: 200, value: {...pcBoard, 'now': 9}));
       final back = await listed(5, const Duration(seconds: 5));
       expect([back['now'], back['pcOffline']], [9, null]);
+
+      // Its name comes with the list as soon as a status told it.
+      expect(back['pcName'], isEmpty);
+      link.calls.singleWhere((call) => call.path == '/api/status').answer.complete((status: 200, value: status()));
+      await tester.pump();
+      await tester.runAsync(settle);
+      ask(bridge, 6, 'GET', '/api/panes');
+      lists().last.answer.complete((status: 200, value: pcBoard));
+      await tester.pump();
+      expect(board(rig, 6)['pcName'], 'Desk');
       bridge.close();
     });
 
@@ -1726,8 +1742,6 @@ void main() {
       expect(answer(rig, 3)[1], 200);
       expect(answer(rig, 4)[1], 0);
       expect(rig.links, isEmpty);
-      rig.controller.showPage('assistant');
-      expect(rig.scripts.last, contains('zeroideShow("assistant")'));
       rig.controller.closeStandalone();
       expect(rig.controller.phase, isA<Start>());
       expect(bridge.isClosed, isTrue);
@@ -1773,7 +1787,7 @@ void main() {
       expect(jsonEncode(firstBoard['assistant']), isNot(contains('pc-key')));
       expect(jsonEncode(firstBoard['assistant']), isNot(contains('pc-scope')));
       expect(direct.tools.automation, isNull);
-      expect(direct.tools.offered(), isEmpty);
+      expect({for (final spec in direct.tools.offered()) spec.wire}, webTools);
 
       final before = link.calls.length;
       ask(bridge, 3, 'POST', '/api/assistant', {'action': 'select', 'key': 'pc-key', 'agent': 'claude'});

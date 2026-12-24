@@ -11,7 +11,6 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:geocoding/geocoding.dart' as geo;
 import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:phone_numbers_parser/phone_numbers_parser.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -28,18 +27,6 @@ import 'system.dart';
 String? dialNumber(String? raw) {
   final number = raw?.replaceAll(RegExp(r'[\s().-]'), '');
   return number != null && RegExp(r'^\+?[0-9]{1,15}$').hasMatch(number) ? number : null;
-}
-
-/// Keep the local spelling for the dialer. For a carrier outside this phone,
-/// require a complete international number and show it before confirmation.
-String? internationalNumber(String number, String? region) {
-  if (!number.startsWith('+') && region == null) return null;
-  try {
-    final parsed = PhoneNumber.parse(number, callerCountry: region == null ? null : IsoCode.fromJson(region));
-    return parsed.isValid() ? parsed.international : null;
-  } on PhoneNumberException {
-    return null;
-  }
 }
 
 /// The recognizer is a process singleton. It installs status listeners only
@@ -833,21 +820,7 @@ class DeviceActions {
         if (contact == null || issued != _generation) return _cancelled;
         final number = _number = dialNumber(contact.selectedPhoneNumber);
         if (number == null) return _unavailable;
-        return (
-          status: 200,
-          value: {
-            'name': contact.fullName,
-            'number': number,
-            'international': internationalNumber(number, PlatformDispatcher.instance.locale.countryCode),
-          },
-        );
-      case DeviceAction.international:
-        // Editing a number for a delegated call cannot authorize the dialer.
-        final raw = body['number'];
-        final number = raw is String ? dialNumber(raw) : null;
-        if (number == null) return _unavailable;
-        final value = internationalNumber(number, PlatformDispatcher.instance.locale.countryCode);
-        return value == null ? _unavailable : (status: 200, value: value);
+        return (status: 200, value: {'name': contact.fullName, 'number': number});
       case DeviceAction.dial:
         final number = _number;
         _number = null;

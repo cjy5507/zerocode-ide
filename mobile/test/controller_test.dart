@@ -429,7 +429,7 @@ void main() {
       expect((rig.controller.phase as Paired).route.name, 'untrusted', reason: 'a write of a confirmed pairing');
       expect(decode(rig.scripts.last), [4, 0, null]);
       expect(link.calls.where((call) => call.method == 'POST'), hasLength(1), reason: 'not sent again');
-      expect(rig.vault.data[PairingStore.key], savedRecord());
+      expect(rig.vault.data[PairingStore.key], savedRecord(name: 'Desk'));
     },
   );
 
@@ -653,7 +653,7 @@ void main() {
       rig.links.single.calls.single.answer.complete((status: 200, value: status(routes: routes)));
       await settle();
       expect(rig.links, hasLength(1), reason: '$routes');
-      expect(rig.vault.writes, isEmpty, reason: '$routes');
+      expect(rig.vault.writes, [savedRecord(name: 'Desk')], reason: '$routes');
     }
   });
 
@@ -765,11 +765,7 @@ void main() {
     link.calls.last.answer.completeError(StateError('offline'));
     await settle();
     ask(3, 'POST', '/api/assistant');
-    page.receive('{"id":8,"method":"POST","path":"/api/assistant","body":{"action":"call"}}');
     expect(link.calls, hasLength(2));
-    page.receive('{"id":9,"method":"POST","path":"/api/assistant","body":{"action":"hangUp"}}');
-    expect(link.calls.last.path, '/api/assistant');
-    link.calls.last.answer.complete((status: 200, value: {}));
     ask(4, 'POST', '/api/cu/stop');
     expect(link.calls.last.path, '/api/cu/stop');
     link.calls.last.answer.complete((status: 200, value: {'stopped': true}));
@@ -778,10 +774,10 @@ void main() {
     await settle();
     expect(link.calls.last.path, '/api/status');
     ask(6, 'GET', '/api/status');
-    expect(link.calls, hasLength(6), reason: 'the page shares the reconnect status');
+    expect(link.calls, hasLength(5), reason: 'the page shares the reconnect status');
     link.calls.last.answer.complete((status: 200, value: status()));
     await settle();
-    expect(link.calls, hasLength(6), reason: 'nothing retries the blocked turn');
+    expect(link.calls, hasLength(5), reason: 'nothing retries the blocked turn');
     ask(7, 'POST', '/api/assistant');
     expect(link.calls.last.path, '/api/assistant');
     link.calls.last.answer.complete((status: 200, value: {}));

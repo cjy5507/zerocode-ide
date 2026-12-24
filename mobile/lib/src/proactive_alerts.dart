@@ -25,13 +25,16 @@ enum AlertResult { scheduled, full, refused }
 /// by a version that did not say.
 typedef AlertOrigin = ({String? thread, int? asked});
 
+/// One that still waits: once, or `daily` or `weekly`. When a single one set
+/// by an earlier version comes is not known.
+typedef WaitingAlert = ({String id, String title, String text, DateTime? at, String? repeat});
+
 const osPermissionIds = {
   'calendar',
   'reminders',
   'notifications',
   'contacts',
   'location',
-  'photos',
   'camera',
   'microphone',
   'speech',
@@ -71,24 +74,16 @@ class AssistantNative {
   Future<AlertResult> scheduleAlert(
     String title,
     DateTime at, {
-    String? id,
-    String? body,
+    String body = '',
     String? repeat,
-    int? hour,
-    int? minute,
-    int? weekday,
     AlertOrigin? origin,
   }) async {
     final answer = await _call<String>('scheduleAlert', {
-      'id': ?id,
       'title': title,
-      'body': ?body,
+      'body': body,
       'at': at.millisecondsSinceEpoch,
       'max': maxAlerts,
       'repeat': ?repeat,
-      'hour': ?hour,
-      'minute': ?minute,
-      'weekday': ?weekday,
       'thread': ?origin?.thread,
       'asked': ?origin?.asked,
     });
@@ -99,8 +94,27 @@ class AssistantNative {
     };
   }
 
-  /// Takes back the notification of every routine that is not among [ids].
-  Future<void> keepRoutines(List<String> ids) => _call<void>('keepRoutines', {'ids': ids});
+  /// The notifications of this app that still wait. iOS keeps the one list of
+  /// them; null when the phone does not say.
+  Future<List<WaitingAlert>?> waitingAlerts() async {
+    final list = await _call<List<Object?>>('waitingAlerts');
+    return list == null
+        ? null
+        : [
+            for (final one in list)
+              if (one case {'id': final String id, 'title': final String title, 'body': final String text})
+                (
+                  id: id,
+                  title: title,
+                  text: text,
+                  at: one['at'] is int ? DateTime.fromMillisecondsSinceEpoch(one['at'] as int) : null,
+                  repeat: one['repeat'] as String?,
+                ),
+          ];
+  }
+
+  /// False when it no longer waits.
+  Future<bool> deleteAlert(String id) async => await _call<bool>('deleteAlert', {'id': id}) ?? false;
 
   // Who names one of these uses letters that Windows added to it later.
   static const _grownInto = {'euc-kr': 'windows-949', 'gb2312': 'gb18030', 'shift_jis': 'windows-31j'};
@@ -253,10 +267,16 @@ class AssistantNative {
       validateContacts(await _call<Object?>('searchContacts', {'query': query}));
 
   /// Up to ten places for [query] around [near], a name or "lat, long", from
-  /// Apple Maps. `near` is what the map took that name for, empty when it has
-  /// no such spot; null when it gave no answer, as before iOS 18 and on Android.
-  Future<({String near, List<Map<String, Object>> places})?> findPlaces(String query, String near) async {
-    final raw = await _call<Object?>('placeSearch', {'query': query, 'near': near});
+  /// Apple Maps. For a name that many towns have, the map may lean on about
+  /// where the phone is, but not with [anywhere]. `near` is what the map took
+  /// that name for, empty when it has no such spot; null when it gave no
+  /// answer, as before iOS 18 and on Android.
+  Future<({String near, List<Map<String, Object>> places})?> findPlaces(
+    String query,
+    String near, {
+    required bool anywhere,
+  }) async {
+    final raw = await _call<Object?>('placeSearch', {'query': query, 'near': near, 'anywhere': anywhere});
     if (raw is! Map || raw['places'] is! List) return null;
     return (
       near: _boundContactText(raw['near'], 200),

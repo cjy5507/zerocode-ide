@@ -341,7 +341,7 @@ void main() {
         expect(deselected.containsKey(key), isFalse, reason: 'unselected account hides $key');
       }
 
-      // Android exposes 'android' and 'unconfigured' when mail is unconfigured or null.
+      // Android exposes 'android', and no Gmail where mail is unconfigured or null.
       final unconfiguredSdk = _SyntheticGoogleSdk();
       final unconfiguredMail = makeMail(FakeVault(), unconfiguredSdk, configured: false, platform: TargetPlatform.android);
       final android = await _makeService(
@@ -353,13 +353,13 @@ void main() {
       addTearDown(android.dispose);
       expect(android.describe().containsKey('appAccess'), isFalse);
       expect(android.describe()['appPlatform'], 'android');
-      expect(android.describe()['gmail'], 'unconfigured');
+      expect(android.describe().containsKey('gmail'), isFalse);
       expect(unconfiguredSdk.calls, isEmpty);
 
       final noMail = await _makeService(provider, platform: TargetPlatform.android, mail: null, grantAccess: false);
       addTearDown(noMail.dispose);
       expect(noMail.describe()['appPlatform'], 'android');
-      expect(noMail.describe()['gmail'], 'unconfigured');
+      expect(noMail.describe().containsKey('gmail'), isFalse);
 
       // Desktop platforms never advertise appAccess, appPlatform, or gmail.
       for (final desktop in [TargetPlatform.macOS, TargetPlatform.windows, TargetPlatform.linux]) {
@@ -973,9 +973,7 @@ void main() {
       expect(iosOffPrompt, contains('Connect apps'));
       expect(iosOffPrompt, contains('iOS Shortcut'));
       expect(iosOffPrompt, isNot(contains('Android Share')));
-      expect(iosOffPrompt, contains('publisher-configured'));
-      expect(iosOffPrompt, contains('separately consented'));
-      expect(iosOffPrompt, contains('Gmail'));
+      expect(iosOffPrompt, contains('with a consent of its own, preview recent Gmail'));
       expect((await AssistantThreadStore(vault).load()).threads.single.system, beforeGrant);
 
       // 3. Connect local Gmail preview: system prompt stays byte-for-byte IDENTICAL (never traces mailbox state or email).
@@ -997,7 +995,7 @@ void main() {
       expect(afterRevoke, isNot(contains('Connect apps')));
       expect(afterRevoke, isNot(contains('app_open')));
 
-      // 5. Android active page mentions Android Share (not iOS Shortcut) and also does not trace unconfigured vs connected.
+      // 5. Android active page mentions Android Share (not iOS Shortcut), and a build that cannot connect Gmail does not mention it.
       final android = await _makeService(
         provider,
         platform: TargetPlatform.android,
@@ -1011,6 +1009,7 @@ void main() {
       final androidPrompt = _systemOf(provider.asked.last);
       expect(androidPrompt, contains('Android Share'));
       expect(androidPrompt, isNot(contains('iOS Shortcut')));
+      expect(androidPrompt, isNot(contains('Gmail')));
       expect(androidPrompt, contains('does not read private chats'));
       expect(androidPrompt, contains('do not claim universal access'));
 

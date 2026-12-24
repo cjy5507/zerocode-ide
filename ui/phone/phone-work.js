@@ -1162,15 +1162,25 @@ self.phoneWork = function phoneWork(context) {
     clearProjects();
     root.replaceChildren();
     document.body.classList.remove("work-mode");
-    document.getElementById("phone-machine").disabled = true;
-    document.getElementById("phone-machine").onclick = null;
+    const machine = document.querySelector(".phone-machine");
+    machine.disabled = true;
+    machine.onclick = null;
   }
 
   // What a PC out of reach allows is not known now, or not yet at all.
   const away = () => board.pcOffline === true && t(board.now ? "list.offline" : "list.away");
 
+  // The app keeps the saved computers: which one this is, another, or none.
+  const computers = () => void device("computers");
+
+  const pcName = () => {
+    const name = document.getElementById("phone-machine").textContent.trim();
+    return name === t("work.permissions") ? "" : name;
+  };
+
   function permissions() {
-    if (away()) return sheet(t("work.permissions"), node("p", "work-sub", away()));
+    const manage = device ? [button("work-choice", t("settings.computers"), () => { dismiss(); computers(); }, "work")] : [];
+    if (away()) return sheet(t("work.permissions"), node("p", "work-sub", away()), ...manage);
     const permission = (what, allowed) => node("div", "work-line work-permission",
       node("span", "", t(what)), node("strong", allowed ? "work-ready" : "", t(allowed ? "work.on" : "work.off")));
     const directApp = !!(device && board.assistant?.direct);
@@ -1181,9 +1191,8 @@ self.phoneWork = function phoneWork(context) {
         : [permission("work.history", canRead()), permission("instruct.open", board.canInstruct),
           permission("task.new", board.canStart), permission("work.answer", board.canAnswer),
           ...(directApp ? [] : [permission("work.assistant", board.assistant && !board.assistant.direct)])]),
-      ...(device && board.assistant && !board.assistant.direct ? [permission("call.delegate", board.assistant.voice)] : []),
       ...board.mobileAccess ? [] : [node("p", "work-sub", accessHint("work.pcGrant"))], node("p", "work-sub", t("cu.help")),
-      node("p", "work-sub", t("list.updated", { time: clock(board.now) })));
+      node("p", "work-sub", t("list.updated", { time: clock(board.now) })), ...manage);
   }
 
   function nav() {
@@ -1195,7 +1204,6 @@ self.phoneWork = function phoneWork(context) {
           ["assistant", "work.assistant", "assistant"],
           ...(device ? [["settings", "settings.tab", "settings"]] : []),
         ];
-    tabs.dataset.tabs = String(items.length);
     for (const [id, text, glyph] of items) {
       const tab = button("", node("span", "", id === "assistant" ? assistant.displayName() : t(text)), once(() => {
         if (mode !== id) go(id);
@@ -1204,7 +1212,6 @@ self.phoneWork = function phoneWork(context) {
       tab.dataset.tab = id;
       tabs.append(tab);
     }
-    tabs.style.setProperty("--tabs", items.length);
     return tabs;
   }
 
@@ -1216,18 +1223,10 @@ self.phoneWork = function phoneWork(context) {
     const bar = existing ?? nav();
     if (existing) root.querySelector(":scope > section").replaceWith(screen);
     else root.replaceChildren(screen, bar);
-    for (const [i, tab] of [...bar.children].entries()) {
-      if (tab.dataset.tab === mode) {
-        bar.style.setProperty("--active", i);
-        tab.setAttribute("aria-current", "page");
-      } else tab.removeAttribute("aria-current");
+    for (const tab of bar.children) {
+      if (tab.dataset.tab === mode) tab.setAttribute("aria-current", "page");
+      else tab.removeAttribute("aria-current");
     }
-  }
-
-  function callShortcut() {
-    const current = root.querySelector(".work-return");
-    if (mode === "assistant" || !assistant.inCall()) current?.remove();
-    else if (!current) root.prepend(button("work-return", t("call.active"), () => go("assistant"), "call"));
   }
 
   function go(next, pane, anchor) {
@@ -1245,8 +1244,8 @@ self.phoneWork = function phoneWork(context) {
     }
     if (mode === "assistant" && next !== mode) assistant.hide();
     mode = next;
-    // Beside a PC the app hears which tab is in view: its own bar leaves the
-    // conversation the room, and it opens where its person was last.
+    // Beside a PC the app hears which tab is in view: it opens where its
+    // person was last.
     const at = next === "detail" ? "list" : next;
     if (device && !board.standalone && at !== lastPlace) {
       if (lastPlace) void device("place", { tab: at });
@@ -1265,20 +1264,9 @@ self.phoneWork = function phoneWork(context) {
     } else {
       showList();
     }
-    callShortcut();
     keyboard();
   }
 
-  // The app's drawer shows one of the places, or starts a task on the PC.
-  self.zeroideShow = (tab) => {
-    if (!board) return;
-    if (tab === "settings" && !device) return;
-    if (board.standalone && tab !== "assistant" && tab !== "settings") return;
-    if (tab === "new") {
-      if (mode !== "list") go("list");
-      newTask();
-    } else if (mode !== tab && (tab === "assistant" || tab === "list" || tab === "settings")) go(tab);
-  };
   self.zeroideResume = () => { assistant.onResume?.(); };
   // The person pressed a notification, and the app has opened what it was set
   // in: [next] is the assistant as a list brings it. Before the first list
@@ -1356,7 +1344,6 @@ self.phoneWork = function phoneWork(context) {
   function cancelSwipe(dropGhost = false) {
     if (swipe?.axis) {
       swipe.screen.style.removeProperty("transform");
-      swipe.bar.style.removeProperty("--drag");
       root.classList.remove("work-panning");
     }
     swipe = null;
@@ -1429,7 +1416,6 @@ self.phoneWork = function phoneWork(context) {
       startMode: mode,
       tabs,
       screen: root.querySelector(":scope > section"),
-      bar: root.querySelector(":scope > .work-nav"),
       width: vw,
       axis: null,
       scrollers: scrollAncestors(target),
@@ -1473,7 +1459,6 @@ self.phoneWork = function phoneWork(context) {
     const distance = adjacent ? Math.max(-1, Math.min(1, dx / swipe.width)) : 0;
     root.classList.add("work-panning");
     swipe.screen.style.transform = `translate3d(${distance * SWIPE.maxMinPx}px,0,0)`;
-    swipe.bar.style.setProperty("--drag", -distance);
   }, { passive: true });
 
   addEventListener("touchend", (event) => {
@@ -1534,13 +1519,13 @@ self.phoneWork = function phoneWork(context) {
     if (openRequests && (isOffline() || openRequests.dataset.version !== requestVersion())) dismiss();
     if (source && !panes().some((p) => sourceOf(p) === source)) source = "";
     assistant.sync(answer);
-    callShortcut();
+    // A PC out of reach at the start is named once the app knows its name.
+    const machine = document.getElementById("phone-machine");
+    machine.textContent = answer.pcName || machine.textContent || t("work.permissions");
     if (first) {
       document.body.classList.add("work-mode");
-      const machine = document.getElementById("phone-machine");
-      machine.disabled = false;
-      if (!machine.textContent) machine.textContent = t("work.permissions");
-      machine.onclick = permissions;
+      machine.parentElement.disabled = false;
+      machine.parentElement.onclick = device ? computers : permissions;
       const start = device && answer.standalone === true && answer.startInSettings === true
         ? "settings"
         : answer.standalone || device && answer.startInAssistant === true ? "assistant" : "list";
@@ -1650,10 +1635,6 @@ self.phoneWork = function phoneWork(context) {
         : directProviders.length ? t("settings.assistantAccessPick") : t("settings.assistantAccessSignIn");
       return { state: t(on ? "work.on" : "work.off"), tone: on ? "ready" : "neutral", sub };
     }
-    if (hasAgent) {
-      const on = assistant.isAutomated();
-      return { state: t(on ? "work.on" : "work.off"), tone: on ? "ready" : "neutral", sub: t("settings.assistantAccessSub") };
-    }
     if (hasIdeProviders) {
       if (directProviders.length) {
         return { state: t("settings.notSelected"), tone: "neutral", sub: t("settings.assistantAccessPickPhone") };
@@ -1713,8 +1694,6 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function pcConnectionInfo() {
-    const rawMachine = document.getElementById("phone-machine")?.textContent?.trim() || "";
-    const pcName = rawMachine && rawMachine !== t("work.permissions") ? rawMachine : "";
     if (board.standalone) {
       return {
         key: "connect-pc",
@@ -1728,20 +1707,20 @@ self.phoneWork = function phoneWork(context) {
     if (board.pcOffline === true || isOffline()) {
       return {
         key: "pc-permissions",
-        label: t("work.permissions"),
+        label: t("settings.pc"),
         state: t("settings.offline"),
         tone: "halt",
-        sub: [pcName, t("settings.pcOfflineSub")].filter(Boolean).join(" · "),
+        sub: [pcName(), t("settings.pcOfflineSub")].filter(Boolean).join(" · "),
         run: permissions,
       };
     }
     if (!context.supportsWork(board)) {
       return {
         key: "pc-permissions",
-        label: t("work.permissions"),
+        label: t("settings.pc"),
         state: t("settings.updateNeeded"),
         tone: "warn",
-        sub: [pcName, t("work.updatePcWork")].filter(Boolean).join(" · "),
+        sub: [pcName(), t("work.updatePcWork")].filter(Boolean).join(" · "),
         run: permissions,
       };
     }
@@ -1750,10 +1729,10 @@ self.phoneWork = function phoneWork(context) {
       : (canRead() || board.canInstruct || board.canStart || board.canAnswer ? t("work.on") : t("work.statusOnly"));
     return {
       key: "pc-permissions",
-      label: t("work.permissions"),
+      label: t("settings.pc"),
       state: t("settings.connected"),
       tone: "ready",
-      sub: [pcName, grant].filter(Boolean).join(" · "),
+      sub: [pcName(), grant].filter(Boolean).join(" · "),
       run: permissions,
     };
   }
@@ -1770,12 +1749,6 @@ self.phoneWork = function phoneWork(context) {
     row.dataset.setting = key;
     row.append(icon("next"));
     return row;
-  }
-
-  function settingSection(titleKey, ...rows) {
-    return node("section", "work-settings-section",
-      node("h3", "work-group", t(titleKey)),
-      node("div", "work-settings-group", ...rows));
   }
 
   function paintSettingsNote() {
@@ -1857,11 +1830,7 @@ self.phoneWork = function phoneWork(context) {
       sub: pcInfo.sub,
       run: pcInfo.run,
     });
-    body.replaceChildren(
-      settingSection("settings.sectionAi", accountsRow),
-      settingSection("settings.sectionAssistant", personality, accessRow, hubRow),
-      settingSection("settings.sectionPc", pcRow),
-    );
+    body.replaceChildren(node("div", "work-settings-group", accountsRow, personality, accessRow, hubRow, pcRow));
     body.scrollTop = y;
     if (focused) body.querySelector(`.work-setting[data-setting="${focused}"]`)?.focus({ preventScroll: true });
   }
@@ -2223,15 +2192,15 @@ self.phoneWork = function phoneWork(context) {
       : context.answered.has(pane.id) ? "answer.sent" : "work.onPc";
     const writing = pane.group === "working" && hasReply(detail.live);
     const mark = JSON.stringify([pane.group, writing, pane.waiting, draft?.questionId, notice, draft?.error,
-      draft?.submitting, label(pane), detail.model || pane.review?.model, links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct]);
+      draft?.submitting, label(pane), detail.model || pane.review?.model, links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct, pcName()]);
     if (stamp !== mark) {
       stamp = mark;
-      detail.caption.textContent = agentName(pane);
+      detail.caption.replaceChildren(agentName(pane), node("small", "", pcName()));
       detail.title.textContent = label(pane);
       detail.heading.setAttribute("aria-label", [t("work.title"), label(pane)].join(" · "));
       const status = stateMark(pane);
       if (writing) status.textContent = t("assistant.writing");
-      detail.meta.replaceChildren(agentMark(pane.agent), status, node("span", "", details(pane, sourceOf(pane), pane.name)));
+      detail.meta.replaceChildren(agentMark(pane.agent), status, node("span", "", details(pane, pcName(), sourceOf(pane), pane.name)));
       if (detail.group && detail.group !== pane.group) drawLog();
       detail.group = pane.group;
       detail.links.replaceChildren(...links.map((p) =>
@@ -2657,6 +2626,7 @@ self.phoneWork = function phoneWork(context) {
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
     place, prose, smooth, userMessage, replyHead, waitingBubble, follower, haptic, once, openLink, publicAddress,
     seeWork: () => go("list"),
+    seeChat: () => { if (mode !== "assistant") go("assistant"); },
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {

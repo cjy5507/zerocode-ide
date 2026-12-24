@@ -200,6 +200,9 @@ typedef ComputerChoice = ({String id, String name, bool selected});
 extension ComputerLabel on ComputerChoice {
   String get shortId => id.substring(0, 6).toUpperCase();
   bool needsId(List<ComputerChoice> all) => all.any((pc) => pc.id != id && pc.name == name);
+
+  /// Its name, which tells two of one name apart.
+  String label(List<ComputerChoice> all) => name.isNotEmpty && needsId(all) ? '$shortId · $name' : name;
 }
 
 /// The app's one state: no PC, scanning, pairing, paired, or held by the PC
@@ -279,11 +282,6 @@ class AppController extends ChangeNotifier {
   /// The page that has had a list, and how long a list waits for the PC: the
   /// first one hardly at all, a later one until the page asks for the next.
   int _listed = 0;
-
-  /// The tab the page said it went to; until it says one, it is where the
-  /// person was last.
-  String? _tab;
-  bool get inConversation => _tab == null ? _store.atAssistant : _tab == 'assistant';
 
   static const _firstList = Duration(seconds: 1), _nextList = Duration(milliseconds: 4800);
 
@@ -639,8 +637,6 @@ class AppController extends ChangeNotifier {
     bridgeId = live ? _bridgeId : 0;
     if (live && _direct != null) {
       attached.onPlace = (tab) {
-        _tab = tab;
-        notifyListeners();
         if (tab == 'settings') return;
         unawaited(
           _locked(() => _store.rememberPlace(atAssistant: tab == 'assistant')).catchError((Object _) {}),
@@ -699,9 +695,6 @@ class AppController extends ChangeNotifier {
 
   bool _canUsePcAssistant(int session, int bridgeId) =>
       _isLiveBridge(session, bridgeId) && _compatible == true && !_recheck;
-
-  /// Shows a place of the page on screen, as the drawer asks.
-  void showPage(String tab) => _bridge?.show(tab);
 
   bool _isStandalone(int session) {
     final phase = _phase;
@@ -810,14 +803,18 @@ class AppController extends ChangeNotifier {
       _listed == bridgeId ? _nextList : _firstList,
       onTimeout: () => _knownBoard(session, bridgeId, direct),
     );
-    if (reply.status != 200 || _listed == bridgeId) return reply;
+    if (reply.status != 200) return reply;
+    final opening = _listed != bridgeId;
     _listed = bridgeId;
-    if (_tab != null) {
-      _tab = null;
-      notifyListeners();
-    }
-    final first = reply.value! as Map<String, dynamic>;
-    return (status: 200, value: {...first, if (_store.atAssistant) 'startInAssistant': true});
+    final all = computers;
+    return (
+      status: 200,
+      value: {
+        ...reply.value! as Map<String, dynamic>,
+        'pcName': ?all.where((pc) => pc.selected).firstOrNull?.label(all),
+        if (opening && _store.atAssistant) 'startInAssistant': true,
+      },
+    );
   }
 
   /// The last board as it was, until the PC is known to be away.
@@ -983,7 +980,7 @@ class AppController extends ChangeNotifier {
     }
     // A lost connection does not undo the initial 401 decision. Recheck
     // before new work, but keep emergency stop available on the pinned link.
-    if (_recheck && method == 'POST' && !isStop(call, body)) return (status: 0, value: null);
+    if (_recheck && method == 'POST' && call != stopRequest) return (status: 0, value: null);
     // The PC keeps a pairing it just allowed in memory until its first
     // authorized status, and refuses any other request of it with the 401 a
     // removed phone gets. A read sent before a status of this pairing was

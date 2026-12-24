@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
+import 'package:zeroide_mobile/src/assistant_tools.dart' show publicTools;
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 
 import 'direct_assistant_test.dart' show FakeDevice, FakeProvider, later, post, responses, secret, settled;
@@ -84,7 +85,8 @@ void main() {
     await post(direct, {'action': 'send', 'text': '저장 공간 다시 확인해 줘'});
     final afterRevoke = await settled(direct);
     await Future<void>.delayed(Duration.zero);
-    expect([afterRevoke['storage'], provider.asked.length, provider.asked.last.body['tools']], [null, 3, null]);
+    expect([afterRevoke['storage'], provider.asked.length], [null, 3]);
+    expect([for (final tool in provider.asked.last.body['tools'] as List) tool['name']], unorderedEquals(publicTools));
     expect(provider.asked.last.path, '/backend-api/codex/responses');
     expect(keep.writes, isNotEmpty);
 

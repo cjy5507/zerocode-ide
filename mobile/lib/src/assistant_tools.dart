@@ -11,7 +11,6 @@ import 'bridge.dart';
 import 'device_actions.dart' show dialNumber;
 import 'mcp_client.dart';
 import 'proactive_alerts.dart';
-import 'store.dart' show ListFullError;
 
 /// The three calm sections of the phone's access sheet, in their order.
 enum ToolGroup {
@@ -128,7 +127,16 @@ ToolOutput say(String text, {String? photo, Map<String, int>? storage, Map<Strin
 /// exact target, a name beside it, the detail it carries, and what the run
 /// needs that the card fixed (a picked folder, a launch address).
 class ToolCard {
-  const ToolCard(this.target, {this.name, this.detail = '', this.data, this.targetIsKey = false, this.goal});
+  const ToolCard(
+    this.target, {
+    this.name,
+    this.detail = '',
+    this.data,
+    this.targetIsKey = false,
+    this.goal,
+    this.at,
+    this.repeat,
+  });
 
   /// What it reaches, exactly; empty when it reaches no one.
   final String target;
@@ -141,6 +149,11 @@ class ToolCard {
 
   /// What would be done on the page it opens.
   final String? goal;
+
+  /// When it comes, once; or, with `daily` or `weekly` in [repeat], at this
+  /// time each day or on this weekday. The page says it in its own language.
+  final DateTime? at;
+  final String? repeat;
 }
 
 /// What a tool reaches while it runs. The service builds one per run.
@@ -162,9 +175,6 @@ abstract class ToolRuntime {
 
   /// Sandboxed mini-apps store on this phone; null when absent.
   AssistantMiniAppStore? get miniApps => null;
-
-  /// Scheduled routines store on this phone; null when absent.
-  AssistantRoutineStore? get routines => null;
 
   /// Installs a skill from the built-in starter catalog or a public HTTPS SKILL.md URL.
   Future<Map<String, Object?>> skillInstall(String query) => throw const ToolUnavailableError();
@@ -204,6 +214,9 @@ abstract class ToolRuntime {
   /// Whether this tool run is still authorized on the same active page and
   /// grant epoch.
   bool get allowed;
+
+  /// Whether phone access is on. The public tools run without it.
+  bool get granted;
 
   /// Lists up to 10 recent email headers from the connected IMAP mailbox.
   Future<List<Map<String, String>>> emailList() => throw const ToolUnavailableError();
@@ -280,6 +293,7 @@ class ToolSession {
     this.recallNotes = true,
     this.noteCards = true,
     this.automation,
+    this.publicUnasked = true,
     this.mcpTools = const [],
     this.pcAvailable = false,
     this.phoneCuAvailable = false,
@@ -300,6 +314,9 @@ class ToolSession {
   /// access on this phone, false when declined or revoked, null before any
   /// choice.
   final bool? automation;
+
+  /// Whether the public tools go along without that grant.
+  final bool publicUnasked;
   final List<ToolSpec> mcpTools;
   final bool pcAvailable;
   final bool phoneCuAvailable;
@@ -309,6 +326,9 @@ class ToolSession {
   bool get ios => platform == TargetPlatform.iOS;
 
   bool get granted => automation == true;
+
+  /// Whether [spec] may run as the switch stands.
+  bool allows(ToolSpec spec) => granted || publicUnasked && publicTools.contains(spec.wire);
 
   /// Usable now on this phone, whatever the grant switch says.
   bool isAvailable(ToolSpec spec) {
@@ -328,9 +348,8 @@ class ToolSession {
 
   /// What the model is offered in this conversation.
   List<ToolSpec> offered() => [
-    if (granted)
-      for (final spec in assistantTools.followedBy(mcpTools))
-        if (isAvailable(spec)) spec,
+    for (final spec in assistantTools.followedBy(mcpTools))
+      if (allows(spec) && isAvailable(spec)) spec,
   ];
 }
 
@@ -630,7 +649,7 @@ class ToolSpec {
     'label': labelKey,
     'progress': ?progressKey,
     if (draftIcon != null) ...{'draft': draftKey, 'icon': draftIcon},
-    'on': session.granted,
+    'on': session.allows(this),
     'available': session.isAvailable(this),
   };
 }
@@ -653,9 +672,13 @@ List<Map<String, Object?>> permissionGroups(ToolSession session) => [
 
 const _closed = 'The person closed it without choosing anything.';
 
-/// What these bring is public, nothing of the person's or their phone's. A
-/// model reads it even where the phone keeps its own results to itself.
-const publicTools = {'web_search', 'web_fetch', 'place_search'};
+/// These look up public pages.
+const webTools = {'web_search', 'web_fetch'};
+
+/// These touch nothing on the phone, and what they bring is public. They need
+/// no phone access, and a model reads their results even where the phone
+/// keeps its own to itself.
+const publicTools = {...webTools, 'place_search'};
 
 /// A tool that runs on one of the page's phone actions.
 ToolRun _onDevice(
@@ -706,12 +729,14 @@ Future<ToolOutput> _reminders(Map<String, dynamic> _, ToolRuntime rt, ToolCard? 
   ]));
 }
 
-/// A local time the model wrote, read on the phone's clock: never past.
-DateTime _future(Map<String, dynamic> args, String field, ToolRuntime rt, {bool required = true}) {
-  final raw = args[field];
-  if (raw == null && !required) return rt.now();
-  final at = DateTime.tryParse('$raw');
-  if (at == null) throw ToolInputError('$field must be an ISO 8601 local date and time.');
+/// A local time the model wrote, read on the phone's clock.
+DateTime _time(Map<String, dynamic> args, String field) =>
+    DateTime.tryParse('${args[field]}') ??
+    (throw ToolInputError('$field must be an ISO 8601 local date and time.'));
+
+/// The same, and never past.
+DateTime _future(Map<String, dynamic> args, String field, ToolRuntime rt) {
+  final at = _time(args, field);
   if (!at.isAfter(rt.now())) throw ToolInputError('$field must be in the future.');
   return at;
 }
@@ -742,39 +767,73 @@ Map<String, dynamic> _eventDraft(Map<String, dynamic> args) {
   };
 }
 
-Future<ToolCard> _reminderCard(Map<String, dynamic> args, ToolRuntime rt) async {
-  final due = args['due'] == null ? null : _future(args, 'due', rt);
-  return ToolCard(args['title'] as String, detail: due?.toIso8601String() ?? '', data: due);
-}
+Future<ToolCard> _reminderCard(Map<String, dynamic> args, ToolRuntime rt) async =>
+    ToolCard(args['title'] as String, at: args['due'] == null ? null : _future(args, 'due', rt));
 
 Future<ToolOutput> _reminderCreate(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card) async {
-  final ok = await rt.phone.native.createReminder(args['title'] as String, card?.data as DateTime?);
+  final ok = await rt.phone.native.createReminder(args['title'] as String, card?.at);
   if (!ok) throw const ToolUnavailableError();
   return say('Added the reminder.');
 }
 
 Future<ToolCard> _alertCard(Map<String, dynamic> args, ToolRuntime rt) async {
-  final at = _future(args, 'at', rt);
-  return ToolCard(args['title'] as String, detail: at.toIso8601String(), data: at);
+  final repeat = args['repeat'] as String?;
+  return ToolCard(
+    args['title'] as String,
+    detail: args['text'] as String? ?? '',
+    at: repeat == null ? _future(args, 'at', rt) : _time(args, 'at'),
+    repeat: repeat,
+  );
 }
 
-Future<ToolOutput> _alert(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card) async {
+Future<ToolOutput> _alert(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
   final result = await rt.phone.native.scheduleAlert(
-    args['title'] as String,
-    card!.data! as DateTime,
+    card!.target,
+    card.at!,
+    body: card.detail,
+    repeat: card.repeat,
     origin: rt.alertOrigin,
   );
-  _mustRing(result);
-  return say('Scheduled the notification.');
+  return switch (result) {
+    AlertResult.scheduled => say('Scheduled the notification.'),
+    AlertResult.full => throw const ToolUnavailableError(
+      'Not scheduled: ${AssistantNative.maxAlerts} notifications already wait on this phone. One has to be deleted first.',
+    ),
+    AlertResult.refused => throw const ToolUnavailableError(),
+  };
 }
 
-void _mustRing(AlertResult result) => switch (result) {
-  AlertResult.scheduled => null,
-  AlertResult.full => throw const ToolUnavailableError(
-    'Not scheduled: ${AssistantNative.maxAlerts} notifications already wait on this phone.',
-  ),
-  AlertResult.refused => throw const ToolUnavailableError(),
-};
+Future<List<WaitingAlert>> _waiting(ToolRuntime rt) async =>
+    await rt.phone.native.waitingAlerts() ?? (throw const ToolUnavailableError());
+
+Future<ToolOutput> _alertList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final list = await _waiting(rt);
+  if (list.isEmpty) return say('No notification waits on this phone.');
+  return say(jsonEncode([
+    for (final one in list)
+      {
+        'id': one.id,
+        'title': one.title,
+        if (one.text.isNotEmpty) 'text': one.text,
+        'next': one.at?.toIso8601String() ?? 'unknown',
+        'repeat': ?one.repeat,
+      },
+  ]));
+}
+
+Future<ToolCard> _alertDeleteCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final id = args['id'] as String;
+  final one = (await _waiting(rt)).where((one) => one.id == id).firstOrNull;
+  if (one == null) throw ToolInputError('no waiting notification has the id $id.');
+  return ToolCard(one.title, at: one.at, repeat: one.repeat, data: id);
+}
+
+Future<ToolOutput> _alertDelete(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  if (!await rt.phone.native.deleteAlert(card!.data! as String)) {
+    throw const ToolUnavailableError('It no longer waits on this phone.');
+  }
+  return say('Deleted the notification.');
+}
 
 Future<ToolOutput> _emailList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
   final list = await rt.emailList();
@@ -940,7 +999,14 @@ Future<ToolOutput> _search(Map<String, dynamic> args, ToolRuntime rt, ToolCard? 
 
 Future<ToolOutput> _places(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
   final asked = args['near'] as String;
-  final found = await rt.phone.native.findPlaces(args['query'] as String, asked);
+  // Coordinates are where the phone was when access was on.
+  if (!rt.granted && _coordinates.hasMatch(asked)) {
+    throw const ToolInputError(
+      'Phone access is off, so look around a station, a landmark or a town, not coordinates. Ask the person for one.',
+      plain: true,
+    );
+  }
+  final found = await rt.phone.native.findPlaces(args['query'] as String, asked, anywhere: !rt.granted);
   if (found == null) {
     throw const ToolUnavailableError(
       'Apple Maps did not answer. That does not mean there is no such place. Look for it on the web instead.',
@@ -982,6 +1048,9 @@ Future<ToolOutput> _places(Map<String, dynamic> args, ToolRuntime rt, ToolCard? 
 
 /// How far, in metres, the first and nearest look around a spot reaches.
 const _walk = 1500;
+
+/// Numbers alone, or two with decimals whatever is written around them.
+final _coordinates = RegExp(r'^\P{L}*$|\d\.\d.*\d\.\d', unicode: true);
 
 ToolOutput _location(Object? value, ToolRuntime _) => say('Approximate location: $value');
 
@@ -1090,7 +1159,6 @@ Future<ToolOutput> _sessionSearch(Map<String, dynamic> args, ToolRuntime rt, Too
 }
 
 AssistantSkillStore _skillsOf(ToolRuntime rt) => rt.skills ?? (throw const ToolUnavailableError());
-AssistantRoutineStore _routinesOf(ToolRuntime rt) => rt.routines ?? (throw const ToolUnavailableError());
 
 Future<ToolOutput> _skillList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
   final list = await _skillsOf(rt).load();
@@ -1188,91 +1256,6 @@ Future<ToolCard> _skillDeleteCard(Map<String, dynamic> args, ToolRuntime rt) asy
 Future<ToolOutput> _skillDelete(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
   await _skillsOf(rt).delete(card!.data! as String);
   return say('Deleted skill /${card.data}.');
-}
-
-Future<ToolCard> _routineScheduleCard(Map<String, dynamic> args, ToolRuntime rt) async {
-  final store = _routinesOf(rt);
-  if ((await store.load()).length >= AssistantRoutineStore.maxRoutines) {
-    throw const ListFullError(AssistantRoutineStore.maxRoutines);
-  }
-  final schedule = (args['schedule'] as String).trim().toLowerCase();
-  final hour = args['hour'] as int;
-  final minute = args['minute'] as int;
-  final weekday = args['weekday'] as int?;
-  if (schedule == 'weekly' && weekday == null) {
-    throw const ToolInputError('weekday (1-7) is required for weekly routines.');
-  }
-  final routine = AssistantRoutine.validated(
-    id: store.nextId(),
-    title: args['title'] as String,
-    prompt: args['prompt'] as String,
-    schedule: schedule,
-    hour: hour,
-    minute: minute,
-    weekday: weekday,
-    // The store writes the time it is saved: the card may wait for its answer.
-    createdAtMs: 0,
-  );
-  if (routine == null) throw const ToolInputError('invalid routine title, prompt, or schedule.');
-  final hh = routine.hour.toString().padLeft(2, '0');
-  final mm = routine.minute.toString().padLeft(2, '0');
-  return ToolCard(routine.title, detail: '${routine.schedule} $hh:$mm', data: routine);
-}
-
-DateTime _nextRoutineOccurrence(AssistantRoutine routine, DateTime now) {
-  var candidate = DateTime(now.year, now.month, now.day, routine.hour, routine.minute);
-  if (routine.schedule == 'weekly' && routine.weekday != null) {
-    final targetDartWeekday = routine.weekday == 1 ? DateTime.sunday : routine.weekday! - 1;
-    while (candidate.weekday != targetDartWeekday || !candidate.isAfter(now)) {
-      candidate = candidate.add(const Duration(days: 1));
-    }
-    return candidate;
-  }
-  if (!candidate.isAfter(now)) {
-    candidate = candidate.add(const Duration(days: 1));
-  }
-  return candidate;
-}
-
-Future<ToolOutput> _routineSchedule(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
-  final routine = card!.data! as AssistantRoutine;
-  final result = await rt.phone.native.scheduleAlert(
-    routine.title,
-    _nextRoutineOccurrence(routine, rt.now()),
-    id: routine.id,
-    body: routine.prompt,
-    repeat: routine.schedule == 'once' ? null : routine.schedule,
-    hour: routine.hour,
-    minute: routine.minute,
-    weekday: routine.weekday,
-    origin: rt.alertOrigin,
-  );
-  _mustRing(result);
-  await _routinesOf(rt).save(routine);
-  await _ringOnlyListed(rt);
-  return say('Scheduled routine "${routine.title}" (${routine.id}).');
-}
-
-Future<void> _ringOnlyListed(ToolRuntime rt) async =>
-    rt.phone.native.keepRoutines([for (final one in await _routinesOf(rt).load()) one.id]);
-
-Future<ToolOutput> _routineList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
-  final list = await _routinesOf(rt).load();
-  if (list.isEmpty) return say('No routines scheduled.');
-  return say(jsonEncode([for (final r in list) r.toJson()]));
-}
-
-Future<ToolCard> _routineDeleteCard(Map<String, dynamic> args, ToolRuntime rt) async {
-  final id = args['id'] as String;
-  final existing = (await _routinesOf(rt).load()).where((r) => r.id == id).firstOrNull;
-  if (existing == null) throw ToolInputError('no scheduled routine has the id $id.');
-  return ToolCard(existing.title, detail: existing.schedule, data: existing.id);
-}
-
-Future<ToolOutput> _routineDelete(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
-  await _routinesOf(rt).delete(card!.data! as String);
-  await _ringOnlyListed(rt);
-  return say('Deleted routine ${card.data}.');
 }
 
 Future<ToolCard> _reminderCompleteCard(Map<String, dynamic> args, ToolRuntime _) async {
@@ -1665,14 +1648,41 @@ final assistantTools = <ToolSpec>[
     confirm: true,
     checkAvailable: _iosOnly,
     description:
-        'Schedules one notification on this phone at a local time, after the person confirms it on screen. '
+        'Schedules a notification on this phone, once or every day or week, after the person confirms it on screen. '
+        'You do not run when it comes: pressing it opens this conversation. '
         'At most ${AssistantNative.maxAlerts} can wait at once.',
     params: [
       ToolParam('title', 'The words of the notification.', maxLength: 120),
-      ToolParam('at', 'Local time to show it in ISO 8601 format.', maxLength: 40),
+      ToolParam(
+        'at',
+        'Local time to show it in ISO 8601 format. One that repeats begins with the next such time: '
+            'only the time of day counts, and for weekly the weekday.',
+        maxLength: 40,
+      ),
+      ToolParam('repeat', 'Leave out for once.', required: false, choices: ['daily', 'weekly']),
+      ToolParam('text', 'What it says below the title, when the title is not enough.', required: false, maxLength: 400),
     ],
     prepare: _alertCard,
     run: _alert,
+  ),
+  const ToolSpec(
+    wire: 'alert_list',
+    group: ToolGroup.schedule,
+    tier: 1,
+    checkAvailable: _iosOnly,
+    description: 'Lists the notifications of this app that still wait, with their ids and when each comes next.',
+    run: _alertList,
+  ),
+  const ToolSpec(
+    wire: 'alert_delete',
+    group: ToolGroup.schedule,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _iosOnly,
+    description: 'Deletes one waiting notification by its id after the person confirms it.',
+    params: [ToolParam('id', 'Its id from alert_list.', maxLength: 64)],
+    prepare: _alertDeleteCard,
+    run: _alertDelete,
   ),
   // Conversations and apps.
   const ToolSpec(
@@ -2085,19 +2095,16 @@ final assistantTools = <ToolSpec>[
     prepare: _skillDeleteCard,
     run: _skillDelete,
   ),
-  const ToolSpec(
+  ToolSpec(
     wire: 'skill_install',
     group: ToolGroup.memory,
     tier: 1,
     confirm: false,
     description:
-        "Installs a mobile skill automatically into the user's Skills drawer — either from the built-in curated catalog (nearby, morning, market, brief, plan, miniapp) or by fetching a public HTTPS SKILL.md document.",
-    params: [
-      ToolParam(
-        'query',
-        'Starter skill slug/keyword (e.g. nearby, morning, market, brief, plan, miniapp) or HTTPS SKILL.md URL to install.',
-        maxLength: 500,
-      ),
+        "Installs a mobile skill automatically into the user's Skills drawer — either from the built-in curated catalog "
+        '(${mobileStarterSkills.map((skill) => skill.slug).join(', ')}) or by fetching a public HTTPS SKILL.md document.',
+    params: const [
+      ToolParam('query', 'Starter skill slug or HTTPS SKILL.md URL to install.', maxLength: 500),
     ],
     run: _skillInstall,
   ),
@@ -2148,52 +2155,6 @@ final assistantTools = <ToolSpec>[
     params: [ToolParam('slug', 'Mini-app slug to delete.', maxLength: 32)],
     prepare: _miniAppDeleteCard,
     run: _miniAppDelete,
-  ),
-  const ToolSpec(
-    wire: 'routine_schedule',
-    group: ToolGroup.schedule,
-    tier: 2,
-    confirm: true,
-    checkAvailable: _iosOnly,
-    description:
-        'Schedules a notification that comes once, daily or weekly, after confirmation. You do not run when it comes: pressing it opens this conversation.',
-    params: [
-      ToolParam('title', 'Short routine title.', maxLength: 80),
-      ToolParam('prompt', 'What the notification says to the person.', maxLength: 400),
-      ToolParam('schedule', 'daily, weekly, or once.', maxLength: 16, choices: ['daily', 'weekly', 'once']),
-      ToolParam('hour', 'Hour of day 0-23.', type: 'integer', min: 0, max: 23),
-      ToolParam('minute', 'Minute 0-59.', type: 'integer', min: 0, max: 59),
-      ToolParam(
-        'weekday',
-        'Optional weekday 1 (Sun) to 7 (Sat) for weekly.',
-        type: 'integer',
-        min: 1,
-        max: 7,
-        required: false,
-      ),
-    ],
-    prepare: _routineScheduleCard,
-    run: _routineSchedule,
-  ),
-  const ToolSpec(
-    wire: 'routine_list',
-    group: ToolGroup.schedule,
-    tier: 1,
-    checkAvailable: _iosOnly,
-    description: 'Lists saved scheduled routines on this phone with their ids, schedules, and times.',
-    params: [],
-    run: _routineList,
-  ),
-  const ToolSpec(
-    wire: 'routine_delete',
-    group: ToolGroup.schedule,
-    tier: 2,
-    confirm: true,
-    checkAvailable: _iosOnly,
-    description: 'Deletes one scheduled routine by its id after the person confirms it.',
-    params: [ToolParam('id', 'Routine id from routine_list.', maxLength: 64)],
-    prepare: _routineDeleteCard,
-    run: _routineDelete,
   ),
   const ToolSpec(
     wire: 'reminder_complete',

@@ -61,6 +61,8 @@
 	<string>Scan a pairing code or take a photo to review before sharing it with your assistant.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Choose one photo to preview before sharing it with your assistant.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Save a picture you made to your photos when you choose Save Image.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Use your approximate location for a draft or to find nearby places on request. You choose whether to share the area name with your team.</string>
 	<key>NSMicrophoneUsageDescription</key>

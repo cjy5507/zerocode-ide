@@ -300,6 +300,7 @@ class DirectLlmClient {
   final bool Function(Uri uri) _allow;
   final bool _customAllow;
   final Duration modelsTimeout;
+  static final _toolsRefused = RegExp('tool|function call', caseSensitive: false);
   static final _contextExceeded = RegExp(
     r'context[_ ]length[_ ]exceeded|maximum context length|prompt is too long|input token count.+exceeds',
     caseSensitive: false,
@@ -455,12 +456,15 @@ class DirectLlmClient {
       final response = await request.close().timeout(idle);
       if (response.statusCode != 200) {
         debugPrint('llm ${credential.provider.name} ${response.statusCode} $model');
+        var reason = 'http';
         String? detail;
         final canExplain =
             credential.provider == DirectProvider.googleGemini || credential.provider == DirectProvider.anthropicApi;
-        if (canExplain || response.statusCode == 400) {
+        if (canExplain || response.statusCode == 400 || response.statusCode == 404) {
           try {
-            final said = jsonDecode(await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 2)));
+            final body = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 2));
+            if (tools.isNotEmpty && _toolsRefused.hasMatch(body)) reason = 'tools';
+            final said = jsonDecode(body);
             final error = said is Map ? said['error'] : null;
             final message = error is Map
                 ? error['message']
@@ -477,7 +481,7 @@ class DirectLlmClient {
             rethrow;
           } catch (_) {}
         }
-        throw LlmError(response.statusCode, 'http', detail);
+        throw LlmError(response.statusCode, reason, detail);
       }
       await for (final data in sseData(response).timeout(idle)) {
         reader.add(data);
@@ -1294,7 +1298,6 @@ class DirectAssistantService extends ChangeNotifier {
     AssistantMemoryStore? memory,
     AssistantSkillStore? skills,
     AssistantMiniAppStore? miniApps,
-    AssistantRoutineStore? routines,
     GmailSync? mail,
     PhoneServices? phone,
     AssistantNative? native,
@@ -1314,7 +1317,6 @@ class DirectAssistantService extends ChangeNotifier {
        _memory = memory,
        _skills = skills ?? AssistantSkillStore(store.vault),
        _miniApps = miniApps ?? AssistantMiniAppStore(store.vault),
-       _routines = routines ?? AssistantRoutineStore(store.vault),
        _mail = mail,
        _phone = phone ?? const SystemPhoneServices(),
        _native = native,
@@ -1349,7 +1351,6 @@ class DirectAssistantService extends ChangeNotifier {
   final AssistantMemoryStore? _memory;
   final AssistantSkillStore _skills;
   final AssistantMiniAppStore _miniApps;
-  final AssistantRoutineStore _routines;
   final GmailSync? _mail;
   final PhoneServices _phone;
   final AssistantNative? _native;
@@ -1405,6 +1406,9 @@ class DirectAssistantService extends ChangeNotifier {
   WebEvidence _evidence = WebEvidence();
   FoundPlaces _found = FoundPlaces();
   bool _checkingWeb = false;
+
+  /// The models whose provider said that they take no tools.
+  final _toolless = <String>{};
   String _skillIndex = '';
   List<AssistantSkill> _cachedSkills = const [];
   List<AssistantMiniApp> _cachedMiniApps = const [];
@@ -1665,6 +1669,8 @@ class DirectAssistantService extends ChangeNotifier {
     recallNotes: _memory?.preferences.useNotes == true,
     noteCards: _localResults || _memory?.preferences.noteCards == true,
     automation: _book.automation,
+    // The words of a person with a server of their own go out only when asked.
+    publicUnasked: _agent?.isModelServer != true,
     // Private MCP schemas can contain custom server names and file paths.
     mcpTools: _localResults ? const [] : _mcpToolSpecs(),
     pcAvailable: _hasPcTaskCapability,
@@ -1704,9 +1710,6 @@ class DirectAssistantService extends ChangeNotifier {
     } catch (_) {}
     await _refreshSkillCache();
     await _refreshMiniAppCache();
-    try {
-      unawaited(_effectiveNative.keepRoutines([for (final one in await _routines.load()) one.id]));
-    } catch (_) {}
     try {
       _mcpServers = await _mcpStore.load();
     } catch (_) {
@@ -2237,7 +2240,7 @@ class DirectAssistantService extends ChangeNotifier {
         ],
       if (appAccess != null && searchBrowser != null) 'searchApps': searchableApps,
       if (appAccess != null && runScreenTask != null) 'screenActions': true,
-      if (appPlatform != null) 'gmail': _gmailState(),
+      if (appPlatform != null) 'gmail': ?_gmailState(),
       if (!_localResults && _hasPhoneCuDriver) 'screenTargets': _screenTargets,
       'screenTarget': ?_screenTarget,
     };
@@ -2293,27 +2296,23 @@ class DirectAssistantService extends ChangeNotifier {
         await _refreshSkillCache();
         return (
           status: 200,
-          value: {
-            'installed': [for (final s in _cachedSkills) s.toJson()],
-            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
-          },
+          value: _skillLists,
         );
 
       case assistantSkillsSaveRequest:
         if (body == null) return _invalid;
         final starterSlug = body['starterSlug'];
         if (starterSlug is String && starterSlug.trim().isNotEmpty) {
-          final starter = findStarterSkill(starterSlug);
+          final starter = findStarterSkill(starterSlug, _words);
           if (starter == null) return (status: 404, value: {'error': 'skill-not-found'});
-          final saved = await _skills.save(starter.toAssistantSkill(updatedAtMs: _now));
+          final saved = await _skills.save(starter.toAssistantSkill(_words, updatedAtMs: _now));
           await _refreshSkillCache();
           notifyListeners();
           return (
             status: 200,
             value: {
               'ok': true,
-              'installed': [for (final s in _cachedSkills) s.toJson()],
-              'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+              ..._skillLists,
               'skill': saved.toJson(),
             },
           );
@@ -2340,8 +2339,7 @@ class DirectAssistantService extends ChangeNotifier {
           status: 200,
           value: {
             'ok': true,
-            'installed': [for (final s in _cachedSkills) s.toJson()],
-            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+            ..._skillLists,
             'skill': saved.toJson(),
           },
         );
@@ -2360,8 +2358,7 @@ class DirectAssistantService extends ChangeNotifier {
             'ok': true,
             'deleted': deleted,
             'slug': cleanSlug,
-            'installed': [for (final s in _cachedSkills) s.toJson()],
-            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+            ..._skillLists,
           },
         );
 
@@ -2441,11 +2438,16 @@ class DirectAssistantService extends ChangeNotifier {
     return _invalid;
   }
 
+  Map<String, Object?> get _skillLists => {
+    'installed': [for (final s in _cachedSkills) s.toJson()],
+    'catalog': [for (final s in mobileStarterSkills) s.toJson(_words)],
+  };
+
   Future<Map<String, Object?>> _installSkillFromQuery(String query) async {
     final trimmed = query.trim();
-    final starter = findStarterSkill(trimmed);
+    final starter = findStarterSkill(trimmed, _words);
     if (starter != null) {
-      final saved = await _skills.save(starter.toAssistantSkill(updatedAtMs: _now));
+      final saved = await _skills.save(starter.toAssistantSkill(_words, updatedAtMs: _now));
       await _refreshSkillCache();
       notifyListeners();
       return {
@@ -2494,10 +2496,7 @@ class DirectAssistantService extends ChangeNotifier {
     }
     return {
       'installed': false,
-      'availableCatalog': [
-        for (final s in mobileStarterSkills)
-          {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
-      ],
+      'availableCatalog': [for (final s in mobileStarterSkills) s.toJson(_words)],
       'hint': 'Use skill_save to create a custom skill directly or pick a starter slug.',
     };
   }
@@ -2535,9 +2534,6 @@ class DirectAssistantService extends ChangeNotifier {
     'providers': providers,
     ..._access(),
     'alert': ?alert,
-    'voice': null,
-    'inCall': false,
-    'hasCall': false,
   };
 
   Reply _ok(Object? page, [Map<String, Object?> extra = const {}]) =>
@@ -2705,10 +2701,13 @@ class DirectAssistantService extends ChangeNotifier {
       _picked = null;
       _clearStorage();
       unawaited(_appInput.discardAppInput());
-      if (_pending != null || _queue.isNotEmpty || _tool != null || (_team?.search == true && _status == 'working')) {
-        _cancel(persist: false);
-      } else {
+      // A public search alone needs no access and goes on.
+      final now = tools;
+      final going = [?_tool, for (final call in _queue) call.name, for (final result in _results) result.call.name];
+      if (_pending == null && going.every((wire) => publicTools.contains(wire) && now.allows(toolByWire(wire)!))) {
         _bump();
+      } else {
+        _cancel(persist: false);
       }
     }
     // Apply a withdrawal immediately and report a failed save. No
@@ -2941,8 +2940,7 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   /// The words a conversation begins with, fixed at its first message: the
-  /// assistant's name then, and phone tool rules without promising tools
-  /// before explicit consent.
+  /// assistant's name then, and the rules, which promise no tool.
   String _frozenSystem() {
     // One written anew keeps the time its first message was sent.
     final first = _log.firstOrNull?['at'];
@@ -2960,14 +2958,6 @@ class DirectAssistantService extends ChangeNotifier {
             'the person for a town or a station.',
       'Your assistant name is "$name". Use it when you introduce yourself.',
       answerRules,
-      if (offered.isNotEmpty)
-        'Use only the phone tools provided in this request, and only when they help; if no phone tools are provided, '
-            'phone access is off and you cannot search the web or access phone data or actions — tell the person that '
-            'allowing phone access on this phone turns these on.'
-      else
-        "Phone access requires the person's permission on this phone. Use phone tools only if they are provided in this request; "
-            'when no phone tools are provided, do not claim to search the web or to access phone data or actions, and tell '
-            'the person that allowing phone access on this phone turns these on.',
       if (offered.containsAll(const {'contact_pick', 'phone_dial'}))
         local
             ? 'To call someone, use contact_pick first. On success call phone_dial with just the reason. '
@@ -3019,9 +3009,9 @@ class DirectAssistantService extends ChangeNotifier {
       'Opening an app with app_open only launches it and does not read private chats or data inside other apps; '
       'do not claim universal access to other apps. '
       'In the + menu under "${_words('page.connectApps')}", the person can '
-      '${_phone.platform == TargetPlatform.iOS ? 'import selected text or a photo, run a named iOS Shortcut' : 'bring selected text or a photo via Android Share or paste'}, '
-      'or—when publisher-configured and separately consented—preview recent Gmail headers or plain text locally; '
-      'nothing from those local previews is shared with you unless the person sends it.';
+      '${_phone.platform == TargetPlatform.iOS ? 'import selected text or a photo, run a named iOS Shortcut' : 'bring selected text or a photo via Android Share or paste'}'
+      '${_mailConfigured ? ', or, with a consent of its own, preview recent Gmail headers or plain text locally' : ''}; '
+      'nothing of it is shared with you unless the person sends it.';
 
   /// Only explicitly enabled, fixed style choices can accompany a PC message.
   /// Never send notes, names, soul text or the phone's conversation history.
@@ -3127,12 +3117,11 @@ class DirectAssistantService extends ChangeNotifier {
         'When the user explicitly corrects a recurring workflow, read the matching skill and propose '
         'the corrected checklist through skill_save for review. Keep one-off requests and personal data out.',
     ].join(' ');
-    if (offered.isEmpty) {
-      return frozen.contains('contact_pick') || frozen.contains('skill_install')
-          ? '$frozen Phone access is currently off on this phone; no phone tools are available in this request.'
-          : frozen;
-    }
-    final hints = <String>[];
+    final hints = <String>[
+      if (!tools.granted && (frozen.contains('contact_pick') || frozen.contains('skill_install')))
+        'Phone access is currently off on this phone; the phone tools named above are not available in this request.',
+      if (!tools.granted && !tools.publicUnasked) 'Allowing phone access on this phone also turns on web search.',
+    ];
     if (offered.any((spec) => spec.wire == 'device_storage')) hints.add(_storageSystemHint);
     final offersSkillsAndMiniApps =
         offered.any((spec) => spec.wire == 'skill_install') &&
@@ -3196,9 +3185,10 @@ class DirectAssistantService extends ChangeNotifier {
     }
   }
 
-  String _gmailState() {
+  /// None in a build that cannot connect Gmail.
+  String? _gmailState() {
     final mail = _mail;
-    if (mail == null || !_mailConfigured) return 'unconfigured';
+    if (mail == null || !_mailConfigured) return null;
     return mail.previewConnected ? 'connected' : 'off';
   }
 
@@ -3794,25 +3784,22 @@ class DirectAssistantService extends ChangeNotifier {
   Future<Reply> _checkWeb(Map<String, dynamic> body) async {
     final wire = body['tool'];
     final input = body['input'];
-    if ((wire != 'web_search' && wire != 'web_fetch') || input is! String || input.trim().isEmpty) {
+    if (!webTools.contains(wire) || input is! String || input.trim().isEmpty) {
       return _invalid;
     }
     if (_checkingWeb || _status == 'working' || _pending != null) return _refuse('assistant-busy');
     final spec = toolByWire(wire as String);
     if (spec == null || spec.confirm || spec.tier != 1 || spec.params.length != 1) return _invalid;
+    if (!_onScreen) return _refuse('web-unavailable');
     final key = _key;
     final scope = _scope;
-    final epoch = _appAccessEpoch;
-    bool permitted() => device != null && pageOpen() && tools.offered().contains(spec);
-    if (!permitted()) return _refuse('phone-access-off');
     _checkingWeb = true;
     try {
       final args = spec.check({spec.params.single.name: input.trim()});
       final page = spec.wire == 'web_fetch';
       if (page && parseAnswerLink(input.trim()) == null) return _invalid;
       final result = await spec.run(args, _Runtime(this, _run), null);
-      if (key != _key || scope != _scope || epoch != _appAccessEpoch) return _refuse('assistant-changed');
-      if (!permitted()) return _refuse('phone-access-off');
+      if (key != _key || scope != _scope) return _refuse('assistant-changed');
       final sources = WebEvidence()..add(result.text, asked: page ? input.trim() : null);
       return _ok(null, {
         'sources': sources.rows,
@@ -4037,7 +4024,6 @@ class DirectAssistantService extends ChangeNotifier {
     if (_agent == null || !body.containsKey('team')) return _invalid;
     final selected = _selectTeam(body['team'], body);
     if (body['team'] != null && selected == null) return _refuse('team-changed');
-    if (selected?.search == true && !_canResearchWeb) return _refuse('phone-access-off');
     final lead = agent!;
     final previous = _book.teams[lead];
     if (selected == null && previous == null) return _ok(null);
@@ -4137,6 +4123,10 @@ class DirectAssistantService extends ChangeNotifier {
     if (reply.status != 200) {
       _log.addAll(log);
       _history.addAll(turns);
+    } else if (_book.searched == asked['at']) {
+      _markSearch();
+      _bump();
+      _persist();
     }
     return reply;
   }
@@ -4189,7 +4179,6 @@ class DirectAssistantService extends ChangeNotifier {
       }
     } else if (hasTeamOptions) {
       if (photo != null || _pending != null || _status == 'asking') return _invalid;
-      if (body['search'] == true && !_canResearchWeb) return _refuse('phone-access-off');
       team = _selectTeam(body['team'], body);
       if (team == null) return _refuse('team-changed');
     }
@@ -4368,6 +4357,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (_status == 'failed') 'failure': ?_failure,
       if (_unanswered != null) ...{'unanswered': true, if (_log.last['cut'] == true) 'cut': true},
       'events': _log.sublist(from),
+      'searched': ?_book.searched,
       if (_compacting) 'compacting': true,
       if (_summarized) 'summarized': true,
       if (change != null && _status == 'idle') ...{
@@ -4403,6 +4393,8 @@ class DirectAssistantService extends ChangeNotifier {
           'target': pending.card.target,
           if (pending.card.targetIsKey) 'targetKey': true,
           'name': ?pending.card.name,
+          'at': ?pending.card.at?.millisecondsSinceEpoch,
+          'repeat': ?pending.card.repeat,
           'reason': [pending.card.detail, ?pending.card.goal].where((line) => line.isNotEmpty).join(' · '),
           'screenHost': ?_screenFromCard(pending)?.host,
           if (pending.spec.wire == 'clarify') ...{
@@ -4457,8 +4449,7 @@ class DirectAssistantService extends ChangeNotifier {
     final team = _team;
     if (team != null && pending.spec.deviceAction == DeviceAction.location) {
       if (!confirm) return _cancel();
-      if (device == null || !pageOpen() || !tools.offered().contains(pending.spec) ||
-          (team.search && !_canResearchWeb)) {
+      if (!_onScreen || !tools.offered().contains(pending.spec)) {
         _cancel();
         return _refuse('action-changed');
       }
@@ -4766,6 +4757,7 @@ class DirectAssistantService extends ChangeNotifier {
 
   /// All calls, including parallel team members, share the same account,
   /// refresh and cancellation checks. Each stream owns its own abort handle.
+  /// A [bare] one goes without tools.
   Future<LlmReply> _request(
     int run,
     DirectProvider provider, {
@@ -4775,6 +4767,7 @@ class DirectAssistantService extends ChangeNotifier {
     bool refreshed = false,
     bool retriedContext = false,
     List<ToolSpec> planningTools = const [],
+    bool bare = false,
   }) async {
     final epoch = _authEpoch[provider] ?? 0;
     if (run != _run) throw const LlmError(0, 'cancelled');
@@ -4784,7 +4777,13 @@ class DirectAssistantService extends ChangeNotifier {
     }
     final abort = StreamAbort();
     _requests.add(abort);
-    final offered = input == null ? tools.offered() : planningTools;
+    final model = modelName(credential);
+    final unasked = input == null && !tools.granted;
+    final offered = input != null
+        ? planningTools
+        : bare || unasked && _toolless.contains(model)
+        ? const <ToolSpec>[]
+        : tools.offered();
     final words = system ?? _systemFor(offered);
     if (input == null) _keepThinking(words, offered);
     var started = false;
@@ -4808,8 +4807,28 @@ class DirectAssistantService extends ChangeNotifier {
         final cut = _cut(overflow: true);
         if (cut > 0) {
           await _compact(run, provider, cut);
-          return _request(run, provider, onText: onText, refreshed: refreshed, retriedContext: true);
+          return _request(run, provider, onText: onText, refreshed: refreshed, retriedContext: true, bare: bare);
         }
+      }
+      // The web tools went along unasked, and a model that takes none refuses
+      // the question outright: it is asked once more without them, and from
+      // then on when that was the reason given.
+      if (unasked &&
+          offered.isNotEmpty &&
+          !started &&
+          run == _run &&
+          error.reason != 'context' &&
+          (error.status == 400 || error.status == 404)) {
+        final reply = await _request(
+          run,
+          provider,
+          onText: onText,
+          refreshed: refreshed,
+          retriedContext: retriedContext,
+          bare: true,
+        );
+        if (error.reason == 'tools') _toolless.add(model);
+        return reply;
       }
       if (error.status == 401 &&
           run == _run &&
@@ -4827,6 +4846,7 @@ class DirectAssistantService extends ChangeNotifier {
           refreshed: true,
           retriedContext: retriedContext,
           planningTools: planningTools,
+          bare: bare,
         );
       }
       rethrow;
@@ -4840,7 +4860,15 @@ class DirectAssistantService extends ChangeNotifier {
     _bump();
   }
 
-  bool get _canResearchWeb => device != null && pageOpen() && tools.offered().any((spec) => spec.wire == 'web_search');
+  /// Nothing runs, and nothing is looked up, while the page is out of sight.
+  bool get _onScreen => device != null && pageOpen();
+
+  /// Marks the question whose words were the first to go to a search service.
+  void _noteSearch() {
+    if (_book.searched == null) _markSearch();
+  }
+
+  void _markSearch() => _book.searched = _log.lastWhere((entry) => entry['role'] == 'user')['at']! as int;
 
   Future<void> _research(int run, ResearchTeam team, String words, {String? area}) async {
     bool ownsTurn() => run == _run && identical(_team, team);
@@ -4856,9 +4884,10 @@ class DirectAssistantService extends ChangeNotifier {
         changed: _bump,
         style: [if (_memory != null) _memory.preferences.instructions, if (_voiceTurn) _voiceTurnSuffix].join(' '),
         lookup: (query) async {
-          if (!current() || !_canResearchWeb) return null;
-          final result = await _web.lookup(query);
-          return current() && _canResearchWeb ? result : null;
+          if (!current() || !_onScreen) return null;
+          _noteSearch();
+          _bump();
+          return _web.lookup(query);
         },
         onSummary: _appendLive,
         ask: (provider, system, input, {onText}) async {
@@ -4870,7 +4899,7 @@ class DirectAssistantService extends ChangeNotifier {
               area == null &&
               !_log[team.turn].containsKey('mentions');
           // The team search switch governs web retrieval through lookup.
-          final offered = planning && device != null && pageOpen()
+          final offered = planning && _onScreen
               ? tools.offered().where((s) => !publicTools.contains(s.wire)).toList()
               : const <ToolSpec>[];
           final appTools = offered.any((spec) => spec.wire == 'app_open');
@@ -5080,7 +5109,7 @@ class DirectAssistantService extends ChangeNotifier {
     final session = tools;
     final spec = _findSpec(call.name, session);
     if (spec == null) throw ToolInputError('there is no tool named ${call.name}.');
-    if (!session.granted) throw ToolAuthorizationError(spec.wire);
+    if (!session.allows(spec)) throw ToolAuthorizationError(spec.wire);
     if (!session.isAvailable(spec)) throw ToolUnavailableError('${spec.wire} is not available on this phone now.');
     if (_localResults && spec.deviceAction == DeviceAction.dial) {
       final picked = _picked;
@@ -5124,7 +5153,7 @@ class DirectAssistantService extends ChangeNotifier {
       }
       if (run != _run) return;
       _tool = null;
-      if (card != null && spec != null && (!tools.granted || !tools.isAvailable(spec))) {
+      if (card != null && spec != null && (!tools.allows(spec) || !tools.isAvailable(spec))) {
         refusal = ToolAuthorizationError(spec.wire).message;
         card = null;
       }
@@ -5154,12 +5183,13 @@ class DirectAssistantService extends ChangeNotifier {
   /// Runs one checked call while the page is on screen: never in the
   /// background.
   Future<ToolResult> _execute(int run, ToolCall call, ToolSpec spec, Map<String, dynamic> args, ToolCard? card) async {
-    if (device == null || !pageOpen()) return ToolResult(call, 'The phone cannot do this right now.', error: true);
+    if (!_onScreen) return ToolResult(call, 'The phone cannot do this right now.', error: true);
     // A card may have been prepared before access was withdrawn.
     final session = tools;
-    if (!session.granted || !session.isAvailable(spec)) {
+    if (!session.allows(spec) || !session.isAvailable(spec)) {
       return ToolResult(call, ToolAuthorizationError(spec.wire).message, error: true);
     }
+    if (spec.wire == 'web_search' || spec.wire == 'place_search') _noteSearch();
     final storageEpoch = _storageEpoch;
     final accessEpoch = _appAccessEpoch;
     if (_localResults && spec.deviceAction == DeviceAction.contact) _picked = null;
@@ -5176,8 +5206,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
     _tool = null;
     if (output != null) {
-      if ((spec.wire == 'web_search' || spec.wire == 'web_fetch') &&
-          accessEpoch == _appAccessEpoch && pageOpen() && tools.granted) {
+      if (webTools.contains(spec.wire)) {
         _evidence.add(output.text, asked: spec.wire == 'web_fetch' ? args['url'] as String : null);
       }
       _found.addAll(output.places ?? const {});
@@ -5258,6 +5287,9 @@ class _Runtime implements ToolRuntime {
   }
 
   @override
+  bool get granted => _service.tools.granted;
+
+  @override
   Future<PageExcerpt?> browse(Uri start) => _service._browse(start, draft: false, current: () => allowed);
 
   @override
@@ -5308,9 +5340,6 @@ class _Runtime implements ToolRuntime {
 
   @override
   AssistantMiniAppStore? get miniApps => _service._miniApps;
-
-  @override
-  AssistantRoutineStore? get routines => _service._routines;
 
   @override
   Future<Map<String, Object?>> skillInstall(String query) async {

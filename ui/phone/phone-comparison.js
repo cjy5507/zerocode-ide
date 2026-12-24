@@ -2,8 +2,6 @@
  * local. No generated markup, action names, expressions or URLs are run. */
 self.phoneComparison = (() => {
   "use strict";
-  const pictures = new Map([...document.querySelectorAll('meta[name="comparison-art"]')].map(meta =>
-    [meta.dataset.id, { image: meta.content, state: meta.dataset.state }]));
   const selections = new WeakMap();
   // Keep a choice legible as a button and as a single removable context chip.
   const plain = (v, limit) => typeof v === "string" && v.trim() && v.length <= limit &&
@@ -41,12 +39,12 @@ self.phoneComparison = (() => {
     const result = node("div", "work-comparison-answer");
     result.setAttribute("aria-live", "polite");
     result.setAttribute("aria-atomic", "true");
-    const art = node("div", "work-comparison-art");
+    const bars = node("div", "work-comparison-bars");
     const controls = node("div", "work-comparison-controls");
     controls.setAttribute("role", "group");
     controls.setAttribute("aria-label", title);
     const label = node("figcaption", "", title);
-    const card = node("figure", "work-comparison", label, art, controls, result);
+    const card = node("figure", "work-comparison", label, bars, controls, result);
     if (note) card.append(node("small", "work-sub", note));
     const values = measured ? choices.map(item => item.value) : [];
     if (limit) values.push(limit.value);
@@ -69,18 +67,10 @@ self.phoneComparison = (() => {
       const option = choices[i];
       const difference = limit ? option.value - limit.value : null;
       const state = !limit ? "" : difference > 0 ? "over" : difference < 0 ? "under" : "equal";
-      const picture = pictures.get(option.art);
-      const illustrated = !!picture && picture.state === state && option.value > 0 && limit.value > 0;
-      art.classList.toggle("work-illustrated", illustrated);
-      art.hidden = !measured;
-      if (illustrated) {
-        const img = node("img");
-        img.src = picture.image;
-        img.alt = option.label;
-        art.replaceChildren(img);
-      } else if (measured) {
+      bars.hidden = !measured;
+      if (measured) {
         const rows = limit ? [option, limit] : choices;
-        art.replaceChildren(...rows.map(item => meter(item.label, item.value, item === option)));
+        bars.replaceChildren(...rows.map(item => meter(item.label, item.value, item === option)));
       }
       [...controls.children].forEach((b, j) => b.setAttribute("aria-pressed", String(i === j)));
       const fields = [];

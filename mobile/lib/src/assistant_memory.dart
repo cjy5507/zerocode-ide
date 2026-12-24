@@ -741,6 +741,11 @@ class ThreadBook {
   /// Whose login each provider had when it was signed out, as a hash.
   final left = <String, String>{};
 
+  /// When the question was sent that the phone first searched for, on the web
+  /// or on a map. The page says under it where the words go, once for all
+  /// conversations.
+  int? searched;
+
   /// What [kept] holds that this one, started without it, does not.
   void adopt(ThreadBook kept) {
     threads.addAll([
@@ -749,6 +754,7 @@ class ThreadBook {
     ]);
     if (name.isEmpty) name = kept.name;
     automation ??= kept.automation;
+    searched ??= kept.searched;
     if (profiles.isEmpty) profiles = kept.profiles;
     agent ??= kept.agent;
     for (final MapEntry(:key, :value) in kept.open.entries) {
@@ -771,6 +777,7 @@ class ThreadBook {
     if (teams.isNotEmpty) 'teams': teams,
     if (!profiles.isEmpty) 'teamProfiles': profiles.toJson(),
     'automation': ?automation,
+    'searched': ?searched,
     'threads': [
       for (final thread in threads)
         if (thread.log.isNotEmpty) thread.toJson(),
@@ -826,6 +833,7 @@ class AssistantThreadStore {
     );
     book.profiles = TeamProfiles.fromJson(record['teamProfiles']);
     if (record['agent'] case final String agent) book.agent = agent;
+    if (record['searched'] case final int at) book.searched = at;
     for (final (name, ids) in [('open', book.open), ('left', book.left)]) {
       if (record[name] case final Map kept) {
         for (final MapEntry(:key, :value) in kept.entries) {

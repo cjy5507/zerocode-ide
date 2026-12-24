@@ -27,7 +27,6 @@ enum DeviceAction {
   cancel,
   speak,
   contact,
-  international,
   dial,
   today,
   addEvent,
@@ -121,6 +120,9 @@ class PhoneBridge {
   /// Opens native account management. The page cannot choose a provider,
   /// pass credentials or see the result of a login.
   Future<void> Function()? openAccounts;
+
+  /// The saved computers, in a sheet of the app: the page never hears of them.
+  Future<void> Function()? openComputers;
   Future<void> Function()? openPersonalization;
   Future<void> Function()? openMemories;
   Future<void> Function(String jpeg)? previewFigure;
@@ -142,6 +144,7 @@ class PhoneBridge {
     onDevice = null;
     _listening = null;
     openAccounts = null;
+    openComputers = null;
     openPersonalization = null;
     openMemories = null;
     previewFigure = null;
@@ -205,6 +208,7 @@ class PhoneBridge {
           when devicePanel && preview != null && (body as Map).length == 1 && isValidJpegBase64(jpeg) =>
         () => preview(jpeg),
       ('accounts', null) when localControl => openAccounts,
+      ('computers', null) when localControl => openComputers,
       ('personalization', null) when localControl => openPersonalization,
       ('memories', null) when localControl => openMemories,
       _ => null,
@@ -294,13 +298,6 @@ class PhoneBridge {
     } else {
       _answer(id, reply.status, reply.value);
     }
-  }
-
-  /// Shows one of the page's own places, `list` or `assistant`, as the
-  /// app's drawer asks.
-  void show(String tab) {
-    if (_closed || !const {'list', 'assistant', 'new'}.contains(tab)) return;
-    _run('typeof window.zeroideShow==="function"&&window.zeroideShow("$tab");').catchError((Object _) {});
   }
 
   /// Goes to the conversation a pressed notification was set in, which

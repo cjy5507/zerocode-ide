@@ -16,8 +16,8 @@ When entering text, selecting a message or using a sheet, use its controls
 instead. Switching tabs keeps the draft and reading position and stops
 live voice capture. Swipe back before letting go to stay where you are.
 Tap outside an unedited sheet to close it. Reduce Motion keeps the gestures
-and skips the sliding animation. Beside a PC, **Work** and **Settings** show
-which PC is connected at the top; a conversation gets that room.
+and skips the sliding animation. Beside a PC, **Work** shows which PC is
+connected at the top, and an open task names it under its agent.
 
 ## Pair and review work
 
@@ -38,7 +38,9 @@ which PC is connected at the top; a conversation gets that room.
    A draft alone never schedules delivery. Selecting a different
    device is explicit. Stopping Computer Use leaves the agents running.
 
-Use the computer name at the top to switch PCs or scan another QR code.
+In **Work**, tap the computer name at the top to switch PCs, scan another QR
+code or forget the PC in use. **Settings** leads to the same list, and it opens
+while the PC is offline too.
 The app remembers each PC separately. Only the selected PC receives requests.
 After switching, check its name and route before approving work. Identical
 names have a short identifier. The QR match number still requires independent
@@ -77,6 +79,9 @@ details. Reapproval always returns it to read-only access.
    Agent permissions and usage charges follow the PC's configuration.
    The folder selection limits browsing, creation and the starting directory.
    It does not sandbox an agent's later actions.
+4. The next new task begins with the same folder, agent and model. The page
+   keeps their names until it closes or you switch PCs, and the PC checks the
+   folder again as the task starts.
 
 Use **Revoke added folders** to remove the extra locations.
 The phone cannot supply an absolute
@@ -130,6 +135,9 @@ the file after two missed updates.
   reading your calendar, is not done twice while you stay in that chat. A
   team question starts over. **Send again** is gone for a question with a
   photo once you leave the chat, and in a chat whose account is gone.
+- On iPhone, ask the assistant for a notification: once, every day or every
+  week. Ask it too to show the ones that wait, or to delete one. iOS keeps
+  them, up to 32, and no screen of the app lists them.
 - On iPhone, pressing a notification the assistant set for you opens the chat
   it was set in, at the question that asked for it, also when the app was
   closed. Nothing is sent. If that chat is no longer kept, your current chat
@@ -269,9 +277,9 @@ number of review rounds.
 
 When a model returns a comparison card, tap a choice to update the preview
 and see how the value compares with the limit. The same choice appears in
-chat and in the latest answer at the desk. The phone uses built-in
-illustrations or a proportional chart. The model supplies the values and
-descriptions. Check measurements and assumptions before relying on them.
+chat and in the latest answer at the desk. The phone draws the values to
+scale. The model supplies the values and descriptions. Check measurements
+and assumptions before relying on them.
 
 Changing a choice sends no request. A removable quote above the composer
 shows what will accompany your next typed question. Tap the cross to
@@ -369,8 +377,8 @@ attached by this flow. Cancel to stop the request without sharing the area.
 **Phone access** is off until you allow the assistant to use tools on this
 phone. Expand the list to review the supported actions. Neither signing in
 nor granting full access on a PC turns this on. Turn it off to stop new tool
-calls and cancel pending confirmations. Chat and manual attachments remain
-available. The OS still controls access to the microphone, camera, calendar,
+calls and cancel pending confirmations. Chat, web and place
+search and manual attachments remain available. The OS still controls access to the microphone, camera, calendar,
 location and other protected resources when you use those features. The
 app does not request all OS permissions at sign-in.
 
@@ -384,11 +392,15 @@ only the result of the action, not the measurements.
 
 ### Web search
 
-With **Phone access** on, the assistant can search the web and read public
-pages, with any sign-in and no API key. The phone sends the search terms to
-[Exa](https://exa.ai/privacy-policy), or to
-[Parallel](https://parallel.ai/privacy-policy) when Exa is busy or out of
-reach. Both may use the terms to improve their services. The assistant is
+The assistant can search the web and read public pages, with any sign-in, no
+API key and **Phone access** off. A model on your own server searches by
+itself only with **Phone access** on. A model that takes no tools answers
+without searching.
+
+The phone sends the search terms to [Exa](https://exa.ai/privacy-policy), or
+to [Parallel](https://parallel.ai/privacy-policy) when Exa is busy or out of
+reach. Both may use the terms to improve their services. The first search
+says under its question where the terms go. The assistant is
 told to leave names, contacts and plans out of a search. The phone reads the
 pages itself. Exa reads a page that a search found and the phone cannot, such
 as a PDF or one that a script writes: it gets the address of that page. If
@@ -397,9 +409,12 @@ doesn't report that as "no results".
 
 ### Places on a map
 
-On an iPhone with iOS 18 or later and **Phone access** on, the assistant can
-look for places with Apple Maps. The places an answer names stand on a map
-under it. Tap a pin or a row for Apple's own card, with directions and what
+On an iPhone with iOS 18 or later the assistant can look for places with
+Apple Maps, with **Phone access** off. It looks around the station, area or
+address you name, and knows where the phone is only with **Phone access** on.
+A model on your own server looks for places by itself only with it on. The
+first search says under its question where the words go. The places an answer
+names stand on a map under it. Tap a pin or a row for Apple's own card, with directions and what
 Apple knows of the place. Tap the phone button to call. The phone asks before
 it calls. Apple Maps gives the assistant no opening hours, prices or reviews,
 so it looks for those on the web. An answer from a team has no map.
@@ -419,10 +434,11 @@ chart provider, and viewing the chart doesn't give the AI a live price feed.
 
 ### Search on this phone
 
-With **Phone access** on, choose **+ → Search or read a page**. Select a
-site, enter a search and tap **Open search on phone**. The site receives
-the search terms. Your draft stays in the conversation. This works on iOS
-and Android without a PC.
+Choose **+ → Search or read a page** and enter a search or an HTTPS link. The
+results open in the sheet. With **Phone access** on you can also select a
+site and tap **Open search on phone**. The site receives the search terms.
+Your draft stays in the conversation. This works on iOS and Android without
+a PC.
 
 Scroll to the result, choose **Review visible text** and remove any private
 details. **Add to draft** appends the text so you can edit it before sending.
@@ -473,10 +489,8 @@ assistant bridge, and its sandbox allows local scripts while blocking
 external resources. Saving code from chat never starts it automatically.
 
 **Delete** in this sheet asks once more. The phone keeps up to 24 mini-apps,
-40 skills, 24 routines and 16 MCP servers. When a list is full, delete one
-first: the app never drops a kept one by itself. Routines have no list here:
-the assistant shows and deletes them when asked, and a one-time routine
-leaves by itself after it has rung.
+40 skills and 16 MCP servers. When a list is full, delete one first: the app
+never drops a kept one by itself.
 
 ### Bring content from another app
 
@@ -496,9 +510,9 @@ can also attach a screenshot manually without granting tool access.
 - **Android:** Share one image or a selection of plain text to ZeroIDE Mobile
   from the source app. Open the import control in the assistant. This does
   not grant access to the rest of the app or the photo library.
-- **Gmail:** Connect a Google account separately for read-only access, even
-  if another provider answers your chats. Choose a message to preview its
-  plain text. The assistant does not open attachments or render HTML mail.
+- **Gmail:** Shown only in a build registered with Google for it. Connect a
+  Google account separately for read-only access, even if another provider
+  answers your chats. Choose a message to preview its plain text. The assistant does not open attachments or render HTML mail.
   Disconnecting the mailbox locally is distinct from withdrawing the app's
   authorization in your Google Account.
 
@@ -518,57 +532,6 @@ part of the conversation. The PC Work connection is not required.
 
 For support, use the failure category and the step that failed. Keep
 credentials, phone numbers, message text and transcripts out of reports.
-
-### Optional delegated calls on the PC link
-
-This section applies to clients using a **PC assistant**. It is not a
-capability of the installed app's phone assistant. The phone can still open
-its own dialer for a number you confirm.
-
-An external phone call uses an existing
-[OpenClaw voice-call gateway](https://docs.openclaw.ai/plugins/voice-call)
-on the PC. The chat assistant can help draft the question. The gateway's
-realtime voice speaks to the recipient. A coding CLI or a mobile voice
-subscription alone supplies no phone line.
-
-1. Use a dedicated private gateway with an outbound Twilio or Telnyx number,
-   a supported [realtime voice provider](https://docs.openclaw.ai/plugins/voice-call/realtime-and-streaming)
-   and a verified carrier webhook. Keep the operator gateway on loopback.
-   Only the carrier webhook and media route need public reachability.
-2. In the gateway's JSON config, specify `gateway.port` and enable
-   `plugins.entries.voice-call`. In that entry's `config`, set
-   `enabled: true`, `provider`, `sessionScope: "per-call"`,
-   `inboundPolicy: "allowlist"`, `realtime.enabled: true` and an explicit
-   `realtime.provider`. Leave streaming and automatic callbacks off.
-   For captions and summaries enable `live.transcript` and `reports.enabled`.
-   Keep other personal data and tools out of the voice session.
-3. Create a dedicated private WebChat session with no external delivery
-   route. The [gateway tool policy](https://docs.openclaw.ai/gateway/tools-invoke-http-api)
-   must permit `voice_call` and, for captions and summaries, `sessions_history`.
-   Set these in the PC app's environment only. Never commit them or put
-   them in the phone app, QR, screenshots or logs.
-
-   | Variable | Value |
-   | --- | --- |
-   | `ZEROCODE_PHONE_VOICE_CONFIG` | Absolute path to the gateway's strict JSON configuration |
-   | `ZEROCODE_PHONE_VOICE_GATEWAY_TOKEN` | The gateway's private operator token |
-   | `ZEROCODE_PHONE_VOICE_SESSION` | The dedicated session key, separate from main and global chats |
-
-4. Enable full mobile access after configuring the gateway. Select a PC
-   assistant. On the phone, pick or enter a number. Review the
-   international number, voice provider, request and possible charges.
-   Confirm once. The opening identifies the AI and asks for permission
-   to continue. The brief requests information only, with a two-minute
-   limit. Stay available to hang up. Carrier, voice and report fees can
-   apply. Check applicable consent and transcription rules before use.
-
-The PC spends the grant before sending the request. A timeout does not
-trigger redial. If the outcome is unclear, check the gateway or carrier
-before authorizing another attempt. A spent grant can be renewed on the
-PC with **One more AI call** without closing the conversation.
-The phone can show only the current
-call's returned notes. A late report can be retrieved with **Check
-status**. Closing the app alone does not confirm a hang-up.
 
 ## How it fits together
 
@@ -635,10 +598,11 @@ pairing.
 
 A route that shows a certificate other than the paired PC's, or one outside
 its dates, ends the request before anything is sent, and the app tries no
-other route. The page gets status 0, as for no answer. The app shows "Not
-verified" and says what to check: the phone's date and time, the PC's
-network, and a new QR code from that PC. The pairing stays until the person
-forgets it. A pairing request that meets such a certificate says the same.
+other route. The page gets status 0, as for no answer. The app says what to
+check: the phone's date and time, the PC's network, and a new QR code from
+that PC. Its list of PCs marks this one "Not verified". The pairing stays
+until the person forgets it. A pairing request that meets such a certificate
+says the same.
 
 The app reads two fields from an authorized `GET /api/status`:
 
@@ -651,8 +615,7 @@ The app reads two fields from an authorized `GET /api/status`:
 The page asks for the status when it opens. After a lost connection the
 app checks the status on the next successful list read or early 401.
 Overlapping requests share one check. While it waits, an already verified
-pairing can still request PC stop or hang-up. Blocked requests are never
-replayed.
+pairing can still request PC stop. Blocked requests are never replayed.
 
 ### Approval again on the PC
 
@@ -743,8 +706,7 @@ Limits of the tailnet route:
   status. A saved address stays until a status names another one.
 - Some mobile networks use `100.64.0.0/10` themselves. With Tailscale off,
   another host there could answer at the PC's address. It cannot show the
-  pinned certificate, so the app sends nothing and shows "Not verified" for
-  that request.
+  pinned certificate, so the app sends nothing and says what to check.
 
 ## Requirements
 

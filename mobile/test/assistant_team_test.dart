@@ -6,7 +6,6 @@ import 'package:geocoding/geocoding.dart' show Placemark;
 import 'package:zeroide_mobile/src/bridge.dart' show DeviceAction;
 import 'package:zeroide_mobile/src/device_actions.dart' show DeviceActions;
 import 'package:zeroide_mobile/src/assistant_memory.dart';
-import 'package:zeroide_mobile/src/answer_choices.dart';
 import 'package:zeroide_mobile/src/assistant_team.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
@@ -524,7 +523,7 @@ void main() {
     expect(jsonEncode(page), isNot(contains(photo)));
   });
 
-  test('manual search and read stay in the sheet, scoped to the current access grant', () async {
+  test('manual search and read stay in the sheet and need no phone access', () async {
     const request = {'action': 'checkWeb', 'tool': 'web_search', 'input': 'public transport'};
     final result = await post(direct, request);
     expect(web.searches, ['public transport']);
@@ -541,8 +540,11 @@ void main() {
     expect(web.pages, [Uri.parse('https://example.com/item')]);
     expect((await direct.apply({...request, 'tool': 'url_open', 'key': direct.key})).status, 400);
     await post(direct, {'action': 'setAutomation', 'on': false});
+    expect((await direct.apply({...request, 'key': direct.key})).status, 200);
+    direct.pageOpen = () => false;
     expect((await direct.apply({...request, 'key': direct.key})).status, 409);
-    expect(web.searches, hasLength(1));
+    direct.pageOpen = () => true;
+    expect(web.searches, hasLength(2));
     expect((await post(direct, {'action': 'read'}))['page']['events'], isEmpty);
     expect(gemini.asked, isEmpty);
   });
@@ -589,6 +591,52 @@ void main() {
       evidence.add(jsonEncode({'results': [{'url': at(21), 'title': 'Page 21'}]}));
       expect([for (final row in evidence.rows) (row['kind'], row['title'])], [('page', left)], reason: '$asked');
     }
+  });
+
+  test('the assistant searches with phone access off, and the first search of all marks its question', () async {
+    await post(direct, {'action': 'setAutomation', 'on': false});
+    gemini.replies
+      ..add(geminiReply({'text': 'hello'}))
+      ..add(geminiCall('web_search', {'query': 'public transport'}))
+      ..add(geminiReply({'text': 'Two routes.'}))
+      ..add(geminiCall('web_search', {'query': 'bus fares'}))
+      ..add(geminiReply({'text': 'Cheap.'}));
+    await post(direct, {'action': 'send', 'text': 'hello'});
+    expect((await settled(direct))['searched'], isNull);
+    await post(direct, {'action': 'send', 'text': 'Compare two routes'});
+    final page = await settled(direct);
+    final at = (page['events'] as List).lastWhere((one) => one['role'] == 'user')['at'];
+    expect(page['searched'], at);
+    expect(page['events'].last['sources'], isNotEmpty);
+    await post(direct, {'action': 'newThread'});
+    await post(direct, {'action': 'send', 'text': 'And fares?'});
+    expect((await settled(direct))['searched'], at, reason: 'once for all conversations');
+    expect(web.searches, ['public transport', 'bus fares']);
+    await settle();
+    expect((await AssistantThreadStore(vault).load()).searched, at);
+  });
+
+  test('the first question searched for stays marked when it is asked again', () async {
+    gemini.replies.add(geminiCall('web_fetch', {'url': 'https://example.com/item'}));
+    gemini.replies.insert(0, geminiCall('web_search', {'query': 'public transport'}));
+    web.onFetch = () => gemini.responseStatus = HttpStatus.internalServerError;
+    await post(direct, {'action': 'send', 'text': 'Compare two routes'});
+    final lost = await settled(direct);
+    final at = lost['events'].first['at'] as int;
+    expect([lost['unanswered'], lost['searched']], [true, at]);
+    while (DateTime.now().millisecondsSinceEpoch == at) {
+      await settle();
+    }
+    gemini
+      ..responseStatus = HttpStatus.ok
+      ..replies.clear()
+      ..replies.add(geminiReply({'text': 'Two routes.'}));
+    await post(direct, {'action': 'again'});
+    final page = await settled(direct);
+    expect(page['events'].first['at'], isNot(at));
+    expect(page['searched'], page['events'].first['at']);
+    await settle();
+    expect((await AssistantThreadStore(vault).load()).searched, page['searched']);
   });
 
   test('only a successful tool read upgrades a result, and a local-only account reads the page too', () async {
@@ -706,7 +754,7 @@ void main() {
     );
   });
 
-  test('lost access and changed participants do not reuse a saved selection', () async {
+  test('changed participants do not reuse a saved selection', () async {
     final select = {
       'action': 'setTeam',
       'key': direct.key,
@@ -721,8 +769,7 @@ void main() {
       expect((await direct.apply({...select, 'team': list})).status, 409);
     }
     await post(direct, {'action': 'setAutomation', 'on': false});
-    expect((await direct.apply({...select, 'search': true})).status, 409);
-    expect((await direct.apply(select)).status, 200);
+    expect((await direct.apply({...select, 'search': true})).status, 200, reason: 'the web needs no phone access');
     final oldKey = direct.key;
     await direct.connect(const OAuthCredential(provider: a, accessToken: 'replacement-test-credential'));
     expect(direct.describe()['teamPreset'], isNull);
@@ -1018,6 +1065,7 @@ void main() {
     expect((await direct.apply({...confirm, 'key': direct.key})).status, 409);
     final page = await settled(direct);
     expect(page['team']['phase'], 'done');
+    expect(page['searched'], page['events'].first['at']);
     expect(web.searches, unorderedEquals(['$area Rail timetable', '$area Ticket prices']));
     for (final provider in [anthropic, openai]) {
       expect(provider.asked.single.body['tools'] ?? [], isEmpty);
@@ -1360,9 +1408,6 @@ void main() {
       await post(direct, {'action':'send', 'text':'Compare my options', ...operation});
       expect((await settled(direct))['events'].last['text'], response);
       expect(jsonEncode(gemini.asked.last.body), contains('fenced comparison block'));
-      for (final id in comparisonArt.keys) {
-        expect(jsonEncode(gemini.asked.last.body), contains(id));
-      }
     }
     for (final worker in [anthropic,openai]) {
       expect(jsonEncode(worker.asked.single.body), isNot(contains('fenced comparison block')));
