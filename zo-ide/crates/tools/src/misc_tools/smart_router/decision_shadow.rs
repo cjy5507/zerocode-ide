@@ -30,26 +30,29 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use api::{SystemOneCall, SystemOneClient, SystemOneConfig, SystemOneFailure, SYSTEMONE_MODEL};
 use zerocode_core::jev::door::Refused;
 use runtime::{
-    DecisionVerdict, ProbeAssessment, RouteConfidence, RoutingFacts, RoutingReading, RubricAxis,
+    ProbeAssessment, RouteConfidence, RoutingFacts, RoutingReading, RubricAxis,
     SwitchTrigger,
 };
 use serde::{Deserialize, Serialize};
 use zerocode_core::jev::questions::ROUTING_RUBRIC_VERSION;
 
-use super::jev_gate::{self, JevDoor};
-use super::probe_exec::{remember_bounded, ProbeSlot, ProbeSpent, ProbeUse, PROBE_TIMEOUT};
+use super::jev_gate::{self, remember_bounded, JevDoor};
+use super::probe_exec::{ProbeSlot, ProbeSpent, ProbeUse, PROBE_TIMEOUT};
 use super::settings::{decision_shadow_mode_from, DecisionShadowMode};
 use zerocode_core::jev::ROUTING;
 use zerocode_core::jev::promote::{self, Verdict};
 use zerocode_core::jev::provenance::{counts_toward_agreement, source_of, stamp_label, LabelSource, PairTally};
 use zerocode_core::jev::summary::{self as jev_ledger};
 
-use super::shadow_ledger::{append_shadow_row, last_shadow_lines, shadow_ledger_path, SHADOW_LEDGER_MAX_BYTES};
+use super::shadow_ledger::{
+    append_shadow_row, last_shadow_lines, now_ms, shadow_ledger_path, unix_millis, SHADOW_LEDGER_MAX_BYTES,
+};
+use super::step_effort::{judged_axes, JudgedAxis};
 use crate::misc_tools::agent_tools::shared_agent_runtime;
 
 /// The decision shadow's ledger file, under the shared shadow-ledger directory
@@ -269,14 +272,6 @@ impl ProbeCell {
     }
 }
 
-/// One axis of the typed judgment as the ledger keeps it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct JudgedAxis {
-    pub choice: String,
-    pub probabilities: BTreeMap<String, f64>,
-    pub confidence: f64,
-}
-
 /// How a ledger row participated in routing. Old rows deserialize as
 /// `record_only`, preserving the original comparison-only schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -460,34 +455,6 @@ impl DecisionShadowRow {
         self.current_elapsed_ms = shot.probe_spent.map(|spent| spent.elapsed_ms);
         self
     }
-}
-
-pub(super) fn unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// The ledger's axes for a verdict: each token and its probability by name.
-pub(super) fn judged_axes(verdict: &DecisionVerdict) -> BTreeMap<String, JudgedAxis> {
-    verdict
-        .readings()
-        .iter()
-        .map(|reading| {
-            let axis = reading.axis;
-            let judged = JudgedAxis {
-                choice: axis.tokens[reading.position].to_string(),
-                probabilities: axis
-                    .tokens
-                    .iter()
-                    .zip(reading.probabilities)
-                    .map(|(token, probability)| ((*token).to_string(), *probability))
-                    .collect(),
-                confidence: reading.confidence,
-            };
-            (axis.name.to_string(), judged)
-        })
-        .collect()
 }
 
 /// A task's judgment as this process remembers it. The key carries the rubric
@@ -1602,16 +1569,6 @@ fn person_row(
     }
     stamp_label(&mut row, LabelSource::Person, PERSON_LABEL_AUTHOR);
     row
-}
-
-pub(super) fn now_ms() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX)
 }
 
 /// One task's row and reusable typed assessment: recalled from the memo,

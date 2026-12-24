@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use api::{
     SystemOneCall, SystemOneClient, SystemOneFailure, SystemOneQuestion, SystemOneRequest,
@@ -39,17 +39,16 @@ use serde_json::{json, Value};
 use zerocode_core::jev::door::Refused;
 use zerocode_core::jev::shard::even_shards;
 use zerocode_core::jev::{
-    choice, JevMode, AGENT_TOOL, AGENT_TOOL_ASK_OPTIONS,
+    choice, task_fingerprint, JevMode, AGENT_TOOL, AGENT_TOOL_ASK_OPTIONS,
     AGENT_TOOL_DEADLINE_MS, AGENT_TOOL_ITEM_CAP, AGENT_TOOL_LEVELS, AGENT_TOOL_OPTION_CAP,
     ROUTE_USE_APPLIED, ROUTE_USE_FALLBACK, SKILL_SHARD_TARGET,
 };
 
 use super::jev_gate::{self, JevDoor};
 use super::jev_summary::cost_of;
-use super::probe_exec::task_fingerprint;
 use super::seat_mode::{self, FAIL_SETTINGS_UNAVAILABLE};
 use super::settings::agent_tool_mode_from;
-use super::shadow_ledger::{append_shadow_row, shadow_ledger_path, SHADOW_LEDGER_MAX_BYTES};
+use super::shadow_ledger::{append_shadow_row, shadow_ledger_path, unix_millis, SHADOW_LEDGER_MAX_BYTES};
 
 /// The seat's ledger file — the use table's name for it.
 pub const AGENT_TOOL_FILE: &str = AGENT_TOOL.ledger;
@@ -669,12 +668,6 @@ pub struct AgentToolRow {
     /// What the server said beside a refusal (t-58193).
     #[serde(flatten)]
     pub server_said: jev_gate::ServerSaid,
-}
-
-fn unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl AgentToolRow {

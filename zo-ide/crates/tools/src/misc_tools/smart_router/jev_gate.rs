@@ -19,10 +19,11 @@
 //! withheld lines, so a consent the person later takes back is not written
 //! again.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use api::{SystemOneCall, SystemOneClient, SystemOneConfig, SystemOneFailure, SystemOneRequest};
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,7 @@ use zerocode_core::jev::door::{self, Cleared, JevSettings, Refused};
 use zerocode_core::jev::{count, rest, JevUse, RECALL, ROUTING, SMART_SETTINGS_KEY};
 use zerocode_core::jev::summary;
 
-use super::shadow_ledger::{last_shadow_line, last_shadow_lines, shadow_ledger_dir, shadow_ledger_path};
+use super::shadow_ledger::{last_shadow_line, last_shadow_lines, now_ms, shadow_ledger_dir, shadow_ledger_path};
 
 /// The person's settings file under zo's config home.
 const SETTINGS_FILE: &str = "settings.json";
@@ -424,7 +425,7 @@ impl JevDoor {
         }
         if self.room_of(row) == Some(0) {
             let cut = self.read_back(row, |lines| newest_sent_in(row, lines)).flatten();
-            let cut = cut.unwrap_or_else(super::decision_shadow::now_ms);
+            let cut = cut.unwrap_or_else(now_ms);
             let until_ms = cut.saturating_add(rest_ms());
             return Some(Resting { until_ms, cause: RestCause::TooLong, unanswered: None });
         }
@@ -446,7 +447,7 @@ impl JevDoor {
     /// The folder is the provider's own (`runtime::judgment_evidence_dir`),
     /// so a wait one provider named holds no seat asking another.
     fn asked_to_wait(&self, row: &JevUse) -> Option<i64> {
-        rest::held_until(&self.rest_file()?, row, super::decision_shadow::now_ms())
+        rest::held_until(&self.rest_file()?, row, now_ms())
     }
 
     /// The most items — notes, skills — one request of `row`'s seat may
@@ -463,7 +464,7 @@ impl JevDoor {
     /// read here, in place of the halving.
     #[must_use]
     pub fn room_of(&self, row: &JevUse) -> Option<usize> {
-        let now = super::decision_shadow::now_ms();
+        let now = now_ms();
         self.read_back(row, |lines| room_in(row, lines, now)).flatten()
     }
 
@@ -472,7 +473,7 @@ impl JevDoor {
     /// seat that cannot carry fewer items than its room holds asks again.
     #[must_use]
     pub fn rested(&self, row: &JevUse) -> bool {
-        let now = super::decision_shadow::now_ms();
+        let now = now_ms();
         let newest = self.read_back(row, |lines| newest_sent_in(row, lines)).flatten();
         newest.is_none_or(|at| at.saturating_add(rest_ms()) <= now)
     }
@@ -481,7 +482,7 @@ impl JevDoor {
     /// ([`rest_in`]).
     #[must_use]
     pub fn rest_of(&self, row: &JevUse) -> Option<Rest> {
-        let now = super::decision_shadow::now_ms();
+        let now = now_ms();
         self.read_back(row, |lines| rest_in(row, lines, now)).flatten()
     }
 
@@ -798,7 +799,19 @@ fn most_common(causes: Vec<String>) -> String {
 /// reading for every seat that keeps a memo.
 #[must_use]
 pub fn model_key(model: &str) -> u64 {
-    super::probe_exec::task_fingerprint(model, "")
+    zerocode_core::jev::task_fingerprint(model, "")
+}
+
+/// How many answers a seat's in-process memo holds.
+const MEMO_CAP: usize = 256;
+
+/// Add `fresh` answers to a seat's memo: one that would outgrow [`MEMO_CAP`]
+/// starts over rather than grow.
+pub(super) fn remember_bounded<K: std::hash::Hash + Eq, V>(memo: &mut HashMap<K, V>, fresh: Vec<(K, V)>) {
+    if memo.len() + fresh.len() > MEMO_CAP {
+        memo.clear();
+    }
+    memo.extend(fresh);
 }
 
 /// A latency as the whole milliseconds a ledger column holds — one reading
@@ -841,7 +854,7 @@ impl ServerSaid {
     pub fn of(call: &SystemOneCall) -> Self {
         let until = |after: Duration| {
             let after = i64::try_from(after.as_millis()).map_or(rest::LONGEST_MS, |after| after.min(rest::LONGEST_MS));
-            super::decision_shadow::now_ms().saturating_add(after)
+            now_ms().saturating_add(after)
         };
         Self {
             decision_rubric: call.decision_rubric,
@@ -892,7 +905,7 @@ fn note_rest(file: Option<&Path>, call: &SystemOneCall) {
     let Some(file) = file else { return };
     let wait_ms = call.retry_after.map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
     // A rest that cannot be written leaves the seats asking as they did.
-    let _ = rest::note(file, super::decision_shadow::now_ms(), call.outcome.is_ok(), wait_ms);
+    let _ = rest::note(file, now_ms(), call.outcome.is_ok(), wait_ms);
 }
 
 /// A typed request as the body the door reads; `None` for one that does not
@@ -912,7 +925,7 @@ pub async fn send(client: &SystemOneClient, cleared: Cleared, deadline: Duration
     note_rest(rest_file.as_deref(), &call);
     if let (Some(review), Ok(response)) = (review, &call.outcome) {
         let response = serde_json::json!({"model":response.model,"answers":response.answers});
-        let at = super::decision_shadow::now_ms();
+        let at = now_ms();
         let _ = tokio::task::spawn_blocking(move || review.finish(&response, at)).await;
     }
     call
@@ -946,11 +959,8 @@ fn read_settings_root(path: &Path) -> Value {
 
 /// Today's count file under `home`, the day read on this machine's clock.
 fn todays_requests(home: &Path) -> PathBuf {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
     let offset_minutes = i32::try_from(core_types::date::local_utc_offset_secs() / 60).unwrap_or(0);
-    count::requests_path(home, &count::day_of(now_ms, offset_minutes))
+    count::requests_path(home, &count::day_of(now_ms(), offset_minutes))
 }
 
 /// Whether `cwd`'s ledgers hold rows and every last one was written before the
@@ -1173,7 +1183,7 @@ mod tests {
     /// ended `outcome`, `ago` before now.
     fn sent(seat: &JevUse, outcome: &str, ago: Duration) -> Value {
         let ago = i64::try_from(ago.as_millis()).expect("a short time");
-        serde_json::json!({"at": super::super::decision_shadow::now_ms() - ago,
+        serde_json::json!({"at": now_ms() - ago,
             "rubricVersion": seat.rubric_version, "outcome": outcome, "requests": 1})
     }
 
@@ -1274,7 +1284,7 @@ mod tests {
         let endpoint = jev_mock::Mock::serving(200, "{}".into());
         jev_mock::machine(&RECALL, "shadow", &endpoint.base_url, |cwd| {
             let minute = Duration::from_secs(60);
-            let now = super::super::decision_shadow::now_ms();
+            let now = now_ms();
             let rubric = RECALL.rubric_version;
             let answered = door::ANSWERED_OUTCOME;
             let mut rows = Vec::new();
@@ -1316,7 +1326,7 @@ mod tests {
             assert_eq!(door_says(cwd, &RECALL), None, "on");
             word_for(&RECALL, JevMode::Auto);
             assert_eq!(door_says(cwd, &RECALL), Some("resting"), "an auto nobody raised");
-            rows.push(serde_json::json!({"at": super::super::decision_shadow::now_ms(),
+            rows.push(serde_json::json!({"at": now_ms(),
                 "transition": zerocode_core::jev::promote::ROSE,
                 "rubricVersions": [RECALL.rubric_version]}));
             ledger_holding(cwd, &RECALL, &rows);
@@ -1334,7 +1344,7 @@ mod tests {
         use super::super::jev_mock;
         let endpoint = jev_mock::Mock::serving(200, "{}".into());
         jev_mock::machine(&RECALL, "shadow", &endpoint.base_url, |cwd| {
-            let now = super::super::decision_shadow::now_ms();
+            let now = now_ms();
             quiet_until(cwd, now + 60_000);
             assert_eq!(door_says(cwd, &RECALL), Some("resting"), "shadow");
             word_for(&RECALL, JevMode::On);
@@ -1359,7 +1369,7 @@ mod tests {
         let endpoint = jev_mock::Mock::serving(200, "{}".into());
         jev_mock::machine(&RECALL, "shadow", &endpoint.base_url, |cwd| {
             let minute = Duration::from_secs(60);
-            let passed = super::super::decision_shadow::now_ms() - 1;
+            let passed = now_ms() - 1;
             let limited = api::SystemOneFailure::RateLimited.ledger_token();
             let asked = |outcome: &str| {
                 let mut row = sent(&RECALL, outcome, minute);
@@ -1399,7 +1409,7 @@ mod tests {
             (RECALL.setting, "shadow"),
         ];
         jev_mock::machine_words(&words, &endpoint.base_url, |cwd| {
-            let now = super::super::decision_shadow::now_ms();
+            let now = now_ms();
             let limited = api::SystemOneFailure::RateLimited.ledger_token();
             holding(&command_guard_path(), &[sent(&COMMAND_GUARD, &limited, Duration::ZERO)]);
             for seat in [&COMMAND_GUARD, &TOOL_TEXT_GUARD, &RECALL] {
@@ -1426,7 +1436,7 @@ mod tests {
         use zerocode_core::jev::COMMAND_GUARD;
         let endpoint = jev_mock::Mock::serving(200, "{}".into());
         jev_mock::machine(&COMMAND_GUARD, "on", &endpoint.base_url, |cwd| {
-            let ahead = super::super::decision_shadow::now_ms() + 60_000;
+            let ahead = now_ms() + 60_000;
             let path = runtime::default_config_home().join(SETTINGS_FILE);
             let first = std::fs::read_to_string(&path).expect("settings");
             let another = judgment_provider::Provider {
@@ -1470,9 +1480,9 @@ mod tests {
             let call = api::sync_bridge::run_blocking(send(&client, refused, wall));
             assert!(call.outcome.is_err(), "the first answer is the refusal");
             let file = door.rest_file().expect("a rest file");
-            let held = rest::held_until(&file, &RECALL, super::super::decision_shadow::now_ms())
+            let held = rest::held_until(&file, &RECALL, now_ms())
                 .expect("the wait is kept");
-            let kept = held - super::super::decision_shadow::now_ms();
+            let kept = held - now_ms();
             assert!((7_190_000..=7_200_000).contains(&kept), "two hours, not the half hour: {kept} ms");
             assert_eq!(door_says(cwd, &RECALL), Some("resting"), "a seat that asks next is held");
             assert_eq!(endpoint.requests().len(), 1, "and sends nothing");

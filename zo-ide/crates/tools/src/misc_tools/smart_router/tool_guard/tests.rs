@@ -464,7 +464,7 @@ fn a_command_guard_held_at_the_door_goes_on_as_after_a_503_that_named_no_wait() 
         machine(&COMMAND_GUARD, JevMode::On.key(), &mock.base_url, |cwd| {
             forget_waiting(cwd);
             if let Some(after) = wait {
-                let until = super::super::decision_shadow::now_ms() + after;
+                let until = now_ms() + after;
                 let rest = command_guard_path().with_file_name(zerocode_core::jev::rest::FILE);
                 std::fs::create_dir_all(rest.parent().expect("a folder")).expect("the folder");
                 std::fs::write(&rest, until.to_string()).expect("the wait it named");
@@ -537,7 +537,7 @@ fn a_row_the_window_writes_after_the_providers_wait_does_not_lift_it() {
         assert_eq!(mock.requests().len(), 1);
 
         let window = serde_json::json!({
-            "at": super::super::decision_shadow::now_ms(), "from": "claude",
+            "at": now_ms(), "from": "claude",
             "outcome": SystemOneFailure::RateLimited.ledger_token(), "requests": 1,
             "rubricVersion": COMMAND_GUARD.rubric_version,
         });

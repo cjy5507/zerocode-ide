@@ -16,25 +16,24 @@
 //! the runtime reads the answer at its next step — so a slow answer costs the
 //! turn nothing, and one that comes after the next step is simply late.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use api::{SystemOneFailure, SYSTEMONE_MODEL};
 use runtime::{
-    RouteTaskComplexity, StepAskContext, StepEffortSeat, StepEvent, StepJudgment, STEP_RUBRIC_VERSION,
+    DecisionVerdict, RouteTaskComplexity, StepAskContext, StepEffortSeat, StepEvent, StepJudgment,
+    STEP_RUBRIC_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zerocode_core::jev::door::{self, Refused};
+use zerocode_core::jev::door::{self, Refused, ANSWERED_OUTCOME};
 use zerocode_core::jev::promote;
-use zerocode_core::jev::{JevMode, ZO_STEP_EFFORT};
+use zerocode_core::jev::{task_fingerprint, JevMode, ZO_STEP_EFFORT};
 
-use super::decision_shadow::{judged_axes, JudgedAxis, OUTCOME_ANSWERED};
-use super::jev_gate::{self, JevDoor};
-use super::probe_exec::{remember_bounded, task_fingerprint};
-use super::shadow_ledger::{append_shadow_row, shadow_ledger_path, SHADOW_LEDGER_MAX_BYTES};
+use super::jev_gate::{self, remember_bounded, JevDoor};
+use super::shadow_ledger::{append_shadow_row, now_ms, shadow_ledger_path, unix_millis, SHADOW_LEDGER_MAX_BYTES};
 use crate::misc_tools::agent_tools::shared_agent_runtime;
 
 /// The governor's ledger file — the use table's name for the seat's ledger.
@@ -153,17 +152,47 @@ pub struct StepJudgmentRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jev: Option<std::collections::BTreeMap<String, JudgedAxis>>,
+    pub jev: Option<BTreeMap<String, JudgedAxis>>,
     /// What the server said beside a refusal (t-58193).
     #[serde(flatten)]
     pub server_said: jev_gate::ServerSaid,
+}
+
+/// One axis of the typed judgment as the ledger keeps it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JudgedAxis {
+    pub choice: String,
+    pub probabilities: BTreeMap<String, f64>,
+    pub confidence: f64,
+}
+
+/// The ledger's axes for a verdict: each token and its probability by name.
+pub(super) fn judged_axes(verdict: &DecisionVerdict) -> BTreeMap<String, JudgedAxis> {
+    verdict
+        .readings()
+        .iter()
+        .map(|reading| {
+            let axis = reading.axis;
+            let judged = JudgedAxis {
+                choice: axis.tokens[reading.position].to_string(),
+                probabilities: axis
+                    .tokens
+                    .iter()
+                    .zip(reading.probabilities)
+                    .map(|(token, probability)| ((*token).to_string(), *probability))
+                    .collect(),
+                confidence: reading.confidence,
+            };
+            (axis.name.to_string(), judged)
+        })
+        .collect()
 }
 
 impl StepJudgmentRow {
     fn new(ask: &OwnedAsk, outcome: String) -> Self {
         Self {
             kind: JUDGMENT_ROW_KIND.to_string(),
-            at: super::decision_shadow::unix_millis(),
+            at: unix_millis(),
             attempt: ask.attempt.clone(),
             step: ask.step,
             rubric_version: STEP_RUBRIC_VERSION,
@@ -197,7 +226,7 @@ struct OwnedAsk {
 struct Remembered {
     model: String,
     complexity: RouteTaskComplexity,
-    jev: std::collections::BTreeMap<String, JudgedAxis>,
+    jev: BTreeMap<String, JudgedAxis>,
 }
 
 /// What the memo keys a step's judgment by: the model the door asks for
@@ -266,7 +295,7 @@ impl StepEffortSeat for StepSeat {
             }
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = append_shadow_row(&ledger, &row, SHADOW_LEDGER_MAX_BYTES);
-                let _ = judge_ledger(&ledger, super::decision_shadow::now_ms());
+                let _ = judge_ledger(&ledger, now_ms());
             })
             .await;
         });
@@ -314,7 +343,7 @@ async fn judge_step(
     let recalled = memo().lock().ok().and_then(|memo| memo.get(&key).cloned());
     if let Some(remembered) = recalled {
         telemetry::attest_fired(telemetry::HarnessFeature::DecisionShadow);
-        let mut row = StepJudgmentRow::new(ask, OUTCOME_ANSWERED.to_string());
+        let mut row = StepJudgmentRow::new(ask, ANSWERED_OUTCOME.to_string());
         row.cached = true;
         row.model = Some(remembered.model);
         row.jev = Some(remembered.jev);
@@ -364,7 +393,7 @@ async fn judge_step(
                     )],
                 );
             }
-            let mut row = StepJudgmentRow::new(ask, OUTCOME_ANSWERED.to_string());
+            let mut row = StepJudgmentRow::new(ask, ANSWERED_OUTCOME.to_string());
             row.model = Some(response.model.clone());
             row.input_tokens = Some(response.usage.input_tokens);
             row.jev = Some(jev);
@@ -511,7 +540,7 @@ mod tests {
         append_shadow_row(&ledger, &StepEvent::Step(Box::new(step_row(1, None))), SHADOW_LEDGER_MAX_BYTES)
             .expect("row");
         append_shadow_row(&ledger, &label_row(1, true), SHADOW_LEDGER_MAX_BYTES).expect("label");
-        let judgment = StepJudgmentRow::new(&ask_at(1), OUTCOME_ANSWERED.to_string());
+        let judgment = StepJudgmentRow::new(&ask_at(1), ANSWERED_OUTCOME.to_string());
         append_shadow_row(&ledger, &judgment, SHADOW_LEDGER_MAX_BYTES).expect("judgment");
         let rows = super::super::jev_summary::read_rows(&ledger);
         assert_eq!(rows.len(), 3);
@@ -540,7 +569,7 @@ mod tests {
         let ledger = dir.path().join(STEP_EFFORT_FILE);
         for turn in 0..TURNS {
             let step = turn * 10;
-            let mut judgment = StepJudgmentRow::new(&ask_at(step), OUTCOME_ANSWERED.to_string());
+            let mut judgment = StepJudgmentRow::new(&ask_at(step), ANSWERED_OUTCOME.to_string());
             judgment.at = u64::from(step);
             judgment.model = Some("jev-1.13.0".to_string());
             append_shadow_row(&ledger, &judgment, SHADOW_LEDGER_MAX_BYTES).expect("judgment");
@@ -552,8 +581,7 @@ mod tests {
             let filed_now = StepEvent::Step(Box::new(step_row(step + 2, Some("claude-opus-5"))));
             append_shadow_row(&ledger, &filed_now, SHADOW_LEDGER_MAX_BYTES).expect("a step");
         }
-        let now_ms = super::super::decision_shadow::now_ms();
-        let seats = super::super::jev_summary::report(&[dir.path().to_path_buf()], None, None, now_ms, 0);
+        let seats = super::super::jev_summary::report(&[dir.path().to_path_buf()], None, None, now_ms(), 0);
         let seat = seats.iter().find(|seat| seat.id == ZO_STEP_EFFORT.id).expect("the step seat");
         assert_eq!((seat.model.as_deref(), seat.cut.as_deref()), (Some("jev-1.13.0"), None));
         let judged = seat.judged.as_ref().expect("the step seat rises");
@@ -652,7 +680,7 @@ mod tests {
             attempt: Some("s@1".to_string()),
         };
         let (row, answer) = api::sync_bridge::run_blocking(judge_step(&door, Some(&client), &ask));
-        assert_eq!(row.outcome, OUTCOME_ANSWERED);
+        assert_eq!(row.outcome, ANSWERED_OUTCOME);
         assert_eq!(answer.map(|judged| judged.complexity), Some(RouteTaskComplexity::Large));
         let written = serde_json::to_value(&row).expect("a row");
         assert_eq!(written["rubricVersion"], json!(runtime::STEP_RUBRIC_VERSION), "{written}");

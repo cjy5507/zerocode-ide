@@ -67,7 +67,7 @@ pub use decision_report::{
 };
 pub use decision_shadow::{
     check_system_one, check_system_one_for, decision_shadow_path, note_route_followed, route_unseated_by, CheckFailure,
-    DecisionShadowRow, JudgedAxis, ProbeCell, RouteLabelRow, SystemOneCheck, DECISION_SHADOW_FILE,
+    DecisionShadowRow, ProbeCell, RouteLabelRow, SystemOneCheck, DECISION_SHADOW_FILE,
     KEY_CHECK_TASK, OUTCOME_ANSWERED, ROUTE_STOOD,
 };
 pub use probe_exec::task_fingerprint;
@@ -88,7 +88,7 @@ pub use skill_search::{
 pub use shadow_ledger::read_shadow_rows;
 pub use step_effort::{
     judge_ledger as judge_step_effort_ledger, record_step_event, step_effort_path, step_effort_raised,
-    step_effort_word, step_effort_word_in, StepEffortWord, StepJudgmentRow, StepSeat,
+    step_effort_word, step_effort_word_in, JudgedAxis, StepEffortWord, StepJudgmentRow, StepSeat,
     JUDGMENT_ROW_KIND, STEP_EFFORT_FILE, STEP_EFFORT_SETTING, STEP_JUDGMENT_DEADLINE,
 };
 pub(crate) use settings::live_agent_model_policy;

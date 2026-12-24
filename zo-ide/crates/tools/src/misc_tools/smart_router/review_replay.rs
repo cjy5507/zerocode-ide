@@ -211,7 +211,7 @@ fn replay_priced(plan: &Plan, output: &Path, client: &SystemOneClient, cap: usiz
         // request. Rechecking the spent budget must not erase its receipt.
         let mut trial = *seat;
         trial.rubric_version = plan.rubric_version;
-        let at = i64::try_from(super::decision_shadow::unix_millis()).unwrap_or(i64::MAX);
+        let at = super::shadow_ledger::now_ms();
         let case = Case::from_cleared(&trial, &proof, &json!({"model":response.model,"answers":response.answers}), at)
             .and_then(|case| case.with_workspace(workspace))
             .and_then(|case| case.with_origin_group(row.origin_group.clone())).map_err(|error| error.to_string())?;

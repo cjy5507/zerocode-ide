@@ -144,7 +144,7 @@ fn scoring(name: &str, at: Point, levels: usize) -> Definition {
 /// it.
 pub(crate) fn keep(definition: &Definition, mode: JevMode) -> store::Entry {
     let home = runtime::default_config_home();
-    store::create(&home, definition, mode, super::super::decision_shadow::now_ms()).expect("the store keeps the decision");
+    store::create(&home, definition, mode, super::super::shadow_ledger::now_ms()).expect("the store keeps the decision");
     store::list(&home).expect("the index reads").into_iter().find(|entry| entry.id == definition.id).expect("its entry")
 }
 
@@ -945,7 +945,7 @@ const HOUR_MS: i64 = 3_600_000;
 
 /// A moment a minute past `hours` o'clock today, on this machine's clock.
 fn today_at(hours: i64) -> Moment {
-    let now = super::super::decision_shadow::now_ms();
+    let now = super::super::shadow_ledger::now_ms();
     let offset = i64::from(Moment::at(now).offset_minutes) * 60_000;
     let midnight = now - (now + offset).rem_euclid(24 * HOUR_MS);
     Moment::at(midnight + hours * HOUR_MS + 60_000)

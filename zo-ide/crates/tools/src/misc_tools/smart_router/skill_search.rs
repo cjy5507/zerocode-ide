@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use api::{
     SystemOneCall, SystemOneClient, SystemOneFailure, SystemOneRequest, SYSTEMONE_MODEL,
@@ -41,13 +41,16 @@ use runtime::skill_rank::{
 use runtime::{ContentBlock, ConversationMessage, MessageRole, SkillIndexEntry};
 use serde::{Deserialize, Serialize};
 use zerocode_core::jev::door::Refused;
-use zerocode_core::jev::{JevMode, JevUse, ROUTE_USE_APPLIED, ROUTE_USE_FALLBACK, SKILLS, SKILL_SUGGESTION};
+use zerocode_core::jev::{
+    task_fingerprint, JevMode, JevUse, ROUTE_USE_APPLIED, ROUTE_USE_FALLBACK, SKILLS, SKILL_SUGGESTION,
+};
 
-use super::jev_gate::{self, JevDoor};
-use super::probe_exec::{remember_bounded, task_fingerprint};
+use super::jev_gate::{self, remember_bounded, JevDoor};
 use super::seat_mode::{self, FAIL_SETTINGS_UNAVAILABLE};
 use super::settings::{skill_search_mode_from, skill_suggestion_mode_from};
-use super::shadow_ledger::{append_shadow_row, judge_seat_ledger, shadow_ledger_path, SHADOW_LEDGER_MAX_BYTES};
+use super::shadow_ledger::{
+    append_shadow_row, judge_seat_ledger, now_ms, shadow_ledger_path, unix_millis, SHADOW_LEDGER_MAX_BYTES,
+};
 
 /// The skill search's ledger file — the Jev use table's name for this seat.
 pub const SKILL_SEARCH_FILE: &str = SKILLS.ledger;
@@ -253,14 +256,8 @@ impl SkillRequestName {
 /// lands. Merely reading a standing cannot create the transition it needs.
 fn record_row(seat: &JevUse, ledger: &Path, row: &impl Serialize) {
     if append_shadow_row(ledger, row, SHADOW_LEDGER_MAX_BYTES).is_ok() {
-        let _ = judge_seat_ledger(seat, ledger, super::decision_shadow::now_ms());
+        let _ = judge_seat_ledger(seat, ledger, now_ms());
     }
-}
-
-fn unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl SkillSearchRow {

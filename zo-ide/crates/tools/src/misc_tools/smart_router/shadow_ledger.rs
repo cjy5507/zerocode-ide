@@ -9,6 +9,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -18,6 +19,19 @@ use serde::Serialize;
 /// core's bound ([`zerocode_core::jev::journal::LEDGER_MAX_BYTES`]), the one
 /// the window keeps on the rows it writes beside zo's.
 pub const SHADOW_LEDGER_MAX_BYTES: u64 = zerocode_core::jev::journal::LEDGER_MAX_BYTES;
+
+/// This machine's clock as a row keeps it (`at`), in Unix milliseconds.
+pub(super) fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// [`unix_millis`] as the judges and the rests count it: signed, so that a
+/// window is a subtraction.
+pub(super) fn now_ms() -> i64 {
+    i64::try_from(unix_millis()).unwrap_or(i64::MAX)
+}
 
 /// Where a project's shadow ledgers live — the directory a reader that holds
 /// several of them keeps, so a ledger's name is the only thing it has to know.

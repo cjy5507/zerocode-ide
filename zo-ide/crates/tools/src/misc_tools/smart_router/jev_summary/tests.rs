@@ -1283,7 +1283,7 @@ fn a_turn_label_grades_the_turns_own_judgment_on_what_the_turn_did() {
     let name = ledger.file_name().and_then(|name| name.to_str()).expect("a ledger name");
     let judged = |at: i64, attempt: &str, words: &str, complexity: &str, rule: &str| {
         let mut row = attempted(at, attempt);
-        row["task"] = json!(format!("{:016x}", super::super::probe_exec::task_fingerprint("", words)));
+        row["task"] = json!(format!("{:016x}", zerocode_core::jev::task_fingerprint("", words)));
         row["jev"]["complexity"]["choice"] = json!(complexity);
         row["rule"] = json!({"complexity": rule, "risk": "low", "intent": "other"});
         row
@@ -1395,7 +1395,7 @@ fn turn_labels_carry_both_sides_spend_so_the_bar_prices_every_pair() {
             let at = i64::try_from(n).expect("a small turn");
             let mut row = compared(at, ["small", "low", "other"], Some(["small", "low", "other"]));
             row["attempt"] = json!(format!("s@{n}"));
-            row["task"] = json!(format!("{:016x}", super::super::probe_exec::task_fingerprint("", &words(n))));
+            row["task"] = json!(format!("{:016x}", zerocode_core::jev::task_fingerprint("", &words(n))));
             row["rule"] = json!({"complexity": "trivial", "risk": "low", "intent": "other"});
             row["inputTokens"] = json!(judgment_tokens);
             row["currentInputTokens"] = json!(probe_tokens);
@@ -1459,7 +1459,7 @@ fn a_named_labels_file_reaches_the_ledger_as_person_rows_without_its_words() {
     let wanted = i64::try_from(window_wanted_for(seat).expect("routing rises")).expect("a window fits");
     let (description, prompt) = ("the settings page", "port the settings page to the new form");
     let unread = "words no judgment ever read";
-    let key = format!("{:016x}", super::super::probe_exec::task_fingerprint(description, prompt));
+    let key = format!("{:016x}", zerocode_core::jev::task_fingerprint(description, prompt));
     let mut rows: Vec<Value> =
         (0..wanted).map(|at| compared(at, ["large", "low", "analysis"], Some(["medium", "low", "analysis"]))).collect();
     rows[0]["task"] = json!(key);
@@ -1511,7 +1511,7 @@ fn labelled_window(home: &std::path::Path, prompts: &[&str], model: &str) -> (Pa
     let wanted = zerocode_core::jev::promote::window_wanted_for(&zerocode_core::jev::ROUTING).expect("routing rises");
     let keys: Vec<String> = prompts
         .iter()
-        .map(|prompt| format!("{:016x}", super::super::probe_exec::task_fingerprint("", prompt)))
+        .map(|prompt| format!("{:016x}", zerocode_core::jev::task_fingerprint("", prompt)))
         .collect();
     let mut rows: Vec<Value> = (0..i64::try_from(wanted).expect("a window fits"))
         .map(|at| compared(at, ["large", "low", "analysis"], Some(["medium", "low", "analysis"])))

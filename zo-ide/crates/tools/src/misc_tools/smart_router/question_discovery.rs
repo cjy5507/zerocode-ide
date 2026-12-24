@@ -46,9 +46,9 @@ const SPEND_CAP_USD: f64 = 4.0;
 /// Conservative headroom above UTF-8 body bytes for server-side framing.
 /// If observed usage exceeds this reservation, the study stops for audit.
 const TOKEN_RESERVE_OVERHEAD: u64 = 8_192;
-/// The wall each request waits: the chat probe's, so a slow answer is
-/// measured rather than cut.
-const WALL: Duration = super::probe_exec::PROBE_TIMEOUT;
+/// The wall each request waits: long, so a slow answer is measured rather
+/// than cut.
+const WALL: Duration = Duration::from_secs(8);
 /// The workspace the search's own door consents to.
 const WORKSPACE: &str = "/work/question-discovery";
 /// The word a round writes to ask the seat's own questions — the search's

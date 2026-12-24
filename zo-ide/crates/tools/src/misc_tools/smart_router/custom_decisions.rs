@@ -175,7 +175,7 @@ struct Moment {
 impl Moment {
     /// Now, on this machine's clock.
     fn now() -> Self {
-        Self::at(super::decision_shadow::now_ms())
+        Self::at(super::shadow_ledger::now_ms())
     }
 
     /// `ms`, in Unix milliseconds, on this machine's clock.
@@ -663,7 +663,7 @@ fn at_turn_end(workspace: &Path, recipient: &str, turn: impl FnOnce() -> TurnEnd
         return;
     };
     let (cwd, recipient) = (workspace.to_path_buf(), recipient.to_string());
-    let at = super::decision_shadow::unix_millis();
+    let at = super::shadow_ledger::unix_millis();
     detach(async move {
         let handed = ask_all(cwd.clone(), held, lent).await;
         offer(cwd, recipient, at, handed);

@@ -15,6 +15,7 @@ use std::time::Duration;
 use api::{InputMessage, MessageRequest, OutputContentBlock};
 use runtime::{parse_probe_response, probe_prompt, ProbeAssessment};
 
+use super::jev_gate::remember_bounded;
 use crate::misc_tools::agent_tools::{
     build_provider_client_for_the_sessions_fast_model, shared_agent_runtime,
 };
@@ -26,13 +27,6 @@ pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// The reply is one small JSON object; this cap is the cost ceiling per
 /// probe, not a target.
 const PROBE_MAX_TOKENS: u32 = 512;
-/// Process-wide probe memo cap. Entries are keyed by task-text fingerprint,
-/// so a fan-out retry or a re-spawned identical task never pays (or waits
-/// for) a second probe. Arrived-but-malformed responses are memoized too;
-/// transient transport/provider/join failures are not, so a later turn can
-/// recover. The decision shadow's memo is bounded by the same cap
-/// ([`remember_bounded`]).
-pub(super) const PROBE_CACHE_CAP: usize = 256;
 const ROUTE_DEBUG_ENV: &str = "ZO_ROUTE_DEBUG";
 
 /// Every way a probe CALL can go wrong, as a fixed token shared VERBATIM by
@@ -152,16 +146,6 @@ impl ProbeSpent {
             _ => None,
         }
     }
-}
-
-/// Add `fresh` entries to a process memo bounded by [`PROBE_CACHE_CAP`]: a memo
-/// that would outgrow the cap starts over rather than grow. One policy for the
-/// probe's memo and the decision shadow's, so the two bounds cannot drift.
-pub(super) fn remember_bounded<K: std::hash::Hash + Eq, V>(memo: &mut HashMap<K, V>, fresh: Vec<(K, V)>) {
-    if memo.len() + fresh.len() > PROBE_CACHE_CAP {
-        memo.clear();
-    }
-    memo.extend(fresh);
 }
 
 fn route_debug_enabled() -> bool {
@@ -320,6 +304,10 @@ fn probe_client(model: &str, parent_model: &str) -> Option<api::ProviderClient> 
     build_provider_client_for_the_sessions_fast_model(model, parent_model).ok()
 }
 
+/// Answers by the fingerprint of their task's words, so a fan-out retry or a
+/// re-spawned identical task never pays (or waits for) a second probe.
+/// Arrived-but-malformed responses are kept too; transient transport,
+/// provider and join failures are not, so a later turn can recover.
 fn probe_cache() -> &'static Mutex<HashMap<u64, Option<ProbeAssessment>>> {
     static CACHE: std::sync::OnceLock<Mutex<HashMap<u64, Option<ProbeAssessment>>>> =
         std::sync::OnceLock::new();

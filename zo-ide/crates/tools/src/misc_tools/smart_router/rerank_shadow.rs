@@ -36,14 +36,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use api::{
     SystemOneCall, SystemOneClient, SystemOneConfig, SystemOneFailure, SystemOneRequest,
     SYSTEMONE_MODEL,
 };
 use zerocode_core::jev::door::Refused;
-use zerocode_core::jev::RECALL;
+use zerocode_core::jev::{task_fingerprint, RECALL};
 use runtime::memory::recall::{RecallDemand, RecallDemandSource, MAX_RECALLED_ENTRIES};
 use runtime::memory::rerank::{
     apply_order, compare, rerank_candidates, rerank_questions, rerank_state, validate_rerank,
@@ -53,12 +53,12 @@ use core_types::{ContentBlock, ConversationMessage, MessageRole};
 use runtime::{MemoryHit, RecallSeat};
 use serde::{Deserialize, Serialize};
 
-use super::jev_gate::{self, JevDoor};
-use super::probe_exec::{remember_bounded, task_fingerprint, PROBE_TIMEOUT};
+use super::jev_gate::{self, remember_bounded, JevDoor};
 use super::settings::rerank_shadow_mode_from;
 use super::turn_reads::read_path;
 use super::shadow_ledger::{
-    append_shadow_row, judge_seat_ledger, shadow_ledger_path, SHADOW_LEDGER_MAX_BYTES, TAIL_ROW_BYTES,
+    append_shadow_row, judge_seat_ledger, now_ms, shadow_ledger_path, unix_millis, SHADOW_LEDGER_MAX_BYTES,
+    TAIL_ROW_BYTES,
 };
 use crate::misc_tools::agent_tools::shared_agent_runtime;
 
@@ -78,10 +78,8 @@ pub const RERANK_OUTCOME_ANSWERED: &str = zerocode_core::jev::door::ANSWERED_OUT
 /// order for that. Kept apart from a failure because the judgment did its part.
 pub const RERANK_OUTCOME_UNORDERABLE: &str = "unorderable";
 
-/// The judgment's deadline on the record-only road. The same as the probe's: a
-/// recall's notes are a smaller state than a task's text, and nothing waits on
-/// this either way.
-pub const RERANK_SHADOW_DEADLINE: Duration = PROBE_TIMEOUT;
+/// The judgment's deadline on the record-only road: nothing waits on it.
+pub const RERANK_SHADOW_DEADLINE: Duration = Duration::from_secs(8);
 
 /// The wall on the apply road, where a turn IS waiting: the recall seat's own
 /// (`zerocode_core::jev::RECALL_APPLY_DEADLINE_MS`), the one the judge times
@@ -253,12 +251,6 @@ impl RerankShadowRow {
             server_said: jev_gate::ServerSaid::default(),
         }
     }
-}
-
-fn unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// A reading's judgment as this process remembers it. The key carries the
@@ -438,11 +430,6 @@ type StandingBook = HashMap<PathBuf, (Option<LedgerLook>, bool)>;
 /// judge a seat with its own marks takes.
 pub(super) fn judge_ledger(ledger: &Path, now_ms: i64) -> Option<zerocode_core::jev::promote::Verdict> {
     judge_seat_ledger(&RECALL, ledger, now_ms)
-}
-
-/// The clock the judge's transition rows carry.
-fn now_ms() -> i64 {
-    i64::try_from(unix_millis()).unwrap_or(i64::MAX)
 }
 
 /// The judge, off the turn: it reads the whole ledger — 4.5 ms on this
@@ -3490,7 +3477,7 @@ mod tests {
             not_compared: None,
             baseline_agreed: None,
             shown_at: Some(900 + at),
-            vault: Some(super::super::probe_exec::task_fingerprint("", &vault.to_string_lossy())),
+            vault: Some(task_fingerprint("", &vault.to_string_lossy())),
             unfinished: false,
             shown: vec![note("wiki/seed", 0, true), note("wiki/z-hub", 1, false)],
         }
