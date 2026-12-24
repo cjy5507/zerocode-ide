@@ -106,7 +106,6 @@ pub(crate) enum Access {
     Start,
     Review,
     Assistant,
-    Call,
 }
 
 impl Device {
@@ -130,7 +129,7 @@ impl Device {
     }
 
     fn grant(&self, access: Access) -> Option<&Grant> {
-        if self.needs_reapproval || access == Access::Call {
+        if self.needs_reapproval {
             return None;
         }
         if access == Access::Start {
@@ -231,8 +230,6 @@ pub(crate) struct DeviceView {
     pub(crate) parents: Vec<PathBuf>,
     pub(crate) can_review: bool,
     pub(crate) can_assist: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) can_call: Option<bool>,
     /// The phone waits for the person at the PC to allow it again, and so
     /// holds none of the grants above.
     pub(crate) needs_reapproval: bool,
@@ -448,7 +445,6 @@ impl Book {
                     }));
                 }
             }
-            Access::Call if allowed => {}
             _ => return Err(ACCESS_UNAVAILABLE),
         }
         self.set_access(id, access, allowed)
@@ -473,8 +469,8 @@ impl Book {
             return false;
         }
         if access == Access::Mobile {
-            // A repeated on never rotates a live key, loses a folder, or
-            // silently buys another call. Off clears every session grant.
+            // A repeated on never rotates a live key or loses a folder. Off
+            // clears every session grant.
             if !allowed {
                 device.forget_runtime_grants();
                 return true;
@@ -482,12 +478,6 @@ impl Book {
             if device.mobile_access() {
                 return true;
             }
-        } else if access == Access::Call {
-            return allowed
-                && device
-                    .grant(Access::Mobile)
-                    .and_then(|g| g.assistant.as_deref())
-                    .is_some_and(|slot| slot.renew_call());
         } else if device.mobile_access() {
             return false;
         }
@@ -500,10 +490,7 @@ impl Book {
                 return false;
             };
             let assistant = match access {
-                Access::Mobile => Some(std::sync::Arc::new(super::assistant::Slot::mobile(
-                    super::voice::provider(),
-                ))),
-                Access::Assistant => Some(Default::default()),
+                Access::Mobile | Access::Assistant => Some(Default::default()),
                 _ => None,
             };
             Some(Grant {
@@ -656,9 +643,6 @@ impl Book {
                         .unwrap_or_default(),
                     can_review: device.grant(Access::Review).is_some(),
                     can_assist: device.grant(Access::Assistant).is_some(),
-                    can_call: self
-                        .assistant(&device.id)
-                        .and_then(|slot| slot.call_permission()),
                     needs_reapproval: waits,
                 }
             })
@@ -1190,7 +1174,6 @@ mod tests {
         assert!(book.set_access(id, Access::Mobile, true));
         assert_eq!(slot, book.assistant(id).unwrap());
         assert_eq!(book.workspaces(id).unwrap().1.len(), 1);
-        assert!(!book.set_access(id, Access::Call, true));
 
         let saved: Book = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
         assert!(!mobile(&saved));

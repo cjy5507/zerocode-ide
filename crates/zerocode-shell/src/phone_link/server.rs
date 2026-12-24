@@ -22,7 +22,6 @@ use super::book::{self, Book, Device, Pairing, PushTarget, Redeem, Route};
 use super::instruction::{self, CuTarget, KeyVerdict, Keys, Requests, Reserve, Target, Unready};
 use super::review;
 use super::view::QuestionView;
-use super::voice;
 use super::workspace;
 use crate::cmd::terminal::LogRead;
 
@@ -333,9 +332,6 @@ pub(crate) trait Window: Send + Sync {
         _model: Option<&str>,
         _effort: Option<&str>,
     ) -> Option<Box<dyn assistant::Conversation>> {
-        None
-    }
-    fn voice(&self, _action: voice::Action<'_>) -> Option<serde_json::Value> {
         None
     }
     fn history(&self, _pane: &str, _identity: &str, _read: LogRead) -> Option<review::Page> {
@@ -3802,26 +3798,6 @@ mod tests {
                 },
             ]
         }
-        fn voice(&self, action: voice::Action<'_>) -> Option<serde_json::Value> {
-            let id = "local-inquiry";
-            match action {
-                voice::Action::Dial {
-                    provider: "test",
-                    task,
-                    ..
-                } => (task != "timeout").then(|| json!({"initiated":true, "callId":id})),
-                voice::Action::Status(call) if call == id => {
-                    let gate = self.gate.lock().unwrap().take();
-                    if let Some(gate) = gate {
-                        gate.wait();
-                        gate.wait();
-                    }
-                    Some(json!({"found":true,"call":{"callId":id,"state":"active"}}))
-                }
-                voice::Action::End(call) if call == id => Some(json!({"success":true})),
-                _ => None,
-            }
-        }
         fn start_assistant(
             &self,
             agent: &str,
@@ -4919,82 +4895,6 @@ mod tests {
             assert_eq!(page["assistant"].is_object(), on);
             assert_eq!(core.device_can_approve_bots(&id), on);
         }
-    }
-
-    #[test]
-    fn mobile_call_credit_survives_selection_but_is_never_reissued() {
-        let slot = super::super::assistant::Slot::mobile(Some("test".into()));
-        let win = work_window();
-        let submit = |body| {
-            let request = serde_json::from_value(body).unwrap();
-            slot.apply(&win, request, || true)
-        };
-        let key = || slot.describe(&win)["key"].clone();
-        submit(json!({"action":"select", "key":key(), "agent":"first"})).unwrap();
-        assert_eq!(slot.describe(&win)["voice"], "test");
-        let result = submit(json!({"action":"call","key":key(),"language":"ko",
-            "task":"timeout","number":"+12025550101"}));
-        assert_eq!(result.unwrap_err(), voice::UNCERTAIN);
-        submit(json!({"action":"select", "key":key(), "agent":"second"})).unwrap();
-        assert!(slot.describe(&win)["voice"].is_null());
-    }
-
-    #[test]
-    fn one_call_spends_the_grant_even_on_timeout_and_hang_up_can_pass_a_slow_read() {
-        let core = core();
-        let win = work_window();
-        let (bearer, id) = work_phone(&core, false);
-        let ask = |body| post(&core, &win, &bearer, "/api/assistant", &body);
-        assert!(
-            core.book
-                .lock()
-                .unwrap()
-                .set_access(&id, Access::Assistant, true)
-        );
-        let slot = core.assistant_slot(&id).unwrap();
-        let key = || slot.describe(&win)["key"].clone();
-        let dial = |key, task| json!({"action":"call","key":key,"language":"ko","task":task,"number":"+12025550101"});
-        let allow = || slot.set_call_provider(Some("test".into()));
-        assert!(!allow());
-        assert_eq!(
-            ask(json!({"action":"select","key":key(),"agent":"first"})).0,
-            200
-        );
-        let pending = dial(key(), "information");
-        assert_eq!(ask(pending.clone()).0, 409);
-        assert!(allow());
-        assert_eq!(ask(pending).0, 409);
-        let lost = dial(key(), "timeout");
-        assert_eq!(refused(ask(lost.clone())), (409, voice::UNCERTAIN.into()));
-        assert_eq!(ask(lost).0, 409);
-        assert_eq!(ask(dial(key(), "information")).0, 409);
-        assert!(allow());
-        let call = dial(key(), "information");
-        let (status, active) = ask(call.clone());
-        assert_eq!(status, 200);
-        assert_eq!(active["page"]["inCall"], true);
-        assert!(active["page"].get("callId").is_none());
-        assert_eq!(ask(call).0, 409);
-        assert!(!allow());
-        assert_eq!(
-            ask(json!({"action":"select","key":key(),"agent":"second"})).0,
-            409
-        );
-        assert_eq!(
-            ask(json!({"action":"hangUp","key":key(),"callId":"other"})).0,
-            400
-        );
-        let gate = Arc::new(std::sync::Barrier::new(2));
-        *win.gate.lock().unwrap() = Some(gate.clone());
-        std::thread::scope(|scope| {
-            let pending = scope.spawn(|| ask(json!({"action":"callStatus","key":key()})));
-            gate.wait();
-            let end = ask(json!({"action":"hangUp","key":active["key"]}));
-            gate.wait();
-            assert_eq!(end.0, 200);
-            assert_eq!(pending.join().unwrap().1["page"]["inCall"], false);
-        });
-        assert_eq!(ask(dial(key(), "information")).0, 409);
     }
 
     #[test]
