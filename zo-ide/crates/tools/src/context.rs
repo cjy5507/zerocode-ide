@@ -558,7 +558,6 @@ pub struct ToolContext {
     /// 상태를 공유하기 위함이다.
     pub file_reads: Arc<Mutex<runtime::FileReadRegistry>>,
     workspace_checkpoints: Arc<Mutex<WorkspaceCheckpointStore>>,
-    workspace_hunk_attribution: Arc<Mutex<crate::HunkAttributionLedger>>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -784,9 +783,6 @@ impl ToolContext {
             turn_stop: Arc::new(Mutex::new(None)),
             file_reads: Arc::new(Mutex::new(runtime::FileReadRegistry::new())),
             workspace_checkpoints: Arc::new(Mutex::new(WorkspaceCheckpointStore::default())),
-            workspace_hunk_attribution: Arc::new(Mutex::new(
-                crate::HunkAttributionLedger::default(),
-            )),
         }
     }
 
@@ -839,19 +835,6 @@ impl ToolContext {
             .checkpoints()
     }
 
-    /// Rebuild the session's hunk attribution view from checkpoints and the
-    /// live worktree while preserving prior accept/reject/stale decisions.
-    pub fn workspace_hunk_attribution(&self) -> std::io::Result<crate::HunkAttributionLedger> {
-        let mut rebuilt = crate::HunkAttributionLedger::build(&self.workspace_checkpoints())?;
-        let mut ledger = self
-            .workspace_hunk_attribution
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        rebuilt.reconcile(&ledger);
-        *ledger = rebuilt.clone();
-        Ok(rebuilt)
-    }
-
     pub fn restore_workspace_to_before(
         &self,
         target_turn_index: usize,
@@ -880,15 +863,6 @@ impl ToolContext {
             .workspace_checkpoints
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
-        let attribution = source
-            .workspace_hunk_attribution
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        *self
-            .workspace_hunk_attribution
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = attribution;
     }
 
     pub(crate) fn workspace_restore_plan(

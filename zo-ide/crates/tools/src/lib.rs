@@ -40,7 +40,6 @@ mod fast_model;
 mod file_tools;
 mod image_tools;
 mod file_write_lease;
-mod hunk_attribution;
 mod http_bridge;
 mod misc_tools;
 mod model_home;
@@ -79,10 +78,6 @@ pub use dispatch::{
 };
 pub use error::ToolError;
 pub use runtime::live_output;
-pub use hunk_attribution::{
-    AttributionLine, AttributionLineKind, AttributionOrigin, AttributionStatus, AttributedHunk,
-    HunkAttributionLedger, ReviewHunkError, apply_reverse_patch,
-};
 pub use misc_tools::advisor_answers;
 pub use misc_tools::agent_store_dir;
 pub use misc_tools::stdin_is_terminal;
