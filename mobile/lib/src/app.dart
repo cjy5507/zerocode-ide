@@ -363,151 +363,119 @@ class StartScreen extends StatelessWidget {
     final phone = direct;
     final open = onStandalone;
     final settings = onSettings;
-    if (phone != null && open != null && notice == null) {
-      // Put both paths on the first screen. A saved account is a direct
-      // way back into chat, and the camera only opens on the QR action.
-      return Scaffold(
-        body: _Sheet(
-          intro: Column(
+    // Put both paths on the first screen. A saved account is a direct
+    // way back into chat, and the camera only opens on the QR action.
+    final assistant = [
+      if (phone != null && open != null) ...[
+        Semantics(header: true, child: Text(phone.displayName, style: Theme.of(context).textTheme.titleSmall)),
+        const SizedBox(height: 8),
+        // Accounts a locked keychain kept back would look signed out.
+        if (notice == Notice.storeBusy)
+          OutlinedButton.icon(
+            key: const Key('start-direct'),
+            onPressed: open,
+            icon: const Icon(Icons.chat_bubble_outline),
+            label: Text(words('start.direct')),
+          )
+        else
+          Material(
+            color: palette.deck,
+            borderRadius: const BorderRadius.all(Radius.circular(16)),
+            clipBehavior: Clip.antiAlias,
+            child: DirectConnections(
+              direct: phone,
+              openChat: (provider) {
+                if (context.mounted && phone.select(provider.id).status == 200) open();
+              },
+            ),
+          ),
+      ],
+    ];
+    final pc = [
+      Semantics(header: true, child: Text(words('drawer.pc'), style: Theme.of(context).textTheme.titleSmall)),
+      const SizedBox(height: 8),
+      if (notice case final notice?) ...[
+        Note(text: noticeWords(words, notice), problem: notice == Notice.eraseFailed || notice == Notice.storeBusy),
+        if (notice == Notice.storeBusy)
+          Wrap(
+            alignment: WrapAlignment.end,
             children: [
-              SizedBox(
-                width: double.infinity,
-                child: Stack(
-                  alignment: Alignment.center,
-                  children: [
-                    DecoratedBox(
-                      key: const Key('start-emblem'),
-                      decoration: BoxDecoration(color: palette.chalk, shape: BoxShape.circle),
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Icon(Icons.graphic_eq_rounded, size: 32, color: palette.abyss),
-                      ),
-                    ),
-                    if (settings != null)
-                      Align(
-                        alignment: AlignmentDirectional.centerEnd,
-                        child: IconButton(
-                          key: const Key('start-settings'),
-                          onPressed: settings,
-                          tooltip: words('start.settings'),
-                          constraints: const BoxConstraints(
-                            minWidth: kMinInteractiveDimension,
-                            minHeight: kMinInteractiveDimension,
-                          ),
-                          icon: Icon(Icons.settings_outlined, color: palette.chalk),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 16),
-              _Heading(words('app.title')),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                child: Text(
-                  words('start.intro'),
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: palette.mist, fontSize: 15, height: 1.45),
-                ),
+              TextButton(onPressed: onRetryLoad, child: Text(words('common.retry'))),
+              TextButton(
+                onPressed: () async {
+                  if (await confirmForget(context)) await onErase();
+                },
+                child: Text(words('forget.action')),
               ),
             ],
           ),
+        if (notice == Notice.eraseFailed)
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(onPressed: onErase, child: Text(words('common.retry'))),
+          ),
+        const SizedBox(height: 8),
+      ],
+      ?computers,
+      OutlinedButton.icon(onPressed: onScan, icon: const Icon(Icons.qr_code_scanner), label: Text(words('start.scan'))),
+      const SizedBox(height: 8),
+      Text(
+        words('start.help'),
+        textAlign: TextAlign.center,
+        style: TextStyle(color: palette.mist, fontSize: 13, height: 1.45),
+      ),
+    ];
+    return Scaffold(
+      body: _Sheet(
+        intro: Column(
           children: [
-            Semantics(
-              header: true,
-              child: Text(phone.displayName, style: Theme.of(context).textTheme.titleSmall),
-            ),
-            const SizedBox(height: 8),
-            Material(
-              color: palette.deck,
-              borderRadius: const BorderRadius.all(Radius.circular(16)),
-              clipBehavior: Clip.antiAlias,
-              child: DirectConnections(
-                direct: phone,
-                openChat: (provider) {
-                  if (context.mounted && phone.select(provider.id).status == 200) open();
-                },
+            SizedBox(
+              width: double.infinity,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  DecoratedBox(
+                    key: const Key('start-emblem'),
+                    decoration: BoxDecoration(color: palette.chalk, shape: BoxShape.circle),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Icon(Icons.graphic_eq_rounded, size: 32, color: palette.abyss),
+                    ),
+                  ),
+                  if (settings != null)
+                    Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: IconButton(
+                        key: const Key('start-settings'),
+                        onPressed: settings,
+                        tooltip: words('start.settings'),
+                        constraints: const BoxConstraints(
+                          minWidth: kMinInteractiveDimension,
+                          minHeight: kMinInteractiveDimension,
+                        ),
+                        icon: Icon(Icons.settings_outlined, color: palette.chalk),
+                      ),
+                    ),
+                ],
               ),
             ),
-            const SizedBox(height: 20),
-            Semantics(header: true, child: Text(words('drawer.pc'), style: Theme.of(context).textTheme.titleSmall)),
-            const SizedBox(height: 8),
-            ?computers,
-            OutlinedButton.icon(
-              onPressed: onScan,
-              icon: const Icon(Icons.qr_code_scanner),
-              label: Text(words('start.scan')),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              words('start.help'),
-              textAlign: TextAlign.center,
-              style: TextStyle(color: palette.mist, fontSize: 13, height: 1.45),
+            const SizedBox(height: 16),
+            _Heading(words('app.title')),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              child: Text(
+                words('start.intro'),
+                textAlign: TextAlign.center,
+                style: TextStyle(color: palette.mist, fontSize: 15, height: 1.45),
+              ),
             ),
           ],
         ),
-      );
-    }
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(words('app.title')),
-        actions: [
-          if (settings != null)
-            IconButton(
-              key: const Key('start-settings'),
-              onPressed: settings,
-              tooltip: words('start.settings'),
-              constraints: const BoxConstraints(
-                minWidth: kMinInteractiveDimension,
-                minHeight: kMinInteractiveDimension,
-              ),
-              icon: const Icon(Icons.settings_outlined),
-            ),
-        ],
-      ),
-      body: _Sheet(
+        // What happened to the PC comes first while there is something to say.
         children: [
-          _Heading(words('start.heading')),
-          const SizedBox(height: 12),
-          Text(words('start.help'), style: TextStyle(color: palette.mist, fontSize: 14, height: 1.5)),
-          if (notice case final notice?) ...[
-            const SizedBox(height: 16),
-            Note(text: noticeWords(words, notice), problem: notice == Notice.eraseFailed || notice == Notice.storeBusy),
-            if (notice == Notice.storeBusy)
-              Wrap(
-                alignment: WrapAlignment.end,
-                children: [
-                  TextButton(onPressed: onRetryLoad, child: Text(words('common.retry'))),
-                  TextButton(
-                    onPressed: () async {
-                      if (await confirmForget(context)) await onErase();
-                    },
-                    child: Text(words('forget.action')),
-                  ),
-                ],
-              ),
-            if (notice == Notice.eraseFailed)
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton(onPressed: onErase, child: Text(words('common.retry'))),
-              ),
-          ],
-          const SizedBox(height: 24),
-          ?computers,
-          FilledButton.icon(
-            onPressed: onScan,
-            icon: const Icon(Icons.qr_code_scanner),
-            label: Text(words('start.scan')),
-          ),
-          if (open != null) ...[
-            const SizedBox(height: 8),
-            OutlinedButton.icon(
-              key: const Key('start-direct'),
-              onPressed: open,
-              icon: const Icon(Icons.chat_bubble_outline),
-              label: Text(words('start.direct')),
-            ),
-          ],
+          ...notice == null ? assistant : pc,
+          const SizedBox(height: 20),
+          ...notice == null ? pc : assistant,
         ],
       ),
     );

@@ -106,7 +106,7 @@ void main() {
     final rig = Rig();
     await rig.controller.start();
     await pumpApp(tester, rig, locale: const Locale('ko'));
-    expect(find.text('PC와 연결하기'), findsOneWidget);
+    expect(find.text('QR 코드 스캔'), findsOneWidget);
     await tester.tap(find.text('QR 코드 스캔'));
     await tester.pump();
     expect(find.text('PC 화면의 QR 코드를 비추세요.'), findsOneWidget);
@@ -140,7 +140,7 @@ void main() {
     expect(find.byKey(const Key('fake-camera')), findsOneWidget);
     await tester.tap(find.byTooltip('Cancel'));
     await tester.pump();
-    expect(find.text('Connect to your PC'), findsOneWidget);
+    expect(find.text('Scan QR code'), findsOneWidget);
   });
 
   testWidgets('offline, the page keeps a visible way to forget the PC, and forgetting asks first', (tester) async {
@@ -166,7 +166,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(rig.vault.data, isEmpty);
     expect(rig.links.single.closed, isTrue);
-    expect(find.text('Connect to your PC'), findsOneWidget);
+    expect(find.text('Scan QR code'), findsOneWidget);
   });
 
   testWidgets('a PC that does not prove itself says what to check, apart from offline, and keeps forget at hand', (
@@ -399,7 +399,7 @@ void main() {
       expect(rig.vault.data, isEmpty, reason: '$language forget');
       expect(link.closed, isTrue, reason: '$language forget');
       expect(bridge.isClosed, isTrue, reason: '$language forget');
-      expect(find.text(words('start.heading')), findsOneWidget, reason: '$language forget');
+      expect(find.text(words('start.scan')), findsOneWidget, reason: '$language forget');
     }
   });
 
@@ -609,7 +609,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(rig.vault.data, isEmpty, reason: reason);
         expect(link.closed, isTrue, reason: reason);
-        expect(find.text(words('start.heading')), findsOneWidget, reason: reason);
+        expect(find.text(words('start.scan')), findsOneWidget, reason: reason);
         await tester.pumpWidget(const SizedBox.shrink());
       }
     }
@@ -1945,6 +1945,23 @@ void main() {
     }
   });
 
+  testWidgets('a PC that removed this phone is told of first, and the accounts stay at hand below', (tester) async {
+    final words = Words('en');
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('en'), size: const Size(320, 568));
+    pageBridge(tester).receive('{"id":1,"method":"GET","path":"/api/status"}');
+    rig.links.single.calls.single.answer.complete((status: 401, value: {'error': 'pair-required'}));
+    await tester.pumpAndSettle();
+    expect(rig.controller.phase, isA<Start>().having((p) => p.notice, 'notice', Notice.removed));
+
+    final scan = find.text(words('start.scan')), account = find.byKey(const Key('direct-openAiApi'));
+    expect(find.text(words('notice.removed')).hitTestable(), findsOneWidget);
+    expect(scan.hitTestable(), findsOneWidget, reason: 'on a small phone, without a scroll');
+    expect(tester.getRect(account).top, greaterThan(tester.getRect(scan).bottom));
+    expect(find.byKey(const Key('start-direct')), findsNothing);
+  });
+
   testWidgets(
     'start screen with a storeBusy notice keeps Settings accessible alongside retry and forget without erasing PC data',
     (tester) async {
@@ -1960,6 +1977,8 @@ void main() {
       expect(find.text(words('common.retry')), findsOneWidget);
       expect(find.text(words('forget.action')), findsOneWidget);
       expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'PC pairing stays untouched');
+      expect(find.byType(DirectConnections), findsNothing, reason: 'accounts not read would look signed out');
+      expect(find.byKey(const Key('start-direct')), findsOneWidget);
 
       final settings = find.byKey(const Key('start-settings'));
       expect(settings, findsOneWidget);
@@ -1984,6 +2003,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(rig.vault.data[PairingStore.key], savedRecord());
 
+      await tester.ensureVisible(settings);
       await tester.tap(settings);
       await tester.pumpAndSettle();
       expect(rig.controller.phase, isA<Standalone>().having((p) => p.startInSettings, 'startInSettings', isTrue));
