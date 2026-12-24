@@ -692,9 +692,9 @@ reaches the same PC, the same certificate and the same pairing:
 
 The app tries `direct`, then `tailnet`, then `relay`. A direct or tailnet
 route that was offline goes last for 30 seconds, so the next request does
-not wait on it again. A stop tries the route of the last answer first and
-then the others in that order, so it does not wait on a route that may
-still be offline. Every route ends in TLS at the PC with the pinned
+not wait on it again. A write tries the route of the last answer first and
+then the others in that order, so nobody who pressed waits on a route that
+may still be offline. Every route ends in TLS at the PC with the pinned
 certificate, the name `phone.zeroide.invalid`, and the same Host and Origin.
 A route that shows another certificate stops the request, and the app tries
 no other route. Only a route that took no byte gives way to the next one. A
