@@ -1345,8 +1345,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       accessBanner.replaceChildren(allow);
       return;
     }
-    const allow = button("work-primary", t("device.allow"), once(() => applyAccess(true, [allow, later])), "ok");
-    const later = button("work-choice", t("device.notNow"), once(() => applyAccess(false, [allow, later])));
+    const allow = button("work-primary", t("device.allow"), once(() => switchAccess(true, [allow, later], fail)), "ok");
+    const later = button("work-choice", t("device.notNow"), once(() => switchAccess(false, [allow, later], fail)));
     const box = node("section", "work-call",
       node("p", "", node("strong", "", t("device.grantTitle"))),
       node("p", "work-sub", t("device.grantBody")),
@@ -1378,47 +1378,54 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
 
-  async function applyAccess(on, buttons) {
-    if (!binding || buttons.some((one) => one.disabled)) return;
-    const start = generation;
+  // Phone access, switched on the card over the chat or in the sheet; beside
+  // a PC's assistant, its quick actions. `tell` puts a word where it was
+  // pressed, "" when there is none. True once it has changed.
+  async function switchAccess(on, buttons, tell) {
+    if (!binding || buttons.some((one) => one.disabled)) return false;
+    const was = automated();
+    let saved = true;
     storageSeq++;
     appSeq++;
     haptic?.();
-    for (const one of buttons) {
-      one.disabled = true;
-      one.setAttribute("aria-busy", "true");
-    }
-    const key = binding.key;
-    const answer = await request(endpoint, { action: "setAutomation", key, on });
-    for (const one of buttons) {
-      one.disabled = false;
-      one.removeAttribute("aria-busy");
-    }
-    if (start !== generation || !binding) return;
-    const value = answer.value;
-    if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
-        value.automation !== on || !Array.isArray(value.tools)) {
-      fail("device.changeFailed");
-      syncSheetStorage?.(true);
-      void refresh();
-      return;
-    }
-    // One question at a time: the next one waits for another answer.
-    if (binding.automation == null) memoryAsk ||= "later";
-    applyAutomationState(value, on);
-    if (!canShowStorage()) clearStorage(true);
-    else storageSeq++;
-    syncSheetStorage?.();
-    appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
-    paintAccess();
-    if (value.saved === false) fail("device.unsaved");
-    if (!on) {
+    if (binding.direct) {
+      const start = generation, key = binding.key;
+      for (const one of buttons) {
+        one.disabled = true;
+        one.setAttribute("aria-busy", "true");
+      }
+      const { status, value } = await request(endpoint, { action: "setAutomation", key, on });
+      for (const one of buttons) {
+        one.disabled = false;
+        one.removeAttribute("aria-busy");
+      }
+      if (start !== generation || !binding) return false;
+      if (status !== 200 || value?.key !== key || key !== binding.key ||
+          value.automation !== on || !Array.isArray(value.tools)) {
+        tell("device.changeFailed");
+        syncSheetStorage?.(true);
+        void refresh();
+        return false;
+      }
+      // One question at a time: the next one waits for another answer.
+      if (binding.automation == null) memoryAsk ||= "later";
+      applyAutomationState(value, on);
+      saved = value.saved !== false;
+      if (!canShowStorage()) clearStorage(true);
+      else storageSeq++;
+      syncSheetStorage?.();
+      appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
+      paintAccess();
+    } else quick = on;
+    tell(saved ? "" : "device.unsaved");
+    if (was && !on) {
       stopAudio(true);
       if (photo) removePhoto();
       if (card) void read();
     }
     if (!turns.length) draw();
     paintInput();
+    return true;
   }
 
   const CHART_EXCHANGES = Object.freeze(["NASDAQ", "NYSE", "AMEX", "KRX"]);
@@ -1893,50 +1900,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (rows.length) list.append(node("section", "work-access-group",
         node("h3", "work-group", t(`tool.group.${group.group}`)), ...rows));
     }
-  }
-
-  async function setAutomation(toggle, status, details) {
-    if (!binding || toggle.disabled) return;
-    const start = generation;
-    const on = !automated();
-    let saved = true;
-    storageSeq++;
-    appSeq++;
-    haptic();
-    if (binding.direct) {
-      toggle.disabled = true;
-      toggle.setAttribute("aria-busy", "true");
-      const key = binding.key;
-      const answer = await request(endpoint, { action: "setAutomation", key, on });
-      toggle.disabled = false;
-      toggle.removeAttribute("aria-busy");
-      if (start !== generation || !binding) return;
-      const value = answer.value;
-      if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
-          value.automation !== on || !Array.isArray(value.tools)) {
-        status.textContent = t("device.changeFailed");
-        syncSheetStorage?.(true);
-        void refresh();
-        return;
-      }
-      applyAutomationState(value, on);
-      saved = value.saved !== false;
-      details.replaceChildren(toolList(details.firstChild?.open));
-      if (!canShowStorage()) clearStorage(true);
-      else storageSeq++;
-      syncSheetStorage?.();
-      appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
-      paintAccess();
-    } else quick = on;
-    toggle.setAttribute("aria-checked", String(on));
-    status.textContent = saved ? policy() : t("device.unsaved");
-    if (!on) {
-      stopAudio(true);
-      if (photo) removePhoto();
-      if (card) void read();
-    }
-    if (!turns.length) draw();
-    paintInput();
   }
 
   function policy() {
@@ -4364,7 +4327,12 @@ self.phoneAssistant = function phoneAssistant(context) {
       }
     };
     const toggle = button("work-choice", t(binding.direct ? "device.automation" : "device.quick"),
-      once(() => setAutomation(toggle, note, details)));
+      once(async () => {
+        const tell = (key) => { note.textContent = key ? t(key) : policy(); };
+        if (!await switchAccess(!automated(), [toggle], tell)) return;
+        toggle.setAttribute("aria-checked", String(automated()));
+        if (binding.direct) details.replaceChildren(toolList(details.firstChild?.open));
+      }));
     toggle.setAttribute("role", "switch");
     toggle.setAttribute("aria-checked", String(automated()));
     const rows = [toggle, note];

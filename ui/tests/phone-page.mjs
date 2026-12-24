@@ -9095,6 +9095,57 @@ export async function testPhonePage(browser, ok) {
       } finally { await oldPc.close(); }
     });
 
+    await scene(ok, "phone access is one switch, on the card and in the sheet", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const endpoint = "/api/assistant";
+      const tab = (id) => page.locator(`.work-nav button[data-tab="${id}"]`);
+      const prompt = page.locator('.work-private [data-access="prompt"]');
+      const undecided = { ...mobile, key: "a1", scope: "a1", automation: null, remember: null, memories: 0, teamProfiles: { names: {}, links: [] }, teamRelations: [] };
+      const board = (assistant) => ({ ...listOf(NOW, false, []), workVersion: 2, assistant });
+      const talk = [{ role: "user", text: "안녕", at: NOW }, { role: "assistant", text: "안녕하세요.", at: NOW }];
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board(undecided));
+        await tab("settings").click();
+        await page.locator('.work-setting[data-setting="assistant-access"]').click();
+        const sheet = page.locator("dialog.work-sheet[open]");
+        await sheet.getByRole("switch").click();
+        await answer(endpoint, 200, { ...undecided, automation: true, page: null });
+        const on = await sheet.getByRole("switch").getAttribute("aria-checked");
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
+        await tab("assistant").click();
+        await answer(endpoint, 200, { ...undecided, automation: true, page: quiet(2, talk) });
+        ok("allowing it in the sheet doesn't bring the next question at once, as on the card", on === "true" && !(await prompt.count()) &&
+          (await page.locator(".work-private .work-log").innerText()).includes("안녕하세요.") &&
+          !(await page.locator('.work-private .work-log [data-memory="prompt"]').count()));
+
+        // Another conversation, not asked yet, with a photo in its box.
+        const anew = { ...undecided, key: "a2", scope: "a2" };
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(anew));
+        await answer("cancel", 204, null);
+        await answer(endpoint, 200, { ...anew, page: quiet(2, talk) });
+        await page.locator(`.work-private button[aria-label="${await said(page, "assistant.actions")}"]`).click();
+        await page.getByRole("button", { name: await said(page, "assistant.photo") }).click();
+        await page.locator("dialog.work-sheet .work-primary").click();
+        await answer("photo", 200, "AAAA");
+        const no = prompt.getByRole("button", { name: await said(page, "device.notNow"), exact: true });
+        await no.click();
+        await answer(endpoint, 500, { error: "storage-unavailable" });
+        const note = page.locator('.work-private > p[role="status"]');
+        const told = await note.innerText();
+        await page.clock.runFor(400);
+        await no.click();
+        await answer(endpoint, 200, { ...anew, automation: false, page: null });
+        const left = { told, note: await note.innerText(), photo: await page.locator(".work-private .work-attachment img").isVisible() };
+        ok("saying no leaves the photo a person attached, and takes back the word that it failed",
+          told === await said(page, "device.changeFailed") && !(await prompt.count()) && left.note === "" && left.photo && !phone.faults.length,
+          JSON.stringify({ ...left, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "Settings and revocable phone access integrate across hidden assistant, undecided grant, attached photo and draft", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, answer, sent } = phone;
