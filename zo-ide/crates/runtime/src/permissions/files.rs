@@ -7,8 +7,9 @@ use std::path::{is_separator, Path, PathBuf};
 
 use core_types::paths::{normalize_path_components, resolve_for_boundary_check, user_home};
 use glob::{MatchOptions, Pattern};
+use zerocode_core::git_dir;
 
-use super::{About, PermissionRuleMatcher};
+use super::{About, Folders, PermissionRuleMatcher};
 use crate::file_ops::additional_workspace_roots;
 
 /// The files the rule of a file tool names.
@@ -105,21 +106,36 @@ fn holds_for(pattern: &Pattern, text: &str) -> bool {
     pattern.matches_with(text, MatchOptions { case_sensitive, ..MatchOptions::new() })
 }
 
-/// The file or folder a call names by `path`, read from `folder`: where it really
-/// lies, which an allow has to name, and the way the call takes to it. Each is the
-/// whole path, the path as seen from the folder, and outside the folder the whole
-/// path behind one more slash, which only a rule that begins with a wildcard meets.
-pub(super) fn touched(path: &Path, folder: &Path) -> About<'static> {
+/// The file or folder a call names by `path`: where it really lies, which an allow
+/// has to name, and the way the call takes to it. Each is the whole path, the path
+/// as seen from the rules' folder, and outside it the whole path behind one more
+/// slash, which only a rule that begins with a wildcard meets.
+///
+/// To the rules above an agent that works in a folder of its own, a file in another
+/// checkout of their project is the project's.
+pub(super) fn touched(path: &Path, folders: Folders<'_>) -> About<'static> {
+    let Folders { calls, rules } = folders;
+    let known_as = |place: PathBuf| if calls == rules { place } else { in_the_checkout_of(rules, &place).unwrap_or(place) };
+    let (written, real) = places(path, calls);
+    let (written, real) = (known_as(written), known_as(real));
     let texts = |place: &Path| -> Vec<Cow<'static, str>> {
-        let (whole, seen) = (whole(place), seen_from(folder, place));
+        let (whole, seen) = (whole(place), seen_from(rules, place));
         let outside = seen.starts_with("../").then(|| format!("/{whole}"));
         [Some(whole), Some(seen), outside].into_iter().flatten().map(Cow::Owned).collect()
     };
-    let (written, real) = places(path, folder);
     // A folder the person added is worked in as well.
     let added = additional_workspace_roots();
     let from_added = added.iter().filter(|root| real.starts_with(root)).map(|root| Cow::Owned(seen_from(root, &real)));
     About { named: texts(&real), also: texts(&written).into_iter().chain(from_added).collect() }
+}
+
+/// The file of the checkout that holds `folder` which the one at `place` is, when
+/// both lie in checkouts of one repository.
+fn in_the_checkout_of(folder: &Path, place: &Path) -> Option<PathBuf> {
+    let (copy, project) = (git_dir::checkout_holding(place)?, git_dir::checkout_holding(folder)?);
+    let one_repository = git_dir::shared_of(&copy)? == git_dir::shared_of(&project)?;
+    let inner = place.strip_prefix(&copy).ok().filter(|_| one_repository)?;
+    Some(project.components().chain(inner.components()).collect())
 }
 
 /// Where `path`, read from `folder`, lies: as it is written, and really.

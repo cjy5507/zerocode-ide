@@ -238,6 +238,88 @@ fn a_refusal_holds_in_an_added_folder() {
     }
 }
 
+/// An agent may work in a worktree of the project. To the rules of its session a file
+/// in there is the project's own, and the names of the folders the worktree lies in say
+/// nothing about it. The session may stand below the top of the project.
+#[test]
+fn the_rules_of_a_session_take_a_worktree_for_the_project() {
+    let (kept, project) = project();
+    let folder = project.join("app");
+    let copy = kept.path().canonicalize().expect("its real path").join(".trees/secret/copy");
+    let record = project.join(".git/worktrees/copy");
+    for path in [&folder, &copy, &record] {
+        std::fs::create_dir_all(path).expect("a folder");
+    }
+    std::fs::write(record.join("commondir"), "../..\n").expect("the way to the repository");
+    std::fs::write(copy.join(".git"), format!("gitdir: {}\n", record.display())).expect("the way to the record");
+    let whole = |folder: &Path, path: &str| folder.join(path).to_string_lossy().into_owned();
+    let rules = |rule: &str, action: &str| RuntimePermissionRuleConfig::default().with_rules(vec![format!("Edit({rule})={action}")]);
+    let agent_in = |own: &Path, folder: &Path, rules| {
+        PermissionPolicy::in_folder(PermissionMode::DangerFullAccess, Some(own)).with_rules_above(&[(folder.to_path_buf(), rules)])
+    };
+    let in_copy = |rule: &str, action: &str| agent_in(&copy, &folder, rules(rule, action));
+    let absolute = whole(&folder, "secrets/**");
+    for (rule, path, held) in [
+        (".env", "app/src/.env", true),
+        ("./secrets/**", "app/secrets/a", true),
+        ("./secrets/**", "app/src/a.rs", false),
+        ("./secrets/**", "secrets/a", false),
+        (&absolute, "app/secrets/a", true),
+        (&absolute, "app/src/a.rs", false),
+        ("*.md", "app/docs/a.md", true),
+        ("**/.*/**", "app/.git/config", true),
+        ("**/.*/**", "app/src/a.rs", false),
+        ("*secret*", "app/src/a.rs", false),
+        ("../docs/**", "docs/a", true),
+        ("../docs/**", "app/docs/a", false),
+    ] {
+        for call in [path.to_string(), whole(&copy, path), whole(&project, path)] {
+            for (action, said) in [("deny", if held { "deny" } else { "nothing" }), ("ask", if held { "ask" } else { "nothing" }), ("allow", "nothing")] {
+                assert_eq!(of_edit(&in_copy(rule, action), &call), said, "{rule}={action} on {call}");
+            }
+        }
+    }
+    // An agent in the session's own folder is refused what the session is: to both the
+    // worktree is a folder beside the project.
+    for (rule, said) in [("./secrets/**", "nothing"), ("*secret*", "deny"), ("**/.*/**", "deny")] {
+        let session = PermissionPolicy::in_folder(PermissionMode::DangerFullAccess, Some(&folder)).with_permission_rules(&rules(rule, "deny"));
+        for policy in [session, agent_in(&folder, &folder, rules(rule, "deny"))] {
+            assert_eq!(of_edit(&policy, &whole(&copy, "app/secrets/a")), said, "{rule}");
+        }
+    }
+    // An agent of the one in the worktree works in the project again.
+    let back = agent_in(&project, &copy, rules("./secrets/**", "deny"));
+    assert_eq!(of_edit(&back, "secrets/a"), "deny");
+    assert_eq!(of_edit(&back, "src/a.rs"), "nothing");
+    // A file elsewhere is what it is, in another repository too.
+    let other = kept.path().canonicalize().expect("its real path").join("other");
+    std::fs::create_dir_all(other.join(".git")).expect("another repository");
+    for (rule, path, said) in [("./secrets/**", "app/secrets/a", "nothing"), ("../../other/**", "secrets/a", "deny"), ("*.md", "a.md", "deny")] {
+        let call = whole(&other, path);
+        assert_eq!(of_edit(&in_copy(rule, "deny"), &call), said, "{rule} on {call}");
+    }
+    #[cfg(unix)]
+    {
+        let (secrets, door) = (folder.join("secrets"), kept.path().canonicalize().expect("its real path").join("door"));
+        std::fs::create_dir(&secrets).expect("a folder of the project");
+        for (link, to) in [(copy.join("out"), &secrets), (door.clone(), &copy), (folder.join("way"), &secrets)] {
+            std::os::unix::fs::symlink(to, link).expect("link");
+        }
+        let door = whole(&door, "app/src/a.rs");
+        for (rule, call, said) in [
+            ("./secrets/**", "out/a", "deny"),
+            ("../out/**", "out/a", "deny"),
+            ("./src/**", "out/a", "nothing"),
+            // A link of the project, which the worktree does not have.
+            ("./way/**", "app/secrets/a", "deny"),
+            ("./src/**", &door, "deny"),
+            ("*door*", &door, "nothing"),
+        ] {
+            assert_eq!(of_edit(&in_copy(rule, "deny"), call), said, "{rule} on {call}");
+        }
+    }
+}
+
 /// A project and a folder outside it, with links from one to the other. Unix
 /// only: elsewhere a link wants rights a test has no claim to.
 #[cfg(unix)]
