@@ -69,9 +69,10 @@ pub(crate) enum SkillReviewAction {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SkillOutput {
+    /// The skill by its catalog name, however the call spelled it, with the
+    /// range the call asked for behind it.
     pub(crate) skill: String,
-    /// The catalog's own name of the skill, however the call spelled it. The
-    /// answer does not carry it.
+    /// The catalog name alone. The answer does not carry it.
     #[serde(skip)]
     pub(crate) name: String,
     pub(crate) path: String,
@@ -191,9 +192,10 @@ pub(crate) fn execute_skill_at(input: SkillInput, cwd: &Path) -> Result<SkillOut
         Some(range) => range_text(&found.body, name, range)?,
         None => found.body,
     };
+    let asked_range = &input.skill.trim()[name.len()..];
     Ok(SkillOutput {
         prompt,
-        skill: input.skill,
+        skill: format!("{}{asked_range}", found.name),
         name: found.name,
         path: found.path,
         args: input.args,
@@ -1145,8 +1147,8 @@ mod tests {
         let load = |skill: &str| {
             execute_skill_at(SkillInput { skill: skill.to_string(), args: None, offset: None, limit: None }, &cwd)
         };
-        let spelled: Vec<Option<String>> =
-            ["ZQ Flow", "/zq_flow", "zq flow#L1-L2"].map(|asked| load(asked).ok().map(|output| output.name)).to_vec();
+        let spelled = ["ZQ Flow", "/zq_flow", "zq flow#L1-L2"]
+            .map(|asked| load(asked).map(|output| (output.name, output.skill)).unwrap_or_default());
         let typo = load("zqfloww").expect_err("no such skill").to_string();
         // A name nothing on any machine is a substring of, or a typo away from.
         let nothing = load("qqqqqqqqqqqqqqqq").expect_err("no such skill").to_string();
@@ -1154,7 +1156,8 @@ mod tests {
         let ctx = crate::tests::tool_context_outside_cwd_windows().with_cwd(&cwd);
         let called = crate::execute_tool(&ctx, "Skill", &serde_json::json!({"skill": "zqreport"}));
         let _ = std::fs::remove_dir_all(root);
-        assert_eq!(spelled, vec![Some("zq-flow".to_string()); 3]);
+        let answered = ["zq-flow", "zq-flow", "zq-flow#L1-L2"];
+        assert_eq!(spelled, answered.map(|skill| ("zq-flow".to_string(), skill.to_string())));
         assert!(called.is_ok(), "{called:?}");
         assert!(typo.contains("unknown skill: zqfloww") && typo.contains("zq-flow"), "{typo}");
         assert!(nothing.contains("unknown skill: qqqqqqqqqqqqqqqq") && !nothing.contains("Closest"), "{nothing}");

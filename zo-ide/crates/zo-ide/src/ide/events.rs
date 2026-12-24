@@ -385,7 +385,7 @@ impl EventsChannel {
         };
         if tool == "Skill" {
             if let Ok(loaded) = serde_json::from_str::<Loaded>(output) {
-                let name = loaded.skill.trim().trim_start_matches('/').trim_start_matches('$');
+                let name = loaded.skill.as_str();
                 publish("name", runtime::SkillRange::split(name).map_or(name, |(base, _)| base));
             }
         } else if matches!(tool, "Read" | "read_file")
