@@ -2678,23 +2678,19 @@ fn selective_repeat_counts_only_prior_quality_failures_for_model_escalation() {
 }
 
 #[test]
-fn auto_lane_prompt_orchestrates_single_phase_into_fanout() {
+fn a_phase_without_fanout_is_one_agent_whatever_its_prompt_says() {
     let wf = workflow(&json!({
-        "name": "auto-lanes",
+        "name": "one-agent",
         "phases": [{
             "id": "implement",
-            "prompt": "Implement {item}. Split into parallel lanes: parser, executor, docs."
+            "prompt": "Split into parallel lanes: parser, executor, docs."
         }]
     }));
     let mut backend = MockBackend::echo("done-");
 
     let report = run(&wf, &Value::Null, &mut backend, &fast_opts());
 
-    assert_eq!(report.agents_spawned, 3);
-    let prompts: Vec<_> = backend.spawns.iter().map(|spawn| spawn.prompt.as_str()).collect();
-    assert!(prompts.iter().any(|prompt| prompt.contains("Implement parser")));
-    assert!(prompts.iter().any(|prompt| prompt.contains("Implement executor")));
-    assert!(prompts.iter().any(|prompt| prompt.contains("Implement docs")));
+    assert_eq!(report.agents_spawned, 1);
 }
 
 #[test]

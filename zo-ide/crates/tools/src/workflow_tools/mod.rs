@@ -7,7 +7,6 @@
 //!   [`run_workflow`], and the production [`LiveBackend`] that binds the engine
 //!   to zo's live agent primitives (`execute_agent` + `wait_for_agent_completions`).
 
-mod auto_lanes;
 mod cache;
 // `pub(crate)`: Phase 4 verdict widening reuses the engine's existing
 // verdict-attribution recorder (`engine::attribution`) and structured-verdict

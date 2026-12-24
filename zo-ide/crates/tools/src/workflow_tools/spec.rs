@@ -20,8 +20,6 @@ use serde_json::Value;
 
 use crate::ToolError;
 
-use super::auto_lanes::infer_auto_lane_fanout;
-
 mod graph;
 pub(crate) use graph::{GraphEndStatus, GraphNode, GraphSpec};
 
@@ -444,7 +442,7 @@ impl WorkflowSpec {
                 return Err(invalid(format!("phase `{id}` is missing a `prompt`")));
             }
             // (3 + 4) input source — mutually exclusive, `over` must be a DAG edge.
-            let source = normalize_source(&id, phase.fanout, phase.over, &phase.prompt, &prior_ids)?;
+            let source = normalize_source(&id, phase.fanout, phase.over, &prior_ids)?;
             // (6b + 7) repeat policy.
             let repeat = phase
                 .repeat
@@ -543,7 +541,6 @@ fn normalize_source(
     id: &str,
     fanout: Option<Vec<String>>,
     over: Option<String>,
-    prompt: &str,
     prior_ids: &[String],
 ) -> Result<PhaseSource, ToolError> {
     match (fanout, over) {
@@ -573,9 +570,7 @@ fn normalize_source(
             }
             Ok(PhaseSource::Over(target))
         }
-        (None, None) => infer_auto_lane_fanout(prompt).map_or(Ok(PhaseSource::Single), |items| {
-            Ok(PhaseSource::Fanout(items))
-        }),
+        (None, None) => Ok(PhaseSource::Single),
     }
 }
 
