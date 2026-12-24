@@ -5497,7 +5497,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
     use zerocode_core::agent_browser::{
         BROWSER_FIELD_HEADINGS, BROWSER_FIELD_REGIONS, BROWSER_OBSERVED_CHROME,
         BROWSER_OBSERVED_CONTAINERS, BROWSER_OBSERVED_IMAGE_MIN_PX, BROWSER_OBSERVED_IMAGES,
-        BROWSER_OBSERVED_ROWS, BROWSER_SEARCH_NAMES, BROWSER_SEARCH_WORDS,
+        BROWSER_OBSERVED_ROWS,
     };
     use zerocode_core::screen_action::{OBSERVED_CHAR_CAP, Observe, snapshot};
     serde_json::json!({
@@ -6368,6 +6368,7 @@ return zcEncode({ ok: true, value: { now: Date.now(), born, asked,
 
 /// What a page calls a field that searches it (`zcSearches`).
 fn search_words() -> serde_json::Value {
+    use zerocode_core::agent_browser::{BROWSER_SEARCH_NAMES, BROWSER_SEARCH_WORDS};
     serde_json::json!({ "names": BROWSER_SEARCH_NAMES, "words": BROWSER_SEARCH_WORDS })
 }
 
