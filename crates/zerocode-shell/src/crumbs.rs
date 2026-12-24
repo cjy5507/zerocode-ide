@@ -199,6 +199,7 @@ static MAIN_THREAD: std::sync::OnceLock<std::thread::ThreadId> = std::sync::Once
 
 pub(crate) fn register_main_thread() {
     let _ = MAIN_THREAD.set(std::thread::current().id());
+    crate::hang_sample::note_main_thread();
 }
 
 #[cfg(target_os = "macos")]
