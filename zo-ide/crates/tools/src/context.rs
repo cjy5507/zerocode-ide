@@ -762,7 +762,19 @@ impl ToolContext {
         crate::file_tools::restore_workspace_checkpoint_mode(self, None, target, false, true)
     }
 
+    /// Take over what the conversation `source` served knows of its files: the
+    /// copies a rewind puts back, and which files it has read and as what.
+    /// Another model carries the conversation on, and still holds those reads.
     pub fn copy_workspace_checkpoint_state_from(&self, source: &Self) {
+        let reads = source
+            .file_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        *self
+            .file_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = reads;
         let state = source
             .workspace_checkpoints
             .lock()

@@ -2165,6 +2165,28 @@ mod boundary_tests {
     }
 
     #[test]
+    fn a_file_stays_read_when_another_model_takes_the_conversation_over() {
+        let workspace = temp_dir("reads-carried");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let file = workspace.join("read.txt");
+        std::fs::write(&file, "as it was read").expect("seed");
+        let path = file.to_string_lossy().to_string();
+        let before = context(Some(&workspace));
+        record_file_observation(&before.file_reads, &path);
+
+        let after = context(Some(&workspace));
+        after.copy_workspace_checkpoint_state_from(&before);
+        let untouched = enforce_read_before_write(&after.file_reads, "write_file", &path);
+        std::fs::write(&file, "changed by the person since").expect("change");
+        let changed = enforce_read_before_write(&after.file_reads, "write_file", &path);
+        let _ = std::fs::remove_dir_all(&workspace);
+
+        assert!(untouched.is_ok(), "{untouched:?}");
+        let refused = changed.expect_err("the file is not the one that was read");
+        assert!(refused.to_string().contains("has changed on disk"), "{refused}");
+    }
+
+    #[test]
     fn a_restored_file_must_be_read_again_before_it_is_written() {
         let workspace = temp_dir("restore-forgets-reads");
         std::fs::create_dir_all(&workspace).expect("workspace dir");
