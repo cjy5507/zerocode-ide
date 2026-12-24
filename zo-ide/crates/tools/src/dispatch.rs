@@ -396,7 +396,7 @@ pub(crate) fn finish_successful_tool_output(
     // `retrieve_tool_output` nor invisible to the digester.
     let raw_spill = shell_run.as_ref().and_then(|run| run.raw_output_path.as_deref()).and_then(read_spill);
     let whole = raw_spill.as_deref().map_or_else(
-        || uncut_text(&enriched, text, shell_run.as_ref()),
+        || uncut_text(canonical_ref, &enriched, text, shell_run.as_ref()),
         Cow::Borrowed,
     );
     // r41: an over-cap result of a line-stream tool is folded by the provider's
@@ -442,17 +442,32 @@ fn is_read_as_text(canonical_ref: &str) -> bool {
 }
 
 /// The whole of a result as lines `retrieve_tool_output` can give by number:
-/// what a run printed, a search's rows. In the JSON that carries them each is
-/// one string on one line, and a call that named lines got all of the JSON: 64
-/// of the 163 such calls in the 30 days to 2026-12-24.
+/// what a run or a background task printed, a search's rows. In the JSON that
+/// carries them each is one string on one line, and a call that named lines got
+/// all of the JSON: 64 of the 163 such calls in the 30 days to 2026-12-24.
 fn uncut_text<'a>(
+    canonical_ref: &str,
     enriched: &'a str,
     text: Option<&'a str>,
     run: Option<&runtime::BashCommandOutput>,
 ) -> Cow<'a, str> {
     text.map(Cow::Borrowed)
         .or_else(|| run.and_then(runtime::BashCommandOutput::printed).map(Cow::Owned))
+        .or_else(|| task_log(canonical_ref, enriched).map(Cow::Owned))
         .unwrap_or(Cow::Borrowed(enriched))
+}
+
+/// What a background task printed, out of a `TaskOutput` result; `None` for
+/// every other tool.
+fn task_log(canonical_ref: &str, enriched: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct TaskResult {
+        output: String,
+    }
+    (canonical_ref == "TaskOutput")
+        .then(|| serde_json::from_str::<TaskResult>(enriched).ok())
+        .flatten()
+        .map(|task| task.output)
 }
 
 /// Whether a run's result holds all it printed, so its text is measured as
@@ -1631,6 +1646,34 @@ mod auto_format_guard_tests {
         assert_eq!(again.content.trim_end(), "row 1200 of a file\nrow 1201 of a file");
         assert_eq!(std::fs::read_dir(&kept_in).expect("the store").count(), 1, "the run alone is kept");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_cut_task_log_is_kept_as_lines() {
+        use std::fmt::Write as _;
+        let store = unique_temp_path("task-log");
+        let tasks = runtime::task_registry::TaskRegistry::new_in_memory();
+        let task = tasks.create_background_process("a long run", None, Some("s"));
+        let log = (1..=2_000).fold(String::new(), |mut log, n| {
+            let _ = writeln!(log, "row {n} of a long run");
+            log
+        });
+        tasks.append_output(&task.task_id, &log).expect("the task takes output");
+        let ctx = crate::tests::tool_context_outside_cwd_windows().with_tasks(tasks);
+        ctx.set_session_id("s");
+
+        let content = super::execute_tool_with_context_and_artifact_dir(
+            &ctx,
+            None,
+            "TaskOutput",
+            &serde_json::json!({ "task_id": task.task_id }),
+            Some(&store),
+        )
+        .expect("the task has output");
+        let kept = std::fs::read_to_string(store.join(extract_notice_sha(&content)));
+        let _ = std::fs::remove_dir_all(&store);
+
+        assert_eq!(kept.expect("the notice resolves").lines().nth(999), Some("row 1000 of a long run"));
     }
 
     /// An answer past the cap is not kept a second time: the numbers of its
