@@ -741,8 +741,9 @@ class ThreadBook {
   /// Whose login each provider had when it was signed out, as a hash.
   final left = <String, String>{};
 
-  /// When the question was sent that the phone first searched the web for. The
-  /// page says under it where the words go, once for all conversations.
+  /// When the question was sent that the phone first searched for, on the web
+  /// or on a map. The page says under it where the words go, once for all
+  /// conversations.
   int? searched;
 
   /// What [kept] holds that this one, started without it, does not.

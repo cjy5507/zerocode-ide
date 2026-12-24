@@ -1670,7 +1670,7 @@ class DirectAssistantService extends ChangeNotifier {
     noteCards: _localResults || _memory?.preferences.noteCards == true,
     automation: _book.automation,
     // The words of a person with a server of their own go out only when asked.
-    webUnasked: _agent?.isModelServer != true,
+    publicUnasked: _agent?.isModelServer != true,
     // Private MCP schemas can contain custom server names and file paths.
     mcpTools: _localResults ? const [] : _mcpToolSpecs(),
     pcAvailable: _hasPcTaskCapability,
@@ -2701,10 +2701,10 @@ class DirectAssistantService extends ChangeNotifier {
       _picked = null;
       _clearStorage();
       unawaited(_appInput.discardAppInput());
-      // A search of the web alone needs no access and goes on.
+      // A public search alone needs no access and goes on.
       final now = tools;
       final going = [?_tool, for (final call in _queue) call.name, for (final result in _results) result.call.name];
-      if (_pending == null && going.every((wire) => webTools.contains(wire) && now.allows(toolByWire(wire)!))) {
+      if (_pending == null && going.every((wire) => publicTools.contains(wire) && now.allows(toolByWire(wire)!))) {
         _bump();
       } else {
         _cancel(persist: false);
@@ -3120,7 +3120,7 @@ class DirectAssistantService extends ChangeNotifier {
     final hints = <String>[
       if (!tools.granted && (frozen.contains('contact_pick') || frozen.contains('skill_install')))
         'Phone access is currently off on this phone; the phone tools named above are not available in this request.',
-      if (!tools.granted && !tools.webUnasked) 'Allowing phone access on this phone also turns on web search.',
+      if (!tools.granted && !tools.publicUnasked) 'Allowing phone access on this phone also turns on web search.',
     ];
     if (offered.any((spec) => spec.wire == 'device_storage')) hints.add(_storageSystemHint);
     final offersSkillsAndMiniApps =
@@ -5189,7 +5189,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (!session.allows(spec) || !session.isAvailable(spec)) {
       return ToolResult(call, ToolAuthorizationError(spec.wire).message, error: true);
     }
-    if (spec.wire == 'web_search') _noteSearch();
+    if (spec.wire == 'web_search' || spec.wire == 'place_search') _noteSearch();
     final storageEpoch = _storageEpoch;
     final accessEpoch = _appAccessEpoch;
     if (_localResults && spec.deviceAction == DeviceAction.contact) _picked = null;
@@ -5285,6 +5285,9 @@ class _Runtime implements ToolRuntime {
         identical(_service.device, _device) &&
         _service.pageOpen();
   }
+
+  @override
+  bool get granted => _service.tools.granted;
 
   @override
   Future<PageExcerpt?> browse(Uri start) => _service._browse(start, draft: false, current: () => allowed);

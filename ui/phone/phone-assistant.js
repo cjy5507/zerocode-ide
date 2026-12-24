@@ -148,7 +148,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let asking = false;
   let learnedStyle = null;
   let noted = null;
-  // When the question was sent that the phone first searched the web for.
+  // When the question was sent that the phone first searched for.
   let searched = 0, searchNote = null;
   let unanswered = false;
   // The question whether to remember the person, or the line its answer left;

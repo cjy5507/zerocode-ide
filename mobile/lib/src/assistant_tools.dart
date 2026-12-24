@@ -215,6 +215,9 @@ abstract class ToolRuntime {
   /// grant epoch.
   bool get allowed;
 
+  /// Whether phone access is on. The public tools run without it.
+  bool get granted;
+
   /// Lists up to 10 recent email headers from the connected IMAP mailbox.
   Future<List<Map<String, String>>> emailList() => throw const ToolUnavailableError();
 
@@ -290,7 +293,7 @@ class ToolSession {
     this.recallNotes = true,
     this.noteCards = true,
     this.automation,
-    this.webUnasked = true,
+    this.publicUnasked = true,
     this.mcpTools = const [],
     this.pcAvailable = false,
     this.phoneCuAvailable = false,
@@ -312,8 +315,8 @@ class ToolSession {
   /// choice.
   final bool? automation;
 
-  /// Whether the web tools go along without that grant.
-  final bool webUnasked;
+  /// Whether the public tools go along without that grant.
+  final bool publicUnasked;
   final List<ToolSpec> mcpTools;
   final bool pcAvailable;
   final bool phoneCuAvailable;
@@ -325,7 +328,7 @@ class ToolSession {
   bool get granted => automation == true;
 
   /// Whether [spec] may run as the switch stands.
-  bool allows(ToolSpec spec) => granted || webUnasked && webTools.contains(spec.wire);
+  bool allows(ToolSpec spec) => granted || publicUnasked && publicTools.contains(spec.wire);
 
   /// Usable now on this phone, whatever the grant switch says.
   bool isAvailable(ToolSpec spec) {
@@ -669,11 +672,12 @@ List<Map<String, Object?>> permissionGroups(ToolSession session) => [
 
 const _closed = 'The person closed it without choosing anything.';
 
-/// These look up public pages. They touch nothing on the phone.
+/// These look up public pages.
 const webTools = {'web_search', 'web_fetch'};
 
-/// What these bring is public, nothing of the person's or their phone's. A
-/// model reads it even where the phone keeps its own results to itself.
+/// These touch nothing on the phone, and what they bring is public. They need
+/// no phone access, and a model reads their results even where the phone
+/// keeps its own to itself.
 const publicTools = {...webTools, 'place_search'};
 
 /// A tool that runs on one of the page's phone actions.
@@ -995,7 +999,14 @@ Future<ToolOutput> _search(Map<String, dynamic> args, ToolRuntime rt, ToolCard? 
 
 Future<ToolOutput> _places(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
   final asked = args['near'] as String;
-  final found = await rt.phone.native.findPlaces(args['query'] as String, asked);
+  // Coordinates are where the phone was when access was on.
+  if (!rt.granted && _coordinates.hasMatch(asked)) {
+    throw const ToolInputError(
+      'Phone access is off, so look around a station, a landmark or a town, not coordinates. Ask the person for one.',
+      plain: true,
+    );
+  }
+  final found = await rt.phone.native.findPlaces(args['query'] as String, asked, anywhere: !rt.granted);
   if (found == null) {
     throw const ToolUnavailableError(
       'Apple Maps did not answer. That does not mean there is no such place. Look for it on the web instead.',
@@ -1037,6 +1048,9 @@ Future<ToolOutput> _places(Map<String, dynamic> args, ToolRuntime rt, ToolCard? 
 
 /// How far, in metres, the first and nearest look around a spot reaches.
 const _walk = 1500;
+
+/// Numbers alone, or two with decimals whatever is written around them.
+final _coordinates = RegExp(r'^\P{L}*$|\d\.\d.*\d\.\d', unicode: true);
 
 ToolOutput _location(Object? value, ToolRuntime _) => say('Approximate location: $value');
 

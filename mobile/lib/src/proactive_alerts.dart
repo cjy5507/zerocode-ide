@@ -267,10 +267,16 @@ class AssistantNative {
       validateContacts(await _call<Object?>('searchContacts', {'query': query}));
 
   /// Up to ten places for [query] around [near], a name or "lat, long", from
-  /// Apple Maps. `near` is what the map took that name for, empty when it has
-  /// no such spot; null when it gave no answer, as before iOS 18 and on Android.
-  Future<({String near, List<Map<String, Object>> places})?> findPlaces(String query, String near) async {
-    final raw = await _call<Object?>('placeSearch', {'query': query, 'near': near});
+  /// Apple Maps. For a name that many towns have, the map may lean on about
+  /// where the phone is, but not with [anywhere]. `near` is what the map took
+  /// that name for, empty when it has no such spot; null when it gave no
+  /// answer, as before iOS 18 and on Android.
+  Future<({String near, List<Map<String, Object>> places})?> findPlaces(
+    String query,
+    String near, {
+    required bool anywhere,
+  }) async {
+    final raw = await _call<Object?>('placeSearch', {'query': query, 'near': near, 'anywhere': anywhere});
     if (raw is! Map || raw['places'] is! List) return null;
     return (
       near: _boundContactText(raw['near'], 200),

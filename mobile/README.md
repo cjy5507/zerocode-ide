@@ -377,8 +377,8 @@ attached by this flow. Cancel to stop the request without sharing the area.
 **Phone access** is off until you allow the assistant to use tools on this
 phone. Expand the list to review the supported actions. Neither signing in
 nor granting full access on a PC turns this on. Turn it off to stop new tool
-calls and cancel pending confirmations. Chat, web search and manual
-attachments remain available. The OS still controls access to the microphone, camera, calendar,
+calls and cancel pending confirmations. Chat, web and place
+search and manual attachments remain available. The OS still controls access to the microphone, camera, calendar,
 location and other protected resources when you use those features. The
 app does not request all OS permissions at sign-in.
 
@@ -409,9 +409,12 @@ doesn't report that as "no results".
 
 ### Places on a map
 
-On an iPhone with iOS 18 or later and **Phone access** on, the assistant can
-look for places with Apple Maps. The places an answer names stand on a map
-under it. Tap a pin or a row for Apple's own card, with directions and what
+On an iPhone with iOS 18 or later the assistant can look for places with
+Apple Maps, with **Phone access** off. It looks around the station, area or
+address you name, and knows where the phone is only with **Phone access** on.
+A model on your own server looks for places by itself only with it on. The
+first search says under its question where the words go. The places an answer
+names stand on a map under it. Tap a pin or a row for Apple's own card, with directions and what
 Apple knows of the place. Tap the phone button to call. The phone asks before
 it calls. Apple Maps gives the assistant no opening hours, prices or reviews,
 so it looks for those on the web. An answer from a team has no map.

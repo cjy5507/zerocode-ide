@@ -11,7 +11,7 @@ import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/places.dart';
 
 import 'assistant_tools_test.dart' show FakePhone, lastToolResult, phoneService;
-import 'direct_assistant_test.dart' show FakeProvider, chatCall, chatText, post, settled;
+import 'direct_assistant_test.dart' show FakeProvider, chatCall, chatText, post, readUntil, settled;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -127,7 +127,7 @@ void main() {
     });
 
     Future<DirectAssistantService> asked(String answer, {Map<String, dynamic>? args}) async {
-      final direct = await phoneService(provider, phone: FakePhone(platform: TargetPlatform.iOS), grantAccess: true);
+      final direct = await phoneService(provider, phone: FakePhone(platform: TargetPlatform.iOS));
       provider.replies
         ..add(chatCall('p1', 'place_search', args ?? {'query': '중식', 'near': '예시역'}))
         ..add(chatText(answer));
@@ -139,8 +139,10 @@ void main() {
     Future<Map<Object?, Object?>> last(DirectAssistantService direct) async =>
         ((await settled(direct))['events'] as List).last as Map;
 
-    test('is offered on an iPhone with any sign-in, and not on Android', () {
+    test('is offered on an iPhone with any sign-in and without phone access, and not on Android', () {
       Set<String> offered(ToolSession session) => {for (final spec in session.offered()) spec.wire};
+      expect(offered(const ToolSession(platform: TargetPlatform.iOS)), publicTools);
+      expect(offered(const ToolSession(platform: TargetPlatform.iOS, publicUnasked: false)), isEmpty);
       expect(offered(const ToolSession(automation: true, platform: TargetPlatform.iOS)), contains('place_search'));
       expect(
         offered(const ToolSession(automation: true, platform: TargetPlatform.iOS, localResults: true)),
@@ -151,17 +153,54 @@ void main() {
 
     test('tells the model of each place but its identifier, and the answer carries those it names', () async {
       final direct = await asked('**다온**이 가장 가깝고, 넓은 곳은 **가람반점**입니다.');
-      expect(calls.single.arguments, {'query': '중식', 'near': '예시역'});
+      expect(calls.single.arguments, {'query': '중식', 'near': '예시역', 'anywhere': true});
       expect(jsonDecode(lastToolResult(provider)), {
         'near': '예시역, 예시로 9',
         'places': [for (final place in places) {...place}..remove('id')],
       });
       expect((await last(direct))['places'], ['I2', 'I1']);
+      final page = await settled(direct);
+      expect(page['searched'], (page['events'] as List).first['at'], reason: 'it says where the words go');
 
       // The next question starts with none.
       provider.replies.add(chatText('**다온**은 예약할 수 있습니다.'));
       await post(direct, {'action': 'send', 'text': '예약은?'});
       expect((await last(direct)).containsKey('places'), isFalse);
+    });
+
+    test('without phone access no look starts from where the phone was or leans on where it is', () async {
+      final direct = await phoneService(provider, phone: FakePhone(platform: TargetPlatform.iOS), grantAccess: true);
+      Future<Object?> lookAround(String near) async {
+        calls.clear();
+        provider.replies
+          ..add(chatCall('p1', 'place_search', {'query': '약국', 'near': near}))
+          ..add(chatText('**다온**입니다.'));
+        await post(direct, {'action': 'send', 'text': '근처 약국'});
+        await settled(direct);
+        return calls.firstOrNull?.arguments;
+      }
+
+      expect(await lookAround('37.5, 127.0'), {'query': '약국', 'near': '37.5, 127.0', 'anywhere': false});
+      await post(direct, {'action': 'setAutomation', 'on': false});
+      for (final near in ['37.5, 127.0', '37, 127', '37.500° N, 127.000° E']) {
+        expect(await lookAround(near), isNull);
+        expect(lastToolResult(provider), startsWith('Phone access is off, so look around a station'));
+      }
+      expect(await lookAround('예시역 3번 출구'), {'query': '약국', 'near': '예시역 3번 출구', 'anywhere': true});
+    });
+
+    test('turning phone access off lets a look for places go on', () async {
+      final direct = await phoneService(provider, phone: FakePhone(platform: TargetPlatform.iOS), grantAccess: true);
+      final found = Completer<Object?>();
+      replies['placeSearch'] = found.future;
+      provider.replies
+        ..add(chatCall('p1', 'place_search', {'query': '중식', 'near': '예시역'}))
+        ..add(chatText('**다온**이 가장 가깝습니다.'));
+      await post(direct, {'action': 'send', 'text': '근처 중식당'});
+      await readUntil(direct, (page) => page['tool'] == 'place_search');
+      await post(direct, {'action': 'setAutomation', 'on': false});
+      found.complete({'near': '예시역', 'places': places});
+      expect((await last(direct))['places'], ['I2']);
     });
 
     test('of two branches by one name, the farther one says how far it is', () async {

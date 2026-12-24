@@ -1673,7 +1673,9 @@ final class Places: NSObject, MKMapItemDetailViewControllerDelegate {
     let ids = args["ids"] as? [String] ?? []
     switch method {
     case "placeSearch":
-      return await search(args["query"] as? String ?? "", near: args["near"] as? String ?? "")
+      return await search(
+        args["query"] as? String ?? "", near: args["near"] as? String ?? "",
+        anywhere: args["anywhere"] as? Bool ?? false)
     case "placeMap":
       guard let width = args["width"] as? Int, let height = args["height"] as? Int else { return nil }
       return await map(ids, size: CGSize(width: width, height: height), dark: args["dark"] as? Bool ?? false)
@@ -1682,9 +1684,9 @@ final class Places: NSObject, MKMapItemDetailViewControllerDelegate {
     }
   }
 
-  private func search(_ words: String, near: String) async -> [String: Any]? {
+  private func search(_ words: String, near: String, anywhere: Bool) async -> [String: Any]? {
     do {
-      guard let (center, place) = try await spot(near) else { return ["places": [Any]()] }
+      guard let (center, place) = try await spot(near, anywhere: anywhere) else { return ["places": [Any]()] }
       var found: [MKMapItem] = []
       // A walk around it first, then a short ride.
       for metres in [2_000.0, 10_000] where found.isEmpty {
@@ -1717,14 +1719,17 @@ final class Places: NSObject, MKMapItemDetailViewControllerDelegate {
 
   /// Where [near] is: "latitude, longitude", or the first the map has by that
   /// name, which may be in another town: so its own name and address come
-  /// along. Nil when it has none.
-  private func spot(_ near: String) async throws -> (CLLocationCoordinate2D, String)? {
+  /// along. Nil when it has none. On a Mac a search with no region leaned on
+  /// about where it is, so [anywhere] names the whole world.
+  private func spot(_ near: String, anywhere: Bool) async throws -> (CLLocationCoordinate2D, String)? {
     let parts = near.split(separator: ",").map { Double($0.trimmingCharacters(in: .whitespaces)) }
     if parts.count == 2, let latitude = parts[0], let longitude = parts[1] {
       let spot = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
       return CLLocationCoordinate2DIsValid(spot) ? (spot, near) : nil
     }
-    guard let item = try await answer(MKLocalSearch.Request(naturalLanguageQuery: near)).first else { return nil }
+    let ask = MKLocalSearch.Request(naturalLanguageQuery: near)
+    if anywhere { ask.region = MKCoordinateRegion(.world) }
+    guard let item = try await answer(ask).first else { return nil }
     return (item.spot, [item.name, item.street].compactMap { $0 }.joined(separator: ", "))
   }
 

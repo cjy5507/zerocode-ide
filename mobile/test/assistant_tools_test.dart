@@ -233,8 +233,8 @@ void main() {
       expect(toolByWire('app_open')!.schema['properties']['app']['enum'], [for (final app in appCatalog) app.id]);
     });
 
-    test('a conversation offers only the web until explicit phone grant, then usable phone rows: iOS rows on iOS, a dial after its pick', () {
-      expect(offered(const ToolSession(platform: TargetPlatform.iOS)), webTools);
+    test('a conversation offers only the public tools until explicit phone grant, then usable phone rows: iOS rows on iOS, a dial after its pick', () {
+      expect(offered(const ToolSession(platform: TargetPlatform.iOS)), publicTools);
       expect(offered(const ToolSession(automation: false)), webTools);
 
       final granted = offered(const ToolSession(automation: true));
@@ -289,7 +289,7 @@ void main() {
       // phone_dial stays visible (available: true, on: false) in the access sheet before grant.
       final dialRow = rows.firstWhere((row) => row['wire'] == 'phone_dial') as Map<String, Object?>;
       expect([dialRow['on'], dialRow['available']], [false, true]);
-      expect({for (final row in rows.cast<Map<String, Object?>>()) if (row['on'] == true) row['wire']}, webTools);
+      expect({for (final row in rows.cast<Map<String, Object?>>()) if (row['on'] == true) row['wire']}, publicTools);
     });
 
     test('arguments are checked before anything runs, each fault named', () {
