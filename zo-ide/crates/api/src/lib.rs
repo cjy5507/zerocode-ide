@@ -94,7 +94,7 @@ pub use providers::google_auth::{
     load_google_oauth_client_config,
 };
 pub use providers::openai_compat::{
-    OpenAiCompatClient, OpenAiCompatConfig, discover_models, discover_models_with_bearer,
+    OpenAiCompatClient, OpenAiCompatConfig, discover_models_with_bearer,
 };
 pub use providers::openai_oauth::{
     OPENAI_OAUTH_CALLBACK_PORT, account_id_from_id_token, exchange_openai_code,

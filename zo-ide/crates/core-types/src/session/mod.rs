@@ -493,16 +493,7 @@ impl Session {
         self.turns_taken().saturating_sub(self.user_message_count())
     }
 
-    /// The 1-based ordinal the next turn will be given, without giving it.
-    ///
-    /// What [`Self::claim_turn_ordinal`] returns when it is called next and
-    /// nothing was pushed in between.
-    #[must_use]
-    pub fn next_turn_ordinal(&self) -> usize {
-        usize::try_from(self.turns_taken().saturating_add(1)).unwrap_or(usize::MAX)
-    }
-
-    /// Give the next turn its ordinal: one past every ordinal this session
+    /// Give the next turn its 1-based ordinal: one past every ordinal this session
     /// has used, and never given again.
     ///
     /// Called once at a turn's start, before its user message is pushed. The

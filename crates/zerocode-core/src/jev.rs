@@ -446,7 +446,7 @@ pub struct JevUse {
     /// Whether this use's stage reads one answer's act line before it acts
     /// on it (t-9468): the line the seat's graded answers drew, kept beside
     /// its ledger ([`threshold::Thresholds::line_of`]), and the seat's own
-    /// lines where none was drawn ([`Self::acts_on`], [`Self::band_at`],
+    /// lines where none was drawn ([`Self::acts_on`],
     /// [`Self::permits_press_at`]). A stage that reads none acts on whatever
     /// it answered, so a line drawn for it would be a line the judge reads
     /// and the stage does not: [`threshold::Thresholds::line_of`] hands it
@@ -739,8 +739,7 @@ pub const NEGATIVES_WANTED: usize = 3;
 /// Moved by the seat's own labels (t-9468): a seat whose stage reads an act
 /// line ([`JevUse::reads_act_line`]) acts from the line its graded answers drew
 /// ([`threshold::Thresholds::line_of`]) where one was drawn, and from these
-/// lines where none was ([`JevUse::acts_on`], [`JevUse::band_at`],
-/// [`JevUse::permits_press_at`]).
+/// lines where none was ([`JevUse::acts_on`], [`JevUse::permits_press_at`]).
 ///
 /// Read on the answer's `confidence`: a Choice's spread collapsed into one
 /// number and normalized by its option count. A Noul carries none
@@ -844,26 +843,6 @@ impl ConfidenceBands {
         } else {
             Band::Act
         })
-    }
-
-    /// These bands acting from `line` — the act line a seat's graded
-    /// answers drew (t-9468) — in place of their own: from the line an
-    /// answer acts, under the lower of the line and the abstain line it
-    /// abstains, and between the two it wants a confirmation. No line moves
-    /// nothing.
-    #[must_use]
-    pub const fn acting_from(self, line: Option<u16>) -> Self {
-        match line {
-            None => self,
-            Some(line) => Self {
-                abstain_below_permille: if line < self.abstain_below_permille {
-                    line
-                } else {
-                    self.abstain_below_permille
-                },
-                act_from_permille: line,
-            },
-        }
     }
 }
 
@@ -3267,16 +3246,8 @@ impl JevUse {
     /// ([`ConfidenceBands::band_of`]) — `None` for a seat that names no bands.
     #[must_use]
     pub fn band_of(&self, confidence: f64) -> Option<Band> {
-        self.band_at(confidence, None)
-    }
-
-    /// [`Self::band_of`] for a seat acting from `line` — the act line its
-    /// graded answers drew ([`threshold::Thresholds::line_of`], t-9468) —
-    /// in place of its bands' own ([`ConfidenceBands::acting_from`]).
-    #[must_use]
-    pub fn band_at(&self, confidence: f64, line: Option<u16>) -> Option<Band> {
         self.confidence_bands
-            .and_then(|bands| bands.acting_from(line).band_of(confidence))
+            .and_then(|bands| bands.band_of(confidence))
     }
 
     /// Whether a validated screen choice meets this seat's press policy for

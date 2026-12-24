@@ -3491,7 +3491,7 @@ fn a_turn_whose_message_did_not_land_does_not_cost_the_next_turn_its_number() {
         .expect("turn-end persist");
     let read_back = Session::load_from_path(&path).expect("the session reads back");
     assert_eq!(
-        read_back.next_turn_ordinal(),
+        read_back.clone().claim_turn_ordinal(),
         4,
         "read back, the session would give the third turn's number again"
     );
@@ -3561,7 +3561,7 @@ fn a_streaming_turn_whose_message_did_not_land_does_not_cost_the_next_turn_its_n
         .expect("turn-end persist");
     let read_back = Session::load_from_path(&path).expect("the session reads back");
     assert_eq!(
-        read_back.next_turn_ordinal(),
+        read_back.clone().claim_turn_ordinal(),
         4,
         "read back, the session would give the third turn's number again"
     );

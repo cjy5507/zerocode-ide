@@ -708,16 +708,16 @@ fn spawns_stdio_process_and_round_trips_io() {
         let bootstrap = sample_bootstrap(&script_path);
         let mut process = spawn_mcp_stdio_process(&bootstrap).expect("spawn stdio process");
 
-        let ready = process.read_line().await.expect("read ready");
-        assert_eq!(ready, "READY:secret-value\n");
+        let ready = process.read_frame().await.expect("read ready");
+        assert_eq!(ready, b"READY:secret-value");
 
         process
-            .write_line("ping from client")
+            .write_frame(b"ping from client")
             .await
-            .expect("write line");
+            .expect("write a frame");
 
-        let echoed = process.read_line().await.expect("read echo");
-        assert_eq!(echoed, "ECHO:ping from client\n");
+        let echoed = process.read_frame().await.expect("read echo");
+        assert_eq!(echoed, b"ECHO:ping from client");
 
         let status = process.wait().await.expect("wait for exit");
         assert!(status.success());
@@ -747,9 +747,9 @@ fn bootstrap_spawn_adds_mcp_audit_environment() {
         let bootstrap = McpClientBootstrap::from_scoped_config("audit server", &config);
         let mut process = spawn_mcp_stdio_process(&bootstrap).expect("spawn stdio process");
 
-        let ready = process.read_line().await.expect("read audit env");
-        let fields = ready
-            .trim()
+        let ready = process.read_frame().await.expect("read audit env");
+        let fields = std::str::from_utf8(&ready)
+            .expect("the audit line is text")
             .strip_prefix("AUDIT:")
             .expect("audit prefix")
             .split('|')
@@ -854,8 +854,9 @@ fn write_jsonrpc_request_emits_newline_delimited_frame() {
         );
 
         process.send_request(&request).await.expect("send request");
+        let payload = process.read_frame().await.expect("read response");
         let response: JsonRpcResponse<serde_json::Value> =
-            process.read_response().await.expect("read response");
+            serde_json::from_slice(&payload).expect("a JSON-RPC response");
 
         assert_eq!(response.id, JsonRpcId::Number(7));
         assert_eq!(response.jsonrpc, "2.0");
@@ -1242,8 +1243,8 @@ fn direct_spawn_uses_transport_env() {
             env: BTreeMap::from([("MCP_TEST_TOKEN".to_string(), "direct-secret".to_string())]),
         };
         let mut process = McpStdioProcess::spawn(&transport).expect("spawn transport directly");
-        let ready = process.read_available().await.expect("read ready");
-        assert_eq!(String::from_utf8_lossy(&ready), "READY:direct-secret\n");
+        let ready = process.read_frame().await.expect("read ready");
+        assert_eq!(ready, b"READY:direct-secret");
         process.terminate().await.expect("terminate child");
         let _ = process.wait().await.expect("wait after kill");
 

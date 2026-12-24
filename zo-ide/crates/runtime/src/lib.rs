@@ -128,9 +128,7 @@ pub use compact::{
     LocalSummarizer, MicrocompactEvent, SummaryShape, COMPACTION_SYSTEM_PROMPT,
     MICROCOMPACT_IMAGE_PLACEHOLDER, MICROCOMPACT_PLACEHOLDER,
 };
-pub use zerocode_core::compact_diff::{
-    CompactDiffHunk, CompactDiffLine, CompactDiffLineKind, compact_line_diff,
-};
+pub use zerocode_core::compact_diff::{compact_line_diff, CompactDiffLineKind};
 pub use config::{
     conventional_config_home, default_config_home, durable_traces_armed, jev_ledger_dir,
     judgment_evidence_dir,

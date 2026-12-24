@@ -2,7 +2,7 @@
 //!
 //! [`McpStdioProcess`] owns the spawned child handle plus framed stdin/
 //! stdout pipes and exposes the JSON-RPC primitives the manager layer
-//! composes on top: `send_request`, `read_response`, plus convenience
+//! composes on top: `send_request`, `read_frame`, `request`, plus convenience
 //! wrappers (`initialize`, `list_tools`, `call_tool`, `list_resources`,
 //! `read_resource`).
 //!
@@ -20,7 +20,7 @@ use std::process::Stdio;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::mcp_client::{McpClientBootstrap, McpClientTransport, McpStdioTransport};
@@ -116,23 +116,6 @@ impl McpStdioProcess {
         self.stdin.flush().await
     }
 
-    pub async fn write_line(&mut self, line: &str) -> io::Result<()> {
-        self.write_all(line.as_bytes()).await?;
-        self.write_all(b"\n").await?;
-        self.flush().await
-    }
-
-    pub async fn read_line(&mut self) -> io::Result<String> {
-        let line = self.read_bounded_line().await?;
-        if line.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "MCP stdio stream closed while reading line",
-            ));
-        }
-        Ok(line)
-    }
-
     /// Read one newline-terminated line, rejecting a server that streams past
     /// the shared MCP cap without ever emitting `\n`. Unlike `read_until`/
     /// `read_line` (which buffer the whole unterminated run before returning, so
@@ -163,13 +146,6 @@ impl McpStdioProcess {
         }
         String::from_utf8(bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    }
-
-    pub async fn read_available(&mut self) -> io::Result<Vec<u8>> {
-        let mut buffer = vec![0_u8; 4096];
-        let read = self.stdout.read(&mut buffer).await?;
-        buffer.truncate(read);
-        Ok(buffer)
     }
 
     pub async fn write_frame(&mut self, payload: &[u8]) -> io::Result<()> {
@@ -205,21 +181,11 @@ impl McpStdioProcess {
         self.write_frame(&body).await
     }
 
-    pub async fn read_jsonrpc_message<T: DeserializeOwned>(&mut self) -> io::Result<T> {
-        let payload = self.read_frame().await?;
-        serde_json::from_slice(&payload)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    }
-
     pub async fn send_request<T: Serialize>(
         &mut self,
         request: &JsonRpcRequest<T>,
     ) -> io::Result<()> {
         self.write_jsonrpc_message(request).await
-    }
-
-    pub async fn read_response<T: DeserializeOwned>(&mut self) -> io::Result<JsonRpcResponse<T>> {
-        self.read_jsonrpc_message().await
     }
 
     pub async fn request<TParams: Serialize, TResult: DeserializeOwned>(

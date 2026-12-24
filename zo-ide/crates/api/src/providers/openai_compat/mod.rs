@@ -2621,37 +2621,11 @@ pub(super) struct ModelListEntry {
     pub(super) attributes: serde_json::Map<String, Value>,
 }
 
-/// List the model ids a running local OpenAI-compatible server advertises at
-/// `GET {base_url}/models`. Both Ollama (via its OpenAI-compat shim) and LM
-/// Studio answer with `{ "data": [ { "id": ... } ] }`. A short timeout keeps a
-/// not-running server from stalling the caller, and any failure (server down,
-/// non-2xx, bad JSON) yields an empty list rather than an error so callers
-/// degrade cleanly to "nothing discovered".
-pub async fn discover_models(base_url: &str) -> Vec<String> {
-    let endpoint = format!("{}/models", base_url.trim_end_matches('/'));
-    let Ok(response) = super::shared_http_client()
-        .get(&endpoint)
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-    else {
-        return Vec::new();
-    };
-    if !response.status().is_success() {
-        return Vec::new();
-    }
-    match response.json::<ModelsListResponse>().await {
-        Ok(body) => {
-            super::custom_models::remember(base_url, &body.data);
-            body.data.into_iter().map(|entry| entry.id).collect()
-        }
-        Err(_) => Vec::new(),
-    }
-}
-
-/// Authenticated variant of [`discover_models`] for cloud OpenAI-compatible
-/// providers. Unlike the local-server helper, errors are returned so `/connect`
-/// can distinguish "key missing/invalid" from a successful connection.
+/// List the model ids an OpenAI-compatible server advertises at
+/// `GET {base_url}/models`, and remember what it says of each model.
+///
+/// # Errors
+/// The request failed, or the server refused it.
 pub async fn discover_models_with_bearer(
     base_url: &str,
     bearer: &str,
