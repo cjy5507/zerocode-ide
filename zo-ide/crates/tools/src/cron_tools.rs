@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn cron_create_names_its_floor_and_refuses_a_schedule_under_it() {
         let floor = runtime::team_cron_registry::ASKED_SCHEDULE_FLOOR_MINUTES;
-        let spec = cron_tool_specs()
+        let spec = tool_specs()
             .into_iter()
             .find(|spec| spec.name == runtime::schedule_guard::TOOL)
             .expect("the cron tool");

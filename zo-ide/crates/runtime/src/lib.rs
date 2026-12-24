@@ -278,7 +278,6 @@ pub use model_router::{
     AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict,
     CALIBRATION_BINS, PROBABILITY_SUM_TOLERANCE,
     read_route_outcomes,
-    SEAT_SAMPLE_SOURCE,
     record_route_outcome,
     recommended_effort_for,
     route_model, route_model_fallback_candidates,
