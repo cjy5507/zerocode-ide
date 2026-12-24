@@ -156,8 +156,8 @@ pub use misc_tools::push_notification::{
 pub use registry::{
     deferred_tool_manifest_section, deferred_tool_manifest_section_for, harness_tool_set,
     is_hidden_legacy_alias, ledger_reachable, mvp_tool_specs, prompt_names_advisor,
-    GlobalToolRegistry, RuntimeToolDefinition, ToggleableTool, ToggleableToolSource,
-    ToolManifestEntry, ToolOffer, ToolReach, ToolRegistry, ToolSource, ToolSpec, ADVISOR_HOOK,
+    GlobalToolRegistry, RuntimeToolDefinition, ToolManifestEntry, ToolOffer, ToolReach,
+    ToolRegistry, ToolSource, ToolSpec, ADVISOR_HOOK,
 };
 pub use workflow_tools::request_foreground_workflow_cancel;
 pub use workspace_checkpoint::{

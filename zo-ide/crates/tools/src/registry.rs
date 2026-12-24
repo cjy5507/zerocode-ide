@@ -212,32 +212,6 @@ pub(crate) struct SearchableToolSpec {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToggleableToolSource {
-    Builtin,
-    Runtime,
-    Plugin,
-}
-
-impl ToggleableToolSource {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Builtin => "builtin",
-            Self::Runtime => "mcp",
-            Self::Plugin => "plugin",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToggleableTool {
-    pub name: String,
-    pub description: Option<String>,
-    pub source: ToggleableToolSource,
-    pub enabled: bool,
-}
-
 type ToolSpecFactory = fn() -> Vec<ToolSpec>;
 
 /// Builtin tool families advertised on the wire for every request — the core
@@ -1236,40 +1210,6 @@ impl GlobalToolRegistry {
             .into_iter()
             .map(|spec| spec.name)
             .collect()
-    }
-
-    #[must_use]
-    pub fn toggleable_tools(&self) -> Vec<ToggleableTool> {
-        let builtin = mvp_tool_specs()
-            .iter()
-            .map(|spec| ToggleableTool {
-                name: spec.name.to_string(),
-                description: Some(spec.description.to_string()),
-                source: ToggleableToolSource::Builtin,
-                enabled: !self.is_tool_disabled(spec.name),
-            });
-        let runtime = self
-            .runtime_tools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|tool| ToggleableTool {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                source: ToggleableToolSource::Runtime,
-                enabled: !self.is_tool_disabled(&tool.name),
-            })
-            .collect::<Vec<_>>();
-        let plugin = self.plugin_tools.iter().map(|tool| {
-            let definition = tool.definition();
-            ToggleableTool {
-                name: definition.name.clone(),
-                description: definition.description.clone(),
-                source: ToggleableToolSource::Plugin,
-                enabled: !self.is_tool_disabled(&definition.name),
-            }
-        });
-        builtin.chain(runtime).chain(plugin).collect()
     }
 
     #[must_use]
@@ -2417,34 +2357,6 @@ mod tests {
     }
 
     #[test]
-    fn toggleable_tools_keep_disabled_tools_visible_with_state() {
-        let registry = crate::tests::with_plugin_tools_outside_cwd_windows(vec![plugin_tool("plugin_demo")])
-            .expect("plugin registry")
-            .with_runtime_tools(vec![runtime_tool("mcp__demo__echo")])
-            .expect("runtime tool")
-            .with_disabled_tools(BTreeSet::from([
-                "WebSearch".to_string(),
-                "mcp__demo__echo".to_string(),
-                "plugin_demo".to_string(),
-            ]));
-
-        let tools = registry.toggleable_tools();
-        for name in ["WebSearch", "mcp__demo__echo", "plugin_demo"] {
-            let tool = tools
-                .iter()
-                .find(|tool| tool.name == name)
-                .unwrap_or_else(|| panic!("{name} should stay visible in /tools"));
-            assert!(!tool.enabled, "{name} should be marked disabled");
-        }
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "read_file" && tool.enabled),
-            "enabled builtin tools remain visible and enabled"
-        );
-    }
-
-    #[test]
     fn set_runtime_tools_propagates_across_clones() {
         let registry = crate::tests::builtin_registry_outside_cwd_windows();
         let clone = registry.clone();
@@ -2643,7 +2555,7 @@ mod tests {
                 .runtime_tool_definitions()
                 .iter()
                 .any(|tool| tool.name == disabled_name),
-            "the raw refreshed tool remains registered so /tools can show it"
+            "the raw refreshed tool stays registered, so the next refresh keeps it"
         );
         assert!(
             !clone.has_runtime_tool(disabled_name),
@@ -2677,13 +2589,6 @@ mod tests {
                 .is_empty(),
             "disabled refreshed tools are not discoverable through search"
         );
-
-        let toggleable = clone
-            .toggleable_tools()
-            .into_iter()
-            .find(|tool| tool.name == disabled_name)
-            .expect("disabled refreshed tool remains visible in /tools");
-        assert!(!toggleable.enabled);
     }
 
     #[test]
