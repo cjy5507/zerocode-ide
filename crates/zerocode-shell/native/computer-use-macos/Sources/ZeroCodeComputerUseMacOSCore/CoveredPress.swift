@@ -58,7 +58,8 @@ public enum CoveredPress {
                 guard asked <= mostAsked, let there = holds(child) else { return nil }
                 guard there else { continue }
                 guard let found = under(child, depth + 1) else { return nil }
-                if found.deeper || (last == nil && covers(child)) { return (found.node, true) }
+                if found.deeper { return (found.node, true) }
+                if covers(child) { return (last ?? child, true) }
                 last = last ?? child
             }
             guard let last else { return (node, false) }

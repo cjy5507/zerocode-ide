@@ -50,6 +50,7 @@ final class CoveredPressTests: XCTestCase {
         for subrole in ["AXApplicationDialog", "AXApplicationAlertDialog"] {
             XCTAssertEqual(topmost(Shown("window", window, [form, Shown("dialog", inside, [words], subrole: subrole)])), "dialog", subrole)
             XCTAssertEqual(topmost(Shown("window", window, [form, Shown("dialog", inside, [words, Shown("choice", place)], subrole: subrole)])), "choice", subrole)
+            XCTAssertEqual(topmost(Shown("window", window, [form, Shown("dialog", inside, [words], subrole: subrole), Shown("notices", window, [])])), "notices", "\(subrole), an empty box after it")
         }
         XCTAssertEqual(topmost(Shown("window", window, [Shown("dialog", inside, [words], subrole: "AXApplicationDialog"), Shown("button", place)])), "button", "after it in the tree")
     }
