@@ -1169,8 +1169,12 @@ self.phoneWork = function phoneWork(context) {
   // What a PC out of reach allows is not known now, or not yet at all.
   const away = () => board.pcOffline === true && t(board.now ? "list.offline" : "list.away");
 
+  // The app keeps the saved computers: which one this is, another, or none.
+  const computers = () => void device("computers");
+
   function permissions() {
-    if (away()) return sheet(t("work.permissions"), node("p", "work-sub", away()));
+    const manage = device ? [button("work-choice", t("settings.computers"), () => { dismiss(); computers(); }, "work")] : [];
+    if (away()) return sheet(t("work.permissions"), node("p", "work-sub", away()), ...manage);
     const permission = (what, allowed) => node("div", "work-line work-permission",
       node("span", "", t(what)), node("strong", allowed ? "work-ready" : "", t(allowed ? "work.on" : "work.off")));
     const directApp = !!(device && board.assistant?.direct);
@@ -1182,7 +1186,7 @@ self.phoneWork = function phoneWork(context) {
           permission("task.new", board.canStart), permission("work.answer", board.canAnswer),
           ...(directApp ? [] : [permission("work.assistant", board.assistant && !board.assistant.direct)])]),
       ...board.mobileAccess ? [] : [node("p", "work-sub", accessHint("work.pcGrant"))], node("p", "work-sub", t("cu.help")),
-      node("p", "work-sub", t("list.updated", { time: clock(board.now) })));
+      node("p", "work-sub", t("list.updated", { time: clock(board.now) })), ...manage);
   }
 
   function nav() {
@@ -1238,8 +1242,8 @@ self.phoneWork = function phoneWork(context) {
     }
     if (mode === "assistant" && next !== mode) assistant.hide();
     mode = next;
-    // Beside a PC the app hears which tab is in view: its own bar leaves the
-    // conversation the room, and it opens where its person was last.
+    // Beside a PC the app hears which tab is in view: it opens where its
+    // person was last.
     const at = next === "detail" ? "list" : next;
     if (device && !board.standalone && at !== lastPlace) {
       if (lastPlace) void device("place", { tab: at });
@@ -1261,16 +1265,6 @@ self.phoneWork = function phoneWork(context) {
     keyboard();
   }
 
-  // The app's drawer shows one of the places, or starts a task on the PC.
-  self.zeroideShow = (tab) => {
-    if (!board) return;
-    if (tab === "settings" && !device) return;
-    if (board.standalone && tab !== "assistant" && tab !== "settings") return;
-    if (tab === "new") {
-      if (mode !== "list") go("list");
-      newTask();
-    } else if (mode !== tab && (tab === "assistant" || tab === "list" || tab === "settings")) go(tab);
-  };
   self.zeroideResume = () => { assistant.onResume?.(); };
   // The person pressed a notification, and the app has opened what it was set
   // in: [next] is the assistant as a list brings it. Before the first list
@@ -1530,8 +1524,8 @@ self.phoneWork = function phoneWork(context) {
       document.body.classList.add("work-mode");
       const machine = document.getElementById("phone-machine");
       machine.disabled = false;
-      if (!machine.textContent) machine.textContent = t("work.permissions");
-      machine.onclick = permissions;
+      if (!machine.textContent) machine.textContent = answer.pcName || t("work.permissions");
+      machine.onclick = device ? computers : permissions;
       const start = device && answer.standalone === true && answer.startInSettings === true
         ? "settings"
         : answer.standalone || device && answer.startInAssistant === true ? "assistant" : "list";
@@ -2644,6 +2638,7 @@ self.phoneWork = function phoneWork(context) {
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
     place, prose, smooth, userMessage, replyHead, waitingBubble, follower, haptic, once, openLink, publicAddress,
     seeWork: () => go("list"),
+    seeChat: () => { if (mode !== "assistant") go("assistant"); },
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {

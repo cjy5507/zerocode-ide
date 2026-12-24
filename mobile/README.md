@@ -16,8 +16,8 @@ When entering text, selecting a message or using a sheet, use its controls
 instead. Switching tabs keeps the draft and reading position and stops
 live voice capture. Swipe back before letting go to stay where you are.
 Tap outside an unedited sheet to close it. Reduce Motion keeps the gestures
-and skips the sliding animation. Beside a PC, **Work** and **Settings** show
-which PC is connected at the top; a conversation gets that room.
+and skips the sliding animation. Beside a PC, **Work** shows which PC is
+connected at the top.
 
 ## Pair and review work
 
@@ -38,7 +38,9 @@ which PC is connected at the top; a conversation gets that room.
    A draft alone never schedules delivery. Selecting a different
    device is explicit. Stopping Computer Use leaves the agents running.
 
-Use the computer name at the top to switch PCs or scan another QR code.
+In **Work**, tap the computer name at the top to switch PCs, scan another QR
+code or forget the PC in use. **Settings** leads to the same list, and it opens
+while the PC is offline too.
 The app remembers each PC separately. Only the selected PC receives requests.
 After switching, check its name and route before approving work. Identical
 names have a short identifier. The QR match number still requires independent

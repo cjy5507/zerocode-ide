@@ -280,11 +280,6 @@ class AppController extends ChangeNotifier {
   /// first one hardly at all, a later one until the page asks for the next.
   int _listed = 0;
 
-  /// The tab the page said it went to; until it says one, it is where the
-  /// person was last.
-  String? _tab;
-  bool get inConversation => _tab == null ? _store.atAssistant : _tab == 'assistant';
-
   static const _firstList = Duration(seconds: 1), _nextList = Duration(milliseconds: 4800);
 
   Phase _phase = const Loading();
@@ -639,8 +634,6 @@ class AppController extends ChangeNotifier {
     bridgeId = live ? _bridgeId : 0;
     if (live && _direct != null) {
       attached.onPlace = (tab) {
-        _tab = tab;
-        notifyListeners();
         if (tab == 'settings') return;
         unawaited(
           _locked(() => _store.rememberPlace(atAssistant: tab == 'assistant')).catchError((Object _) {}),
@@ -699,9 +692,6 @@ class AppController extends ChangeNotifier {
 
   bool _canUsePcAssistant(int session, int bridgeId) =>
       _isLiveBridge(session, bridgeId) && _compatible == true && !_recheck;
-
-  /// Shows a place of the page on screen, as the drawer asks.
-  void showPage(String tab) => _bridge?.show(tab);
 
   bool _isStandalone(int session) {
     final phase = _phase;
@@ -812,10 +802,6 @@ class AppController extends ChangeNotifier {
     );
     if (reply.status != 200 || _listed == bridgeId) return reply;
     _listed = bridgeId;
-    if (_tab != null) {
-      _tab = null;
-      notifyListeners();
-    }
     final first = reply.value! as Map<String, dynamic>;
     return (status: 200, value: {...first, if (_store.atAssistant) 'startInAssistant': true});
   }
@@ -839,13 +825,15 @@ class AppController extends ChangeNotifier {
     );
   }
 
-  /// The last work the PC sent, beside the phone's own assistant.
+  /// The last work the PC sent, beside the phone's own assistant. A PC that
+  /// has not answered yet goes by the name it was saved with.
   Reply _awayBoard(DirectAssistantService direct) => (
     status: 200,
     value: {
       ...(_lastBoard ?? {'workVersion': 2, 'panes': <Object>[]}),
       'assistant': direct.describe(),
       'pcOffline': true,
+      'pcName': ?_paired?.name,
       'mobileAccess': false,
     },
   );

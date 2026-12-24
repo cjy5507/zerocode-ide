@@ -3423,10 +3423,6 @@ export async function testPhonePage(browser, ok) {
           await page.setViewportSize(viewport);
           await page.waitForFunction(() => !document.body.classList.contains("kb-open"));
           ok(`the tabs come back once the keyboard has gone, not at the tap that closes it (${at})`, held);
-          await page.evaluate(() => window.zeroideShow("new"));
-          ok(`the drawer's new task leaves the conversation for the list and begins one there (${at})`,
-            await page.locator(".work-list").isVisible() && await page.locator(".work-sheet").isVisible() &&
-            (await page.locator(".work-sheet h2").first().textContent()) === "새 작업");
           ok(`the page raised no errors (${at})`, !phone.faults.length, phone.faults.join("\n"));
         } finally { await phone.close(); }
       }
@@ -5690,8 +5686,9 @@ export async function testPhonePage(browser, ok) {
           await words() === await said(page, "list.away"), await words());
         const sheet = page.locator("dialog.work-sheet[open]");
         const doors = [];
-        for (const open of [page.locator("#phone-machine"), page.locator(".work-actions .work-primary")]) {
-          if (await open.isEnabled()) doors.push(open);
+        await page.locator('.work-nav button[data-tab="settings"]').click();
+        for (const open of [page.locator('.work-setting[data-setting="pc-permissions"]'), page.locator(".work-actions .work-primary")]) {
+          if (await open.count() && await open.isEnabled()) doors.push(open);
         }
         ok("the PC can be asked about while it is away", doors.length > 0);
         for (const open of doors) {
@@ -5702,6 +5699,7 @@ export async function testPhonePage(browser, ok) {
           await page.keyboard.press("Escape");
           await sheet.waitFor({ state: "detached" });
         }
+        await page.locator('.work-nav button[data-tab="list"]').click();
         ok("the next list is asked for at once, to come when the PC does", await asked() === 2);
         await answer("/api/panes", 200, { ...listOf(NOW, false, [running(1)]), workVersion: 2, canReview: true, assistant });
         ok("the PC's work replaces the notice the moment it answers", await page.locator("#phone-list-error").isHidden() &&
@@ -5752,12 +5750,22 @@ export async function testPhonePage(browser, ok) {
         ok("Work explains reconnection and keeps new tasks disabled", await notice.isVisible() &&
           await notice.innerText() === await said(page, "list.offline") &&
           await page.locator(".work-actions .work-primary").isDisabled());
+        const asks = async () => (await phone.sent()).filter((m) => m.method === "DEVICE" && m.path === "computers");
         await page.locator("#phone-machine").click();
+        ok("the name of the PC over its work opens the app's own list of PCs, and tells the page nothing",
+          (await asks()).length === 1 && (await asks())[0].body === null && await page.locator("dialog.work-sheet").count() === 0,
+          JSON.stringify(await asks()));
+        await answer("computers", 200, null);
+        await tab("settings").click();
+        await page.locator('.work-setting[data-setting="pc-permissions"]').click();
         const access = await page.locator("dialog.work-sheet[open]").innerText();
         ok("its access sheet says the PC is out of reach, not what to switch on there",
           access.includes(await said(page, "list.offline")) && !access.includes(await said(page, "work.pcGrant")), access);
-        await page.keyboard.press("Escape");
+        await page.getByRole("button", { name: await said(page, "settings.computers") }).click();
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        ok("and leads to the same list, with the PC out of reach too", (await asks()).length === 2, JSON.stringify(await asks()));
+        await answer("computers", 200, null);
+        await tab("list").click();
         await tab("assistant").click();
         await read({ events: [{ role: "user", text: "안녕" }, { role: "assistant", text: "안녕하세요. 무엇을 도와드릴까요?" }] });
         const status = page.locator('.work-private p[role="status"]');
@@ -5882,8 +5890,6 @@ export async function testPhonePage(browser, ok) {
         ok("with no PC the page opens on the assistant, offering only assistant and settings tabs",
           await page.locator(".work-private").isVisible() && JSON.stringify(standaloneTabs) === '["assistant","settings"]',
           JSON.stringify(standaloneTabs));
-        await page.evaluate(() => window.zeroideShow("list"));
-        ok("the drawer cannot show a PC list there is not", (await page.locator(".work-private").count()) === 1);
         await answer(endpoint, 200, { ...mine, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
         await talk.click();
         await page.locator(".work-sheet .work-primary").click();
@@ -5912,7 +5918,7 @@ export async function testPhonePage(browser, ok) {
       const writing = (live) => ({ ...mine, page: { next: 1, events: [{ role: "user", text: "일정 알려 줘" }],
         status: "working", skipped: false, live } });
       const holds = async () => (await sent()).filter((m) => m.path === endpoint && m.body.action === "read").map((m) => m.body.waitMs ?? 0);
-      const open = (tab) => page.evaluate((name) => window.zeroideShow(name), tab);
+      const open = (tab) => page.locator(`.work-nav button[data-tab="${tab}"]`).click();
       try {
         await answer("/api/status", 200, { appProtocol: 1, standalone: true });
         await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant: mine });
@@ -7918,7 +7924,7 @@ export async function testPhonePage(browser, ok) {
           ok("the lists after it leave the person where they read", stays.top === 0, JSON.stringify(stays));
 
           // Pressed again from the work: the same conversation, there again.
-          await page.evaluate(() => window.zeroideShow("list"));
+          await page.locator('.work-nav button[data-tab="list"]').click();
           await pressed(page, { ...other, alert: { n: 2, spot: 20 } });
           await page.clock.runFor(100);
           const again = await at(page);
@@ -8478,8 +8484,9 @@ export async function testPhonePage(browser, ok) {
           ...instructList(NOW, [running(12)], { canAnswer: true, canInstruct: true, canStart: true, canReview: true }),
           workVersion: 2, mobileAccess: false, assistant: emptyDirect,
         });
-        // Work permissions sheet omits PC assistant and delegated-call rows when installed-app direct assistant is active.
-        await page.locator("#phone-machine").click();
+        // The access sheet omits PC assistant and delegated-call rows when installed-app direct assistant is active.
+        await page.locator('.work-nav button[data-tab="settings"]').click();
+        await page.locator('.work-setting[data-setting="pc-permissions"]').click();
         const permText = await page.locator("dialog.work-sheet[open]").innerText();
         ok("Work permissions hides PC assistant and delegated-call rows for installed-app direct assistant",
           !permText.includes(await said(page, "work.assistant")) && !permText.includes(await said(page, "call.delegate")) &&
@@ -9160,8 +9167,7 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, {
           workVersion: 2, now: NOW + 5000, panes: [], standalone: true, startInSettings: true, assistant: preLogin,
         });
-        await page.evaluate(() => window.zeroideShow("list"));
-        ok("startInSettings applies only once on first render and standalone blocks navigating to list",
+        ok("startInSettings applies only once on first render",
           await page.locator(".work-private").isVisible() &&
           await tab("assistant").getAttribute("aria-current") === "page" &&
           !phone.faults.length, phone.faults.join("\n"));
@@ -9201,13 +9207,12 @@ export async function testPhonePage(browser, ok) {
           JSON.stringify({ cancelled, stayedOnSettings, kept, faults: phone.faults }));
       } finally { await phone.close(); }
 
-      // 2. Browser-only (no device bridge): preserves 2 tabs, ignores startInSettings and zeroideShow('settings').
+      // 2. Browser-only (no device bridge): preserves 2 tabs and ignores startInSettings.
       const web = await heldPhone(browser);
       try {
         await paired(web, { ...listOf(NOW, false, [running(12)]), workVersion: 2, startInSettings: true, canReview: true });
-        await web.page.evaluate(() => window.zeroideShow("settings"));
         const webTabs = await web.page.locator(".work-nav button").evaluateAll((all) => all.map((one) => one.dataset.tab));
-        ok("browser-only page keeps Work and Assistant tabs only and ignores Settings navigation",
+        ok("browser-only page keeps Work and Assistant tabs only",
           JSON.stringify(webTabs) === '["list","assistant"]' &&
           await web.page.locator(".work-list").isVisible() &&
           (await web.page.locator(".work-settings").count()) === 0 && !web.faults.length,
@@ -9316,9 +9321,10 @@ export async function testPhonePage(browser, ok) {
         const hadPhotoAndPrompt = await page.locator(".work-private .work-attachment img").isVisible() &&
           await page.locator('.work-private [data-access="prompt"]').isVisible();
 
-        // Move to Settings via zeroideShow while composer is focused: unfolds dock, shows real automation Off (no Ask fallback), and grants nothing (only expected audio cancel).
+        // Move to Settings from the composer: shows real automation Off (no Ask fallback), and grants nothing (only expected audio cancel).
         const beforeSettings = (await sent()).length;
-        await page.evaluate(() => window.zeroideShow("settings"));
+        await editor.blur();
+        await tab("settings").click();
         const dockShown = await page.locator(".work-nav").isVisible();
         const afterSettings = (await sent()).slice(beforeSettings).filter((m) => !["haptic", "cancel", "place"].includes(m.path));
         const undecidedBadge = (await stateOf("assistant-access")).trim();
@@ -11168,7 +11174,8 @@ export async function testPhonePage(browser, ok) {
         // 5. Stale after generation change (leaving Assistant tab) and agent/scope change.
         await pill.click();
         const oldGenFetchId = (await pendingActionIds("options")).at(-1);
-        await page.evaluate(() => self.zeroideShow("list"));
+        await page.keyboard.press("Escape");
+        await page.locator('.work-nav button[data-tab="list"]').click();
         await replyId(oldGenFetchId, 200, { ...key2, model: "stale-old-gen", models: ["stale-old-gen"], modelListState: "live", page: null });
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         const pillAfterGen = (await pill.innerText()).trim();

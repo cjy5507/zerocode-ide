@@ -1726,8 +1726,6 @@ void main() {
       expect(answer(rig, 3)[1], 200);
       expect(answer(rig, 4)[1], 0);
       expect(rig.links, isEmpty);
-      rig.controller.showPage('assistant');
-      expect(rig.scripts.last, contains('zeroideShow("assistant")'));
       rig.controller.closeStandalone();
       expect(rig.controller.phase, isA<Start>());
       expect(bridge.isClosed, isTrue);

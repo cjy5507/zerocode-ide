@@ -4,7 +4,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   "use strict";
 
   const { t, lang, node, button, entry, issue, sheet, dismiss, empty, device, request,
-    isOffline, pace, seeWork, permissions, clock, when, refresh, icon, place, prose, smooth, follower, haptic, once } = context;
+    isOffline, pace, seeWork, seeChat, permissions, clock, when, refresh, icon, place, prose, smooth, follower, haptic, once } = context;
   // A spoken chunk fits well under the native bridge's byte limit and
   // finishes before its reply timeout, including on slow system voices.
   const SPOKEN_CHARS = 140;
@@ -1916,8 +1916,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function openAssistantView() {
     if (visible && editor) return true;
-    if (typeof self.zeroideShow === "function") self.zeroideShow("assistant");
-    else document.querySelector('.work-nav button[data-tab="assistant"]')?.click();
+    seeChat();
     return !!(visible && editor);
   }
 

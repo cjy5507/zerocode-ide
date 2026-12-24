@@ -109,4 +109,40 @@ void main() {
     web.delegate.failed(takenBack);
     expect(reloads, 2);
   });
+
+  testWidgets('a page that stopped still leads to the PCs, if it was opened beside one', (tester) async {
+    tester.binding.defaultBinaryMessenger.setMockMessageHandler('flutter/assets', (_) async => ByteData(1));
+    for (final beside in [true, false]) {
+      final web = WebViewPlatform.instance = _Web();
+      final bridge = PhoneBridge(
+        send: (_, _, _) async => (status: 0, value: null),
+        run: (_) async {},
+        onUnauthorized: () {},
+      );
+      var opened = 0;
+      if (beside) bridge.openComputers = () async => opened++;
+      await tester.pumpWidget(
+        MaterialApp(
+          key: ValueKey(beside),
+          home: PhonePage(attach: (_) => bridge, onReload: () {}),
+        ),
+      );
+      await tester.pump();
+      web.delegate.failed(
+        const WebResourceError(
+          errorCode: 1,
+          description: '',
+          errorType: WebResourceErrorType.unknown,
+          isForMainFrame: true,
+        ),
+      );
+      await tester.pump();
+      expect(bridge.isClosed, isTrue);
+      expect(find.text('Reload'), findsOneWidget);
+      final computers = find.text('Paired computers');
+      expect(computers, beside ? findsOneWidget : findsNothing);
+      if (beside) await tester.tap(computers);
+      expect(opened, beside ? 1 : 0);
+    }
+  });
 }
