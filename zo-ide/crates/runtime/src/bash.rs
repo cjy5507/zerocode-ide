@@ -3123,6 +3123,57 @@ mod tests {
         }
     }
 
+    /// The end of the terminal reaches a moved command as it reaches one that
+    /// was started in the background, and not after the command was reaped.
+    /// Run in a process of its own: the list is the process's and stays closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_command_is_on_the_terminals_list_until_it_is_reaped() {
+        const TEST: &str = "a_moved_command_is_on_the_terminals_list_until_it_is_reaped";
+        const ALONE_ENV: &str = "ZO_BASH_TEST_TERMINAL_LIST";
+        if std::env::var_os(ALONE_ENV).is_none() {
+            let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+            let output = {
+                let _guard = crate::test_env_lock();
+                std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .arg(format!("{module}::{TEST}"))
+                    .args(["--exact", "--nocapture", "--test-threads=1"])
+                    .env(ALONE_ENV, "1")
+                    .output()
+                    .expect("run the test alone")
+            };
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains(" 1 passed;"),
+                "{TEST}, run alone:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        super::track_terminal_background_groups();
+        let listed = || super::terminal_background_groups().map_or(0, |groups| groups.pids.len());
+        let cwd = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_in_memory();
+        let live = registry.live_background_process_count(Some("terminal"));
+        let run_until_moved = |command: &str| {
+            let mut request = unsandboxed(command, 1_000);
+            request.cwd = Some(cwd.path().to_path_buf());
+            let output = execute_bash_with_tasks(request, Some(&registry), Some("terminal")).unwrap();
+            assert!(output.background_task_id.is_some(), "{output:?}");
+            assert_eq!(listed(), 1, "{command}");
+        };
+
+        run_until_moved("while [ ! -e go ]; do sleep 0.05; done");
+        std::fs::write(cwd.path().join("go"), "").unwrap();
+        wait_for(Duration::from_secs(20), || (live.load() == 0).then_some(()));
+        assert_eq!(listed(), 0, "nothing may signal a pid that was handed back");
+
+        run_until_moved("sleep 60");
+        super::end_terminal_background_groups();
+        wait_for(Duration::from_secs(20), || (live.load() == 0).then_some(()));
+    }
+
     /// The command goes on with no time limit of its own, and the model gets
     /// its output so far, the id, and who moved it.
     #[cfg(unix)]

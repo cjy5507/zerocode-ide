@@ -24,6 +24,24 @@ pub(crate) struct Groups {
 }
 
 impl Groups {
+    /// Take the group in: on Unix also among those the terminal's end or a
+    /// signal ends, as a command started in the background is. `false` once
+    /// either has closed.
+    fn add(&mut self, pid: u32) -> bool {
+        if self.closed {
+            return false;
+        }
+        #[cfg(unix)]
+        if let Some(mut terminal) = super::terminal_background_groups() {
+            if terminal.closing {
+                return false;
+            }
+            terminal.pids.insert(pid);
+        }
+        self.pids.insert(pid);
+        true
+    }
+
     /// The session can exit without another poll of the async watcher.
     pub(crate) fn close(&mut self) {
         self.closed = true;
@@ -33,9 +51,15 @@ impl Groups {
     }
 }
 
+/// The terminal's list lets go of the pid here, before the leader is reaped.
 fn kill_tree(pid: u32) {
     #[cfg(unix)]
-    let _ = super::end_group(pid, super::Group::Kill);
+    {
+        if let Some(mut terminal) = super::terminal_background_groups() {
+            terminal.pids.remove(&pid);
+        }
+        let _ = super::end_group(pid, super::Group::Kill);
+    }
     #[cfg(windows)]
     let _ = super::end_process_tree_command(pid).status();
     #[cfg(not(any(unix, windows)))]
@@ -50,10 +74,17 @@ struct Running {
 
 impl Running {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        // Session close can only signal a pid until the same lock reaps it.
+        // Session close and the terminal's end can only signal a pid until
+        // the same locks reap it.
         let mut groups = lock_recovered(&self.groups);
+        #[cfg(unix)]
+        let mut terminal = super::terminal_background_groups();
         let status = self.child.try_wait()?;
         if status.is_some() {
+            #[cfg(unix)]
+            if let Some(terminal) = terminal.as_mut() {
+                terminal.pids.remove(&self.pid);
+            }
             groups.pids.remove(&self.pid);
         }
         Ok(status)
@@ -88,13 +119,9 @@ pub(super) fn start(
     let limit_or_zero = limit.unwrap_or_default();
     let deadline = Instant::now() + limit_or_zero;
     let mut running = Running { child, pid, groups: Arc::clone(&registry.promoted_groups) };
-    {
-        let mut groups = lock_recovered(&running.groups);
-        if groups.closed {
-            kill_tree(pid);
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        groups.pids.insert(pid);
+    if !lock_recovered(&running.groups).add(pid) {
+        kill_tree(pid);
+        return Err(io::ErrorKind::Interrupted.into());
     }
     let (capture, mut stdout_file, mut stderr_file) = Capture::open()?;
     stdout_file.write_all(prefixes[0])?;
