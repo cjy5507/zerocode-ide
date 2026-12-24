@@ -1,7 +1,9 @@
 use super::*;
 
-use tokio::io::AsyncReadExt as _;
-use zerocode_core::pick::{HELPER_NAME, PickRequest, parse_answer};
+use std::ffi::OsString;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::process::Child;
+use zerocode_core::pick::{HELPER_NAME, PickRequest, READY_FLAG, parse_answer};
 
 /* ---- the native panel, out of process (t-2982) -----------------------------
  *
@@ -70,31 +72,92 @@ pub(super) fn pick_helper_program_in(beside: Option<&Path>) -> Option<PathBuf> {
         .filter(|candidate| candidate.is_file())
 }
 
-/// Spawn the helper and wait for its answer.
+/// Start the helper, on a request's words or on [`READY_FLAG`]. The child is
+/// spawned with `kill_on_drop`, so a road dropped mid-wait — the runtime
+/// shutting down — takes the helper with it rather than leaving a panel
+/// standing for a window that is gone.
+fn spawn_pick_helper(program: &Path, words: &[OsString], stdin: Stdio) -> std::io::Result<Child> {
+    crate::proc::quiet_tokio_command(program)
+        .args(words)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+/// The helper that is ready before anybody asked, while it waits.
+static READY_HELPER: std::sync::Mutex<Option<Child>> = std::sync::Mutex::new(None);
+
+fn ready_helper() -> std::sync::MutexGuard<'static, Option<Child>> {
+    READY_HELPER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A helper that has said it is ready. Nobody may ask one before that: the
+/// window brings a helper forward soon after asking it, and one that is made
+/// active while it cannot read its events gets a panel that takes no clicks.
+pub(super) async fn ready_pick_helper(program: &Path, wait: Duration) -> Option<Child> {
+    let mut child = spawn_pick_helper(program, &[READY_FLAG.into()], Stdio::piped()).ok()?;
+    let said = child.stdout.as_mut()?.read_u8();
+    tokio::time::timeout(wait, said).await.ok()?.ok()?;
+    Some(child)
+}
+
+/// Get a helper ready for a panel that may be asked for next — in place of the
+/// one that was waiting — and end it if nobody asks within `keep`: waiting, it
+/// holds about 43 MB, and macOS's panel service behind it reads every change
+/// on the disk (2026-12-24). If this window dies first, the helper's stdin
+/// closes and it leaves by itself.
+pub(super) fn get_pick_helper_ready(program: PathBuf, keep: Duration) {
+    tokio::spawn(async move {
+        let Some(child) = ready_pick_helper(&program, keep).await else {
+            return;
+        };
+        let pid = child.id();
+        *ready_helper() = Some(child);
+        tokio::time::sleep(keep).await;
+        ready_helper().take_if(|child| child.id() == pid);
+    });
+}
+
+/// The waiting helper, handed to the one who asks now.
+pub(super) fn take_ready_pick_helper() -> Option<Child> {
+    ready_helper().take()
+}
+
+/// Ask the waiting helper. `None` when there is none, or it is gone.
+async fn ask_ready_helper(ready: Option<Child>, request: &PickRequest) -> Option<Child> {
+    let mut child = ready?;
+    if child.try_wait().ok()?.is_some() {
+        return None;
+    }
+    let mut stdin = child.stdin.take()?;
+    stdin.write_all(&request.to_stdin()).await.ok()?;
+    Some(child)
+}
+
+/// Ask a helper — the one that is `ready`, or a new one — and wait for its
+/// answer.
 ///
-/// `on_spawn` hears the pid the moment the child exists — before any wait —
+/// `on_spawn` hears the pid the moment there is one — before any wait —
 /// so the desk can hold it for a recall or a cancel. `cancel` resolving (or
 /// its sender being dropped) kills the helper; so does `wait` running out.
-/// The child is spawned with `kill_on_drop`, so a road dropped mid-wait —
-/// the runtime shutting down — takes the helper with it rather than leaving
-/// a panel standing for a window that is gone.
 pub(super) async fn run_pick_helper(
     program: PathBuf,
+    ready: Option<Child>,
     request: PickRequest,
     wait: Duration,
     cancel: tokio::sync::oneshot::Receiver<()>,
     on_spawn: impl FnOnce(u32),
 ) -> PickOutcome {
-    let mut command = crate::proc::quiet_tokio_command(&program);
-    command
-        .args(request.argv())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return PickOutcome::Failed(format!("{}: {error}", program.display())),
+    let mut child = match ask_ready_helper(ready, &request).await {
+        Some(child) => child,
+        None => match spawn_pick_helper(&program, &request.argv(), Stdio::null()) {
+            Ok(child) => child,
+            Err(error) => return PickOutcome::Failed(format!("{}: {error}", program.display())),
+        },
     };
     if let Some(pid) = child.id() {
         on_spawn(pid);

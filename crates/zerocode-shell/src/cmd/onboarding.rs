@@ -34,6 +34,18 @@ pub(crate) async fn choose_paths(
         .collect())
 }
 
+/// The Projects dialog opened, and the button that raises the system's folder
+/// panel is in it: get a helper ready now, so the press does not pay for it.
+/// macOS alone — no other system's panel was measured to be slow.
+#[tauri::command(async)]
+pub(crate) fn ready_folder_panel() {
+    if cfg!(target_os = "macos")
+        && let Some(program) = pick_helper_program()
+    {
+        get_pick_helper_ready(program, FOLDER_PANEL_READY_KEEP);
+    }
+}
+
 /// A start folder the window typed or browsed to; an empty one is none.
 fn native_pick_request(kind: PickKind, start: Option<String>) -> PickRequest {
     let request = PickRequest::new(kind);

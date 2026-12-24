@@ -387,14 +387,15 @@ use cmd::{
     preview_warp_terminal_themes, probe_remote_workspace, probe_ssh_host, process_memory,
     project_catalog, project_kind, project_scripts, pull_request_seed, quota_wall_handover,
     quota_wall_retry, read_answer_pdf, read_image_file, read_primary_selection, read_text_file,
-    recall_folder_panel, record_archive_trust, record_repo_trust, refresh_summon_lineup,
-    release_status, release_untitled_markdown, relogin_claude_account, relogin_codex_account,
-    relogin_codex_login, remember_judgment_applied, remember_model_connection_check,
-    remember_model_judgment_check, remembered_model_connection_checks, remote_workspaces,
-    remove_antigravity_account, remove_api_router, remove_claude_account, remove_codex_account,
-    remove_project, remove_remote_workspace, remove_ssh_host, remove_type_value_key,
-    remove_typesafe_key, remove_worktree, render_mermaid, reopen_onboarding, reorder_projects,
-    repo_trust_standing, report_terminal_colors, request_developer_permission, reset_agent_launch,
+    ready_folder_panel, recall_folder_panel, record_archive_trust, record_repo_trust,
+    refresh_summon_lineup, release_status, release_untitled_markdown, relogin_claude_account,
+    relogin_codex_account, relogin_codex_login, remember_judgment_applied,
+    remember_model_connection_check, remember_model_judgment_check,
+    remembered_model_connection_checks, remote_workspaces, remove_antigravity_account,
+    remove_api_router, remove_claude_account, remove_codex_account, remove_project,
+    remove_remote_workspace, remove_ssh_host, remove_type_value_key, remove_typesafe_key,
+    remove_worktree, render_mermaid, reopen_onboarding, reorder_projects, repo_trust_standing,
+    report_terminal_colors, request_developer_permission, reset_agent_launch,
     reset_computer_use_permissions, resize_lane, resolve_claude_account_identity, resolve_mr_base,
     resolve_pr_base, resource_snapshot, respond_permission, resume_line, resume_session,
     resume_vault_session, reveal_board_agent, reveal_run_evidence, reveal_vault_session,
@@ -3042,6 +3043,7 @@ fn main() -> ExitCode {
             search_text,
             choose_project,
             choose_paths,
+            ready_folder_panel,
             recall_folder_panel,
             cancel_folder_panel,
             clone_target_name,
@@ -4265,6 +4267,11 @@ fn main() -> ExitCode {
                         .state::<AppState>()
                         .native_tray()
                         .clear_activity(handle);
+                } else if label == MAIN_WINDOW_LABEL {
+                    // To macOS a waiting helper is a second ZeroCode, and one
+                    // that answers nothing: behind another app there must be
+                    // one to bring back.
+                    drop(take_ready_pick_helper());
                 }
                 webview_memory::note_window_focus(handle, &label, focused);
             }

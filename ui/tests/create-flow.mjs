@@ -592,7 +592,11 @@ const hub = async ({ project, home }) => {
   };
   try {
     await refreshWorktrees();
+    const readied = () => window.__COUNTS__.ready_folder_panel ?? 0;
+    const before = readied();
     el("project-open").click();
+    // 「열기…」가 부를 도우미는 창이 열릴 때 한 번 준비시킨다.
+    seen.readied = readied() - before;
     await settle(() => !el("addproj-scrim").hidden && el("addproj-list").querySelectorAll(".addproj-recent").length >= 2);
     await wait(60);
     const rows = () => [...el("addproj-list").querySelectorAll(".addproj-recent")];
@@ -980,6 +984,11 @@ export async function testCreateFlow({ browser: chromium, origin, ok }) {
       siteRow?.shown === "~/code/site" && (siteRow?.meta ?? "").includes("trunk") && four.firstSelected &&
       JSON.stringify(four.filtered) === JSON.stringify([`${HOME}/code/site`]),
     JSON.stringify({ focus: four.focus, recent: four.recent, filtered: four.filtered }),
+  );
+  ok(
+    "⑥ opening it gets the folder panel's helper ready, once",
+    four.readied === 1,
+    JSON.stringify({ readied: four.readied }),
   );
   ok(
     "⑥ a typed path that is a folder opens it by its real path; one that is not there starts a new project there",
