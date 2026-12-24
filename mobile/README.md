@@ -496,9 +496,9 @@ can also attach a screenshot manually without granting tool access.
 - **Android:** Share one image or a selection of plain text to ZeroIDE Mobile
   from the source app. Open the import control in the assistant. This does
   not grant access to the rest of the app or the photo library.
-- **Gmail:** Connect a Google account separately for read-only access, even
-  if another provider answers your chats. Choose a message to preview its
-  plain text. The assistant does not open attachments or render HTML mail.
+- **Gmail:** Shown only in a build registered with Google for it. Connect a
+  Google account separately for read-only access, even if another provider
+  answers your chats. Choose a message to preview its plain text. The assistant does not open attachments or render HTML mail.
   Disconnecting the mailbox locally is distinct from withdrawing the app's
   authorization in your Google Account.
 

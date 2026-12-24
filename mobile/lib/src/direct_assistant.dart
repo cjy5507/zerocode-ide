@@ -3012,9 +3012,9 @@ class DirectAssistantService extends ChangeNotifier {
       'Opening an app with app_open only launches it and does not read private chats or data inside other apps; '
       'do not claim universal access to other apps. '
       'In the + menu under "${_words('page.connectApps')}", the person can '
-      '${_phone.platform == TargetPlatform.iOS ? 'import selected text or a photo, run a named iOS Shortcut' : 'bring selected text or a photo via Android Share or paste'}, '
-      'or—when publisher-configured and separately consented—preview recent Gmail headers or plain text locally; '
-      'nothing from those local previews is shared with you unless the person sends it.';
+      '${_phone.platform == TargetPlatform.iOS ? 'import selected text or a photo, run a named iOS Shortcut' : 'bring selected text or a photo via Android Share or paste'}'
+      '${_mailConfigured ? ', or, with a consent of its own, preview recent Gmail headers or plain text locally' : ''}; '
+      'nothing of it is shared with you unless the person sends it.';
 
   /// Only explicitly enabled, fixed style choices can accompany a PC message.
   /// Never send notes, names, soul text or the phone's conversation history.

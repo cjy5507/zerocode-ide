@@ -224,7 +224,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   const gmailState = () => {
     if (isPairedIde()) return "";
     const state = binding?.gmail;
-    return state === "connected" || state === "off" || state === "unconfigured" ? state : "";
+    return state === "connected" || state === "off" ? state : "";
   };
   // The installed app owns the catalog. Older bindings expose labels only.
   const appIdsFor = platform => {
@@ -1311,13 +1311,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const grantedAccess = on ? validAppPlatform(value.appAccess) : "";
     if (grantedAccess) binding.appAccess = grantedAccess;
     else delete binding.appAccess;
-    if ("gmail" in value) {
-      if (value.gmail === "connected" || value.gmail === "off" || value.gmail === "unconfigured") {
-        binding.gmail = value.gmail;
-      } else {
-        delete binding.gmail;
-      }
-    }
+    if ("gmail" in value) binding.gmail = value.gmail;
   }
 
   // Phone access, switched on the card over the chat or in the sheet. `tell`
@@ -3338,10 +3332,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!state) return null;
       const section = node("section", "work-app-section", node("h3", "work-group", t("apps.sectionGmail")));
       section.dataset.appGmail = state;
-      if (state === "unconfigured") {
-        section.append(node("p", "work-sub", t("apps.gmailUnconfigured")));
-        return section;
-      }
       if (!accessOn) {
         if (state === "connected") {
           section.append(node("p", "work-sub", t("apps.gmailConnectedOff")));

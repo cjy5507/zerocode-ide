@@ -973,9 +973,7 @@ void main() {
       expect(iosOffPrompt, contains('Connect apps'));
       expect(iosOffPrompt, contains('iOS Shortcut'));
       expect(iosOffPrompt, isNot(contains('Android Share')));
-      expect(iosOffPrompt, contains('publisher-configured'));
-      expect(iosOffPrompt, contains('separately consented'));
-      expect(iosOffPrompt, contains('Gmail'));
+      expect(iosOffPrompt, contains('with a consent of its own, preview recent Gmail'));
       expect((await AssistantThreadStore(vault).load()).threads.single.system, beforeGrant);
 
       // 3. Connect local Gmail preview: system prompt stays byte-for-byte IDENTICAL (never traces mailbox state or email).
@@ -997,7 +995,7 @@ void main() {
       expect(afterRevoke, isNot(contains('Connect apps')));
       expect(afterRevoke, isNot(contains('app_open')));
 
-      // 5. Android active page mentions Android Share (not iOS Shortcut) and also does not trace unconfigured vs connected.
+      // 5. Android active page mentions Android Share (not iOS Shortcut), and a build that cannot connect Gmail does not mention it.
       final android = await _makeService(
         provider,
         platform: TargetPlatform.android,
@@ -1011,6 +1009,7 @@ void main() {
       final androidPrompt = _systemOf(provider.asked.last);
       expect(androidPrompt, contains('Android Share'));
       expect(androidPrompt, isNot(contains('iOS Shortcut')));
+      expect(androidPrompt, isNot(contains('Gmail')));
       expect(androidPrompt, contains('does not read private chats'));
       expect(androidPrompt, contains('do not claim universal access'));
 

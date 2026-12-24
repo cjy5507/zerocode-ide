@@ -10404,7 +10404,7 @@ export async function testPhonePage(browser, ok) {
           shortcutStatus.includes("Open Notion") && (await sendReqs()).length === 0,
           JSON.stringify({ shortcutReqs, shortcutStatus, clearedOnEdit }));
 
-        // 8. Existing model shortcut_run confirmation card stays intact, and unconfigured Gmail shows publisher notice without client fields.
+        // 8. Existing model shortcut_run confirmation card stays intact, and a build that cannot connect Gmail does not mention it.
         await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
         await page.locator(".work-private .work-send").click();
@@ -10429,7 +10429,6 @@ export async function testPhonePage(browser, ok) {
           },
         });
         const askText = await page.locator('.work-ask[data-tool="shortcut_run"]').innerText();
-        // Also verify unconfigured Gmail shows publisher registration notice and zero client input fields.
         await page.locator(".work-private .work-editor .work-icon").first().click();
         await sheet.locator('[data-app-action="open"]').click();
         await page.clock.runFor(400);
@@ -10441,12 +10440,11 @@ export async function testPhonePage(browser, ok) {
           mobileAccess: false,
           assistant: { ...iosOn, key: "ios-k2", gmail: "unconfigured" },
         });
-        const unconfText = await sheet.locator('[data-app-gmail="unconfigured"]').innerText();
-        const unconfInputs = await sheet.locator('[data-app-gmail="unconfigured"] input, [data-app-gmail="unconfigured"] textarea, [data-app-gmail="unconfigured"] button').count();
-        ok("existing model shortcut_run card stays intact and unconfigured Gmail requires publisher registration with zero client fields",
+        const connectText = await sheet.innerText();
+        ok("existing model shortcut_run card stays intact, and a build that cannot connect Gmail does not mention it",
           askText.includes(await said(page, "tool.name.shortcut_run")) &&
-          unconfText.includes(await said(page, "apps.gmailUnconfigured")) &&
-          unconfInputs === 0 && !phone.faults.length, JSON.stringify({ askText, unconfText, unconfInputs, faults: phone.faults }));
+          connectText.includes(await said(page, "apps.sectionOpen")) && !connectText.includes("Gmail") &&
+          !phone.faults.length, JSON.stringify({ askText, connectText, faults: phone.faults }));
       } finally { await phone.close(); }
     });
 
