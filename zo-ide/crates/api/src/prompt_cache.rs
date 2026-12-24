@@ -685,19 +685,6 @@ pub fn attempt_for_session(session_id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The warm prefix each wire model still holds for `session_id`, read from
-/// the session's persisted state — the same file both provider paths write —
-/// so a caller that never holds the `PromptCache` instance (the turn host,
-/// deciding before the first request leaves) can still price a stay against
-/// a switch. Empty for a session that has not recorded a request.
-#[must_use]
-pub fn warm_prefixes_for_session(session_id: &str) -> BTreeMap<String, WarmPrefix> {
-    let paths = PromptCachePaths::for_session(session_id);
-    read_json::<TrackedPromptState>(&paths.session_state_path)
-        .map(|state| state.warm_prefixes)
-        .unwrap_or_default()
-}
-
 #[derive(Debug, Clone)]
 pub struct PromptCache {
     inner: Arc<Mutex<PromptCacheInner>>,
@@ -789,9 +776,8 @@ impl PromptCache {
         let mut inner = self.lock();
         adopt_peer_stats(&mut inner);
         let (trimmed_tokens, trim_quote) = withdraw_trim_credit(&mut inner);
-        let mut previous = inner.previous.take();
+        let previous = inner.previous.take();
         let mut current = TrackedPromptState::from_usage(request, usage);
-        current.carry_warm_prefixes(previous.as_mut(), request, usage);
 
         // `previous.message_hashes` — NOT a separate in-memory field — is the
         // basis for divergence comparison. This matters: `record_usage`
@@ -1011,17 +997,6 @@ struct TrackedPromptState {
     /// by a build without it must still load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     marker_roles: Vec<String>,
-    /// The warm prefix each wire model of this session still holds, keyed by
-    /// model — what a decision to stay or switch is worth in tokens. One
-    /// `previous` slot could not carry this: the moment the session moved
-    /// from A to B, A's numbers were overwritten, so a return to A (or a
-    /// switch-cost comparison between the two) had nothing to read. Carried
-    /// forward request to request and persisted with the rest of this state
-    /// for the same reason the hashes are (the non-Anthropic path rebuilds
-    /// `PromptCache` per request). `#[serde(default)]` so an older state
-    /// file loads with an empty table.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    warm_prefixes: BTreeMap<String, WarmPrefix>,
     /// The TTL label this request's conversation markers asked for
     /// ([`conversation_marker_ttl`]): how long the entries it wrote were to
     /// live, so the window the NEXT request's break is judged against
@@ -1034,38 +1009,6 @@ struct TrackedPromptState {
     /// so an older state file loads with none, which compares nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sent_prefixes: Vec<String>,
-}
-
-/// What one wire model still has cached for this session, as of the last
-/// request that went to it: the prefix the provider reported as read or
-/// written (so it is warm now), when that was, and the shortest TTL the
-/// request's markers asked for. `age < ttl` is the live test; the plan
-/// scorer prices staying against switching with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WarmPrefix {
-    /// `cache_read_input_tokens + cache_creation_input_tokens` of that
-    /// request — everything the provider holds for this prefix afterwards.
-    pub prefix_tokens: u32,
-    pub observed_at_unix_secs: u64,
-    pub ttl_secs: u64,
-}
-
-/// The lifetime a warm prefix is assumed to have when the request carried no
-/// TTL-bearing marker (the non-Anthropic encoders never serialize one):
-/// five minutes, the provider-neutral floor the r21 TTL study settled on for
-/// the rolling conversation markers. A marker that names a TTL wins.
-const DEFAULT_WARM_TTL_SECS: u64 = crate::cache_policy::CacheTtl::FiveMinutes.lifetime().as_secs();
-
-/// The shortest lifetime a request's markers asked for, in seconds: `"5m"`
-/// → 300, `"1h"` → 3600, a mixed `"5m+1h"` → the shorter (the conversation
-/// markers are the ones that expire first), no marker → the default above.
-fn warm_ttl_secs(marker_ttl_label: &str) -> u64 {
-    marker_ttl_label
-        .split('+')
-        .filter_map(crate::cache_policy::CacheTtl::from_label)
-        .map(|ttl| ttl.lifetime().as_secs())
-        .min()
-        .unwrap_or(DEFAULT_WARM_TTL_SECS)
 }
 
 impl TrackedPromptState {
@@ -1107,38 +1050,10 @@ impl TrackedPromptState {
             tool_names: request.tools.iter().flatten().map(|tool| tool.name.clone()).collect(),
             cache_breakpoints,
             marker_roles,
-            // Filled by the recorder from the previous state; a bare
-            // fingerprint knows no other model's prefix.
-            warm_prefixes: BTreeMap::new(),
             conversation_ttl: conversation_marker_ttl(&request.messages),
             // Filled by the recorder from what the client sent, when it said.
             sent_prefixes: Vec::new(),
         }
-    }
-
-    /// Carry every model's warm prefix forward from `previous` and refresh
-    /// this request's model with what the provider just reported: the table
-    /// outlives the request it was observed on, so a return to an earlier
-    /// model still finds that model's row.
-    fn carry_warm_prefixes(
-        &mut self,
-        previous: Option<&mut TrackedPromptState>,
-        request: &MessageRequest,
-        usage: &Usage,
-    ) {
-        if let Some(state) = previous {
-            self.warm_prefixes = std::mem::take(&mut state.warm_prefixes);
-        }
-        self.warm_prefixes.insert(
-            request.model.clone(),
-            WarmPrefix {
-                prefix_tokens: usage
-                    .cache_read_input_tokens
-                    .saturating_add(usage.cache_creation_input_tokens),
-                observed_at_unix_secs: self.observed_at_unix_secs,
-                ttl_secs: warm_ttl_secs(&self.conversation_ttl),
-            },
-        );
     }
 }
 
@@ -2104,7 +2019,7 @@ pub const PROMPT_CACHE_CAP_TRIM_MIN_IDLE_DAYS: u64 = 7;
 
 /// Root-level marker gating the sweep to roughly once per day; its mtime is
 /// the last sweep time and its body records the last outcome
-/// ([`SweepMarker`]) so `zo doctor` can attest what the janitor actually did
+/// ([`SweepMarker`]) so the store itself says what the janitor actually did
 /// — a silent `let _ =` sweep left 2,194 deletions with zero written
 /// evidence in adversarial review.
 const SWEEP_MARKER_FILE: &str = ".last-sweep";
@@ -2125,14 +2040,6 @@ pub struct SweepMarker {
     pub swept_at_unix_nanos: u128,
     pub removed: usize,
     pub kept: usize,
-}
-
-/// Read the sweep marker's recorded outcome, if the body parses. A marker
-/// from the touch-phase (empty) or an older build reads as `None`.
-#[must_use]
-pub fn read_sweep_marker(root: &Path) -> Option<SweepMarker> {
-    let bytes = fs::read(root.join(SWEEP_MARKER_FILE)).ok()?;
-    serde_json::from_slice(&bytes).ok()
 }
 
 /// Spawn the stale-session sweep on a background thread when the daily marker
@@ -2347,83 +2254,6 @@ fn sweep_stale_session_dirs(
         }
     }
     Ok(SweepOutcome { removed, kept })
-}
-
-/// Cache-health snapshot for `zo doctor`: the most recently active session's
-/// stats and break ledger, plus store-wide retention facts.
-#[derive(Debug, Clone)]
-pub struct PromptCacheDoctorSummary {
-    /// Sanitized directory name of the most recently active session.
-    pub session_dir_name: String,
-    pub stats: PromptCacheStats,
-    pub breaks: Vec<CacheBreakLedgerRow>,
-    /// Session directories currently in the store.
-    pub store_session_dirs: usize,
-    /// Age in days of the least recently active session directory.
-    pub store_oldest_days: Option<u64>,
-    /// The janitor's last attested outcome, if a sweep has completed on this
-    /// machine. `None` also covers a marker still in its touch-phase.
-    pub last_sweep: Option<SweepMarker>,
-}
-
-/// Read-only doctor probe over the prompt-cache store: locate the most
-/// recently active session (by `stats.json` mtime), load its stats and break
-/// ledger, and count store directories. `None` when the store does not exist
-/// or holds no session with stats. Touches nothing — safe for `--check`.
-#[must_use]
-pub fn doctor_cache_summary() -> Option<PromptCacheDoctorSummary> {
-    let root = base_cache_root();
-    let entries = fs::read_dir(&root).ok()?;
-    let now = SystemTime::now();
-    let mut store_session_dirs = 0usize;
-    let mut oldest: Option<SystemTime> = None;
-    let mut latest: Option<(SystemTime, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !metadata.file_type().is_dir() {
-            continue;
-        }
-        if entry.file_name().to_string_lossy().starts_with(SWEEPING_PREFIX) {
-            // A husk mid-delete is not a live session, and its mtime (bumped
-            // by the child deletions) would drag `store_oldest_days` younger.
-            continue;
-        }
-        store_session_dirs += 1;
-        let activity = fs::metadata(path.join("stats.json"))
-            .and_then(|stats| stats.modified())
-            .or_else(|_| metadata.modified())
-            .unwrap_or(now);
-        if oldest.is_none_or(|current| activity < current) {
-            oldest = Some(activity);
-        }
-        if path.join("stats.json").exists()
-            && latest.as_ref().is_none_or(|(current, _)| activity > *current)
-        {
-            latest = Some((activity, path));
-        }
-    }
-    let (_, session_dir) = latest?;
-    // A torn/unparseable stats.json (the writer is a non-atomic truncate)
-    // must not erase the store-wide findings with it — degrade to zeroed
-    // session stats (rendered as "no cache telemetry") instead of `None`.
-    let stats =
-        read_json::<PromptCacheStats>(&session_dir.join("stats.json")).unwrap_or_default();
-    Some(PromptCacheDoctorSummary {
-        session_dir_name: session_dir
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        stats,
-        breaks: read_break_ledger(&session_dir.join("breaks.jsonl")),
-        store_session_dirs,
-        store_oldest_days: oldest.and_then(|activity| {
-            now.duration_since(activity).ok().map(|age| age.as_secs() / 86_400)
-        }),
-        last_sweep: read_sweep_marker(&root),
-    })
 }
 
 /// One line of the per-request ledger (`requests.jsonl`): what one recorded
@@ -3582,8 +3412,8 @@ fn append_request_row(paths: &PromptCachePaths, row: &RequestLedgerRow) {
     let _ = core_types::paths::append_private_file(&paths.requests_path, line.as_bytes());
 }
 
-/// Read a request ledger (`requests.jsonl`), oldest first. Lossy in the same
-/// way as [`read_break_ledger`]: unparseable lines are skipped and a missing
+/// Read a request ledger (`requests.jsonl`), oldest first. Lossy like the
+/// break ledger's reader: unparseable lines are skipped and a missing
 /// file reads as empty — which is what every session recorded before this
 /// ledger existed looks like.
 #[must_use]
@@ -3796,13 +3626,7 @@ pub fn summarize_cache_ledger() -> CacheLedgerSummary {
                     .uncached_input_tokens
                     .saturating_add(stats.total_input_tokens);
             }
-            let Ok(text) = std::fs::read_to_string(session.join("breaks.jsonl")) else {
-                continue;
-            };
-            for line in text.lines() {
-                let Ok(row) = serde_json::from_str::<CacheBreakLedgerRow>(line) else {
-                    continue;
-                };
+            for row in read_break_ledger(&session.join("breaks.jsonl")) {
                 summary.rows += 1;
                 summary.tokens_lost = summary.tokens_lost.saturating_add(u64::from(row.token_drop));
                 let slot = axes.entry(break_row_axis(&row)).or_default();
@@ -4240,54 +4064,6 @@ mod tests {
     /// that mixed providers, 0 times out of 34, holding 32% of the requests
     /// those sessions actually made.
     ///
-    /// A model switch used to erase the previous model's numbers: one
-    /// `previous` slot, overwritten. The warm-prefix table keeps every
-    /// model's last observed prefix, carries it across a switch and across a
-    /// fresh instance (the non-Anthropic path), and reads back by session id
-    /// alone — which is how the turn host prices a stay against a switch.
-    #[test]
-    fn warm_prefixes_survive_a_model_switch_and_a_fresh_instance() {
-        let _env = test_env_lock();
-        let home = CacheHome::new("warm-prefixes");
-        let cache = PromptCache::new(home.session.clone());
-
-        // A: read 17,000 + wrote 3,000 under 5m markers.
-        let _ = cache.record_usage(&marked_request("a"), &plain_usage(3_000, 17_000, 2));
-        // B: a different model, cold — writes the whole prefix.
-        let mut to_b = marked_request("b");
-        to_b.model = "other-model".to_string();
-        let _ = cache.record_usage(&to_b, &plain_usage(20_000, 0, 2));
-
-        let warm = super::warm_prefixes_for_session(&home.session);
-        assert_eq!(warm.len(), 2, "both models keep their own row: {warm:?}");
-        assert_eq!(warm[TEST_MODEL].prefix_tokens, 20_000, "A's prefix survives the switch to B");
-        assert_eq!(warm[TEST_MODEL].ttl_secs, 300, "5m markers");
-        assert_eq!(warm["other-model"].prefix_tokens, 20_000);
-        assert!(warm["other-model"].observed_at_unix_secs >= warm[TEST_MODEL].observed_at_unix_secs);
-
-        // A fresh instance (the per-request path) carries the table forward,
-        // and a request with no marker takes the default lifetime.
-        let fresh = PromptCache::new(home.session.clone());
-        let mut to_c = sample_request("c");
-        to_c.model = "third-model".to_string();
-        let _ = fresh.record_usage(&to_c, &plain_usage(0, 0, 5));
-        let warm = super::warm_prefixes_for_session(&home.session);
-        assert_eq!(warm.len(), 3, "{warm:?}");
-        assert_eq!(warm["third-model"].ttl_secs, super::DEFAULT_WARM_TTL_SECS);
-        assert_eq!(warm[TEST_MODEL].prefix_tokens, 20_000, "untouched rows are carried, not dropped");
-
-        // A session that never recorded reads back empty, not an error.
-        assert!(super::warm_prefixes_for_session("no-such-session").is_empty());
-    }
-
-    /// The TTL mapping: the shortest marker wins, no marker means the default.
-    #[test]
-    fn a_warm_prefix_lives_as_long_as_its_shortest_marker() {
-        assert_eq!(super::warm_ttl_secs("1h"), 3600);
-        assert_eq!(super::warm_ttl_secs("5m+1h"), 300);
-        assert_eq!(super::warm_ttl_secs(""), super::DEFAULT_WARM_TTL_SECS);
-    }
-
     /// `requests.jsonl` is append-only from both writers, so its row count is
     /// the honest one — and this asserts the two agree, which is the same
     /// invariant `request_ledger_row_count_equals_tracked_requests` states for
@@ -6013,10 +5789,10 @@ mod tests {
         assert!(!marker.exists());
         super::maybe_spawn_stale_session_sweep(&paths);
         assert!(marker.exists(), "an armed sweep must leave the daily marker");
-        let attested = super::read_sweep_marker(&root)
+        let first_bytes = std::fs::read(&marker).expect("marker bytes");
+        let attested: super::SweepMarker = serde_json::from_slice(&first_bytes)
             .expect("the sweep must finish before a test can remove its cache root");
         assert_eq!(attested.removed, 0, "an empty store sweeps nothing");
-        let first_bytes = std::fs::read(&marker).expect("marker bytes");
 
         // Fresh marker → the gate short-circuits: neither a new touch nor a
         // new attestation may change the marker bytes.
@@ -6542,7 +6318,6 @@ mod tests {
             tool_names: Vec::new(),
             cache_breakpoints: Vec::new(),
             marker_roles: Vec::new(),
-            warm_prefixes: std::collections::BTreeMap::new(),
             conversation_ttl: String::new(),
             sent_prefixes: Vec::new(),
         };

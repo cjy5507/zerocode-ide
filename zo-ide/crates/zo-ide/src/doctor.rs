@@ -80,6 +80,7 @@ pub fn diagnose(cwd: &Path) -> DoctorReport {
     let model_finding = inspect_model(config.as_ref());
     let mcp_finding = inspect_mcp(config.as_ref(), config_finding.is_some());
     let second_brain_finding = config.as_ref().and_then(inspect_second_brain);
+    let ledger = api::summarize_cache_ledger();
     DoctorReport {
         findings: vec![
             inspect_claude_auth(),
@@ -92,8 +93,8 @@ pub fn diagnose(cwd: &Path) -> DoctorReport {
             }),
             mcp_finding,
             inspect_hook_env(),
-            inspect_prompt_cache(),
-            inspect_cache_anchor(),
+            inspect_prompt_cache(&ledger),
+            inspect_cache_anchor(&ledger),
         ]
         .into_iter()
         .chain(second_brain_finding)
@@ -137,8 +138,7 @@ fn inspect_second_brain(config: &runtime::RuntimeConfig) -> Option<Finding> {
 /// anyone can print, and it is deliberately a WARN rather than a FAIL: a
 /// machine's ledger accretes across every project and provider it ever ran,
 /// so one low session should not make `--doctor` claim the install is broken.
-fn inspect_prompt_cache() -> Finding {
-    let summary = api::summarize_cache_ledger();
+fn inspect_prompt_cache(summary: &api::CacheLedgerSummary) -> Finding {
     let Some(basis_points) = summary.cache_read_basis_points() else {
         return Finding {
             label: "Prompt cache".to_string(),
@@ -180,8 +180,7 @@ fn inspect_prompt_cache() -> Finding {
 /// way to observe it from outside a debugger — the 1,190-row defect that cost
 /// 149.9M tokens was found by inference and would have had to be re-found the
 /// same way to confirm the fix.
-fn inspect_cache_anchor() -> Finding {
-    let summary = api::summarize_cache_ledger();
+fn inspect_cache_anchor(summary: &api::CacheLedgerSummary) -> Finding {
     let Some(basis_points) = summary.anchor_reuse_basis_points() else {
         // "No verdict yet" is two different states and the reader has to be
         // able to tell them apart: a ledger where nothing has been RECORDED is
