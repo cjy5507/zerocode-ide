@@ -1,8 +1,8 @@
 //! REPL 본체 — stdin 단일 소유자와 턴 드라이버를 잇는 `select!` 상태기계.
 //!
-//! 터미널 상태를 절대 건드리지 않는다: raw mode 도 alt screen 도 없고, 시작과
-//! 끝에 bracketed-paste 모드 스위치(`ESC[?2004h`/`l`)만 낸다 — IDE 의 프롬프트
-//! 배달·붙여넣기 계약이 그 모드를 본다. 화면은 전부 [`Renderer`] 가 그린다.
+//! 터미널 상태를 절대 건드리지 않는다: raw mode 도 alt screen 도 없고, 입출력이
+//! 다 터미널일 때 시작과 끝에 bracketed-paste 모드 스위치(`ESC[?2004h`/`l`)만
+//! 낸다 — IDE 의 프롬프트 배달·붙여넣기 계약이 그 모드를 본다. 화면은 전부 [`Renderer`] 가 그린다.
 //!
 //! 한 턴의 배선은 `crate::session::turn_scaffold::TurnScaffold` 가 든다 —
 //! 이 파일과 [`crate::tui::app`] 이 같은 한 벌을 쓴다. `ChannelPrompter` + 권한
@@ -620,9 +620,11 @@ async fn run_frontend(
     headless_loop: Option<HeadlessLoop>,
 ) -> Result<HeadlessRunOutcome, Box<dyn std::error::Error>> {
     install_stderr_redirect(flags);
-    // 괄호 붙여넣기 모드는 사람의 터미널에 거는 것이다. JSON 계약은 첫 줄부터
-    // 파싱돼야 하므로 제어 시퀀스를 한 바이트도 내지 않는다.
-    let mut paste_mode = PasteModeGuard::enter(!flags.json);
+    // 괄호 붙여넣기 모드는 사람의 터미널에 거는 것이다. 파일이나 파이프로 가는
+    // 출력과 JSON 계약에는 제어 시퀀스를 한 바이트도 내지 않는다.
+    let mut paste_mode = PasteModeGuard::enter(
+        !flags.json && tools::stdin_is_terminal() && std::io::IsTerminal::is_terminal(&std::io::stdout()),
+    );
 
     let options = render_options(flags, &session);
     let input_source = options.input;

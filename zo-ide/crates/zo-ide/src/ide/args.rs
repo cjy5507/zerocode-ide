@@ -88,7 +88,7 @@ zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [-
                      with --teammate: continue this transcript instead of
                      starting fresh — a teammate re-cut after its pane closed
   --plain, -p        skip the interactive front-end and print the append-only
-                     transcript even on a terminal (same bytes as a pipe)
+                     transcript even on a terminal (what a pipe gets, in colour)
   --json             emit one JSON object per line instead of prose — the
                      contract another program drives a long run with. Implies
                      --plain; nothing is folded, summarized or coloured. The
@@ -174,7 +174,7 @@ pub struct RenderFlags {
     /// `run_loop::install_stderr_redirect` 참고.
     pub verbose_stderr: bool,
     /// 참이면 터미널에서도 대화형 프런트(`tui`) 대신 append-only 경로를 쓴다.
-    /// 파이프 골든과 같은 바이트를 사람이 눈으로 볼 때의 문이다.
+    /// 파이프 골든과 같은 글을 사람이 눈으로 볼 때의 문이다(터미널이라 색이 붙는다).
     pub plain: bool,
     /// 산문 대신 이벤트마다 JSON 한 줄. 사람이 아니라 프로그램이 읽는 출력이라
     /// 대화형 프런트를 켤 수 없다 — 파서가 `--plain` 을 함께 세운다.

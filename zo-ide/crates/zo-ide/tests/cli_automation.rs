@@ -1862,33 +1862,21 @@ async fn persistent_multi_turn_split_text_blocks_do_not_merge_prior_turn_into_la
     assert_eq!(fs::read(&output).unwrap(), br#"{"count":2}"#);
 }
 
+/// `zo -p … > answer.txt`: no colour and no paste-mode switch in the file, and
+/// the answer stands under zo's own name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plain_mode_restores_paste_mode_when_finalize_run_fails() {
+async fn plain_output_that_is_not_a_terminal_holds_no_escape() {
     let f = Fixture::new();
-    let schema = f.cwd.join("schema.json");
-    let output = f.cwd.join("answer.json");
-    fs::write(
-        &schema,
-        json!({"type": "object", "properties": {"count": {"type": "integer"}}, "required": ["count"]})
-            .to_string(),
-    )
-    .unwrap();
-    fs::write(&output, "prior").unwrap();
-    let service = ScriptedAnthropicService::text(r#"{"count":"wrong"}"#).await.unwrap();
-    let args = [
-        "--plain", "--model", "claude-sonnet-4-6", "--permission-mode", "read-only",
-        "--output-schema", schema.to_str().unwrap(), "--last-message", output.to_str().unwrap(),
-        "return invalid json",
-    ];
-    let result = f.run(&args, "", Some(&service)).await;
-    failed(&result, "does not match output schema");
-    assert_eq!(fs::read_to_string(&output).unwrap(), "prior");
+    let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+    let mut args = OPTIONS.to_vec();
+    args.push("plain question");
+    let mut command = f.command(&args, Some(&service));
+    command.env_remove("NO_COLOR");
+    let result = Fixture::run_command(command, "").await;
+    success(&result);
     let stdout = String::from_utf8_lossy(&result.stdout);
-    let on = stdout.find("\u{1b}[?2004h").expect("plain mode enables bracketed paste");
-    let off = stdout
-        .rfind("\u{1b}[?2004l")
-        .expect("plain mode must restore bracketed paste on finalize_run error");
-    assert!(off > on, "PASTE_MODE_OFF must follow PASTE_MODE_ON: {stdout:?}");
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(stdout.contains("\nzo\nfixture answer\n"), "{stdout:?}");
 }
 
 #[cfg(unix)]
