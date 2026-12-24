@@ -3376,18 +3376,19 @@ impl ChatGptStream {
     }
 
     /// Open the next connection of the bundle. The open counts toward the ceiling
-    /// as well: it is cut to what the bundle has left.
+    /// as well: it is cut to what the bundle has left, and with nothing left no
+    /// request goes out, since nobody would wait for its answer.
     async fn open_bundle_connection(&self) -> Result<ChatGptTransport, ApiError> {
         let left = self
             .bundle_remaining()
             .unwrap_or(self.client.max_restart_wallclock);
-        match tokio::time::timeout(left, self.client.open_transport(&self.request, false)).await {
-            Ok(opened) => opened,
-            Err(_elapsed) => Err(ApiError::stream_startup_no_progress(
-                left,
-                &self.bundle_summary(),
-            )),
+        let out_of_time = || ApiError::stream_startup_no_progress(left, &self.bundle_summary());
+        if left.is_zero() {
+            return Err(out_of_time());
         }
+        tokio::time::timeout(left, self.client.open_transport(&self.request, false))
+            .await
+            .unwrap_or_else(|_elapsed| Err(out_of_time()))
     }
 
     fn can_restart(&self, error: &ApiError) -> bool {
