@@ -1214,7 +1214,7 @@ fn handle_slash<W: Write>(
             }
             SlashOutcome::Continue
         }
-        // 파이프가 들지 않는 여섯 — 이유는 [`Slash::handled_in_pipe`] 에 적혀
+        // 파이프가 들지 않는 명령들 — 이유는 [`Slash::handled_in_pipe`] 에 적혀
         // 있고, `/help` 목록도 그 술어를 읽는다(아래 테스트가 묶어 둔다).
         // 여기를 `_` 로 두지 않는 것은 명령이 늘 때 컴파일러가 답을 받아 내게
         // 하기 위해서다.
@@ -1312,12 +1312,14 @@ fn unlisted_command<W: Write>(
     }
 }
 
-/// zo 가 들지 않는 슬래시 — 한 문구로만 답한다.
+/// 이 화면이 들지 않는 슬래시 — zo 의 명령이면 어디서 되는지, 아니면 없다고 답한다.
 fn unknown_command<W: Write>(renderer: &mut Renderer<W>, name: &str) -> SlashOutcome {
-    note(
-        renderer,
-        &format!("/{name} 는 zo 에 없습니다 — zerocode IDE 에서 하세요 (/help)"),
-    );
+    let answer = if Slash::from_word(name).is_some() {
+        format!("/{name} 는 대화형 화면에서만 됩니다 — 터미널에서 zo 를 열어 쓰세요 (/help)")
+    } else {
+        format!("/{name} 라는 명령은 없습니다 (/help)")
+    };
+    note(renderer, &answer);
     SlashOutcome::Continue
 }
 
@@ -2719,6 +2721,25 @@ mod tests {
                 command.name()
             );
         }
+    }
+
+    /// `/plan`, `/new` and the others that need the interactive screen were
+    /// answered "not in zo", as a typo is.
+    #[test]
+    fn a_command_of_the_interactive_screen_is_not_called_missing() {
+        let answer = |word: &str| -> String {
+            let mut written = Vec::new();
+            {
+                let mut renderer = super::Renderer::new(&mut written, super::RenderOptions::default());
+                let _ = super::unknown_command(&mut renderer, word);
+            }
+            String::from_utf8_lossy(&written).into_owned()
+        };
+        for command in Slash::CATALOG.iter().filter(|command| !command.handled_in_pipe()) {
+            let said = answer(command.word());
+            assert!(said.contains("대화형 화면에서만"), "{said:?}");
+        }
+        assert!(answer("plann").contains("라는 명령은 없습니다"));
     }
 
     /// Criterion 9: on the plain screen `/theme` prints the theme a start
