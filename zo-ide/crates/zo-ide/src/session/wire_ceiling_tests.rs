@@ -229,7 +229,6 @@ async fn turn_on(base_url: String, messages: Vec<ConversationMessage>) -> Outcom
         GlobalToolRegistry::builtin(),
         None,
         None,
-        None,
     );
     let mut session = Session::new();
     session.messages = Arc::new(messages);

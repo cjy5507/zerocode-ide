@@ -1153,7 +1153,6 @@ async fn stream_message_from_env_uses_local_base_url_smoke() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         })
         .await
         .expect("env-backed local stream should start");
@@ -1536,7 +1535,6 @@ fn sample_request(stream: bool) -> MessageRequest {
         thinking: None,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 

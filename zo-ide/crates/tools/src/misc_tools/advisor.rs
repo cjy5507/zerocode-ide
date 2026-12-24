@@ -166,7 +166,6 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
         thinking,
         output_config: None,
         effort: resolved_effort,
-        effort_band_ceiling: None,
     };
     let cancel_watch = ctx
         .tool_cancel_signal()
@@ -916,7 +915,6 @@ mod tests {
                 thinking: None,
                 output_config: None,
                 effort: None,
-                effort_band_ceiling: None,
             };
             let answer = api::sync_bridge::run_blocking(answer_on_a_live_login(
                 &mut client,

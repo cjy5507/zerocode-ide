@@ -38,7 +38,6 @@ impl TurnHarness {
         allowed_tools: Option<AllowedToolSet>,
         thinking: Option<api::ThinkingConfig>,
         named_effort: Option<api::EffortLevel>,
-        effort_band_ceiling: Option<api::EffortLevel>,
         active_effort: Option<tokio::sync::watch::Sender<Option<api::EffortLevel>>>,
     ) -> Arc<LiveAsyncApiClient> {
         let api_client = runtime.api_client();
@@ -51,7 +50,6 @@ impl TurnHarness {
             api_client.tool_registry(),
             thinking,
             named_effort,
-            effort_band_ceiling,
         )
         .with_cost_session(&runtime.session().session_id);
         if let Some(tx) = active_effort {

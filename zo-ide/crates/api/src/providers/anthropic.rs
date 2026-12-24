@@ -92,24 +92,8 @@ fn normalize_thinking_for_wire(request: &MessageRequest) -> WireRequest<'_> {
 
     // Decide the effort for an adaptive model. Priority: an explicit
     // provider-neutral effort, else a legacy budget mapped to a level.
-    //
-    // `effort_band_ceiling` marks a dynamic band (Smart mode) rather than a
-    // static pin: `level` is the floor (Xhigh), resolved per-request to a
-    // concrete level BEFORE `anthropic_for_model` below. This is the only
-    // way an escalated request ever reaches Anthropic's true `max` ceiling —
-    // `anthropic_for_model` permanently clamps the provider-neutral `Ultra`
-    // variant down to `Xhigh`, so the resolver must hand it a named `Max`
-    // instead when a heavy turn escalates.
     let effort = match request.reasoning_request() {
-        ReasoningRequest::Effort(level) => Some(match request.effort_band_ceiling {
-            Some(ceiling) => super::resolve_effort_band(
-                level,
-                ceiling,
-                &request.model,
-                super::band_difficulty_for_request(request),
-            ),
-            None => level,
-        }),
+        ReasoningRequest::Effort(level) => Some(level),
         ReasoningRequest::BudgetTokens(budget) => Some(super::effort_level_for_budget(budget)),
         ReasoningRequest::Auto => None,
     };
@@ -1932,8 +1916,8 @@ impl AnthropicClient {
         // request ledger: every rewrite `wire_body` made (thinking stripped, the
         // served model id, a gateway's body) comes after the fingerprints the ledger
         // otherwise judges a break by were taken from `request`. The effort
-        // goes with them for the same reason: a Smart band picks its level in
-        // `normalize_thinking_for_wire`, after `request` was built. Noted on
+        // goes with them for the same reason: `normalize_thinking_for_wire` clamps
+        // it to what the model accepts, after `request` was built. Noted on
         // every attempt, as before: a retry's deposit keeps its place among
         // the few the ledger holds.
         if let Some(prompt_cache) = &self.prompt_cache {

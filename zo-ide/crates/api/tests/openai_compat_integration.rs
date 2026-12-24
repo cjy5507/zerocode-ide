@@ -714,7 +714,6 @@ fn sample_request(stream: bool) -> MessageRequest {
         thinking: None,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 

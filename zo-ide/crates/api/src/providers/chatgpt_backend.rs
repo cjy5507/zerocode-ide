@@ -199,26 +199,7 @@ pub(crate) fn build_responses_body(
         // Use the user's requested reasoning tier as-is on GPT's scale. `/fast`
         // is a serving-priority signal (service_tier), not a reasoning-effort
         // ceiling, so explicit top-tier requests must remain top-tier.
-        //
-        // `effort_band_ceiling` marks a DYNAMIC band rather than a static pin
-        // (Smart mode): `level` is the band floor (Xhigh), and the shared
-        // resolver picks the concrete per-request rung — from this request's
-        // own difficulty signals — BEFORE the per-model `gpt_for_model`
-        // projection, so the rest of this function (and `explicit_top_effort`
-        // above, keyed off the still-Xhigh `reasoning_request`) treats the
-        // result exactly as if it had been the named effort all along.
-        ReasoningRequest::Effort(level) => {
-            let level = match request.effort_band_ceiling {
-                Some(ceiling) => super::resolve_effort_band(
-                    level,
-                    ceiling,
-                    &request.model,
-                    super::band_difficulty_for_request(request),
-                ),
-                None => level,
-            };
-            Some(level.gpt_for_model(&request.model))
-        }
+        ReasoningRequest::Effort(level) => Some(level.gpt_for_model(&request.model)),
         ReasoningRequest::BudgetTokens(budget) => {
             Some(super::effort_level_for_budget(budget).gpt_for_model(&request.model))
         }
@@ -252,13 +233,12 @@ pub(crate) fn build_responses_body(
     // reconstruct it from months of transcripts.
     let effort = empty_retry_deescalation(request, effort, explicit_top_effort);
     // gpt-5.6-luna effort contract (user-set, 2026-07-13): luna runs at
-    // `xhigh` or above. Applied LAST — after band resolution, dynamic effort,
-    // and the empty-retry de-escalation — so nothing steps a luna request
-    // back below the floor. `ultra` clamps to `max`: luna's endpoint tops out
-    // at `max` (its models-cache entry lists no `ultra` level, unlike
-    // sol/terra). The floor deliberately overrides the de-escalation above
-    // for luna; the fast-tier model is cheap enough that a top-effort retry
-    // beats a below-contract one.
+    // `xhigh` or above. Applied LAST — after the empty-retry de-escalation —
+    // so nothing steps a luna request back below the floor. `ultra` clamps to
+    // `max`: luna's endpoint tops out at `max` (its models-cache entry lists
+    // no `ultra` level, unlike sol/terra). The floor deliberately overrides the
+    // de-escalation above for luna; the fast-tier model is cheap enough that a
+    // top-effort retry beats a below-contract one.
     let effort = if crate::types::model_id_matches_family(&model_id, "gpt-5.6-luna") {
         // A floor applies to the absent case too. Now that an unspecified tier
         // sends no effort at all, `map` alone would let luna run at whatever its
@@ -430,10 +410,9 @@ const EMPTY_RETRY_AUTO_EFFORT: &str = "medium";
 /// `medium`, and `medium` drops to `low`. Never escalates.
 ///
 /// The `"ultra"` arm closes a wildcard cliff: without it, `"ultra"` fell
-/// through to the `_ => "low"` catch-all — a 5-rung drop. It is reachable
-/// through an explicit or budget-derived `ultra` whenever that request is not
-/// `explicit_top_effort` (band picks are still protected today, so this arm is
-/// defense in depth rather than currently load-bearing).
+/// through to the `_ => "low"` catch-all — a 5-rung drop. No level is sent as
+/// `ultra` today ([`crate::types::EffortLevel::gpt_for_model`]), so this arm is
+/// defense in depth rather than currently load-bearing.
 fn de_escalated_effort(effort: &'static str) -> &'static str {
     match effort {
         "ultra" => "max",
@@ -3607,11 +3586,7 @@ fn is_terminal_stream_failure(error: &ApiError) -> bool {
 /// for no more than that already, or leaves the effort to the model.
 fn deescalated_recovery_request(request: &MessageRequest) -> Option<MessageRequest> {
     let asked = match request.reasoning_request() {
-        // What a band asks for is the rung it picks for this request, not its top.
-        ReasoningRequest::Effort(level) => request.effort_band_ceiling.map_or(level, |ceiling| {
-            let difficulty = super::band_difficulty_for_request(request);
-            super::resolve_effort_band(level, ceiling, &request.model, difficulty)
-        }),
+        ReasoningRequest::Effort(level) => level,
         ReasoningRequest::BudgetTokens(budget) => super::effort_level_for_budget(budget),
         ReasoningRequest::Auto => return None,
     };
@@ -3627,12 +3602,6 @@ fn deescalated_recovery_request(request: &MessageRequest) -> Option<MessageReque
     }
     let mut next = request.clone();
     next.effort = Some(lower);
-    // A banded request's floor (Xhigh) just got forced down to a static High
-    // above — clear the ceiling too, or the leftover band would let the wire
-    // seam's `resolve_effort_band` re-escalate this deliberately-deescalated
-    // recovery attempt right back past High on a heavy-intent/large-context
-    // signal, undoing the point of this function.
-    next.effort_band_ceiling = None;
     next.thinking = None;
     next.output_config = None;
     Some(next)

@@ -33,7 +33,6 @@ fn request(
         thinking,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 
@@ -529,7 +528,6 @@ fn request_with_model(model: &str, budget: Option<u32>) -> MessageRequest {
         thinking: budget.map(ThinkingConfig::enabled),
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 
@@ -651,14 +649,6 @@ fn gpt56_sol_projects_internal_top_efforts_to_the_supported_wire_ceiling() {
         let body = build_responses_request(&req, "i", true);
         assert_eq!(body["reasoning"]["effort"], json!("max"), "{level:?}");
     }
-
-    let long_ask = "word ".repeat(150);
-    let smart = banded_request(
-        "gpt-5.6-sol",
-        &format!("please refactor this module. {long_ask}"),
-    );
-    let body = build_responses_request(&smart, "i", true);
-    assert_eq!(body["reasoning"]["effort"], json!("max"), "Smart");
 }
 
 #[test]
@@ -889,20 +879,6 @@ fn terminal_stream_recovery_deliberately_deescalates_ultra() {
     assert!(recovered.thinking.is_none());
 }
 
-#[test]
-fn terminal_stream_recovery_clears_the_band_ceiling_so_it_cannot_re_escalate() {
-    // A banded (Smart-mode) request's floor gets forced down to a static
-    // High above; if `effort_band_ceiling` survived the clone, the wire seam
-    // would run `resolve_effort_band` again and could re-escalate a heavy
-    // turn right back past the deliberate de-escalation.
-    let req = banded_request("gpt-5.6-sol", "please refactor this module");
-    let recovered = deescalated_recovery_request(&req).expect("a band has a lower effort");
-    assert_eq!(recovered.effort, Some(crate::types::EffortLevel::High));
-    assert_eq!(recovered.effort_band_ceiling, None);
-    let body = build_responses_request(&recovered, "i", false);
-    assert_eq!(body["reasoning"]["effort"], json!("high"));
-}
-
 /// With no explicit tier, nothing is sent and the model picks its own.
 ///
 /// A host-side ladder used to fill this in from a keyword table and message
@@ -942,72 +918,6 @@ fn explicit_effort_still_reaches_the_wire() {
     request.effort = Some(EffortLevel::High);
     let body = build_responses_request(&request, "i", false);
     assert_eq!(body["reasoning"]["effort"], json!("high"));
-}
-
-fn banded_request(model: &str, text: &str) -> MessageRequest {
-    MessageRequest {
-        model: model.into(),
-        max_tokens: 1000,
-        messages: vec![InputMessage::user_text(text)],
-        system: None,
-        tools: None,
-        tool_choice: None,
-        stream: true,
-        thinking: None,
-        output_config: None,
-        effort: Some(crate::types::EffortLevel::Xhigh),
-        effort_band_ceiling: Some(crate::types::EffortLevel::Max),
-    }
-}
-
-#[test]
-fn banded_request_never_leaks_internal_top_rungs_after_gpt_projection() {
-    // Smart mode: MessageRequest.effort carries the floor (Xhigh) and
-    // effort_band_ceiling carries the ceiling (Max) — build_responses_request
-    // resolves the band BEFORE gpt_for_model. The band is what makes the wire
-    // value move: a trivial ask sits at the floor and a heavy one escalates,
-    // which is only observable now that the top rung is no longer flattened
-    // into `xhigh`.
-    let trivial = banded_request("gpt-5.6-sol", "hi");
-    let body = build_responses_request(&trivial, "i", true);
-    assert_eq!(body["reasoning"]["effort"], json!("xhigh"));
-
-    let one_signal = banded_request("gpt-5.6-sol", "please refactor this module");
-    let body = build_responses_request(&one_signal, "i", true);
-    assert_eq!(body["reasoning"]["effort"], json!("max"));
-
-    let long_ask = "word ".repeat(150);
-    let two_signal = banded_request(
-        "gpt-5.6-sol",
-        &format!("please refactor this module. {long_ask}"),
-    );
-    let body = build_responses_request(&two_signal, "i", true);
-    assert_eq!(body["reasoning"]["effort"], json!("max"));
-
-    // Luna's own ceiling is Max too, so the heavy rung lands identically.
-    let two_signal_luna = banded_request(
-        "gpt-5.6-luna",
-        &format!("please refactor this module. {long_ask}"),
-    );
-    let body = build_responses_request(&two_signal_luna, "i", true);
-    assert_eq!(body["reasoning"]["effort"], json!("max"));
-}
-
-#[test]
-fn banded_request_stays_explicit_top_effort_protected_under_empty_response_pressure() {
-    // The floor is Xhigh, so explicit_top_effort still fires for a banded
-    // request (it IS a user top-mode contract) — an empty-response retry must
-    // not de-escalate a band pick, even though it resolves per-request.
-    let mut heavy = banded_request("gpt-5.6-sol", "please refactor this module");
-    heavy.system = Some(crate::types::system_from_string(
-        "[zo:empty-response-retry] previous attempt produced no output",
-    ));
-    let body = build_responses_request(&heavy, "i", true);
-    assert_eq!(
-        body["reasoning"]["effort"],
-        json!("max"),
-        "band pick must not be de-escalated by empty-response retry pressure"
-    );
 }
 
 /// The live shape: the runtime persists its reminders as a trailing `System`
@@ -1977,14 +1887,6 @@ fn a_request_at_high_effort_or_below_has_no_lower_effort_to_ask_at() {
         request.effort = effort;
         assert!(deescalated_recovery_request(&request).is_none(), "{model} {effort:?}");
     }
-    // A band is judged by the rung that goes out, not by its top.
-    let easy = banded_request("gpt-5.6-luna", "hi");
-    assert_eq!(build_responses_request(&easy, "i", true)["reasoning"]["effort"], json!("xhigh"));
-    assert!(deescalated_recovery_request(&easy).is_none());
-    let hard = banded_request("gpt-5.6-luna", "please refactor this module");
-    let last = deescalated_recovery_request(&hard).expect("a harder ask goes out above the floor");
-    assert_eq!(build_responses_request(&hard, "i", true)["reasoning"]["effort"], json!("max"));
-    assert_eq!(build_responses_request(&last, "i", true)["reasoning"]["effort"], json!("xhigh"));
 }
 
 /// The notice of the last try names the effort that goes out, the floor of
@@ -6094,7 +5996,6 @@ async fn user_agent_versions_compared_live() {
         thinking: None,
         output_config: None,
         effort: Some(EffortLevel::Low),
-        effort_band_ceiling: None,
     };
     let mut sink = std::fs::OpenOptions::new()
         .create(true)
@@ -6165,7 +6066,6 @@ async fn the_system_text_at_the_head_is_read_from_the_cache_live() {
         thinking: None,
         output_config: None,
         effort: Some(EffortLevel::Low),
-        effort_band_ceiling: None,
     };
     let first = measure_one(&client, &request).await;
     eprintln!("[head] first {first}");

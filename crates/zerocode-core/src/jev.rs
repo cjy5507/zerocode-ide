@@ -2171,8 +2171,8 @@ pub const ZO_STEP_EFFORT_AGREEMENT_FLOOR_PERMILLE: u16 = 800;
 
 /// zo's step effort governor: the band of a step inside the turn — read as
 /// the complexity of the turn's words, with the step's counts beside them —
-/// so a request may spend a rung less on a routine step and a rung more on a
-/// stuck one (docs/design/zo-step-effort-governor-20260921.md, t-5633).
+/// so a request may spend a rung less on a routine step
+/// (docs/design/zo-step-effort-governor-20260921.md, t-5633).
 ///
 /// The seat is asked only where the governor's own table is unsure — a
 /// read-only batch that is also slipping — or once every few steps; its

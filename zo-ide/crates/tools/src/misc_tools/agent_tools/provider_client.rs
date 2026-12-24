@@ -874,10 +874,7 @@ fn record_output_sample_into(
 /// ships with a tiny default thinking allowance. Above `Max`'s `24_000` preset
 /// so a budget-derived comparison — which can never itself reach `Ultra`,
 /// `api::effort_level_for_budget` has no such arm — still never outranks the
-/// named tier in [`merge_route_effort`]. Mirrors the CLI's
-/// `Effort::Smart::budget()` preset (`28_000`, unchanged by the P9
-/// `Ultracode` → `Smart` rename), the codebase's existing convention for
-/// this exact number.
+/// named tier in [`merge_route_effort`].
 const ROUTE_EFFORT_MIN_BUDGET_TOKENS: u32 = 28_000;
 
 /// The reasoning floor a route-recommended named effort implies: that tier's
@@ -1187,7 +1184,6 @@ impl ProviderRuntimeClient {
             // by RANK, never displaced by a budget-derived level that ranks
             // lower — see `merge_route_effort`.
             effort: merge_route_effort(route_effort, effort_budget.map(api::effort_level_for_budget)),
-            effort_band_ceiling: None,
         };
 
         let effective_effort_label = message_request

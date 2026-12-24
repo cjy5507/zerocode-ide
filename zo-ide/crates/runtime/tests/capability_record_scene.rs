@@ -190,7 +190,7 @@ fn request(messages: Vec<InputMessage>) -> MessageRequest {
     MessageRequest {
         model: MODEL.to_string(), max_tokens: 64, messages, system: None, tools: None,
         tool_choice: None, stream: false, thinking: None, output_config: None,
-        effort: None, effort_band_ceiling: None,
+        effort: None,
     }
 }
 

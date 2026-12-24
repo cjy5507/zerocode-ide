@@ -1359,7 +1359,7 @@ fn smart_carries_its_old_ultracode_name() {
     assert_eq!(Effort::from_token("smart"), Some(Effort::Smart));
     // 원문 꼬리(`+ parallel agent orchestration`)는 zo-ide 가 spawn 을 끄므로
     // 화면에서 뺐다 — 그 판정은 `app::effort_description` 에 산다.
-    assert!(Effort::Smart.description().contains("dynamic top band"));
+    assert!(Effort::Smart.description().contains("recommended level: xhigh"));
 }
 
 // ============================================================================

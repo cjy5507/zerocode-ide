@@ -108,7 +108,6 @@ fn request(messages: Vec<InputMessage>, thinking: Option<api::ThinkingConfig>) -
         thinking,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 

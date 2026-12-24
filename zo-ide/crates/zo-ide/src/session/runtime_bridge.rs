@@ -111,7 +111,6 @@ impl From<RuntimeBridgeError> for RuntimeError {
 
 /// Build the wire-level [`MessageRequest`] for one runtime turn.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
 pub fn build_message_request(
     request: &ApiRequest,
     model: &str,
@@ -120,7 +119,6 @@ pub fn build_message_request(
     tool_registry: &GlobalToolRegistry,
     thinking: Option<api::ThinkingConfig>,
     named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
 ) -> MessageRequest {
     // Per-turn wire-model override (refusal → Opus 4.8 fallback). Only the wire
     // model id and its `max_tokens` change; the bound Anthropic client is
@@ -190,18 +188,12 @@ pub fn build_message_request(
         .filter(|&budget| budget > 0);
     // The step governor's effort for THIS request, when it decided one, else
     // the turn's (`request_effort`).
-    let requested = request_effort(request, named_effort, effort_band_ceiling, configured_budget);
-    let (named_effort, effort_band_ceiling) = (requested.named, requested.band_ceiling);
+    let requested = request_effort(request, named_effort, configured_budget);
     let thinking = requested.budget.map_or(thinking, |b| Some(api::ThinkingConfig::enabled(b)));
     // Preserve a named preset independently of its legacy numeric budget while
     // still allowing that budget to raise a lower named tier. The merge is a
-    // tier maximum, so a budget can never lower explicit Ultra — EXCEPT when
-    // `effort_band_ceiling` is Some (Smart mode): the merge is bypassed
-    // entirely, or Smart's ever-present 28k legacy budget would derive a Max
-    // floor (rank 4) that outranks the intended Xhigh band floor (rank 3),
-    // silently re-pinning static Max and destroying the whole point of the
-    // dynamic band.
-    let effort = effort_with_budget_floor(named_effort, requested.budget, effort_band_ceiling);
+    // tier maximum, so a budget can never lower explicit Ultra.
+    let effort = effort_with_budget_floor(requested.named, requested.budget);
 
     MessageRequest {
         model: wire_model.clone(),
@@ -219,59 +211,43 @@ pub fn build_message_request(
         thinking,
         output_config: None,
         effort,
-        effort_band_ceiling,
     }
 }
 
-/// Resolve the concrete effort level this wire request will carry after
-/// dynamic-band selection (`resolve_effort_band`) and model-ceiling clamping
-/// (`effective_effort_for_model`).
+/// The effort level this wire request will carry once it is clamped to what
+/// the model accepts (`effective_effort_for_model`).
 #[must_use]
 pub(crate) fn resolved_wire_effort(wire: &MessageRequest) -> Option<api::EffortLevel> {
-    let level = wire.effort?;
-    let picked = match wire.effort_band_ceiling {
-        Some(ceiling) => api::resolve_effort_band(
-            level,
-            ceiling,
-            &wire.model,
-            api::band_difficulty_for_request(wire),
-        ),
-        None => level,
-    };
-    Some(api::effective_effort_for_model(picked, &wire.model))
+    wire.effort.map(|level| api::effective_effort_for_model(level, &wire.model))
 }
 
 /// The effort a request goes out with: the turn's own, or — when the step
 /// effort governor decided one for this request
-/// (`ApiRequest::effort_step`) — the governor's level and band ceiling, with
-/// the legacy thinking budget re-sized from the ladder preset that sends
+/// (`ApiRequest::effort_step`) — the governor's level, with the
+/// legacy thinking budget re-sized from the ladder preset that sends
 /// that level (`Effort::for_level`). Re-sizing is what lets a step go DOWN:
 /// the budget merge below is a maximum, and the turn's own budget would
 /// otherwise raise a lowered level straight back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RequestEffort {
     pub(crate) named: Option<api::EffortLevel>,
-    pub(crate) band_ceiling: Option<api::EffortLevel>,
     pub(crate) budget: Option<u32>,
 }
 
 pub(crate) fn request_effort(
     request: &ApiRequest,
     named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
     configured_budget: Option<u32>,
 ) -> RequestEffort {
     let mut resolved = match request.effort_step {
         Some(step) => RequestEffort {
             named: Some(step.effort),
-            band_ceiling: step.band_ceiling,
             budget: configured_budget
                 .and_then(|_| crate::effort::Effort::for_level(step.effort))
                 .map(crate::effort::Effort::budget),
         },
         None => RequestEffort {
             named: named_effort,
-            band_ceiling: effort_band_ceiling,
             budget: configured_budget,
         },
     };
@@ -279,11 +255,6 @@ pub(crate) fn request_effort(
         if let Some(named) = resolved.named {
             if named.rung() > ceiling.rung() {
                 resolved.named = Some(ceiling);
-            }
-        }
-        if let Some(band_ceiling) = resolved.band_ceiling {
-            if band_ceiling.rung() > ceiling.rung() {
-                resolved.band_ceiling = Some(ceiling);
             }
         }
         if let Some(budget) = resolved.budget {
@@ -299,19 +270,10 @@ pub(crate) fn request_effort(
 
 /// Merge an explicit named tier with a budget-derived escalation floor.
 /// Named Ultra remains the top tier; lower named tiers may be raised.
-///
-/// `effort_band_ceiling: Some(_)` (Smart mode) bypasses the merge entirely
-/// and returns `named` untouched: `named` is the band's FLOOR (Xhigh), and
-/// the budget-derived floor must never displace it — see the call site doc
-/// in [`build_message_request`] for why.
 pub(crate) fn effort_with_budget_floor(
     named: Option<api::EffortLevel>,
     effective_budget: Option<u32>,
-    effort_band_ceiling: Option<api::EffortLevel>,
 ) -> Option<api::EffortLevel> {
-    if effort_band_ceiling.is_some() {
-        return named;
-    }
     let budget_level = effective_budget.map(api::effort_level_for_budget);
     match (named, budget_level) {
         (Some(named), Some(budget)) if api::effort_rank(budget) > api::effort_rank(named) => {
@@ -372,10 +334,6 @@ pub struct LiveAsyncApiClient {
     tool_registry: GlobalToolRegistry,
     thinking: Option<api::ThinkingConfig>,
     named_effort: Option<api::EffortLevel>,
-    /// `Some(ceiling)` when `named_effort` is Smart's dynamic-band floor
-    /// (Xhigh) rather than a static pin — threaded straight through to
-    /// [`build_message_request`] every request this client builds.
-    effort_band_ceiling: Option<api::EffortLevel>,
     /// How often a request held for its Claude login looks for one
     /// ([`api::CLAUDE_LOGIN_LOOK_EVERY`]; a test shortens it).
     login_look_every: std::time::Duration,
@@ -408,7 +366,6 @@ impl LiveAsyncApiClient {
         tool_registry: GlobalToolRegistry,
         thinking: Option<api::ThinkingConfig>,
         named_effort: Option<api::EffortLevel>,
-        effort_band_ceiling: Option<api::EffortLevel>,
     ) -> Self {
         Self {
             client,
@@ -419,7 +376,6 @@ impl LiveAsyncApiClient {
             tool_registry,
             thinking,
             named_effort,
-            effort_band_ceiling,
             login_look_every: api::CLAUDE_LOGIN_LOOK_EVERY,
             attendance: None,
             active_effort_tx: None,
@@ -493,7 +449,6 @@ impl AsyncApiClient for LiveAsyncApiClient {
                 let tool_registry = self.tool_registry.clone();
                 let thinking = self.thinking.clone();
                 let named_effort = self.named_effort;
-                let effort_band_ceiling = self.effort_band_ceiling;
                 tokio::task::spawn_blocking(move || {
                     build_message_request(
                         &request,
@@ -503,7 +458,6 @@ impl AsyncApiClient for LiveAsyncApiClient {
                         &tool_registry,
                         thinking,
                         named_effort,
-                        effort_band_ceiling,
                     )
                 })
                 .await
@@ -953,7 +907,7 @@ pub(in crate::session) mod tests {
             picture_cap: None,
             compaction_summary: false,
         };
-        build_message_request(&request, model, true, None, registry, None, None, None)
+        build_message_request(&request, model, true, None, registry, None, None)
             .tools
             .unwrap_or_default()
             .into_iter()
@@ -979,31 +933,19 @@ pub(in crate::session) mod tests {
             compaction_summary: false,
         };
         // No step: byte-identical to the turn's own reading.
-        let turn = request_effort(&request, Some(L::Xhigh), Some(L::Max), Some(28_000));
-        assert_eq!(
-            turn,
-            RequestEffort { named: Some(L::Xhigh), band_ceiling: Some(L::Max), budget: Some(28_000) }
-        );
-        // A step a rung down on the Smart band: both ends move, the budget is
-        // High's own, and the merge below cannot raise it back.
-        request.effort_step = Some(runtime::EffortStep { effort: L::High, band_ceiling: Some(L::Xhigh) });
-        let down = request_effort(&request, Some(L::Xhigh), Some(L::Max), Some(28_000));
+        let turn = request_effort(&request, Some(L::Xhigh), Some(16_000));
+        assert_eq!(turn, RequestEffort { named: Some(L::Xhigh), budget: Some(16_000) });
+        // A step a rung down: the budget is High's own, and the merge below
+        // cannot raise it back.
+        request.effort_step = Some(runtime::EffortStep { effort: L::High });
+        let down = request_effort(&request, Some(L::Xhigh), Some(16_000));
         assert_eq!(
             down,
-            RequestEffort {
-                named: Some(L::High),
-                band_ceiling: Some(L::Xhigh),
-                budget: Some(crate::effort::Effort::High.budget())
-            }
+            RequestEffort { named: Some(L::High), budget: Some(crate::effort::Effort::High.budget()) }
         );
-        assert_eq!(effort_with_budget_floor(down.named, down.budget, down.band_ceiling), Some(L::High));
-        // A static pin lowered a rung: no band, the pin's budget replaced.
-        request.effort_step = Some(runtime::EffortStep { effort: L::Medium, band_ceiling: None });
-        let pin = request_effort(&request, Some(L::High), None, Some(10_000));
-        assert_eq!(pin.budget, Some(crate::effort::Effort::Medium.budget()));
-        assert_eq!(effort_with_budget_floor(pin.named, pin.budget, pin.band_ceiling), Some(L::Medium));
+        assert_eq!(effort_with_budget_floor(down.named, down.budget), Some(L::High));
         // Thinking off stays off whatever the step says.
-        assert_eq!(request_effort(&request, None, None, None).budget, None);
+        assert_eq!(request_effort(&request, None, None).budget, None);
     }
 
     #[test]
@@ -1024,47 +966,32 @@ pub(in crate::session) mod tests {
         let low = request_effort(
             &request,
             Some(L::Low),
-            None,
             Some(crate::effort::Effort::Low.budget()),
         );
         assert_eq!(
             low,
             RequestEffort {
                 named: Some(L::Low),
-                band_ceiling: None,
                 budget: Some(crate::effort::Effort::Low.budget()),
             }
         );
         // Effort off must stay off under any ceiling.
         assert_eq!(
-            request_effort(&request, None, None, None),
-            RequestEffort { named: None, band_ceiling: None, budget: None }
+            request_effort(&request, None, None),
+            RequestEffort { named: None, budget: None }
         );
-        // Pinned High under Low ceiling lowers to pinned Low (no band added).
+        // Pinned High under Low ceiling lowers to pinned Low.
         request.effort_ceiling = Some(L::Low);
         let lowered_pin = request_effort(
             &request,
             Some(L::High),
-            None,
             Some(crate::effort::Effort::High.budget()),
         );
         assert_eq!(
             lowered_pin,
             RequestEffort {
                 named: Some(L::Low),
-                band_ceiling: None,
                 budget: Some(crate::effort::Effort::Low.budget()),
-            }
-        );
-        // Banded Smart Xhigh..Max under Medium ceiling lowers both ends to Medium.
-        request.effort_ceiling = Some(L::Medium);
-        let lowered_band = request_effort(&request, Some(L::Xhigh), Some(L::Max), Some(28_000));
-        assert_eq!(
-            lowered_band,
-            RequestEffort {
-                named: Some(L::Medium),
-                band_ceiling: Some(L::Medium),
-                budget: Some(crate::effort::Effort::Medium.budget()),
             }
         );
     }
@@ -1131,7 +1058,6 @@ pub(in crate::session) mod tests {
             &registry,
             None,
             None,
-            None,
         );
 
         assert!(
@@ -1180,7 +1106,6 @@ pub(in crate::session) mod tests {
             &registry,
             None,
             None,
-            None,
         );
 
         assert!(wire.tools.is_none(), "tools stay off the wire");
@@ -1210,7 +1135,6 @@ pub(in crate::session) mod tests {
             true,
             None,
             &registry,
-            None,
             None,
             None,
         );
@@ -1419,19 +1343,17 @@ pub(in crate::session) mod tests {
             &GlobalToolRegistry::builtin(),
             Some(api::ThinkingConfig::enabled(20_000)),
             Some(api::EffortLevel::Ultra),
-            None,
         );
         assert_eq!(wire.thinking.unwrap().budget_tokens, Some(20_000));
         assert_eq!(wire.effort, Some(api::EffortLevel::Ultra));
-        assert_eq!(wire.effort_band_ceiling, None);
 
         assert_eq!(
-            effort_with_budget_floor(Some(api::EffortLevel::Low), Some(16_000), None),
+            effort_with_budget_floor(Some(api::EffortLevel::Low), Some(16_000)),
             Some(api::EffortLevel::Xhigh),
             "a budget floor must still raise lower named tiers"
         );
         assert_eq!(
-            effort_with_budget_floor(Some(api::EffortLevel::Ultra), Some(24_000), None),
+            effort_with_budget_floor(Some(api::EffortLevel::Ultra), Some(24_000)),
             Some(api::EffortLevel::Ultra),
             "a budget floor must never lower explicit Ultra"
         );
@@ -1458,139 +1380,98 @@ pub(in crate::session) mod tests {
             &GlobalToolRegistry::builtin(),
             None,
             None,
-            None,
         );
         assert_eq!(wire.model, "gemini-3.6-flash");
     }
 
+    /// `smart` in a long conversation whose newest message carries a word that
+    /// used to raise it: `xhigh` leaves on every wire, and the thinking budget
+    /// that rides beside it does not lift it.
     #[test]
-    fn build_message_request_bypasses_the_budget_floor_for_a_banded_smart_request() {
-        // The seam bug this defuses: Smart's ever-present 28k legacy budget
-        // resolves via `effort_level_for_budget` to Max (rank 4), which would
-        // outrank the intended Xhigh band floor (rank 3) in the normal merge
-        // and silently re-pin static Max — destroying the whole point of the
-        // dynamic band. `effort_band_ceiling: Some(_)` must bypass that merge.
+    fn a_heavy_ask_in_a_long_conversation_goes_out_at_xhigh_at_smart_on_every_wire() {
+        use crate::effort::Effort;
+        use tokio::io::AsyncWriteExt;
+        let _lock = crate::test_env_lock();
+        let _world = NoLoginAnywhere::new();
         let request = ApiRequest {
-            system_prompt: Arc::from(Vec::<String>::new()),
-            wire_reminders: Arc::from(Vec::<String>::new()),
-            messages: Arc::new(Vec::new()),
-            tool_choice: None,
-            effort_step: None,
-            effort_ceiling: None,
-            model_override: None,
-            picture_cap: None,
-            compaction_summary: false,
+            messages: Arc::new(vec![
+                runtime::ConversationMessage::user_text("word ".repeat(6_000)),
+                runtime::ConversationMessage::assistant(vec![runtime::ContentBlock::Text {
+                    text: "read".to_string(),
+                }]),
+                runtime::ConversationMessage::user_text("please refactor this module"),
+            ]),
+            ..go_on()
         };
-        let wire = build_message_request(
-            &request,
-            "gpt-5.6-sol",
-            false,
-            None,
-            &GlobalToolRegistry::builtin(),
-            // Smart's legacy 28k budget — would derive Max via
-            // `effort_level_for_budget` if the merge were not bypassed.
-            Some(api::ThinkingConfig::enabled(28_000)),
-            Some(api::EffortLevel::Xhigh),
-            Some(api::EffortLevel::Max),
-        );
-        assert_eq!(
-            wire.effort,
-            Some(api::EffortLevel::Xhigh),
-            "banded floor must survive the 28k budget untouched, not get re-pinned to Max"
-        );
-        assert_eq!(wire.effort_band_ceiling, Some(api::EffortLevel::Max));
-        // The thinking budget NUMBER itself is unaffected by the bypass — it
-        // still rides for Anthropic's adaptive-thinking token accounting.
-        assert_eq!(wire.thinking.unwrap().budget_tokens, Some(28_000));
-
-        assert_eq!(
-            effort_with_budget_floor(
-                Some(api::EffortLevel::Xhigh),
-                Some(24_000),
-                Some(api::EffortLevel::Ultra)
-            ),
-            Some(api::EffortLevel::Xhigh),
-            "Some(ceiling) bypasses the merge entirely, regardless of the budget"
-        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the endpoint");
+            let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+            // Each request is heard and refused: what left is all that counts.
+            let (heard, mut requests) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = heard.send(one_request(&mut socket).await);
+                    let reply = "HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            let claude = api::AnthropicClient::from_auth(api::AuthSource::ApiKey("test-key".to_string()))
+                .with_base_url(&base_url);
+            let responses = api::ChatGptBackendClient::new("test-key", None).with_base_url(&base_url);
+            let compatible = api::OpenAiCompatClient::new("test-key", api::OpenAiCompatConfig::openai())
+                .with_base_url(&base_url);
+            for (client, model, field) in [
+                (ProviderClient::Anthropic(claude), "claude-opus-5-5", "/output_config/effort"),
+                (ProviderClient::ChatGpt(responses), "gpt-5.6-sol", "/reasoning/effort"),
+                (ProviderClient::OpenAi(compatible), "gpt-5.6-sol", "/reasoning_effort"),
+            ] {
+                let wire = build_message_request(
+                    &request,
+                    model,
+                    false,
+                    None,
+                    &GlobalToolRegistry::builtin(),
+                    Some(api::ThinkingConfig::enabled(Effort::Smart.budget())),
+                    Effort::Smart.level(),
+                );
+                assert!(client.stream_message(&wire).await.is_err(), "{field}: the endpoint refuses");
+                let sent = requests.recv().await.expect("a request left");
+                let (_, body) = sent.split_once("\r\n\r\n").expect("a body");
+                let body: serde_json::Value = serde_json::from_str(body).expect("json");
+                assert_eq!(body.pointer(field).and_then(serde_json::Value::as_str), Some("xhigh"), "{field}");
+                // A refusal sent again would be read as the next wire's request.
+                while requests.try_recv().is_ok() {}
+            }
+        });
     }
 
     #[test]
-    fn resolved_wire_effort_reflects_band_difficulty_and_model_ceiling() {
-        let light_request = ApiRequest {
-            system_prompt: Arc::from(Vec::<String>::new()),
-            wire_reminders: Arc::from(Vec::<String>::new()),
-            messages: Arc::new(vec![runtime::ConversationMessage::user_text("hi")]),
-            tool_choice: None,
-            effort_step: None,
-            effort_ceiling: None,
-            model_override: None,
-            picture_cap: None,
-            compaction_summary: false,
-        };
-        let fable_light_wire = build_message_request(
-            &light_request,
-            "claude-fable-5",
-            false,
-            None,
-            &GlobalToolRegistry::builtin(),
-            Some(api::ThinkingConfig::enabled(28_000)),
-            Some(api::EffortLevel::Xhigh),
-            Some(api::EffortLevel::Max),
-        );
-        assert_eq!(resolved_wire_effort(&fable_light_wire), Some(api::EffortLevel::Xhigh));
-
-        let opus46_light_wire = build_message_request(
-            &light_request,
-            "claude-opus-4-6",
-            false,
-            None,
-            &GlobalToolRegistry::builtin(),
-            Some(api::ThinkingConfig::enabled(28_000)),
-            Some(api::EffortLevel::Xhigh),
-            Some(api::EffortLevel::Max),
-        );
-        assert_eq!(resolved_wire_effort(&opus46_light_wire), Some(api::EffortLevel::High));
-
-        let heavy_prompt = format!("please architect and debug: {}", "x".repeat(650));
-        let heavy_request = ApiRequest {
-            messages: Arc::new(vec![runtime::ConversationMessage::user_text(&heavy_prompt)]),
-            ..light_request
-        };
-        let heavy_wire = build_message_request(
-            &heavy_request,
-            "claude-fable-5",
-            false,
-            None,
-            &GlobalToolRegistry::builtin(),
-            Some(api::ThinkingConfig::enabled(28_000)),
-            Some(api::EffortLevel::Xhigh),
-            Some(api::EffortLevel::Max),
-        );
-        assert_eq!(resolved_wire_effort(&heavy_wire), Some(api::EffortLevel::Max));
-
-        let gemini_wire = build_message_request(
-            &heavy_request,
-            "gemini-3.5-flash",
-            false,
-            None,
-            &GlobalToolRegistry::builtin(),
-            Some(api::ThinkingConfig::enabled(28_000)),
-            Some(api::EffortLevel::Xhigh),
-            Some(api::EffortLevel::Max),
-        );
-        assert_eq!(resolved_wire_effort(&gemini_wire), Some(api::EffortLevel::High));
-
-        let off_wire = build_message_request(
-            &heavy_request,
-            "claude-opus-4-6",
-            false,
-            None,
-            &GlobalToolRegistry::builtin(),
-            None,
-            None,
-            None,
-        );
-        assert_eq!(resolved_wire_effort(&off_wire), None);
+    fn resolved_wire_effort_is_the_level_the_model_accepts() {
+        use api::EffortLevel as L;
+        for (model, asked, sent) in [
+            ("claude-fable-5", Some(L::Xhigh), Some(L::Xhigh)),
+            ("claude-opus-4-6", Some(L::Xhigh), Some(L::High)),
+            ("gemini-3.5-flash", Some(L::Xhigh), Some(L::High)),
+            ("claude-opus-4-6", None, None),
+        ] {
+            let wire = build_message_request(
+                &go_on(),
+                model,
+                false,
+                None,
+                &GlobalToolRegistry::builtin(),
+                None,
+                asked,
+            );
+            assert_eq!(resolved_wire_effort(&wire), sent, "{model}");
+        }
     }
 
     #[test]
@@ -1881,7 +1762,6 @@ pub(in crate::session) mod tests {
             GlobalToolRegistry::builtin(),
             None,
             None,
-            None,
         );
         live.login_look_every = std::time::Duration::from_millis(20);
         live.attendance = Some(attendance);
@@ -1943,7 +1823,6 @@ pub(in crate::session) mod tests {
                 false,
                 None,
                 GlobalToolRegistry::builtin(),
-                None,
                 None,
                 None,
             );
@@ -2075,7 +1954,6 @@ pub(in crate::session) mod tests {
             false,
             None,
             GlobalToolRegistry::builtin(),
-            None,
             None,
             None,
         )

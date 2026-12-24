@@ -627,9 +627,9 @@
     }
 
     /// The whole-turn complexity entry point (`assess_turn`) must
-    /// agree with the corpus-pinned per-agent classifier — it feeds the Smart
-    /// dynamic effort band's per-turn floor, so a drift here would silently
-    /// under- or over-think live turns.
+    /// agree with the corpus-pinned per-agent classifier — it feeds the
+    /// step effort governor's band, so a drift here would silently under- or
+    /// over-think live turns.
     #[test]
     fn assess_turn_mirrors_the_per_agent_classifier() {
         use super::super::assess_turn;

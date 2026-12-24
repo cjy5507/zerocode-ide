@@ -3142,7 +3142,6 @@ mod oauth_refresh_tests {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         };
         let mut first = vec![AssistantEvent::Usage(TokenUsage {
             input_tokens: 100,

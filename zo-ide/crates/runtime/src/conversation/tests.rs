@@ -7387,7 +7387,6 @@ fn changed_reminder_requests() -> (::api::MessageRequest, ::api::MessageRequest)
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         }
     };
     (lower(&first), lower(&second))

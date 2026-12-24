@@ -2423,14 +2423,12 @@ pub struct RequestLedgerRow {
     /// effort-only message, else the top-level `output_config.effort`
     /// (Anthropic spells its levels the way [`EffortLevel::key`] does).
     /// [`Self::effort`] keeps what the request asked for. The two differ when
-    /// the client moved it — a Smart band
-    /// (`MessageRequest::effort_band_ceiling`) picks its level per request,
-    /// and a level the model does not accept is clamped — and inside a tool
-    /// loop, where a new level waits for the next message. A row an older zo
-    /// wrote on a model with per-message effort holds the level its
-    /// conversation started with.
+    /// the client moved it — a level the model does not accept is clamped —
+    /// and inside a tool loop, where a new level waits for the next message.
+    /// A row an older zo wrote on a model with per-message effort holds the
+    /// level its conversation started with.
     ///
-    /// Without it a band that sent `max` read as the `xhigh` floor it asked
+    /// Without it a request that sent another level read as the one it asked
     /// for, so a session's effort changes — each of which rewrote the
     /// conversation cache on Anthropic, 45 of 45 in Z11 — could not be
     /// counted from the ledger. Empty on a row recorded before the column
@@ -5892,7 +5890,6 @@ mod tests {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         };
         assert_eq!(super::cache_breakpoint_indices(&request.messages), vec![1]);
         let fingerprints = TrackedPromptState::from_usage(&request, &Usage::default());
@@ -6971,7 +6968,6 @@ mod tests {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         }
     }
 
@@ -7009,7 +7005,6 @@ mod tests {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         }
     }
 
@@ -7076,7 +7071,6 @@ mod sent_prefix_tests {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         }
     }
 

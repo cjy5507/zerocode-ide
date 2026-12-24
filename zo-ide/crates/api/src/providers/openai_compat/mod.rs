@@ -105,7 +105,7 @@ pub struct OpenAiCompatConfig {
     /// `gpt-5`). That id test cannot recognize a third-party reasoning model
     /// served through a gateway (`kimi-*`, `deepseek-r*`, `glm-*`, a gateway
     /// alias like `default`), so those requests silently shipped with NO effort
-    /// field at all — `/effort` was inert for them, dynamic band included.
+    /// field at all — `/effort` was inert for them.
     /// Custom providers opt in via
     /// `CustomProviderConfig::supports_reasoning_effort`; it stays off by
     /// default because a non-reasoning endpoint 400s on the unknown field.
@@ -366,10 +366,10 @@ pub struct CustomProviderConfig {
     /// Zo recognizes OpenAI's own reasoning families by model id, but a
     /// third-party reasoning model reached through a gateway (`kimi-*`,
     /// `deepseek-r*`, `glm-*`, or a gateway alias such as `default`) matches no
-    /// such id, so its requests carried no effort field and `/effort` — the
-    /// Smart dynamic band included — had no effect on them. Set this `true` for
-    /// an endpoint whose models do take `reasoning_effort`. Left `false` (the
-    /// default) for endpoints that would 400 on the unknown field.
+    /// such id, so its requests carried no effort field and `/effort` had
+    /// no effect on them. Set this `true` for an endpoint whose models do take
+    /// `reasoning_effort`. Left `false` (the default) for endpoints that would
+    /// 400 on the unknown field.
     #[serde(default)]
     pub supports_reasoning_effort: bool,
 }
@@ -2151,7 +2151,7 @@ fn build_chat_completion_request_with_answer(request: &MessageRequest, mut confi
     // `max_tokens`), while carrying `reasoning_effort` is a capability an
     // operator can declare for a gateway-served reasoning model whose id Zo
     // cannot recognize. Conflating them dropped the effort field entirely for
-    // every custom provider — `/effort` and the Smart band silently no-op'd.
+    // every custom provider — `/effort` silently no-op'd.
     let is_openai_reasoning = is_reasoning_model(&request.model);
     if is_openai_reasoning {
         payload["max_completion_tokens"] = json!(request.max_tokens);
@@ -2162,21 +2162,7 @@ fn build_chat_completion_request_with_answer(request: &MessageRequest, mut confi
         // Priority: an explicit provider-neutral effort, else a legacy
         // thinking budget mapped to the model's effort tier.
         match request.reasoning_request() {
-            // Same dynamic-band handling as the chatgpt_backend Responses
-            // path (`resolve_effort_band` BEFORE `gpt_for_model`) — a sol
-            // reached through an API-key/custom OpenAI-compatible provider
-            // must not stay statically pinned while the ChatGPT-subscription
-            // path goes dynamic (the two-wire-path split-brain risk).
             ReasoningRequest::Effort(level) => {
-                let level = match request.effort_band_ceiling {
-                    Some(ceiling) => super::resolve_effort_band(
-                        level,
-                        ceiling,
-                        &request.model,
-                        super::band_difficulty_for_request(request),
-                    ),
-                    None => level,
-                };
                 payload["reasoning_effort"] = json!(
                     if is_openai_reasoning || super::is_openai_model(&request.model) {
                         level.gpt_for_model(&request.model)

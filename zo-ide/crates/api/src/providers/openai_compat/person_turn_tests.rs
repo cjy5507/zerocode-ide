@@ -92,7 +92,6 @@ pub(super) fn turn(messages: Vec<InputMessage>) -> MessageRequest {
         thinking: None,
         output_config: None,
         effort: Some(EffortLevel::Max),
-        effort_band_ceiling: None,
     }
 }
 

@@ -231,6 +231,19 @@ async fn positional_and_file_prompts_are_one_shot() {
     assert!(bodies.contains("positional question") && bodies.contains("first line\\nsecond line"));
 }
 
+/// `--effort smart` asks at `xhigh`, whatever the question says and however
+/// long it is.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_long_question_with_a_heavy_word_goes_out_at_xhigh_at_smart() {
+    let f = Fixture::new(); let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+    let args = ["--plain", "--model", "claude-opus-5-5", "--effort", "smart", "--permission-mode", "workspace-write"];
+    success(&f.run(&args, format!("please refactor this module. {}\n", "word ".repeat(5_000)), Some(&service)).await);
+    let bodies = service.request_bodies().await;
+    assert_eq!(bodies.len(), 1, "one question, one request");
+    let body: Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(body["output_config"]["effort"], "xhigh");
+}
+
 /// `cat log | zo -p`: a pipe with no prompt beside it is one prompt, however
 /// many lines it has and whatever its first line opens with. One line that is
 /// a slash command is run; a script that opens with one, or that refuses a

@@ -23,31 +23,14 @@ fn test_root(label: &str) -> PathBuf {
     path
 }
 
+/// `smart` sends what `xhigh` sends. Its budget counts too: a bigger one is
+/// read back as `max` and lifts the level it rides beside.
 #[test]
-fn smart_uses_the_runtime_dynamic_band_without_a_settings_loader() {
-    let floor = Effort::Smart.level().expect("smart floor");
-    let ceiling = Effort::Smart.band_ceiling().expect("smart ceiling");
-    let model = api::resolve_catalog_alias(api::OPENAI_LATEST_MODEL_ALIAS);
-    assert_eq!(floor, api::EffortLevel::Xhigh);
-    assert_eq!(ceiling, api::EffortLevel::Max);
-
-    let light = api::resolve_effort_band(
-        floor,
-        ceiling,
-        &model,
-        api::BandDifficulty::default(),
-    );
-    let heavy = api::resolve_effort_band(
-        floor,
-        ceiling,
-        &model,
-        api::BandDifficulty {
-            heavy_intent: true,
-            ..api::BandDifficulty::default()
-        },
-    );
-    assert_eq!(light, api::EffortLevel::Xhigh);
-    assert_eq!(heavy, api::EffortLevel::Max);
+fn smart_is_the_level_and_the_budget_of_xhigh() {
+    assert_eq!(Effort::Smart.level(), Some(api::EffortLevel::Xhigh));
+    assert_eq!(Effort::Smart.budget(), Effort::Xhigh.budget());
+    assert_eq!(api::effort_level_for_budget(Effort::Smart.budget()), api::EffortLevel::Xhigh);
+    assert_eq!(Effort::for_level(api::EffortLevel::Xhigh), Some(Effort::Xhigh));
 }
 
 #[test]

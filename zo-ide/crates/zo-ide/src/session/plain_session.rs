@@ -1432,7 +1432,6 @@ impl PlainSession {
             self.allowed_tools.clone(),
             thinking_config_for(self.effort),
             self.effort.and_then(Effort::level),
-            self.effort.and_then(Effort::band_ceiling),
             None,
         );
         Some(self.runtime.try_runtime_mut()?.share_sent_request(client))
@@ -1624,13 +1623,11 @@ impl PlainSession {
         // 이 자리를 잃으면 긴 세션이 턴 도중 401 로 죽는다.
         let complexity = TurnHarness::setup_model_led_turn(&mut self.runtime, input);
         let named_effort = self.effort.and_then(Effort::level);
-        let effort_band_ceiling = self.effort.and_then(Effort::band_ceiling);
         let live_client: Arc<dyn runtime::AsyncApiClient> = TurnHarness::build_live_client(
             &self.runtime,
             self.allowed_tools.clone(),
             thinking_config_for(self.effort),
             named_effort,
-            effort_band_ceiling,
             Some(self.active_effort.clone()),
         );
         // Where this turn's messages begin, for the labels written at its end
@@ -1648,7 +1645,7 @@ impl PlainSession {
             self.allowed_tools.as_ref(),
             super::smart_runtime::SmartTurnInput {
                 complexity,
-                turn_effort: (named_effort, effort_band_ceiling),
+                turn_effort: named_effort,
                 route_fact: &self.route_fact,
             },
         );
@@ -2873,7 +2870,6 @@ impl PlainSession {
             self.allowed_tools.clone(),
             thinking_config_for(self.effort),
             self.effort.and_then(Effort::level),
-            self.effort.and_then(Effort::band_ceiling),
             None,
         );
         let report = {
@@ -3143,7 +3139,6 @@ impl PlainSession {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         };
         let client = api::AnthropicClient::from_env().ok()?;
         let total = match client.count_input_tokens(&request(Some(tools))).await {

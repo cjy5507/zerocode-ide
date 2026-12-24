@@ -100,7 +100,6 @@ impl FastModel {
             output_config: None,
             effort: api::uses_adaptive_thinking(&self.model)
                 .then_some(api::EffortLevel::Low),
-            effort_band_ceiling: None,
         };
         let response = api::sync_bridge::run_blocking(async {
             tokio::time::timeout(within, self.client.send_message(&request)).await

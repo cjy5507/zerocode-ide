@@ -224,7 +224,6 @@ pub(crate) fn build_smart_live_client(
         main.tool_registry(),
         None,
         None,
-        None,
     );
     Some(Arc::new(client.with_cost_session(session_id)))
 }

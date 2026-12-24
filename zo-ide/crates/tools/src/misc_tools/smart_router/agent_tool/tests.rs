@@ -881,7 +881,6 @@ fn jev_against_the_frontier_on_the_golden() {
                 thinking: None,
                 output_config: None,
                 effort: Some(api::EffortLevel::Low),
-                effort_band_ceiling: None,
             };
             let started = std::time::Instant::now();
             let response = api::sync_bridge::run_blocking(async {
