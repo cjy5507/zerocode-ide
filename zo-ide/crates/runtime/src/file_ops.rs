@@ -1084,11 +1084,19 @@ fn whitespace_tolerant_replace(
     if needle.is_empty() {
         return Ok(None);
     }
+    // In a CRLF file a line break at the end is the one that ends the last line
+    // named. It does not ask for a blank line after it, only for a line that is
+    // ended. A file with plain line ends holds that break as it is written.
+    let (needle, ends_its_line) = needle
+        .strip_suffix('\n')
+        .filter(|_| original.contains("\r\n"))
+        .map_or((needle.as_str(), false), |needle| (needle, true));
     let lines = line_spans(original);
     let needle_lines: Vec<&str> = needle.split('\n').collect();
     let mut match_line_starts = Vec::new();
-    if needle_lines.len() <= lines.len() {
-        for start in 0..=(lines.len() - needle_lines.len()) {
+    let reach = needle_lines.len() + usize::from(ends_its_line);
+    if reach <= lines.len() {
+        for start in 0..=(lines.len() - reach) {
             let window_matches = needle_lines
                 .iter()
                 .enumerate()
@@ -1128,7 +1136,7 @@ fn whitespace_tolerant_replace(
         updated.push_str(&original[cursor..lines[start_line].start]);
         let ending = line_ending_at(original, lines[start_line].start);
         updated.push_str(&new_string.replace('\n', ending));
-        cursor = lines[end_line].content_end;
+        cursor = if ends_its_line { lines[end_line + 1].start } else { lines[end_line].content_end };
         next_available_line = end_line + 1;
         if !replace_all {
             break;
@@ -2275,6 +2283,23 @@ mod tests {
         assert_eq!(to("a\nb \r\nc\r\nd\n", "b\nc", "x\ny"), "a\nx\r\ny\r\nd\n");
         assert_eq!(to("a\r\nb\r\n", "\nb", "\nx\nb"), "a\r\nx\r\nb\r\n");
         assert_eq!(to("a\nb\n", "b", "b\nc"), "a\nb\nc\n");
+    }
+
+    /// An `old_string` that ends in a line break was looked for with a blank
+    /// line after it wherever the file does not hold it byte for byte.
+    #[test]
+    fn an_old_string_that_ends_a_line_is_found_in_a_crlf_file() {
+        let to = |original: &str, old: &str, new: &str| edited(original, old, new, false).expect("edits");
+        assert_eq!(to("a\r\nb\r\nc\r\n", "b\n", "B\n"), "a\r\nB\r\nc\r\n");
+        assert_eq!(to("a\r\nb\r\nc\r\n", "a\nb\n", ""), "c\r\n");
+        assert_eq!(to("a\r\nb\r\n", "b\n", "B\n"), "a\r\nB\r\n");
+        assert_eq!(to("b\r\n\r\nc\r\n", "b\n", "B\n"), "B\r\n\r\nc\r\n");
+        assert_eq!(edited("b\r\na\r\nb\r\n", "b\n", "", true).expect("edits"), "a\r\n");
+        // A last line without a line break, and a file with plain line ends.
+        for original in ["a\r\nb", "a\nb  \nc\n"] {
+            let refused = edited(original, "b\n", "B\n", false).expect_err("not there as written");
+            assert_eq!(refused.kind(), io::ErrorKind::NotFound, "{original:?}");
+        }
     }
 
     /// Changing the line endings themselves is an edit too.
