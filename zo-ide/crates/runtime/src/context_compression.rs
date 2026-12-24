@@ -1339,6 +1339,9 @@ fn compress_grep(raw: &str, workspace_root: Option<&Path>) -> CompressionOutcome
     if let Some(offset) = parsed.applied_offset {
         let _ = write!(header, " · offset {offset}");
     }
+    if let Some(note) = &parsed.note {
+        let _ = write!(header, " · {note}");
+    }
     if let Some(root) = &root {
         let _ = write!(header, " · paths relative to {}", root.display());
     }
@@ -1408,6 +1411,9 @@ fn compress_glob(raw: &str, workspace_root: Option<&Path>) -> CompressionOutcome
     let mut header = format!("[glob] {} files", parsed.num_files);
     if parsed.truncated {
         header.push_str(" (truncated at 100)");
+    }
+    if let Some(note) = &parsed.note {
+        let _ = write!(header, " · {note}");
     }
     if let Some(root) = &root {
         let _ = write!(header, " · paths relative to {}", root.display());
