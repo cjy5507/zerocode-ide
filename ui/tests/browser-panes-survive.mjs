@@ -288,7 +288,9 @@ export async function testBrowserPanesSurvive(browser, origin, ok) {
       await settle();
       const first = closed();
       for (const name of ["working", "visited"]) fire("term:exited", { term: term(name) });
-      tabs.find((one) => one.id === talk).worker.endedAt = Date.now();
+      /* 대화가 벌써 걷혔으면 여기서 멈추지 않고, 아래 두 줄이 그렇게 말한다. */
+      const talking = tabs.find((one) => one.id === talk);
+      if (talking) talking.worker.endedAt = Date.now();
       await settle();
       await refreshWorktrees();
       await settle();
