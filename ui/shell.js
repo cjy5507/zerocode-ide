@@ -23972,6 +23972,7 @@ async function boot() {
     stageError = t("stage.laneStorage", "세션 토큰 저장소를 읽거나 쓸 수 없습니다. 터미널과 설정은 계속 사용할 수 있지만, 레인을 열기 전에 앱 데이터 접근을 복구해 주세요.");
   }
   zoAvailable = report.zo != null;
+  if (report.stored_wake_lanes > 1) storedWakeLanes = report.stored_wake_lanes;
   // Decided here, once, with the real answer. `zoAvailable` is `false` until
   // this line and the settings dialog is already reachable — a language change
   // in that window would otherwise paint "zo is missing" from the placeholder
@@ -24031,8 +24032,11 @@ async function boot() {
   // one yourself.
   await restoreActiveWorktreeTab();
   markBootPhase("panes_restored");
+  // The pane in front has its program: the stage started this wake, and it
+  // settles once the backend holds the pane (t-221555).
+  void Promise.allSettled([waking.get(activeTabId)]).then(() => markBootPhase("front_pane_ready"));
   // And behind it, the workspaces whose conversations were running when the
-  // window went — one at a time, after the front's own wakes, with nobody
+  // window went — a few at a time, after the tab in front, with nobody
   // having to click them (t-14036). Not awaited: the window is usable now.
   // The last of them settling is the boot's last phase.
   restoreStandingWorkspaces()

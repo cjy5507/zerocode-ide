@@ -194,8 +194,97 @@ async function testVisitDuringRestart(browser, origin, ok) {
   }
 }
 
+/* How many conversations come back at once, and in what order (t-221555): the
+ * tab in front alone, then as many at a time as the machine carries, in one
+ * line for every workspace — and a workspace somebody steps into goes to its
+ * head. Every resume stands until the test lets it go. */
+async function testWakeLanes(browser, origin, ok) {
+  const conversation = (n) => `session-17907000000${n}-0`;
+  const set = (first, count, eye) => Array.from({ length: count }, (_, at) =>
+    record(at + 1, "zo", conversation(first + at), { awake: true, focused: at === eye }));
+  const stand = async (page, lanes, panes) => page.evaluate(({ lanes, panes, A, standBackendSource }) => {
+    eval(`(${standBackendSource})`)({ panes, stage: {}, resumeMs: 0 });
+    const test = window.__RESTART__;
+    test.started = [];
+    test.most = 0;
+    const holding = new Map();
+    let term = 9700;
+    window.__ANSWER__.resume_session = ({ session }) => new Promise((answer) => {
+      const n = Number(session.id.slice("session-17907000000".length, -2));
+      test.started.push(n);
+      holding.set(n, () => answer({ term: (term += 1), standing: false }));
+      test.most = Math.max(test.most, holding.size);
+    });
+    test.settle = (ms = 40) => new Promise((done) => setTimeout(done, ms));
+    test.letGo = async (n) => {
+      holding.get(n)?.();
+      holding.delete(n);
+      await test.settle();
+    };
+    test.letAllGo = async () => {
+      while (holding.size > 0) await test.letGo([...holding.keys()][0]);
+    };
+    storedWakeLanes = lanes;
+    activeWorktreePath = A;
+    focusedPane = stageGroups()[0];
+  }, { lanes, panes, A, standBackendSource: standBackend.toString() });
+
+  const many = await openWindowTestPage(browser, origin);
+  try {
+    await stand(many.page, 3, { [A]: set(11, 3, 1), [B]: set(21, 3, 0), [C]: set(31, 1, 0) });
+    const seen = await many.page.evaluate(async () => {
+      const test = window.__RESTART__;
+      const front = restoreActiveWorktreeTab().then(() => restoreStandingWorkspaces());
+      await test.settle();
+      const alone = [...test.started];
+      await test.letGo(12);
+      const next = [...test.started];
+      await test.letAllGo();
+      await front;
+      return { alone, next, started: test.started, most: test.most, left: tabs.filter((tab) => tab.asleep).length };
+    });
+    ok("the tab in front comes back before any other conversation starts",
+      isDeepStrictEqual(seen.alone, [12]), JSON.stringify(seen));
+    ok("the conversations behind it come back as many at a time as the machine carries, its own workspace's first",
+      seen.most === 3 && isDeepStrictEqual(seen.next, [12, 11, 13, 21]), JSON.stringify(seen));
+    ok("each conversation of every workspace comes back once",
+      isDeepStrictEqual([...seen.started].sort(), [11, 12, 13, 21, 22, 23, 31]) && seen.left === 0 && !many.faults.length,
+      JSON.stringify({ seen, faults: many.faults }));
+  } finally {
+    await many.page.close();
+  }
+
+  const visited = await openWindowTestPage(browser, origin);
+  try {
+    await stand(visited.page, 1, { [A]: set(11, 1, 0), [B]: set(21, 3, 0), [C]: set(31, 2, 0) });
+    const seen = await visited.page.evaluate(async ({ C }) => {
+      const test = window.__RESTART__;
+      const boot = restoreActiveWorktreeTab().then(() => restoreStandingWorkspaces());
+      await test.settle();
+      await test.letGo(11);
+      const before = [...test.started];
+      activeWorktreePath = C;
+      await restoreActiveWorktreeTab();
+      await test.settle();
+      await test.letGo(31);
+      await test.letGo(21);
+      const after = [...test.started];
+      await test.letAllGo();
+      await boot;
+      return { before, after, started: test.started };
+    }, { C });
+    ok("a workspace stepped into while the others wait goes to the head of the line",
+      isDeepStrictEqual(seen.before, [11, 21]) && isDeepStrictEqual(seen.after, [11, 21, 31, 32]) &&
+        isDeepStrictEqual([...seen.started].sort(), [11, 21, 22, 23, 31, 32]) && !visited.faults.length,
+      JSON.stringify({ seen, faults: visited.faults }));
+  } finally {
+    await visited.page.close();
+  }
+}
+
 export async function testRestartSamePanes(browser, origin, ok) {
   await testVisitDuringRestart(browser, origin, ok);
+  await testWakeLanes(browser, origin, ok);
   const settle = (ms = 60) => new Promise((done) => setTimeout(done, ms));
   const session = (n) => `session-17906000000${n}-0`;
 
