@@ -56,7 +56,7 @@ pub(crate) fn log_boot_stage(label: &str, started: std::time::Instant) {
 /// fallback beside it.
 #[allow(clippy::too_many_arguments)] // one gate per argument, in the order the serial executor checks them
 #[cfg(test)]
-fn dispatch_concurrent_tool(
+pub(crate) fn dispatch_concurrent_tool(
     tool_registry: &GlobalToolRegistry,
     allowed_tools: Option<&AllowedToolSet>,
     disallowed_tools: Option<&DisallowedToolSet>,

@@ -738,12 +738,12 @@ impl McpServerManager {
         //    long-lived server's `ensure_server_ready` is a no-op).
         //
         //    Bound the whole open -> initialize -> tools/list round-trip by the
-        //    per-server budget. The discovery paths (the background pass, an
-        //    on-demand resolve, the first call to a remembered server) all call
-        //    this and would otherwise inherit only the inner per-RPC
-        //    timeouts — so a process open that never yields a frame (npx
-        //    cold-start, a stalled WS/TLS upgrade, an auth wait) could hang this
-        //    server forever, pinning it to "discovering" with no terminal state.
+        //    per-server budget. The discovery paths (the background pass, the
+        //    first call to a remembered server) both call this and would
+        //    otherwise inherit only the inner per-RPC timeouts — so a process
+        //    open that never yields a frame (npx cold-start, a stalled WS/TLS
+        //    upgrade, an auth wait) could hang this server forever, pinning it
+        //    to "discovering" with no terminal state.
         //    Forcing a Timeout here turns that into a terminal "failed".
         let timeout_ms = self.discovery_timeout_ms(server_name)?;
         let fresh = match tokio::time::timeout(

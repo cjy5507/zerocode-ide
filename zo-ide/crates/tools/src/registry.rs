@@ -2244,6 +2244,7 @@ mod tests {
         for name in [
             "Audit",
             "CronRunDue",
+            "MCPTool",
             "TaskCreate",
             "TaskGet",
             "TaskUpdate",
