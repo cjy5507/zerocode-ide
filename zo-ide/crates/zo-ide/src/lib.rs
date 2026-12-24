@@ -54,7 +54,6 @@ pub mod resume;
 pub mod session_cli;
 pub mod runtime_support;
 pub mod session;
-pub mod session_format;
 pub mod session_registry;
 pub mod slash;
 pub mod sinks;
@@ -71,14 +70,10 @@ pub(crate) use cli_tool_executor::CliToolExecutor;
 pub(crate) use conversation_support::mark_conversation_cache_breakpoints;
 pub(crate) use runtime_support::AnthropicRuntimeClient;
 pub(crate) use session::{BuiltRuntime, RuntimePluginState};
-pub(crate) use session_format::{
-    format_missing_session_reference, format_no_managed_sessions,
-};
 pub(crate) use session_registry::write_atomic;
 pub(crate) use support::{
     build_plugin_manager, current_cli_cwd, default_prompt_date, filter_tool_specs,
-    max_tokens_for_model, DEFAULT_MODEL, LATEST_SESSION_REFERENCE,
-    LEGACY_SESSION_EXTENSION, PRIMARY_SESSION_EXTENSION, SESSION_REFERENCE_ALIASES,
+    max_tokens_for_model, DEFAULT_MODEL,
 };
 
 pub use doctor::{diagnose as diagnose_environment, DoctorReport, Finding as DoctorFinding};

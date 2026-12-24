@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use runtime::session::TranscriptHead;
+use runtime::session_control::{
+    format_missing_session_reference, format_no_managed_sessions, is_session_reference_alias,
+    LEGACY_SESSION_EXTENSION, PRIMARY_SESSION_EXTENSION,
+};
 
 use crate::session::{ManagedSessionSummary, SessionHandle};
-use crate::{
-    format_missing_session_reference, format_no_managed_sessions,
-    LEGACY_SESSION_EXTENSION, PRIMARY_SESSION_EXTENSION, SESSION_REFERENCE_ALIASES,
-};
 /// 세션 저장 위치. 대화형이든 `zo -p` 든 zo 는 늘 **프로젝트 스토어**에 쓴다
 /// (`~/.zo/projects/<slug>/sessions`). `ZO_SESSION_ROOT` 로 명시 루트에 고정할 수 있다.
 ///
@@ -69,10 +69,7 @@ pub(crate) fn ephemeral_session_handle_in(session_id: &str, root: &Path) -> Sess
 pub(crate) fn resolve_session_reference(
     reference: &str,
 ) -> Result<SessionHandle, Box<dyn std::error::Error>> {
-    if SESSION_REFERENCE_ALIASES
-        .iter()
-        .any(|alias| reference.eq_ignore_ascii_case(alias))
-    {
+    if is_session_reference_alias(reference) {
         let latest = latest_managed_session()?;
         return Ok(SessionHandle {
             id: latest.id,

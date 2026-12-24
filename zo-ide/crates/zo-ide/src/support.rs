@@ -16,10 +16,6 @@ use tools::GlobalToolRegistry;
 use crate::cli_args::AllowedToolSet;
 
 pub const DEFAULT_MODEL: &str = api::ANTHROPIC_LATEST_MODEL_ALIAS;
-pub const PRIMARY_SESSION_EXTENSION: &str = "jsonl";
-pub const LEGACY_SESSION_EXTENSION: &str = "json";
-pub const LATEST_SESSION_REFERENCE: &str = "latest";
-pub const SESSION_REFERENCE_ALIASES: &[&str] = &[LATEST_SESSION_REFERENCE, "last", "recent"];
 
 /// Per-response output-token cap for `model` — 카탈로그 단일 진실
 /// [`api::max_tokens_for_model`] 위임.

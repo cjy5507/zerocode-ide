@@ -75,7 +75,7 @@ fn list(args: &[String]) -> Result<String, String> {
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<(), String> {
-    if crate::SESSION_REFERENCE_ALIASES.iter().any(|alias| name.trim().eq_ignore_ascii_case(alias)) { return Err("session name is reserved for a session reference alias".into()); }
+    if runtime::session_control::is_session_reference_alias(name.trim()) { return Err("session name is reserved for a session reference alias".into()); }
     if name.trim().is_empty() { return Err("session name cannot be empty".into()); }
     Ok(())
 }

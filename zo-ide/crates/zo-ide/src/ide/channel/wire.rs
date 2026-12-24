@@ -35,8 +35,6 @@ pub mod method {
     pub const CAPABILITIES: &str = "session.capabilities";
     /// 하네스 `method::SUBSCRIBE` — 이 연결을 프레임 팬아웃에 넣는다.
     pub const SUBSCRIBE: &str = "session.subscribe";
-    /// 하네스 `method::UNSUBSCRIBE`.
-    pub const UNSUBSCRIBE: &str = "session.unsubscribe";
     /// 하네스 `method::CANCEL_TURN` — IDE 의 Stop 버튼.
     pub const CANCEL_TURN: &str = "session.cancel_turn";
     /// 하네스 `method::STEER`.

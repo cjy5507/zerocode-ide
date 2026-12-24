@@ -73,7 +73,6 @@ pub mod method {
     pub const INFO: &str = "session.info";
     pub const RUN_TURN: &str = "session.run_turn";
     pub const SUBSCRIBE: &str = "session.subscribe";
-    pub const UNSUBSCRIBE: &str = "session.unsubscribe";
     pub const STEER: &str = "session.steer";
     pub const CANCEL_TURN: &str = "session.cancel_turn";
     pub const PERMISSION_RESPOND: &str = "permission.respond";
@@ -331,18 +330,6 @@ impl Client {
             json!({ "id": session_id, "boundary": boundary }),
         )
         .await
-    }
-
-    /// Leave a session's fan-out. Frames from other clients stop arriving; the
-    /// session itself is untouched.
-    ///
-    /// # Errors
-    ///
-    /// [`HarnessError::Rpc`] if the server refuses, or [`HarnessError::Io`] if
-    /// the connection is already gone.
-    pub async fn unsubscribe(&mut self, session_id: &str) -> Result<Value, HarnessError> {
-        self.call(method::UNSUBSCRIBE, json!({ "id": session_id }))
-            .await
     }
 
     /// Read the next line the server pushes with no request outstanding.

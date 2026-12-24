@@ -620,8 +620,7 @@ fn session_id_from_path(path: &Path) -> Option<String> {
 
 /// Message for a `--resume <ref>` that matched no managed session.
 ///
-/// Single source of truth for this hint — the CLI re-exports it (see
-/// `zo_cli::session_format`) so both surfaces stay in sync. The
+/// Single source of truth for this hint — the CLI shows the same one. The
 /// wording reflects the real layout: managed sessions live in the global
 /// per-project store or the workspace `.zo/sessions/` directory.
 #[must_use]
@@ -632,7 +631,7 @@ pub fn format_missing_session_reference(reference: &str) -> String {
 }
 
 /// Message when no managed sessions exist at all. Single source of truth (see
-/// [`format_missing_session_reference`]); the CLI re-exports it.
+/// [`format_missing_session_reference`]).
 #[must_use]
 pub fn format_no_managed_sessions() -> String {
     format!(

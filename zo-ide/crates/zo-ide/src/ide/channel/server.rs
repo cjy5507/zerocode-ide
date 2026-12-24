@@ -285,10 +285,6 @@ fn dispatch(
                 }),
             )
         }
-        method::UNSUBSCRIBE => {
-            *subscribed = None;
-            RpcResponse::ok(id, json!({ "id": state.active_session_id() }))
-        }
         method::PERMISSION_RESPOND => permission_respond(state, params, id),
         method::QUESTION_RESPOND => question_respond(state, params, id),
         method::CANCEL_TURN => cancel_turn(state, params, id),

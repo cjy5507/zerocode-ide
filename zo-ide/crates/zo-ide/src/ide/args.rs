@@ -405,7 +405,7 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
             }
             "--continue" | "-c" => {
                 if resume.is_some() || action == Action::Sessions { return Err("choose one --resume or --continue source".into()); }
-                resume = Some(crate::LATEST_SESSION_REFERENCE.to_string());
+                resume = Some(runtime::session_control::LATEST_SESSION_REFERENCE.to_string());
                 index += 1;
             }
             "--mcp-config" => {
