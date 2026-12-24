@@ -644,8 +644,7 @@ pub(crate) fn stage_image(
     // deliberately *not* confined to the workspace boundary: OCR/screenshot
     // images routinely live in `/tmp` and other scratch dirs, so any readable
     // path must be stageable for the model to see.
-    let target = resolve_against_cwd(&input.path, ctx.cwd.as_deref())
-        .map_or_else(|| input.path.clone(), |p| p.to_string_lossy().into_owned());
+    let target = ctx.resolved_workspace_path(&input.path).to_string_lossy().into_owned();
     let bytes = std::fs::read(&target)
         .map_err(|error| ToolError::Execution(format!("read_image: {target}: {error}")))?;
     let media_type = sniff_image_mime(&bytes).ok_or_else(|| {
@@ -1811,6 +1810,19 @@ mod read_image_tests {
             1,
             "exactly one image staged",
         );
+        let _ = std::fs::remove_file(&image);
+    }
+
+    /// A picture is looked for where every other file is, in the session's folder,
+    /// and not in the one the process stands in.
+    #[test]
+    fn read_image_reads_a_relative_path_from_the_workspace() {
+        let image = temp_file("relative-pixel-png", PNG_1X1);
+        let folder = image.parent().expect("a folder");
+        let name = image.file_name().expect("a name").to_string_lossy().into_owned();
+        let ctx = crate::tests::tool_context_outside_cwd_windows().with_workspace_root(folder);
+        let out = run_read_image(&ReadImageInput { path: name }, &ctx).expect("the picture in the workspace");
+        assert!(out.contains("image/png"), "summary: {out}");
         let _ = std::fs::remove_file(&image);
     }
 
