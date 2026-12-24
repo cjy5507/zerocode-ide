@@ -88,9 +88,10 @@ pub(crate) struct GlobSearchInputValue {
 }
 
 impl GlobSearchInputValue {
-    /// Every file under the base path when the model omitted `pattern`.
+    /// Every file under the base path when the model omitted `pattern` or left
+    /// it blank.
     pub(crate) fn pattern_or_default(&self) -> &str {
-        self.pattern.as_deref().unwrap_or("**/*")
+        self.pattern.as_deref().filter(|pattern| !pattern.trim().is_empty()).unwrap_or("**/*")
     }
 }
 
@@ -3436,6 +3437,15 @@ mod search_input_tests {
         let input: GlobSearchInputValue =
             from_value(&json!({"path": "src"})).expect("path-only glob input parses");
         assert_eq!(input.pattern_or_default(), "**/*");
+    }
+
+    #[test]
+    fn a_blank_glob_pattern_is_an_omitted_one() {
+        for blank in ["", " "] {
+            let input: GlobSearchInputValue =
+                from_value(&json!({"path": "src", "pattern": blank})).expect("parses");
+            assert_eq!(input.pattern_or_default(), "**/*", "blank: {blank:?}");
+        }
     }
 
     #[test]

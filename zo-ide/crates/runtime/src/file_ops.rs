@@ -1548,7 +1548,8 @@ fn glob_matches_candidate(pattern: &Pattern, path: &Path, base_path: &Path) -> b
 
 /// Which files a search's `glob` and `type` let through. A `glob` that opens
 /// with `!` names what is left out, folders too, so the walk holds it
-/// ([`visit_search_files`]).
+/// ([`visit_search_files`]). Models send `""` for a field they do not use, so
+/// a blank one filters nothing.
 struct SearchFilters {
     /// The `glob` with its braces spelled out, which [`Pattern`] does not
     /// read. One of them has to match.
@@ -1561,7 +1562,7 @@ impl SearchFilters {
         let globs = input
             .glob
             .as_deref()
-            .filter(|glob| !glob.starts_with('!'))
+            .filter(|glob| !glob.trim().is_empty() && !glob.starts_with('!'))
             .map(|glob| {
                 expand_glob_braces(glob)?
                     .iter()
@@ -1570,7 +1571,12 @@ impl SearchFilters {
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
             })
             .transpose()?;
-        let types = input.file_type.as_deref().map(search_type).transpose()?;
+        let types = input
+            .file_type
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .map(search_type)
+            .transpose()?;
         Ok(Self { globs, types })
     }
 
@@ -3095,6 +3101,17 @@ needle b
         assert_eq!(files("tsx").expect("one of them"), 1);
         let refused = files("ts,tsx").expect_err("two types are not one");
         assert!(refused.to_string().contains("one extension"), "{refused}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blank_search_filter_filters_nothing() {
+        let dir = folder_of_sources("grep-blank-filters");
+        for blank in ["", " "] {
+            let hit = search(&dir, serde_json::json!({ "pattern": "needle", "glob": blank, "type": blank }))
+                .expect("grep should succeed");
+            assert_eq!(hit.num_files, 4, "blank: {blank:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
