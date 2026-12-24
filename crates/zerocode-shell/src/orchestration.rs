@@ -252,6 +252,13 @@ pub(crate) fn actor_serving() -> Option<Option<zerocode_orchestrator::runtime_ac
 
 /// The runtime, if this window has one.
 fn runtime() -> Option<LiveRuntime> {
+    // The actor may be waiting for the team table: a thread that asks it with
+    // the table held can wait for ever, and the ledger with it (2026-12-24).
+    #[cfg(test)]
+    assert!(
+        !crate::agent_teams::table_is_held_by_current_thread(),
+        "the ledger was asked with the team table held"
+    );
     runtime_cell()
         .lock()
         .unwrap_or_else(|held| held.into_inner())
