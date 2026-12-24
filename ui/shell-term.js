@@ -5872,6 +5872,7 @@ function groupOf(id) {
   const list = document.createElement("div");
   list.className = "tab-list";
   list.setAttribute("role", "tablist");
+  list.setAttribute("aria-multiselectable", "true");
   list.setAttribute("aria-label", t("tab.label", "탭"));
   strip.appendChild(list);
   box.appendChild(strip);

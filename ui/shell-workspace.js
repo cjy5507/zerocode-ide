@@ -1071,34 +1071,137 @@ function worktreeMenuAt(worktree, x, y) {
   openSidebarMenu(x, y, items);
 }
 
-/* Close a run of tabs, one at a time.
+/* Tabs picked together (2026-12-25, 「닫기도 하나하나 닫아야해서 힘들어」): ⌘ adds or drops one, ⇧ takes the run from the
+ * last one picked — the workspace list's own keys (`selectionIntent`). Picking stages nothing: a restored conversation wakes
+ * when it is shown, and a tab about to close must not start its agent first. The picks live in one strip. */
+const pickedTabs = new Set();
+let tabPickAnchor = null;
+
+function dropTabPicks() {
+  if (pickedTabs.size === 0) return false;
+  pickedTabs.clear();
+  renderTabs();
+  return true;
+}
+
+/* A press on a tab, by the mouse or by Enter and Space. */
+function pressTab(id, event) {
+  const intent = selectionIntent(event);
+  const tab = tabs.find((one) => one.id === id);
+  if (intent === "replace" || !tab) {
+    dropTabPicks();
+    pickTab(id);
+    return;
+  }
+  const strip = paneTabs(tab.pane);
+  for (const held of [...pickedTabs]) if (!strip.some((one) => one.id === held)) pickedTabs.delete(held);
+  if (pickedTabs.size === 0) tabPickAnchor = intent === "range" ? groupOf(tab.pane).frontTabId : id;
+  if (intent === "range") {
+    const at = strip.indexOf(tab);
+    const anchor = strip.findIndex((one) => one.id === tabPickAnchor);
+    const from = anchor < 0 ? at : anchor;
+    pickedTabs.clear();
+    // No bulk close takes a pin (`closeTabRun`), so none is picked.
+    for (const one of strip.slice(Math.min(from, at), Math.max(from, at) + 1)) if (!one.pinned) pickedTabs.add(one.id);
+  } else {
+    if (!pickedTabs.delete(id) && !tab.pinned) pickedTabs.add(id);
+    tabPickAnchor = id;
+  }
+  renderTabs();
+}
+
+/* The tabs one close takes: every picked one when it is aimed at a picked tab, else that tab alone. */
+function tabsToClose(tab) {
+  const picked = paneTabs(tab.pane).filter((one) => pickedTabs.has(one.id) && !one.pinned);
+  return picked.includes(tab) ? picked : [tab];
+}
+
+function closeTabOrPicks(id) {
+  const tab = tabs.find((one) => one.id === id);
+  const going = tab ? tabsToClose(tab) : [];
+  if (going.length > 1) void closeTabRun(going);
+  else closeTab(id);
+}
+
+/* ⌘W with tabs picked closes those, whichever tab is in front. */
+function closeTabPicks() {
+  const going = tabs.filter((tab) => pickedTabs.has(tab.id) && tab.worktree === activeWorktreePath);
+  if (going.length > 0) void closeTabRun(going);
+  return going.length > 0;
+}
+
+/* A menu speaks of the tab it rises from, so that tab is staged first: answering one about a tab the window is not
+ * showing is how a person closes the wrong thing. One of several picked stays put — its rows speak of the picks. */
+function stageForTabMenu(id) {
+  if (pickedTabs.has(id)) return;
+  dropTabPicks();
+  setActiveTab(id);
+}
+
+// A press anywhere else lets the picks go, so none is left standing for a later close to take along. The run's own question
+// is not elsewhere: 「취소」 leaves them as they were, to drop one and ask again.
+document.addEventListener("pointerdown", (event) => {
+  if (pickedTabs.size > 0 && !event.target.closest?.(".tab, #ask-scrim")) dropTabPicks();
+}, true);
+
+/* Close a run of tabs.
  *
- * Sequentially, because closing several documents at once would raise several
- * "keep your typing?" questions at once and a person can only answer one.
- * Orca gives this its own module — the chunk is literally named for the queue
- * (`unsaved-close-queue-BHrI4TA0.js`) — and `letGoOfDocuments` already walks
- * ours the same way. A cancel stops the run where it is rather than skipping
- * that one tab and carrying on: "no" answered about a file is also an answer
- * about the sweep it was asked inside. */
+ * One question for all its terminals (`askAboutRun`), where each used to raise its own. The documents go next and one at a
+ * time, because each asks "keep your typing?" for itself and a person can only answer one — Orca gives this its own module,
+ * the chunk is literally named for the queue (`unsaved-close-queue-BHrI4TA0.js`) — and `letGoOfDocuments` already walks ours
+ * the same way. A cancel stops the run where it is rather than skipping that one tab and carrying on: "no" answered about a
+ * file is also an answer about the sweep it was asked inside, and no terminal has ended by then. */
 async function closeTabRun(list) {
-  // The press's hand, carried past each document's let-go (an await): the
+  // The press's hand and road, carried past each question (an await): the
   // terminals in the run end as the person's (t-75153, R7b).
   const started = handNow();
-  for (const tab of list) {
+  const road = closeRoadNow();
+  const holds = new Map();
+  const going = list.filter((tab) => {
     // Every bulk close walks around the pins — Orca's own filters
     // (`closeOtherTabs`/`closeTabsToRight`, I18nProvider:58085): "close the
     // others" means the ones nobody nailed down.
-    if (tab.pinned) continue;
-
-    if (!isDocument(tab)) {
-      closeTab(tab.id, flowHand(started));
-      continue;
+    if (tab.pinned || closeChecks.has(tab.id)) return false;
+    if (tab.kind !== "term") return true;
+    const held = tabHoldings(tab);
+    if (road.synthetic && holdsSeat(held)) {
+      refuseSyntheticClose(tab, road, held);
+      return false;
     }
+    holds.set(tab, held);
+    return true;
+  });
+  if (going.length === 1 && holds.size === 1) {
+    closeTab(going[0].id, started);
+    return;
+  }
+  // Marked as leaving before the first goes, so `dropTab` brings none of them forward on the way.
+  for (const tab of going) closeChecks.add(tab.id);
+  const asked = holds.size > 0 && (await runEndsWork(holds));
+  const stay = () => {
+    for (const tab of going) {
+      if (holds.has(tab)) passCloseCheck(tab, road, holds.get(tab), asked, false, started);
+      else closeChecks.delete(tab.id);
+    }
+  };
+  if (asked && !(await askAboutRun(holds, going.length))) return stay();
+  dropTabPicks();
+  for (const tab of going.filter(isDocument)) {
     // The same two steps `closeTab` takes for a document, in the order it
     // takes them: ask, and remember it for ⌘⇧T only if it actually went —
     // and, as there, not if the close reclaimed the file out from under it.
-    if (!(await letGoOf(tab))) return;
+    closeChecks.delete(tab.id);
+    if (!(await letGoOf(tab))) return stay();
     if (!tab.reclaimed) closedTabs.push({ kind: tab.kind, path: tab.path, readOnly: tab.readOnly === true });
+  }
+  for (const tab of going) {
+    if (isDocument(tab)) continue;
+    if (holds.has(tab)) {
+      passCloseCheck(tab, road, holds.get(tab), asked, true, flowHand(started));
+    } else {
+      closeChecks.delete(tab.id);
+      closeTab(tab.id, flowHand(started));
+    }
   }
 }
 
@@ -1740,12 +1843,13 @@ function tabMenuAt(tab, x, y, opener = null) {
     },
     { separator: true },
   );
+  const going = tabsToClose(tab);
   items.push(
     {
-      label: t("tab.close", "탭 닫기"),
+      label: going.length > 1 ? t("tab.closePicked", "탭 {{n}}개 닫기", { n: going.length }) : t("tab.close", "탭 닫기"),
       action: "tab.close",
       disabled: tab.pinned,
-      run: () => closeTab(tab.id),
+      run: () => (going.length > 1 ? closeTabRun(going) : closeTab(tab.id)),
     },
     {
       label: t("tab.closeOthers", "나머지 탭 닫기"),

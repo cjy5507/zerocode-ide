@@ -8424,6 +8424,13 @@ body.is-dragging-pane {
   background: var(--row-selected);
 }
 
+/* Picked with others to close together: a ring inside the tab, where the tab in front wears a rule beneath it. */
+.tab.is-picked {
+  background: var(--row-selected);
+  box-shadow: inset 0 0 0 var(--rule-width) color-mix(in srgb, var(--ink-chalk) 42%, transparent);
+  color: var(--ink-chalk);
+}
+
 /* The active tab is marked by a rule beneath it, and on the lane's tab that
  * rule is the lane's own hue — the stroke that used to underline the lane
  * header, now doing the same job one row up. */

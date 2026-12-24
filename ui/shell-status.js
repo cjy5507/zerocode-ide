@@ -5010,7 +5010,7 @@ function buildTabNode(tab, group) {
   node.querySelector(".tab-kind").innerHTML = icon(
     tab.kind === "file" && tab.path ? fileTypeIcon(tab.path) : (TAB_GLYPH[tab.kind] ?? "terminal"),
   );
-  node.addEventListener("click", () => pickTab(id));
+  node.addEventListener("click", (event) => pressTab(id, event));
   // Double-clicking the tab keeps it: Orca's `onMakePermanent`, on the
   // label's own double-click (EditorPanel-C3Tfktqz.js:610).
   node.addEventListener("dblclick", () => keepTab(owner()));
@@ -5024,22 +5024,20 @@ function buildTabNode(tab, group) {
     if (event.button !== 1) return;
     event.preventDefault();
     if (owner()?.pinned) return;
-    closeTab(id);
+    closeTabOrPicks(id);
   });
   node.addEventListener("pointerdown", (event) => beginTabDrag(event, id));
-  // Right-click raises the tab's own menu. It stages the tab first: every
-  // row on that menu is about "this tab", and answering one about a tab
-  // the window is not showing is how a person closes the wrong thing.
+  // Right-click raises the tab's own menu.
   node.addEventListener("contextmenu", (event) => {
     event.preventDefault();
-    setActiveTab(id);
+    stageForTabMenu(id);
     const held = owner();
     if (held) tabMenuAt(held, event.clientX, event.clientY, node);
   });
   node.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
-    pickTab(id);
+    pressTab(id, event);
   });
   // The keyboard's way to the same menu. Orca's rows answer the menu key
   // too, and a menu only the mouse can raise is the gap the worktree list
@@ -5047,7 +5045,7 @@ function buildTabNode(tab, group) {
   node.addEventListener("keydown", (event) => {
     if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
     event.preventDefault();
-    setActiveTab(id);
+    stageForTabMenu(id);
     const held = owner();
     if (!held) return;
     const box = node.getBoundingClientRect();
@@ -5055,7 +5053,7 @@ function buildTabNode(tab, group) {
   });
   node.querySelector(".tab-close")?.addEventListener("click", (event) => {
     event.stopPropagation();
-    closeTab(id);
+    closeTabOrPicks(id);
   });
   return node;
 }
@@ -5131,6 +5129,7 @@ function paintTabNode(node, tab) {
     said === "working" ? "is-streaming" : "",
     tab.color ? "has-color" : "",
     ago ? "has-age" : "",
+    pickedTabs.has(tab.id) ? "is-picked" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -5151,13 +5150,18 @@ function paintTabNode(node, tab) {
   // attribute or a text node set to what it already holds is still a
   // mutation record — and, for the label, a layout of the strip (the freeze
   // probe's `tab-label childList×118`, `tab-close aria-label×118`).
-  const selected = tab.id === activeTabId ? "true" : "false";
+  const selected = tab.id === activeTabId || pickedTabs.has(tab.id) ? "true" : "false";
   if (node.getAttribute("aria-selected") !== selected) node.setAttribute("aria-selected", selected);
   // Written per render rather than at build: this is words, and words change
   // when the language does.
   const close = node.querySelector(".tab-close");
-  const closing = t("tab.close", "탭 닫기");
+  const going = pickedTabs.has(tab.id) ? tabsToClose(tab).length : 1;
+  const closing = going > 1 ? t("tab.closePicked", "탭 {{n}}개 닫기", { n: going }) : t("tab.close", "탭 닫기");
+  const closeTip = going > 1 ? closing : t("tab.closeTip", "탭 닫기 · {{mod}}클릭이나 {{shift}}클릭으로 여러 개를 골라 한 번에", {
+    mod: chordLabel("mod"), shift: chordLabel("shift"),
+  });
   if (close && close.getAttribute("aria-label") !== closing) close.setAttribute("aria-label", closing);
+  if (close && close.dataset.tip !== closeTip) close.dataset.tip = closeTip;
   const label = node.querySelector(".tab-label");
   if (tab.kind === "browser") {
     let badge = node.querySelector(".browser-workspace-tab-badge");
@@ -6473,8 +6477,10 @@ function dropTab(id, { closed = false, nativeClosed = false } = {}) {
     // Orca's `pickNextActiveTab`: the tab seen most recently, else the
     // neighbour (next first, then previous).
     const group = folded ? focusedPane : leaf;
+    // A tab on its way out (`closeTabRun`) is not brought forward: shown, a sleeping one would wake its agent only to end it.
     const siblings = paneTabs(group);
-    setActiveTab(pickNextActiveTab(siblings, group, id));
+    const staying = siblings.filter((tab) => !closeChecks.has(tab.id));
+    setActiveTab(pickNextActiveTab(staying.length > 0 ? staying : siblings.filter((tab) => !tab.asleep), group, id));
   } else if (folded) {
     renderTabs();
     updateStage();
@@ -6725,6 +6731,41 @@ async function askAboutSeats(held) {
     title: t("terminal.holdsTitle", "{{held}}가 들어 있습니다 — 닫을까요?", { held: holdingWords(held) }),
     body: "",
     confirm: t("tab.close", "탭 닫기"),
+    deny: t("app.cancel", "취소"),
+    cancel: false,
+    danger: true,
+  });
+  return answer === true;
+}
+
+/* At work, or stopped on a question its person has not answered. */
+function tabAtWork(tab) {
+  return ["working", "needs-attention"].includes(hookStateOfTab(tab));
+}
+
+/* Whether closing a run of terminals ends something worth naming first: a seat, a conversation at work or — where the
+ * running switch asks — a process. The switch speaks of the tab a person is looking at; a run takes tabs they are not, so a
+ * conversation at work is asked about whatever it says. */
+async function runEndsWork(holds) {
+  if ([...holds.values()].some(holdsSeat) || [...holds.keys()].some(tabAtWork)) return true;
+  return confirmCloseRunning && (await terminalCloseNeedsConfirmation([...holds.keys()].flatMap((tab) => paneLeaves(tab.layout))));
+}
+
+/* The one question of a run: how many tabs, the seats among them, and the conversations it would stop, by name. */
+async function askAboutRun(holds, count) {
+  const held = [...holds.values()];
+  const seats = holdingWords({
+    coordinators: held.flatMap((one) => one.coordinators), workers: held.flatMap((one) => one.workers), agents: 0, stored: false,
+  });
+  const working = [...holds.keys()].filter(tabAtWork).map(tabLabel).join(" · ");
+  const body = [
+    seats && t("terminal.runHolds", "{{held}}가 들어 있습니다.", { held: seats }),
+    working && t("terminal.runWorking", "하던 일이 멈추는 대화: {{names}}", { names: working }),
+  ].filter(Boolean).join(" ");
+  const answer = await askConfirm({
+    title: t("tab.closePickedTitle", "탭 {{n}}개를 닫을까요?", { n: count }),
+    body: body || t("terminal.stopProcessBody", "이 터미널을 닫으면 실행 중인 프로세스가 중지됩니다."),
+    confirm: t("tab.closePicked", "탭 {{n}}개 닫기", { n: count }),
     deny: t("app.cancel", "취소"),
     cancel: false,
     danger: true,

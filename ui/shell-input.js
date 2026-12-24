@@ -1210,7 +1210,7 @@ const ACTIONS = [
       // outcome is reached by asking the pane first. With one pane left there
       // is nothing to close but the tab, and the chord means what it always
       // meant.
-      if (closeActivePane()) return;
+      if (closeTabPicks() || closeActivePane()) return;
       const active = currentTab();
       if (active) closeTab(active.id);
     },
@@ -1849,6 +1849,10 @@ window.addEventListener("keydown", (event) => {
     if (scmSelected.size > 0) {
       event.preventDefault();
       clearScmSelection();
+      return;
+    }
+    if (dropTabPicks()) {
+      event.preventDefault();
       return;
     }
     // Any surface that is READ rather than typed into: a file, a diff, a

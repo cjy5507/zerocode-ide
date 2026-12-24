@@ -186,7 +186,7 @@ import { testSidebarActivity } from "./sidebar-activity.mjs";
 import { testSidebarRoles } from "./sidebar-roles.mjs";
 import { testSidebarCrewReclaim } from "./sidebar-crew-reclaim.mjs";
 import { testSidebarHierarchy } from "./sidebar-hierarchy.mjs";
-import { testCloseGuard, testRestartNotice } from "./close-guard.mjs";
+import { testCloseGuard, testCloseTogether, testRestartNotice } from "./close-guard.mjs";
 import { testSidebarTaskFold } from "./sidebar-task-fold.mjs";
 import { testSidebarFinishedFold } from "./sidebar-finished-fold.mjs";
 import { testSidebarTeam, testSidebarTeamFamilies } from "./sidebar-team.mjs";
@@ -949,6 +949,7 @@ suite("sidebar-hierarchy", testSidebarHierarchy);
 // A tab holding a coordinator's or a worker's seat asks before it closes, and a wait's restart stands its notice first (t-67936).
 suite("close-guard", async (context) => {
   await testCloseGuard(context);
+  await testCloseTogether(context);
   const { browser, origin, faults, ok } = context;
   const { page } = await openWindowTestPage(browser, origin, { faults });
   try {
