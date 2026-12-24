@@ -937,7 +937,11 @@ Future<ToolOutput> _places(Map<String, dynamic> args, ToolRuntime rt, ToolCard? 
       'in the local language, or look on the web.',
     );
   }
-  // Two by one name are told apart by how far they are.
+  // A place and its own car park go by one name: an answer means the place.
+  places.removeWhere(
+    (one) => one['kind'] == 'Parking' && places.any((two) => two['name'] == one['name'] && two['kind'] != 'Parking'),
+  );
+  // Two branches by one name are told apart by how far they are.
   final names = [for (final place in places) place['name']! as String];
   for (final (i, place) in places.indexed) {
     final name = names[i];

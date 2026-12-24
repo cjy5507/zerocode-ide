@@ -182,6 +182,23 @@ void main() {
       expect((await last(direct))['places'], ['I2']);
     });
 
+    test('a place is not mistaken for its own car park', () async {
+      replies['placeSearch'] = {
+        'near': '예시역',
+        'places': [
+          {'id': 'I1', 'name': '예시도서관', 'kind': 'Parking', 'distance_m': 90},
+          {'id': 'I2', 'name': '예시도서관', 'kind': 'Library', 'distance_m': 120},
+          {'id': 'I3', 'name': '예시공원', 'kind': 'Parking', 'distance_m': 200},
+        ],
+      };
+      final direct = await asked('**예시도서관**에서 볼 수 있습니다.');
+      expect((jsonDecode(lastToolResult(provider)) as Map)['places'], [
+        {'name': '예시도서관', 'kind': 'Library', 'distance_m': 120},
+        {'name': '예시공원', 'kind': 'Parking', 'distance_m': 200},
+      ]);
+      expect((await last(direct))['places'], ['I2']);
+    });
+
     test('says when nothing it found is close by', () async {
       replies['placeSearch'] = {
         'near': '예시역',

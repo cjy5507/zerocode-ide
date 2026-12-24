@@ -700,6 +700,8 @@ class SafeHttp {
       extracted = body.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
     }
 
+    // Scripts write the rest of a page that holds only its title: nothing was read.
+    if (extracted.isEmpty || extracted == title) return null;
     final truncated = extracted.length > maxFetchChars;
     final text = truncated ? _truncateText(extracted, maxFetchChars) : extracted;
     return jsonEncode({

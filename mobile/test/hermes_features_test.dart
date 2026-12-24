@@ -109,6 +109,13 @@ void main() {
           await request.response.close();
           return;
         }
+        if (request.uri.path.startsWith('/drawn')) {
+          final title = '<title>A shop &amp; more</title>';
+          request.response.headers.contentType = ContentType.html;
+          request.response.write('${request.uri.path == '/drawn' ? '<head>$title</head>' : title}<body><script>draw()</script></body>');
+          await request.response.close();
+          return;
+        }
         if ({'/redirect': '/article', '/away': 'http://localhost:${request.requestedUri.port}/article', '/loop': '/loop', '/lost': ''}
             [request.uri.path] case final to?) {
           moves++;
@@ -163,6 +170,9 @@ void main() {
       expect((longParsed['text'] as String).length, SafeHttp.maxFetchChars);
       final built = jsonDecode((await http.fetchPage(localUri('/built')))!) as Map<String, dynamic>;
       expect(built['text'], 'Open until 9 pm', reason: 'what a site builder makes is mostly scripts');
+      for (final path in ['/drawn', '/drawn-no-head']) {
+        expect(await http.fetchPage(localUri(path)), isNull, reason: 'its title alone is not the page');
+      }
 
       expect(await http.fetchPage(localUri('/redirect')), raw, reason: 'read, and named, where it is now');
       expect(await http.fetchPage(localUri('/away')), isNull, reason: 'the guard looks at the new address too');
