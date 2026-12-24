@@ -12826,6 +12826,7 @@ fn unsubmitted_pointer_never_acquires_a_durable_delivery_watermark() {
         11_009,
         newest,
         super::AdviceHistory::default(),
+        &mut Vec::new(),
     );
     assert!(
         !super::delivered_before(run, address, newest),
@@ -15524,6 +15525,13 @@ impl Host for BesideADraft {
         )
     }
     fn mail_waiting_not_typed(&self, term: u32, why: &str) {
+        /* The notice goes with a letter, and the letter asks the ledger. Its
+         * actor may be waiting for the team table that very moment, so a pass
+         * that tells with the table in its hand never comes back. */
+        assert!(
+            !crate::agent_teams::table_is_held_by_current_thread(),
+            "mail that waits was told with the team table held"
+        );
         self.told
             .lock()
             .unwrap_or_else(|held| held.into_inner())
@@ -33741,9 +33749,20 @@ fn followup_a_refusal_after_an_unreached_line_raises_the_notice_its_standing_cla
             .lock()
             .unwrap()
             .insert(key.clone(), receipt);
-        standing =
-            super::advice_standing(&host, &key.0, &key.1, host.term, "fixture-mail", history)
-                .flatten();
+        let mut unsaid = Vec::new();
+        standing = super::advice_standing(
+            &host,
+            &key.0,
+            &key.1,
+            host.term,
+            "fixture-mail",
+            history,
+            &mut unsaid,
+        )
+        .flatten();
+        for told in unsaid {
+            super::tell_unpointed(&host, told);
+        }
         let told = host.told.lock().unwrap().len();
         notices.push((told, host.cleared().len()));
         assert!(
@@ -33799,8 +33818,15 @@ fn followup_successful_advice_clears_only_a_previously_notified_condition() {
                 .unwrap()
                 .insert(key.clone(), receipt);
             host.cleared.lock().unwrap().clear();
-            let result =
-                super::advice_standing(&host, &key.0, &key.1, host.term, "fixture-mail", history);
+            let result = super::advice_standing(
+                &host,
+                &key.0,
+                &key.1,
+                host.term,
+                "fixture-mail",
+                history,
+                &mut Vec::new(),
+            );
             assert!(result.is_some());
             assert_eq!(
                 host.cleared().len(),

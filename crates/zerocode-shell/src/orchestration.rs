@@ -5641,6 +5641,10 @@ struct AdviceHistory {
 /// on the next beat — except a refusal for a person's draft, which is held
 /// until the draft goes or the watermark moves ([`Standing::HeldByADraft`]).
 /// `Lost` clears the mark so the next beat looks afresh.
+///
+/// One of its callers holds the team table, so a pane that has to be told is
+/// put into `unsaid`, for the caller to tell once no lock of its own is held
+/// ([`tell_unpointed`]).
 fn advice_standing(
     host: &dyn Host,
     run: &str,
@@ -5648,6 +5652,7 @@ fn advice_standing(
     term: u32,
     newest: &str,
     history: AdviceHistory,
+    unsaid: &mut Vec<Unsaid>,
 ) -> Option<Option<Standing>> {
     let stood = match read_pointer_receipt(&(run.to_string(), address.to_string())) {
         Receipt::Pending => return None,
@@ -5677,14 +5682,13 @@ fn advice_standing(
             // line no road carried — written down, nobody told — tells it
             // now (t-74974).
             if !history.notified {
-                tell_unpointed(
-                    host,
-                    run,
-                    address,
-                    Some(term),
-                    newest,
-                    Unpointed::Guard(why),
-                );
+                unsaid.push(Unsaid {
+                    run: run.to_string(),
+                    address: address.to_string(),
+                    term: Some(term),
+                    newest: newest.to_string(),
+                    why: Unpointed::Guard(why),
+                });
             }
             if why == zerocode_pty::ready::Refusal::HoldsADraft {
                 Standing::HeldByADraft
@@ -5801,23 +5805,40 @@ fn unpointed_letter(
     )
 }
 
+/// A pointer the pass could not type and has not told anyone about: told
+/// after the locks are down ([`tell_unpointed`]).
+struct Unsaid {
+    run: String,
+    address: String,
+    term: Option<u32>,
+    newest: String,
+    why: Unpointed,
+}
+
 /// A pointer was not typed: say so where each side can see it, once per
 /// waiting message. The person gets the pane's own notice (when there is a
 /// pane); the sender gets a letter from the ledger where it reads its mail
 /// ([`writer_inbox`]), so a coordinator knows the reply sits unpointed rather
 /// than waiting for an answer that cannot come.
+///
+/// Never while this thread holds the team table: the letter asks the ledger,
+/// and the request its actor is on may be waiting for that very table. On
+/// 2026-12-24 the two stood so, and the ledger answered nobody until the
+/// window was started again.
 fn tell_unpointed(
     host: &dyn Host,
-    run: &str,
-    address: &str,
-    term: Option<u32>,
-    newest: &str,
-    why: Unpointed,
+    Unsaid {
+        run,
+        address,
+        term,
+        newest,
+        why,
+    }: Unsaid,
 ) {
     if let Some(term) = term {
         host.mail_waiting_not_typed(term, why.token());
     }
-    let Some((reads_in, sender)) = writer_inbox(run, newest) else {
+    let Some((reads_in, sender)) = writer_inbox(&run, &newest) else {
         return;
     };
     // The ledger's own letters are never answered with a letter: a worker
@@ -5828,8 +5849,8 @@ fn tell_unpointed(
     post_observation_once(
         Some(&reads_in),
         &sender,
-        &unpointed_letter(run, newest, address, term, why),
-        &unpointed_receipt(newest),
+        &unpointed_letter(&run, &newest, &address, term, why),
+        &unpointed_receipt(&newest),
         crate::now_epoch_ms(),
     );
 }
@@ -9401,15 +9422,6 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
     }
     let mut pointing: Vec<Pointing> = Vec::new();
     let mut notices = Vec::new();
-    /// A pointer this pass could not type and has not told anyone about:
-    /// told after the locks are down, because the telling is a ledger write.
-    struct Unsaid {
-        run: String,
-        address: String,
-        term: Option<u32>,
-        newest: String,
-        why: Unpointed,
-    }
     let mut unsaid: Vec<Unsaid> = Vec::new();
     /// A conversation bound to a run came back into the run's empty chair from
     /// this pane (t-21908). Sat once the marks are let go, like every ledger
@@ -10206,7 +10218,15 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
                      * Enter is theirs now, and retyping the line would only
                      * stack a second copy under it. */
                     Some(Standing::Advised { history }) => {
-                        match advice_standing(host, &run.id, &address, term, &newest, history) {
+                        match advice_standing(
+                            host,
+                            &run.id,
+                            &address,
+                            term,
+                            &newest,
+                            history,
+                            &mut unsaid,
+                        ) {
                             None => continue,
                             Some(None) => {
                                 marks.remove(&key);
@@ -10397,14 +10417,7 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
     }
     settle_owed_notices(host, &told, now_ms);
     for told in unsaid {
-        tell_unpointed(
-            host,
-            &told.run,
-            &told.address,
-            told.term,
-            &told.newest,
-            told.why,
-        );
+        tell_unpointed(host, told);
     }
     for chair in sitting {
         let Ok((moved, _)) = held.actor.coordinator_returned(
@@ -10489,14 +10502,25 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
          * but a host that answers on the spot (a `send-keys` dialect, a
          * test's fake) is settled on this very beat, exactly as the raw
          * road used to be. */
-        let standing =
-            match advice_standing(host, &key.0, &key.1, one.term, &one.newest, one.history) {
-                None => Standing::Advised {
-                    history: one.history,
-                },
-                Some(None) => continue,
-                Some(Some(standing)) => standing,
-            };
+        let mut unsaid = Vec::new();
+        let standing = match advice_standing(
+            host,
+            &key.0,
+            &key.1,
+            one.term,
+            &one.newest,
+            one.history,
+            &mut unsaid,
+        ) {
+            None => Standing::Advised {
+                history: one.history,
+            },
+            Some(None) => continue,
+            Some(Some(standing)) => standing,
+        };
+        for told in unsaid {
+            tell_unpointed(host, told);
+        }
         pointed()
             .lock()
             .unwrap_or_else(|held| held.into_inner())
