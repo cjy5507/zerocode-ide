@@ -2885,6 +2885,11 @@ where
                         __hook_t.elapsed().as_millis()
                     );
                 }
+                if let Some(text) = self.unapplied_input_warning(&pre_hook_result) {
+                    let _ = render_tx
+                        .send(RenderBlock::System { id: id_gen.next(), level: SystemLevel::Warn, text })
+                        .await;
+                }
                 let effective_input = pre_hook_result
                     .updated_input()
                     .map_or_else(|| input.clone(), ToOwned::to_owned);
@@ -3134,11 +3139,9 @@ where
             // in model order so hook order is kept.
             let mut precomputed: HashMap<usize, PrecomputedStreamingToolResult> = HashMap::new();
             let has_matching_post_hook = prepared.iter().any(|p| {
-                self.hook_runner
-                    .has_matching_rules(HookEvent::PostToolUse, Some(&p.tool_name))
-                    || self
-                        .hook_runner
-                        .has_matching_rules(HookEvent::PostToolUseFailure, Some(&p.tool_name))
+                [HookEvent::PostToolUse, HookEvent::PostToolUseFailure]
+                    .into_iter()
+                    .any(|event| self.hook_runner.matching_rule_count(event, &p.tool_name, &p.effective_input) > 0)
             });
             let waves = if !has_matching_post_hook
                 && !self.streaming_parallel_batch_has_repetition_risk(&prepared)
@@ -3819,6 +3822,16 @@ where
         );
         let told = self.failed_hooks_told.insert(after, text.clone());
         (told.as_ref() != Some(&text)).then_some(text)
+    }
+
+    /// The person's warning that a patch did not take the input a hook rewrote:
+    /// once for each hook.
+    fn unapplied_input_warning(&mut self, hooks: &HookRunResult) -> Option<String> {
+        let text = core_types::text::truncate_on_char_boundary(hooks.unapplied_input()?, 300, "…");
+        self.failed_hooks_told
+            .insert((text.clone(), false), text.clone())
+            .is_none()
+            .then_some(text)
     }
 
     async fn finalize_streaming_tool_result(

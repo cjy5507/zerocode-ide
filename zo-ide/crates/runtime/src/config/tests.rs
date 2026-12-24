@@ -3905,7 +3905,7 @@ fn hook_matcher_treats_hyphens_as_exact_and_parses_per_rule_options() {
         vec!["echo one".to_string()]
     );
     assert!(
-        !config.hooks().has_matching_rules(HookEvent::PostToolUse, Some("Read")),
+        config.hooks().matching_rules(HookEvent::PostToolUse, Some("Read")).is_empty(),
         "group-level enabled:false disables nested hook rules"
     );
 

@@ -3349,25 +3349,6 @@ impl RuntimeHookConfig {
             .collect()
     }
 
-    /// Whether at least one enabled rule matches `event` and `tool_name`.
-    #[must_use]
-    pub fn has_matching_rules(
-        &self,
-        event: crate::hooks::HookEvent,
-        tool_name: Option<&str>,
-    ) -> bool {
-        if self.disabled_all {
-            return false;
-        }
-        self.rules_for_event(event).iter().any(|rule| {
-            rule.enabled
-                && match tool_name {
-                    Some(name) => rule.matcher.matches(name),
-                    None => true,
-                }
-        })
-    }
-
     /// Commands for `event` whose matcher accepts `tool_name`. Pass `None` for
     /// tool-agnostic lifecycle events (`SessionStart`, `UserPromptSubmit`, …)
     /// where the matcher is meaningless and every command runs — this mirrors

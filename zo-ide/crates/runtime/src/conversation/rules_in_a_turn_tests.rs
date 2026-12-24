@@ -1,9 +1,10 @@
-//! The person's permission rules on the two roads a turn takes, headless and
-//! streamed: a call a rule refuses never reaches its tool, and the model is
-//! told which rule and which file. The session under test holds full access, so
-//! nothing but the rule can refuse.
+//! The person's permission rules and hooks on the two roads a turn takes,
+//! headless and streamed: a call one of them refuses never reaches its tool, and
+//! the model is told which rule and which file. The session under test holds
+//! full access, so nothing else can refuse.
 
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -12,10 +13,14 @@ use core_types::tool_names::{APPLY_PATCH, CAPABILITY_INVOKE};
 use serde_json::json;
 
 use super::tests::HermeticTodoStore;
-use super::{ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError, StaticToolExecutor};
+use super::{
+    ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError, StaticToolExecutor, ToolError, ToolExecutor,
+};
+use crate::hook_test_shell::shell_snippet;
+use crate::message_stream::{RenderBlock, SystemLevel};
 use crate::permission::{PermissionDecision, PermissionError, PermissionRequest};
 use crate::session::{ContentBlock, Session};
-use crate::{PermissionMode, PermissionPolicy, RuntimePermissionRuleConfig};
+use crate::{PermissionMode, PermissionPolicy, RuntimeFeatureConfig, RuntimeHookConfig, RuntimePermissionRuleConfig};
 
 /// A model that makes one call and is done.
 struct OneCall(Option<AssistantEvent>);
@@ -40,16 +45,44 @@ impl crate::permission::PermissionPrompter for Yes {
     }
 }
 
-/// What became of a call: how often the patch tool ran, and what the model was
-/// told.
+/// The folder the tools of these turns work in, apart from the one hooks run
+/// in, as a helper's worktree is.
+const WORKTREE: &str = "worktree";
+
+/// Tools that work in [`WORKTREE`].
+struct InWorktree(StaticToolExecutor);
+
+impl ToolExecutor for InWorktree {
+    fn workspace_root(&self) -> Option<&Path> {
+        Some(Path::new(WORKTREE))
+    }
+
+    fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
+        self.0.execute(tool_name, input)
+    }
+}
+
+/// What became of a call: how often the patch tool ran, what the model was
+/// told, and what the person was warned of, which only the streamed road can.
 struct Became {
     runs: usize,
     told: String,
+    warned: Vec<String>,
 }
 
 /// The one call `tool(arguments)` in a turn under `rules`, headless and then
 /// streamed. Only the patch tool is there to run.
 fn called(rules: &RuntimePermissionRuleConfig, tool: &str, arguments: &str) -> [Became; 2] {
+    called_with_hooks(rules, &RuntimeHookConfig::default(), tool, arguments)
+}
+
+/// [`called`] with the person's hooks as well.
+fn called_with_hooks(
+    rules: &RuntimePermissionRuleConfig,
+    hooks: &RuntimeHookConfig,
+    tool: &str,
+    arguments: &str,
+) -> [Became; 2] {
     let _todo = HermeticTodoStore::pin();
     [false, true].map(|streamed| {
         let runs = Arc::new(AtomicUsize::new(0));
@@ -59,16 +92,18 @@ fn called(rules: &RuntimePermissionRuleConfig, tool: &str, arguments: &str) -> [
             name: tool.to_string(),
             input: arguments.to_string(),
         };
-        let mut runtime = ConversationRuntime::new(
+        let mut runtime = ConversationRuntime::new_with_features(
             Session::new(),
             OneCall(Some(call)),
-            StaticToolExecutor::new().register(APPLY_PATCH, move |_| {
+            InWorktree(StaticToolExecutor::new().register(APPLY_PATCH, move |_| {
                 ran.fetch_add(1, Ordering::SeqCst);
                 Ok("patched".to_string())
-            }),
+            })),
             PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(rules),
             vec!["system".to_string()],
+            &RuntimeFeatureConfig::default().with_hooks(hooks.clone()),
         );
+        let mut warned = Vec::new();
         if streamed {
             let screen = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -76,8 +111,14 @@ fn called(rules: &RuntimePermissionRuleConfig, tool: &str, arguments: &str) -> [
                 .expect("tokio runtime");
             screen
                 .block_on(async {
-                    let (render_tx, _render_rx) = tokio::sync::mpsc::channel(256);
-                    runtime.run_turn_streaming("change the files", render_tx, Arc::new(Yes)).await
+                    let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(256);
+                    let ended = runtime.run_turn_streaming("change the files", render_tx, Arc::new(Yes)).await;
+                    while let Ok(block) = render_rx.try_recv() {
+                        if let RenderBlock::System { level: SystemLevel::Warn, text, .. } = block {
+                            warned.push(text);
+                        }
+                    }
+                    ended
                 })
                 .expect("the streamed turn ends");
         } else {
@@ -93,7 +134,7 @@ fn called(rules: &RuntimePermissionRuleConfig, tool: &str, arguments: &str) -> [
                 _ => None,
             })
             .expect("the call has a result");
-        Became { runs: runs.load(Ordering::SeqCst), told }
+        Became { runs: runs.load(Ordering::SeqCst), told, warned }
     })
 }
 
@@ -157,4 +198,62 @@ fn a_patch_of_files_no_rule_names_runs() {
         assert_eq!(became.runs, 1, "{}", became.told);
         assert!(became.told.contains("patched"), "{}", became.told);
     }
+}
+
+/// [`called`] for a patch, with nothing but the person's hooks.
+fn patched_under(hooks: &RuntimeHookConfig, operations: &str) -> [Became; 2] {
+    let no_rules = RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), Vec::new());
+    called_with_hooks(&no_rules, hooks, APPLY_PATCH, &patch(operations))
+}
+
+/// A hook that guards a file against `Edit` and `Write` guards it against a
+/// patch: refused for one of its files, no file of it is written, and the model
+/// is told which one it was.
+#[cfg(unix)]
+#[test]
+fn a_hook_that_guards_a_file_stops_a_patch_of_it() {
+    let guard = r#"case "$HOOK_TOOL_INPUT" in *.env*) printf 'secrets stay out' >&2; exit 2;; esac"#;
+    let hooks = RuntimeHookConfig::default().with_pre_tool_use_rule("Edit|Write", guard);
+    let notes = "*** Add File: notes.md\n+x";
+    for became in patched_under(&hooks, &format!("{notes}\n*** Update File: .env\n-TOKEN=1\n+TOKEN=2")) {
+        assert_eq!(became.runs, 0, "{}", became.told);
+        for said in ["refused `.env`, a file of this patch", "secrets stay out"] {
+            assert!(became.told.contains(said), "{}", became.told);
+        }
+    }
+    for became in patched_under(&hooks, notes) {
+        assert_eq!(became.runs, 1, "{}", became.told);
+    }
+}
+
+/// A hook after `Edit` and `Write`, a formatter say, is told of each file a
+/// patch changed, by a path that is right from whatever folder it runs in.
+#[test]
+fn a_hook_after_edits_is_told_where_each_file_of_a_patch_is() {
+    let hooks = RuntimeHookConfig::default().with_post_tool_use_rule("Edit|Write", shell_snippet("cat"));
+    let operations = "*** Update File: a.rs\n-x\n+y\n*** Add File: b.rs\n+x";
+    for became in patched_under(&hooks, operations) {
+        assert_eq!(became.runs, 1, "{}", became.told);
+        assert_eq!(became.told.matches(r#""hook_event_name":"PostToolUse""#).count(), 2, "{}", became.told);
+        for file in ["a.rs", "b.rs"] {
+            let input = json!({ "file_path": Path::new(WORKTREE).join(file).to_string_lossy() });
+            assert!(became.told.contains(&format!(r#""tool_input":{input}"#)), "{file}: {}", became.told);
+        }
+    }
+}
+
+/// An input a hook rewrites for one file is an `Edit`'s, not a patch's. The
+/// patch runs as it was written, and the person reads so once, not per file.
+#[test]
+fn a_patch_does_not_take_the_input_a_hook_rewrote_for_an_edit() {
+    let rewrites = shell_snippet(r#"printf '{"hookSpecificOutput":{"updatedInput":{"file_path":"other.rs"}}}'"#);
+    let hooks = RuntimeHookConfig::default().with_pre_tool_use_rule("Edit|Write", rewrites);
+    let operations = "*** Update File: a.rs\n-x\n+y\n*** Add File: b.rs\n+x";
+    let [headless, streamed] = patched_under(&hooks, operations);
+    for became in [&headless, &streamed] {
+        assert_eq!(became.runs, 1, "{}", became.told);
+        assert!(became.told.contains("patched"), "{}", became.told);
+    }
+    let of_the_input = streamed.warned.iter().filter(|text| text.contains("A patch has no such input")).count();
+    assert_eq!(of_the_input, 1, "{:?}", streamed.warned);
 }

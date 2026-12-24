@@ -925,7 +925,8 @@ pub struct ConversationRuntime<C, T> {
     /// transcript back below the ceiling, so the next approach warns again.
     precompaction_warned: bool,
     /// The last warning of a failed hook, by the tool it ran after and whether
-    /// that tool failed (see `failed_hook_warning`).
+    /// that tool failed (see `failed_hook_warning`), and by its own words that
+    /// of an input a patch did not take (see `unapplied_input_warning`).
     failed_hooks_told: HashMap<(String, bool), String>,
     /// Mid-turn steering messages typed by the user while a streaming turn is
     /// in flight. Drained at each tool-result boundary and folded into the
@@ -1744,6 +1745,7 @@ where
         let mut hook_runner = HookRunner::from_feature_config(feature_config);
         hook_runner.bind_session(&session);
         hook_runner.set_permission_mode(permission_policy.active_mode().as_str());
+        hook_runner.set_file_root(tool_executor.workspace_root());
         Self {
             session,
             api_client,
