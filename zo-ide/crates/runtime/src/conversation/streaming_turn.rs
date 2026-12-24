@@ -3968,9 +3968,24 @@ where
             self.run_post_tool_use_hook_async(&p.tool_name, &p.effective_input, &output, false)
                 .await
         };
-        let post_hook_is_error = post_hook_result.is_denied()
-            || post_hook_result.is_failed()
-            || post_hook_result.is_cancelled();
+        // A hook that failed judged nothing: the result stays, and the person
+        // reads that the hook is broken.
+        if post_hook_result.is_failed() {
+            let _ = render.render_tx.send(RenderBlock::System {
+                id: render.id_gen.next(),
+                level: SystemLevel::Warn,
+                text: format!(
+                    "The hook after `{}` failed: {}",
+                    core_types::tool_names::wire_tool_name(&told_name),
+                    core_types::text::truncate_on_char_boundary(
+                        &post_hook_result.messages().join("; "),
+                        300,
+                        "…",
+                    ),
+                ),
+            }).await;
+        }
+        let post_hook_is_error = post_hook_result.is_denied() || post_hook_result.is_cancelled();
         if post_hook_is_error {
             is_error = true;
         } else if let Some(updated) = post_hook_result.updated_output() {

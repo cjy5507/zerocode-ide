@@ -717,8 +717,8 @@ where
     /// returning.
     ///
     /// A worker panic (`JoinError`) maps to [`HookRunResult::failed`], not a
-    /// silent allow: the pre-hook path then denies the tool and the post-hook
-    /// path marks the result an error, so a crashed hook never bypasses policy.
+    /// silent allow: the pre-hook path then denies the tool, so a crashed hook
+    /// never bypasses policy, and the post-hook path tells of the failure.
     async fn run_hook_off_task(
         &mut self,
         run: impl FnOnce(crate::hooks::ChannelHookProgressReporter) -> HookRunResult + Send + 'static,

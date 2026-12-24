@@ -85,6 +85,18 @@ MCP 도구 호출 하나의 한도는 60초다. 서버 설정의 `toolCallTimeou
 
 훅 명령의 환경 변수 `HOOK_TOOL_INPUT` · `HOOK_TOOL_OUTPUT`은 64 KiB에서 잘린다. 잘리면 `HOOK_TOOL_INPUT_TRUNCATED` · `HOOK_TOOL_OUTPUT_TRUNCATED`에 원래 바이트 수가 들어간다. 전체 입력과 출력은 늘 stdin의 JSON(`tool_input` · `tool_input_json` · `tool_output`)으로 간다.
 
+훅의 종료 코드와 stdout의 JSON이 하는 일:
+
+| 사건 | 거절 — 종료 코드 `2`(까닭은 stderr), 또는 `0`과 `{"decision":"block","reason":…}` | 실패 — 다른 종료 코드 · 시간 초과(기본 120초) · 시작 못 함 |
+|---|---|---|
+| `PreToolUse` · `PermissionRequest` | 도구를 돌리지 않는다 | 도구를 돌리지 않는다 |
+| `PostToolUse` · `PostToolUseFailure` | 결과가 오류가 되고 남은 훅은 돌지 않는다 | 결과는 그대로다. 경고 한 줄이 나오고 남은 훅은 돈다 |
+| `UserPromptSubmit` | 입력을 보내지 않는다 | 그대로 보낸다 |
+| `TurnEnd`(`Stop`) | 까닭을 새 입력으로 삼아 이어서 일한다 | 턴이 끝난다 |
+| `PreCompact` | 자동 압축을 건너뛴다 | 그대로 압축한다 |
+
+JSON의 다른 칸은 종료 코드가 `0`일 때 `hookSpecificOutput` 안에 적는다: `additionalContext`(모델만 읽는 글), `permissionDecision`과 `updatedInput`(`PreToolUse`), `updatedMCPToolOutput`(`PostToolUse`, 도구의 결과를 바꾼다). `systemMessage`는 맨 바깥에 적는다.
+
 권한 모드 `read-only | workspace-write | danger-full-access`(Claude Code 별칭 수용), effort `off…max|ultra|smart`.
 
 ## 자동화 그래프

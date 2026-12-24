@@ -274,8 +274,8 @@ impl HookRunResult {
 
     /// A hard failure carrying `message`. Used when a hook could not run to a
     /// verdict — e.g. the async off-task worker panicked — so the turn treats it
-    /// as a failure (pre-hook denies the tool, post-hook marks the result an
-    /// error) rather than silently allowing, which would bypass the hook policy.
+    /// as a failure (a pre-hook denies the tool, a post-hook is told of) rather
+    /// than silently allowing, which would bypass the hook policy.
     #[must_use]
     pub(crate) fn failed(message: String) -> Self {
         Self {
@@ -355,9 +355,9 @@ impl HookRunResult {
     /// The result with the input a hook rewrote, when one did, put through
     /// `rewrite`: a hook told of the call a wrapper carries rewrites that
     /// call, and its caller holds the wrapper.
-    /// Attribute a replacement only when the post-hook completed successfully.
+    /// Attribute a replacement only where it took the result's place.
     pub(crate) fn label_replacement(&self, output: &mut String, is_tool_error: bool) {
-        if self.updated_output.is_some() && !self.denied && !self.failed && !self.cancelled {
+        if self.updated_output.is_some() && !self.denied && !self.cancelled {
             output.push_str(if is_tool_error {
                 "\n\n[Source: PostToolUseFailure hook]"
             } else {
@@ -1044,8 +1044,14 @@ fn apply_hook_command_outcome(
         }
         HookCommandOutcome::Failed { parsed } => {
             emit_completed(reporter);
-            merge_parsed_hook_output(result, parsed);
             result.failed = true;
+            // The tool has run, and a hook that failed judged nothing: only
+            // what it said stays, and the hooks after it still run.
+            if matches!(event, HookEvent::PostToolUse | HookEvent::PostToolUseFailure) {
+                result.messages.extend(parsed.messages);
+                return false;
+            }
+            merge_parsed_hook_output(result, parsed);
             true
         }
         HookCommandOutcome::Cancelled { message } => {
@@ -2239,7 +2245,7 @@ mod tests {
     }
 
     #[test]
-    fn stops_running_failure_hooks_after_failure() {
+    fn a_failure_hook_that_fails_does_not_stop_the_next_one() {
         // given
         let runner = HookRunner::new(RuntimeHookConfig::new(
             Vec::new(),
@@ -2255,15 +2261,8 @@ mod tests {
             runner.run_post_tool_use_failure("bash", r#"{"command":"false"}"#, "command failed");
 
         // then
-        assert!(result.is_failed());
-        assert!(result
-            .messages()
-            .iter()
-            .any(|message| message.contains("broken failure hook")));
-        assert!(!result
-            .messages()
-            .iter()
-            .any(|message| message == "later failure hook"));
+        assert!(result.is_failed() && !result.is_denied());
+        assert_eq!(result.messages(), ["broken failure hook", "later failure hook"]);
     }
 
     #[test]

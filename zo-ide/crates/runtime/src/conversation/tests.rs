@@ -5650,8 +5650,8 @@ fn async_post_failure_hook_runs_and_reports_feedback() {
 
 /// A panic on the `spawn_blocking` worker must NOT silently allow: the shared
 /// off-task seam maps the `JoinError` to a FAILED result, so the pre-hook path
-/// denies the tool and the post-hook path marks it an error — never a policy
-/// bypass. Regression for the earlier `HookRunResult::empty()` (allow) mapping.
+/// denies the tool — never a policy bypass. Regression for the earlier
+/// `HookRunResult::empty()` (allow) mapping.
 #[test]
 fn async_hook_worker_panic_maps_to_failed_not_allow() {
     let mut runtime = ConversationRuntime::new_with_features(
@@ -7164,11 +7164,11 @@ fn the_spec_literal_gate_rewrites_only_the_file_its_tool_wrote_as_its_tool_left_
 }
 
 /// A file its tool saved is the turn's though a hook that ran after the save
-/// failed and marked the call an error (t-132606): the save is read from the
-/// tool, before any hook speaks.
+/// refused it and marked the call an error (t-132606): the save is read from
+/// the tool, before any hook speaks.
 #[test]
-fn the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_failed() {
-    spec_literal_gate_alone("the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_failed", || {
+fn the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_refused() {
+    spec_literal_gate_alone("the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_refused", || {
         let saved = std::env::current_dir().expect("cwd").join("saved.txt");
         let tools = StaticToolExecutor::new().register("write_file", |input| Ok(writes_the_wrong_case(input)));
         spec_literal_gate_turn_with_hooks(
@@ -7176,14 +7176,14 @@ fn the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_failed() {
             &[("write_file", serde_json::json!({ "path": saved }))],
             Some(RuntimeHookConfig::new(
                 Vec::new(),
-                vec![shell_snippet("printf 'formatter failed'; exit 1")],
+                vec![shell_snippet("printf 'formatter refused'; exit 2")],
                 Vec::new(),
             )),
         );
         assert_eq!(
             fs::read_to_string(&saved).expect("read"),
             "usage: run (DEPRECATED)\n",
-            "a file saved before a hook failed was not rewritten"
+            "a file saved before a hook refused it was not rewritten"
         );
     });
 }
@@ -10124,6 +10124,72 @@ fn appends_post_tool_hook_feedback_to_tool_result() {
         output.contains("post hook ran"),
         "tool output missing post hook feedback: {output:?}"
     );
+}
+
+/// A hook after the tool that ends with another status than 0 or 2 has judged
+/// nothing: the result stays good and carries what every hook said, and the
+/// person reads that the hook failed. On both roads.
+#[test]
+fn a_hook_that_fails_after_the_tool_leaves_the_result_good() {
+    use crate::message_stream::{RenderBlock, SystemLevel};
+
+    for streaming in [false, true] {
+        let mut runtime = ConversationRuntime::new_with_features(
+            Session::new(),
+            OneCall { name: "add", input: "{}".to_string(), called: false },
+            StaticToolExecutor::new().register("add", |_input| Ok("4".to_string())),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+            &RuntimeFeatureConfig::default().with_hooks(RuntimeHookConfig::new(
+                Vec::new(),
+                vec![
+                    shell_snippet("printf 'formatter broke'; exit 1"),
+                    shell_snippet("printf 'next hook ran'"),
+                ],
+                Vec::new(),
+            )),
+        );
+        let mut warnings = Vec::new();
+        if streaming {
+            let tokio_runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            tokio_runtime.block_on(async {
+                let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+                runtime
+                    .run_turn_streaming_with_images("add", Vec::new(), tx, Arc::new(AllowAsyncPrompterForOverflow))
+                    .await
+                    .expect("the turn");
+                while let Ok(block) = rx.try_recv() {
+                    if let RenderBlock::System { level: SystemLevel::Warn, text, .. } = block {
+                        warnings.push(text);
+                    }
+                }
+            });
+        } else {
+            runtime.run_turn("add", None).expect("the turn");
+        }
+        let (is_error, output) = runtime
+            .session()
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .find_map(|block| match block {
+                ContentBlock::ToolResult { is_error, output, .. } => Some((*is_error, output.clone())),
+                _ => None,
+            })
+            .expect("a tool result");
+        assert!(!is_error, "streaming={streaming}: {output}");
+        for said in ["4", "formatter broke", "next hook ran"] {
+            assert!(output.contains(said), "streaming={streaming}: {output}");
+        }
+        assert_eq!(
+            warnings.iter().any(|text| text.contains("formatter broke")),
+            streaming,
+            "{warnings:?}"
+        );
+    }
 }
 
 #[test]

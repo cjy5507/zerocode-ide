@@ -3180,10 +3180,10 @@ where
                                 false,
                             )
                         };
-                        if post_hook_result.is_denied()
-                            || post_hook_result.is_failed()
-                            || post_hook_result.is_cancelled()
-                        {
+                        // A hook that failed judged nothing: the result stays.
+                        let post_hook_is_error =
+                            post_hook_result.is_denied() || post_hook_result.is_cancelled();
+                        if post_hook_is_error {
                             is_error = true;
                         } else if let Some(updated) = post_hook_result.updated_output() {
                             text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, updated, is_error);
@@ -3192,9 +3192,7 @@ where
                         output = merge_hook_feedback(
                             post_hook_result.messages(),
                             output,
-                            post_hook_result.is_denied()
-                                || post_hook_result.is_failed()
-                                || post_hook_result.is_cancelled(),
+                            post_hook_is_error,
                         );
                         // Prompt material rides the model-facing result only —
                         // the streaming twin explains why it is a separate seam.
