@@ -8,7 +8,6 @@ import Flutter
 import ImageIO
 import JavaScriptCore
 import MapKit
-import Photos
 import Speech
 import UIKit
 import UniformTypeIdentifiers
@@ -158,7 +157,7 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
   private static let maxCacheSeconds: TimeInterval = 0.5
   private static let permissionOrder = [
     "calendar", "reminders", "notifications", "contacts", "location",
-    "photos", "camera", "microphone", "speech",
+    "camera", "microphone", "speech",
   ]
   private static let permissionIdSet = Set(permissionOrder)
   private let reminders = EKEventStore()
@@ -646,7 +645,6 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
           ["id": "notifications", "status": notifStatus],
           ["id": "contacts", "status": self.contactsStatus()],
           ["id": "location", "status": self.locationStatus()],
-          ["id": "photos", "status": self.photosStatus()],
           ["id": "camera", "status": self.cameraStatus()],
           ["id": "microphone", "status": self.microphoneStatus()],
           ["id": "speech", "status": self.speechStatus()],
@@ -702,17 +700,6 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
   private func locationStatus() -> String {
     switch CLLocationManager().authorizationStatus {
     case .authorizedWhenInUse, .authorizedAlways: return "granted"
-    case .notDetermined: return "notDetermined"
-    case .denied: return "denied"
-    case .restricted: return "restricted"
-    @unknown default: return "denied"
-    }
-  }
-
-  private func photosStatus() -> String {
-    switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
-    case .authorized: return "granted"
-    case .limited: return "limited"
     case .notDetermined: return "notDetermined"
     case .denied: return "denied"
     case .restricted: return "restricted"
@@ -852,8 +839,6 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
         self?.locationRequester = nil
         done()
       }
-    case "photos":
-      PHPhotoLibrary.requestAuthorization(for: .readWrite) { _ in done() }
     case "camera":
       AVCaptureDevice.requestAccess(for: .video) { _ in done() }
     case "microphone":

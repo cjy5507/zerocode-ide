@@ -1,6 +1,7 @@
 "CFBundleDisplayName" = "ZeroIDE Mobile";
 "NSCameraUsageDescription" = "接続用 QR の読み取りや、アシスタントに送る写真の撮影と確認に使います。";
 "NSPhotoLibraryUsageDescription" = "アシスタントに送る写真を1枚選んで確認します。";
+"NSPhotoLibraryAddUsageDescription" = "「画像を保存」を選んだときに、作成した画像を写真に保存します。";
 "NSLocationWhenInUseUsageDescription" = "依頼したときだけ、下書きや周辺検索におおよその位置を使います。地域名をチームに共有する前に確認します。";
 "NSLocalNetworkUsageDescription" = "ローカルネットワーク上で選択した PC またはモデルサーバーに接続します。";
 "NSMicrophoneUsageDescription" = "音声で依頼を入力し、内容を確認してから選択した AI に送信します。";

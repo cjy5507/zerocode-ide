@@ -11664,12 +11664,11 @@ export async function testPhonePage(browser, ok) {
       const deviceCalls = async (sent, path) => (await sent()).filter((m) => m.method === "DEVICE" && m.path === path);
       const setAutomationCalls = async (sent) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === "setAutomation");
       const initialPerms = [
-        { id: "calendar", status: "granted" },
+        { id: "calendar", status: "limited" },
         { id: "reminders", status: "granted" },
         { id: "notifications", status: "granted" },
         { id: "contacts", status: "notDetermined" },
         { id: "location", status: "denied" },
-        { id: "photos", status: "limited" },
         { id: "camera", status: "notDetermined" },
         { id: "microphone", status: "granted" },
         { id: "speech", status: "restricted" },
@@ -11747,24 +11746,24 @@ export async function testPhonePage(browser, ok) {
         });
         ok("expanding [data-os-perm-details] calls DEVICE permissions {}, renders Korean labels/statuses and fits 320px",
           permCalls1.length === 1 && JSON.stringify(permCalls1[0].body) === "{}" &&
-          rendered.length === 9 &&
-          rendered.find((r) => r.id === "calendar")?.label === "캘린더" &&
-          rendered.find((r) => r.id === "calendar")?.badge === "허용됨" &&
-          rendered.find((r) => r.id === "calendar")?.tone === "ready" &&
+          rendered.length === 8 &&
+          rendered.find((r) => r.id === "reminders")?.label === "미리 알림" &&
+          rendered.find((r) => r.id === "reminders")?.badge === "허용됨" &&
+          rendered.find((r) => r.id === "reminders")?.tone === "ready" &&
           rendered.find((r) => r.id === "contacts")?.label === "연락처" &&
           rendered.find((r) => r.id === "contacts")?.badge === "미요청" &&
           rendered.find((r) => r.id === "contacts")?.tone === "warn" &&
           rendered.find((r) => r.id === "location")?.label === "위치" &&
           rendered.find((r) => r.id === "location")?.badge === "거부됨 · 설정" &&
           rendered.find((r) => r.id === "location")?.tone === "halt" &&
-          (await summaryEl.innerText()).trim() === "허용됨 4/9" &&
+          (await summaryEl.innerText()).trim() === "허용됨 3/8" &&
           await requestAllBtn.isVisible() && await requestAllBtn.isEnabled() &&
           fit320.wide <= 320 && fit320.dialogOverflow <= 0 && fit320.tall && fit320.inside,
           JSON.stringify({ permCalls1, rendered, summary: await summaryEl.innerText(), fit320 }));
 
         // Clicking granted or restricted row is a no-op.
         const beforeNoop = (await sent()).length;
-        await sheet.locator('[data-os-perm="calendar"]').click();
+        await sheet.locator('[data-os-perm="reminders"]').click();
         await sheet.locator('[data-os-perm="speech"]').click();
         const afterNoop = (await sent()).slice(beforeNoop).filter((m) => m.path !== "haptic");
         ok("clicking granted or restricted OS permission row is a no-op",
@@ -11783,7 +11782,7 @@ export async function testPhonePage(browser, ok) {
           reqOne.length === 1 && JSON.stringify(reqOne[0].body) === '{"id":"contacts"}' &&
           busyDuringReq.requestAllBusy === "true" && busyDuringReq.requestAllDisabled && busyDuringReq.rowDisabled &&
           (await sheet.locator('[data-os-perm="contacts"]').getAttribute("data-os-perm-status")) === "granted" &&
-          (await summaryEl.innerText()).trim() === "허용됨 5/9" &&
+          (await summaryEl.innerText()).trim() === "허용됨 4/8" &&
           await requestAllBtn.isVisible() && await requestAllBtn.isEnabled(),
           JSON.stringify({ reqOne, busyDuringReq }));
 
@@ -11795,14 +11794,14 @@ export async function testPhonePage(browser, ok) {
         ok("clicking request-all sends DEVICE requestPermissions {} and hides/disables the button once none remain undetermined",
           reqAll.length === 2 && JSON.stringify(reqAll[1].body) === "{}" &&
           (await sheet.locator('[data-os-perm="camera"]').getAttribute("data-os-perm-status")) === "granted" &&
-          (await summaryEl.innerText()).trim() === "허용됨 6/9" &&
+          (await summaryEl.innerText()).trim() === "허용됨 5/8" &&
           await requestAllBtn.isHidden() && await requestAllBtn.isDisabled(),
           JSON.stringify({ reqAll, visible: await requestAllBtn.isVisible(), disabled: await requestAllBtn.isDisabled() }));
 
         // 4. Clicking denied row, limited row, or openSystemSettings sends DEVICE openSettings {}.
         await sheet.locator('[data-os-perm="location"]').click();
         await answer("openSettings", 200, {});
-        await sheet.locator('[data-os-perm="photos"]').click();
+        await sheet.locator('[data-os-perm="calendar"]').click();
         await answer("openSettings", 200, {});
         await page.clock.runFor(400);
         await settingsBtn.click();
@@ -11820,7 +11819,7 @@ export async function testPhonePage(browser, ok) {
           permCalls2.length === 2 && JSON.stringify(permCalls2[1].body) === "{}" &&
           (await sheet.locator('[data-os-perm="location"]').getAttribute("data-os-perm-status")) === "granted" &&
           (await sheet.locator('[data-os-perm="location"] .work-setting-state').innerText()).trim() === "허용됨" &&
-          (await summaryEl.innerText()).trim() === "허용됨 7/9",
+          (await summaryEl.innerText()).trim() === "허용됨 6/8",
           JSON.stringify({ permCalls2, summary: await summaryEl.innerText() }));
 
         // 6. Zero setAutomation calls were sent from any OS permissions flow.
@@ -11854,9 +11853,9 @@ export async function testPhonePage(browser, ok) {
           noNestedBtn && accessDetailsClosed &&
           afterAccessOpen === beforeAccess &&
           reqDirectAll.length === 3 && JSON.stringify(reqDirectAll[2].body) === "{}" &&
-          summaryDirect === "허용됨 6/9" &&
+          summaryDirect === "허용됨 5/8" &&
           afterDirectResume.length === beforeAccess + 1 &&
-          (await summaryEl.innerText()).trim() === "허용됨 7/9" &&
+          (await summaryEl.innerText()).trim() === "허용됨 6/8" &&
           (await setAutomationCalls(sent)).length === 0 && !phone.faults.length,
           JSON.stringify({ noNestedBtn, accessDetailsClosed, beforeAccess, afterAccessOpen, reqDirectAll, summaryDirect, afterDirectResume, faults: phone.faults }));
       } finally { await phone.close(); }

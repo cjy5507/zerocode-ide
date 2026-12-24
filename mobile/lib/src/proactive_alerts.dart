@@ -31,7 +31,6 @@ const osPermissionIds = {
   'notifications',
   'contacts',
   'location',
-  'photos',
   'camera',
   'microphone',
   'speech',
