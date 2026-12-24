@@ -3155,8 +3155,9 @@ fn spawn_failure_quarantines_guard_until_exact_generation_exit() {
 
 // ---- AGENT → MAIN mid-run channel ------------------------------------------
 
-/// Every sub-agent role can reach the parent conversation mid-run, and make
-/// the call a cut result names.
+/// Every sub-agent role can reach the parent conversation mid-run and make the
+/// call a cut result names, and holds no `send_to_user`, which would answer it
+/// with its own text.
 #[test]
 fn every_subagent_role_has_the_common_tools() {
     for kind in [
@@ -3176,6 +3177,7 @@ fn every_subagent_role_has_the_common_tools() {
         for tool in ["SendMessage", "retrieve_tool_output"] {
             assert!(tools.contains(tool), "`{kind}` must have `{tool}`");
         }
+        assert!(!tools.contains("send_to_user"), "`{kind}` has no screen to show a text on");
     }
 }
 

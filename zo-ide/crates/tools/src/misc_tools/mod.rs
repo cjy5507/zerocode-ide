@@ -976,8 +976,8 @@ pub(crate) fn run_sleep(input: &SleepInput) -> Result<String, ToolError> {
 /// returns `{delivered:true}`; with no interactive surface (headless runs,
 /// sub-agents whose fresh context carries no channel, or a channel that does
 /// not support the push) it degrades to an inline echo — `{delivered:false,
-/// message}` — so the content is never silently lost. A sub-agent thus reports
-/// the text back to its parent instead of barging into the parent's TUI.
+/// message}` — so the model that called reads that nobody saw the text. The
+/// echo reaches no one else: a sub-agent's road to its parent is `SendMessage`.
 pub(crate) fn run_send_to_user(
     input: SendToUserInput,
     ctx: &ToolContext,

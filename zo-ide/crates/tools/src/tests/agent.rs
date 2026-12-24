@@ -32,14 +32,6 @@ fn agent_schema_advertises_model_with_cross_provider_guard() {
 }
 
 #[test]
-fn subagent_toolset_classes_follow_static_capabilities() {
-    assert_eq!(crate::subagent_toolset_class("general-purpose"), "full");
-    assert_eq!(crate::subagent_toolset_class("Explore"), "read-only");
-    assert_eq!(crate::subagent_toolset_class("refactor"), "edit");
-    assert_eq!(crate::subagent_toolset_class("my-custom-agent"), "custom");
-}
-
-#[test]
 fn agent_background_omitted_parses_to_none_for_host_default() {
     // `background` omitted must parse to `None` — the dispatch layer resolves
     // it against `ToolContext::background_agent_default` (detached in the
@@ -1126,7 +1118,9 @@ fn agent_tool_subset_mapping_is_expected() {
     assert!(explore.contains("read_file"));
     assert!(explore.contains("grep_search"));
     assert!(explore.contains("bash"));
-    assert!(!explore.contains("write_file"));
+    for writer in ["write_file", "edit_file", "Config"] {
+        assert!(!explore.contains(writer), "Explore only reads, and holds {writer}");
+    }
 
     let plan = allowed_tools_for_subagent("Plan");
     assert!(plan.contains("TodoWrite"));

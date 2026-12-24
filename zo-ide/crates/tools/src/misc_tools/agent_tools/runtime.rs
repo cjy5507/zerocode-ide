@@ -1132,19 +1132,17 @@ mod tests {
 
         let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
         let job = job_with_parent_session(Some("session"));
-        let mut plan = build_subagent_tool_executor(
-            &job,
-            super::allowed_tools_for_subagent("Plan"),
-            &permission_policy,
-        );
-        let ok = plan
+        // No built-in role holds the tool; a person's own definition may name it.
+        let own_list: BTreeSet<String> = ["send_to_user".to_string()].into_iter().collect();
+        let mut own = build_subagent_tool_executor(&job, own_list, &permission_policy);
+        let ok = own
             .execute("send_to_user", r#"{"message":"canonical works"}"#)
-            .expect("Plan sub-agent must accept canonical send_to_user");
+            .expect("a sub-agent whose list names send_to_user must accept it");
         let parsed: serde_json::Value = serde_json::from_str(&ok).expect("valid json output");
         assert_eq!(parsed["message"], "canonical works");
 
         for alias in ["SendUserMessage", "Brief"] {
-            let error = plan
+            let error = own
                 .execute(alias, r#"{"message":"blocked"}"#)
                 .expect_err("sub-agent with send_to_user only must reject legacy aliases");
             let msg = error.to_string();

@@ -188,24 +188,6 @@ pub fn inspection_shell_for_subagent(subagent_type: &str) -> bool {
     misc_tools::inspection_shell_for_subagent(subagent_type)
 }
 
-/// Compact capability tag for the static toolset behind a subagent type.
-#[must_use]
-pub fn subagent_toolset_class(subagent_type: &str) -> &'static str {
-    let tools = misc_tools::allowed_tools_for_subagent(subagent_type);
-    let builtin = runtime::BuiltinSubagentProfile::all()
-        .iter()
-        .any(|profile| profile.key().eq_ignore_ascii_case(subagent_type));
-    if !builtin {
-        "custom"
-    } else if tools.contains("Config") || tools.contains("Sleep") {
-        "full"
-    } else if tools.contains("edit_file") || tools.contains("write_file") {
-        "edit"
-    } else {
-        "read-only"
-    }
-}
-
 // Crate-internal helpers — `*_tools.rs` siblings reach these through
 // `crate::xxx` so the re-export here is what keeps the existing call sites
 // working without a per-file path rewrite. `permission_mode_from_plugin`
