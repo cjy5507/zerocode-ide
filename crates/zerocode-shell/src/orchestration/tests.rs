@@ -15524,6 +15524,13 @@ impl Host for BesideADraft {
         )
     }
     fn mail_waiting_not_typed(&self, term: u32, why: &str) {
+        /* The notice goes with a letter, and the letter asks the ledger. Its
+         * actor may be waiting for the team table that very moment, so a pass
+         * that tells with the table in its hand never comes back. */
+        assert!(
+            !crate::agent_teams::table_is_held_by_current_thread(),
+            "mail that waits was told with the team table held"
+        );
         self.told
             .lock()
             .unwrap_or_else(|held| held.into_inner())
