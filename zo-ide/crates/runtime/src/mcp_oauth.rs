@@ -14,7 +14,8 @@ use crate::oauth::{
     OAuthTokenSet, PkceCodePair,
 };
 use core_types::{
-    OAuthAuthorizationRequest, OAuthConfig, OAuthRefreshRequest, OAuthTokenExchangeRequest,
+    OAuthAuthorizationRequest, OAuthCallbackParams, OAuthConfig, OAuthRefreshRequest,
+    OAuthTokenExchangeRequest,
 };
 
 const DEFAULT_CALLBACK_PORT: u16 = 18_923;
@@ -982,7 +983,7 @@ enum RequestLine {
 /// it yet (a preconnect), or open one and close it unused, so every accepted
 /// connection is held and read without waiting: the first to bring a whole
 /// request line is the redirect.
-fn wait_for_callback_on(listener: &TcpListener) -> io::Result<core_types::OAuthCallbackParams> {
+fn wait_for_callback_on(listener: &TcpListener) -> io::Result<OAuthCallbackParams> {
     let port = listener.local_addr()?.port();
     // Use non-blocking + poll loop to enforce a deadline on accept().
     listener.set_nonblocking(true)?;
@@ -1043,17 +1044,25 @@ fn wait_for_callback_on(listener: &TcpListener) -> io::Result<core_types::OAuthC
 
     let target = first_line.split_whitespace().nth(1).unwrap_or("/callback");
 
-    // Send a minimal response before parsing
+    let callback = parse_oauth_callback_request_target(target)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+
+    // The token is not there yet, so the page does not call the sign-in
+    // complete.
     stream.set_nonblocking(false)?;
-    let response_body = "Authentication complete. You may close this tab.";
+    let response_body = match &callback {
+        Ok(OAuthCallbackParams { code: Some(_), error: None, .. }) => {
+            "zo has the answer. You may close this tab: the terminal says whether you are signed in."
+        }
+        _ => "The sign-in did not complete. The terminal says why.",
+    };
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
         response_body.len()
     );
     io::Write::write_all(&mut stream, response.as_bytes())?;
 
-    parse_oauth_callback_request_target(target)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    callback
 }
 
 /// Read what `stream` has brought without waiting, and say whether its first
@@ -2088,6 +2097,28 @@ mod tests {
         assert!(is_kept("other"));
     }
 
+    /// The person declined, or the server did: the page does not say that the
+    /// sign-in went well.
+    #[test]
+    fn a_refused_consent_is_not_called_complete_in_the_browser() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let address = listener.local_addr().expect("the listener's address");
+        let waiting = std::thread::spawn(move || wait_for_callback_on(&listener));
+
+        let mut redirect = std::net::TcpStream::connect(address).expect("connect");
+        redirect
+            .write_all(b"GET /callback?error=access_denied&state=s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .expect("send the redirect");
+        let mut page = String::new();
+        redirect.read_to_string(&mut page).expect("the page");
+
+        assert!(page.ends_with("The sign-in did not complete. The terminal says why."), "{page}");
+        let callback = waiting.join().expect("no panic").expect("a callback");
+        assert_eq!(callback.error.as_deref(), Some("access_denied"));
+    }
+
     /// A connection that brings nothing does not cost the login: a browser can
     /// open one before the redirect and hold it (a preconnect), or open one and
     /// close it unused, and the redirect on the next one still completes the
@@ -2197,7 +2228,7 @@ mod tests {
             "the answer: {response}"
         );
         assert!(
-            response.ends_with("Authentication complete. You may close this tab."),
+            response.ends_with("the terminal says whether you are signed in."),
             "the answer: {response}"
         );
 
