@@ -626,7 +626,7 @@ fn session_id_from_path(path: &Path) -> Option<String> {
 #[must_use]
 pub fn format_missing_session_reference(reference: &str) -> String {
     format!(
-        "session not found: {reference}\nHint: managed sessions live in your Zo per-project store (~/.zo/projects/<project>/sessions) or the workspace .zo/sessions/ directory. Try `{LATEST_SESSION_REFERENCE}` for the most recent session or `/session list` in the REPL."
+        "session not found: {reference}\nHint: managed sessions live in your Zo per-project store (~/.zo/projects/<project>/sessions) or the workspace .zo/sessions/ directory. Try `{LATEST_SESSION_REFERENCE}` for the most recent session, or list them with `zo session list`."
     )
 }
 

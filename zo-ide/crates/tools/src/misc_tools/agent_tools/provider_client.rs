@@ -1243,7 +1243,7 @@ impl ProviderRuntimeClient {
                         starvation_warned = true;
                         self.send_starvation_notice(format!(
                             "rate-limit starved for {} (retry {rl_hits} on {}){} — still \
-                             waiting for quota; consider `/smart status` or fewer parallel agents",
+                             waiting for quota; consider fewer parallel agents",
                             format_wait_brief(rl_waited_ms),
                             self.model,
                             oauth_window_suffix(),
