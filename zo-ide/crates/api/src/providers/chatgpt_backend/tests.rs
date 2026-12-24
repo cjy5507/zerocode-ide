@@ -3769,12 +3769,12 @@ fn sse_fold_rebuilds_output_from_text_deltas() {
     // is what made every `send_message` caller read a perfectly good reply as
     // malformed.
     let body = concat!(
-        "data: {\"type\":\"response.created\"}\n",
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"complexity\\\":\"}\n",
-        "data: not json\n",
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\\"medium\\\"}\"}\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[]}}\n",
-        "data: [DONE]\n",
+        "data: {\"type\":\"response.created\"}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"complexity\\\":\"}\n\n",
+        "data: not json\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\\"medium\\\"}\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[]}}\n\n",
+        "data: [DONE]\n\n",
     );
 
     let folded = completed_response_from_sse(body).expect("terminal frame present");
@@ -3836,8 +3836,8 @@ async fn a_one_shot_call_streams_and_reads_the_answer_its_terminal_frame_left_ou
 fn sse_fold_keeps_a_terminal_frame_that_already_carries_output() {
     // Only fill the gap — never overwrite a real payload.
     let body = concat!(
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ignored\"}\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"real\"}]}]}}\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ignored\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"real\"}]}]}}\n\n",
     );
 
     let folded = completed_response_from_sse(body).expect("terminal frame present");
@@ -3848,18 +3848,78 @@ fn sse_fold_keeps_a_terminal_frame_that_already_carries_output() {
 fn sse_fold_accepts_an_incomplete_terminal_frame() {
     // A turn cut short by the token cap is still an answer worth returning.
     let body = concat!(
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n",
-        "data: {\"type\":\"response.incomplete\",\"response\":{\"output\":[]}}\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"output\":[]}}\n\n",
     );
 
     let folded = completed_response_from_sse(body).expect("incomplete is terminal too");
     assert_eq!(folded["output"][0]["content"][0]["text"], json!("partial"));
 }
 
-#[test]
-fn sse_fold_returns_none_without_a_terminal_frame() {
-    let body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"orphan\"}\n";
-    assert!(completed_response_from_sse(body).is_none());
+/// What a one-shot call makes of `frames`, sent as the server's whole answer.
+async fn one_shot(frames: &'static str) -> Result<crate::types::MessageResponse, ApiError> {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_http_request(&mut socket).await;
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{frames}",
+            frames.len()
+        );
+        socket.write_all(answer.as_bytes()).await.unwrap();
+        socket.flush().await.unwrap();
+    });
+    let client = super::ChatGptBackendClient::new("token", None).with_base_url(format!("http://{addr}"));
+    let answer = client.send_message(&request(vec![InputMessage::user_text("hi")], None, None)).await;
+    server.await.unwrap();
+    answer
+}
+
+/// A failure the server names comes back as itself, with the reset it names,
+/// and a stream that just ends is a failure too.
+#[tokio::test]
+async fn a_one_shot_call_says_what_the_server_said_went_wrong() {
+    let refused = one_shot(concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r1\",\"error\":{",
+        "\"code\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",",
+        "\"resets_in_seconds\":60}}}\n\n",
+    ))
+    .await
+    .expect_err("the server refused");
+    assert!(refused.to_string().contains("The usage limit has been reached"), "{refused}");
+    assert_eq!(refused.retry_after(), Some(std::time::Duration::from_secs(60)), "{refused}");
+
+    let cut = one_shot("data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"orphan\"}\n\n").await;
+    assert!(cut.is_err(), "{cut:?}");
+}
+
+/// A tool call is read off the stream as the text is, when the terminal frame
+/// leaves both out.
+#[tokio::test]
+async fn a_one_shot_call_keeps_the_tool_call_its_terminal_frame_left_out() {
+    let answer = one_shot(concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"looking\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",",
+        "\"content\":[{\"type\":\"output_text\",\"text\":\"looking\"}]}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",",
+        "\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[]}}\n\n",
+    ))
+    .await
+    .expect("an answer");
+    assert!(
+        matches!(
+            answer.content.as_slice(),
+            [OutputContentBlock::Text { text }, OutputContentBlock::ToolUse { id, input, .. }]
+                if text == "looking" && id == "c1" && input["command"] == "ls"
+        ),
+        "{:?}",
+        answer.content
+    );
 }
 
 // ---------------------------------------------------------------------------

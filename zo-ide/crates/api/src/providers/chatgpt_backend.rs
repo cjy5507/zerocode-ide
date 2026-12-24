@@ -916,8 +916,8 @@ pub(crate) struct ResponsesStreamState {
     /// Codex runs with `store: false` and its terminal frame carries
     /// `"output": []`, so the "authoritative snapshot" the replay fold reads
     /// is empty on every live turn. This is the same gap
-    /// [`completed_response_from_sse`] fills for the answer TEXT, at the layer
-    /// where the reasoning items actually arrive: `response.output_item.done`.
+    /// [`completed_response_from_sse`] fills for a one-shot answer, out of these
+    /// same items: they arrive in `response.output_item.done`.
     streamed_output: Vec<Value>,
     /// Whether this turn streamed any assistant text. A turn-final reasoning
     /// group is only legal in `input` immediately before the message it
@@ -1993,9 +1993,7 @@ impl ChatGptBackendClient {
             .map_err(ApiError::from)?;
         let response = expect_success(response).await?;
         let body = response.text().await.map_err(ApiError::from)?;
-        let value = completed_response_from_sse(&body).ok_or(ApiError::InvalidSseFrame(
-            "Codex stream ended without a response.completed event",
-        ))?;
+        let value = completed_response_from_sse(&body)?;
         Ok(parse_responses_response(&value, &request.model))
     }
 }
@@ -2140,36 +2138,40 @@ fn image_generation_failure(event: &Value) -> ApiError {
 }
 
 /// Fold a drained Responses SSE body back into the single response object the
-/// one-shot endpoint would have returned.
+/// one-shot endpoint would have returned. The parser and the state are the
+/// streamed turn's, so a failure the server names comes back as itself.
 ///
 /// Two things have to happen here, and the second is the non-obvious one:
 ///
 /// 1. Take the terminal frame's `response` — `response.completed` for a
 ///    finished turn, `response.incomplete` for one cut short by a token cap.
 ///    A truncated answer is still an answer, so the last of either wins.
-/// 2. **Rebuild `output` from the text deltas.** Codex runs with `store:
-///    false`, and its terminal frame carries `"output": []` — the answer exists
-///    only in the `response.output_text.delta` events. Returning the terminal
+/// 2. **Rebuild `output` from what was streamed.** Codex runs with `store:
+///    false`, and its terminal frame carries `"output": []` — the answer and its
+///    tool calls exist only in the events before it. Returning the terminal
 ///    frame verbatim therefore yields a well-formed response whose content is
 ///    empty, which a caller reads as a malformed reply.
 ///
 /// A terminal frame that *does* carry `output` is left untouched, so this only
 /// fills a gap and never overwrites a real payload. Non-JSON frames,
 /// keep-alives, and `[DONE]` are skipped.
-fn completed_response_from_sse(body: &str) -> Option<Value> {
+fn completed_response_from_sse(body: &str) -> Result<Value, ApiError> {
+    let mut parser = ResponsesSseParser::new();
+    let mut events = Vec::new();
+    // In pieces, as a stream brings them: the parser caps what it holds for one
+    // event, not a whole answer, and moves all it holds with every event it takes.
+    for piece in body.as_bytes().chunks(16 * 1024) {
+        events.extend(parser.push(piece)?);
+    }
+    events.extend(parser.flush());
+    let mut state = ResponsesStreamState::new(String::new());
     let mut latest: Option<Value> = None;
     let mut streamed_text = String::new();
-    for line in body.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
+    for event in &events {
+        state.ingest(event);
+        if let Some(failure) = state.take_failure() {
+            return Err(failure);
         }
-        let Ok(event) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
         match event.get("type").and_then(Value::as_str) {
             Some("response.output_text.delta") => {
                 if let Some(delta) = event.get("delta").and_then(Value::as_str) {
@@ -2184,19 +2186,28 @@ fn completed_response_from_sse(body: &str) -> Option<Value> {
             _ => {}
         }
     }
-    let mut response = latest?;
+    let mut response = latest.ok_or(ApiError::InvalidSseFrame(
+        "Codex stream ended without a response.completed event",
+    ))?;
     let output_missing = response
         .get("output")
         .and_then(Value::as_array)
         .is_none_or(Vec::is_empty);
-    if output_missing && !streamed_text.is_empty() {
-        response["output"] = serde_json::json!([{
-            "type": "message",
-            "role": "assistant",
-            "content": [{ "type": "output_text", "text": streamed_text }],
-        }]);
+    if output_missing {
+        let mut output = state.streamed_output;
+        // Text that no closing `message` item repeats.
+        if !streamed_text.is_empty() && !output.iter().any(|item| item["type"] == "message") {
+            output.push(json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": streamed_text }],
+            }));
+        }
+        if !output.is_empty() {
+            response["output"] = Value::Array(output);
+        }
     }
-    Some(response)
+    Ok(response)
 }
 
 /// Streamed Responses turn: pulls chunks, feeds the SSE parser, and yields
