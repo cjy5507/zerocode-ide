@@ -13,8 +13,7 @@ use runtime::PermissionMode;
 use serde_json::json;
 
 use super::{
-    ToolSpec, MAX_COUNCIL_CANDIDATES, MAX_COUNCIL_CANDIDATE_CHARS, MAX_SEND_TO_USER_CHARS,
-    MAX_SPAWN_MULTI_AGENT_AGENTS,
+    ToolSpec, MAX_SEND_TO_USER_CHARS, MAX_SPAWN_MULTI_AGENT_AGENTS,
 };
 
 // --- tool_specs and dispatch ---
@@ -397,34 +396,6 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             }),
             // Like `Agent`: spawning is unprivileged, the members' enforcers
             // are clamped to the parent's active mode (`clamped_spawn_mode`).
-            required_permission: PermissionMode::ReadOnly,
-        },
-        ToolSpec {
-            name: "Council",
-            description: "Compare multiple candidate answers for the same task without exposing candidate source/model identity. Use after fan-out (for example SpawnMultiAgent) to select a self-consistent majority when one exists, or return an honest tie when candidates fail or disagree. Pass each candidate's answer verbatim: when EVERY successful candidate ends its answer with a final `VERDICT: <one line>` line, agreement is judged on those declared verdicts, and otherwise on the full text, which independently written answers almost never match. The verdict is read out of the answer itself — there is no separate field to supply — and the returned `voted_on` reports which basis decided the outcome.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "candidates": {
-                        "type": "array",
-                        "maxItems": MAX_COUNCIL_CANDIDATES,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "text": {
-                                    "type": "string",
-                                    "maxLength": MAX_COUNCIL_CANDIDATE_CHARS
-                                },
-                                "status": { "type": "string" }
-                            },
-                            "required": ["text"],
-                            "additionalProperties": false
-                        }
-                    }
-                },
-                "required": ["candidates"],
-                "additionalProperties": false
-            }),
             required_permission: PermissionMode::ReadOnly,
         },
         ToolSpec {

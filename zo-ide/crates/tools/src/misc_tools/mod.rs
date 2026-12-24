@@ -2,7 +2,6 @@ pub(crate) mod agent_tools;
 mod advisor;
 pub use advisor::advisor_answers;
 mod config_tools;
-pub(crate) mod council;
 pub(crate) mod dispatch;
 mod fanout_isolation;
 mod notebook_tools;
@@ -92,10 +91,6 @@ pub use config_tools::{
     execute_config, execute_enter_plan_mode, execute_exit_plan_mode, forget_plan_mode_put_backs,
     ConfigInput, ConfigOutput,
     ConfigValue, EnterPlanModeInput, ExitPlanModeInput, PlanModeOutput,
-};
-#[allow(unused_imports)]
-pub(crate) use council::{
-    CouncilInput, MAX_COUNCIL_CANDIDATES, MAX_COUNCIL_CANDIDATE_CHARS, MAX_COUNCIL_LLM_JUDGE_CALLS,
 };
 #[allow(unused_imports)]
 pub(crate) use notebook_tools::{NotebookCellType, NotebookEditInput, NotebookEditMode};
@@ -964,10 +959,6 @@ pub(crate) fn run_tool_search(
     ctx: &ToolContext,
 ) -> Result<String, ToolError> {
     to_pretty_json(execute_tool_search(input, ctx))
-}
-
-pub(crate) fn run_council(input: &CouncilInput) -> Result<String, ToolError> {
-    to_pretty_json(council::execute_council(input)?)
 }
 
 pub(crate) fn run_notebook_edit(

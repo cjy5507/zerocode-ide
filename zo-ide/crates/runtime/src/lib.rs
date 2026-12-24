@@ -204,7 +204,7 @@ pub use picture_budget::{
 };
 pub use core_types::{format_usd, pricing_for_model};
 pub use core_types::{
-    ContentBlock, ConversationMessage, CouncilOutcome, IncrementalSseParser, JsonError, JsonValue,
+    ContentBlock, ConversationMessage, IncrementalSseParser, JsonError, JsonValue,
     LaneEvent, LaneEventBlocker, LaneEventName, LaneEventStatus, LaneFailureClass, MemoryEntry,
     MemoryHit, MemoryRetriever, MessageRole, ModelPricing, OutputTokensDetails, Session,
     SessionCompaction, SessionError, SessionFork, SseEvent, TokenUsage, UsageTracker,

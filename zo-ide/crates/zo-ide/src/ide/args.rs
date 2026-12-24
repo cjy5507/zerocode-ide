@@ -654,8 +654,9 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
 }
 
 /// The tools that left zo, as the lists saved before spell them.
-const REMOVED_TOOLS: [&str; 31] = [
+const REMOVED_TOOLS: [&str; 32] = [
     "Audit",
+    "Council",
     "CronRunDue",
     "DebugHypothesis",
     "file_outline",

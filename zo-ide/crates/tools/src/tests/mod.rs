@@ -9,8 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::misc_tools::{
-    AgentInput, AgentJob, MAX_COUNCIL_CANDIDATE_CHARS, MAX_COUNCIL_CANDIDATES,
-    MAX_COUNCIL_LLM_JUDGE_CALLS, MAX_SPAWN_MULTI_AGENT_AGENTS, SubagentToolExecutor,
+    AgentInput, AgentJob, MAX_SPAWN_MULTI_AGENT_AGENTS, SubagentToolExecutor,
     agent_permission_policy, allowed_tools_for_subagent, classify_lane_failure,
     effective_spawn_window, execute_agent_with_spawn,
     execute_agent_with_spawn_and_parent_model_and_hooks, final_assistant_text,

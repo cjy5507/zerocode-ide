@@ -345,10 +345,8 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     // turn does not need.
     "Brief",
     "Config",
-    "Council",
-    // The roster answer, deferred on the same trade as the two tools it sits
-    // beside: it is only reached once delegation is already in play, and the
-    // wire is FULL — twelve schemas is the r49 ceiling and all twelve are
+    // The roster answer is only reached once delegation is already in play, and
+    // the wire is FULL — twelve schemas is the r49 ceiling and all twelve are
     // pinned coding affordances. Its name says what it does, so the manifest
     // line below is the whole promise it needs; `ZO_WIRE_TOOLS=ListAgents`
     // advertises it for a session that would rather pay the tokens.
@@ -683,10 +681,6 @@ const DEFERRED_TOOL_HOOKS: &[(&str, &str)] = &[
         "REPL",
         "Persist Python across calls/compaction; zo.spawn/result handles agents, zo.skill assets, \
          and zo.history transcript search.",
-    ),
-    (
-        "Council",
-        "Compare anonymized answers for agreement or honest ties.",
     ),
     // Twelve characters, because the tool bucket had five tokens of head
     // left under its r49 line when this seat landed (2,005 of 2,010) and the
@@ -1875,7 +1869,6 @@ mod tests {
             "CronCreate",
             "WebSearch",
             "TaskList",
-            "Council",
             "NotebookEdit",
             "MultiEdit",
         ] {
@@ -2014,7 +2007,6 @@ mod tests {
         let hooks: std::collections::BTreeMap<&str, &str> =
             DEFERRED_TOOL_HOOKS.iter().copied().collect();
         for (anchor, clues) in [
-            ("Council", &["anonymized", "tie"][..]),
             ("WebSearch", &["WebFetch", "stale"][..]),
             ("SkillDistill", &["repeatable", "proposed", "skill"][..]),
             ("SkillReview", &["approve", "discard", "active"][..]),
@@ -2194,6 +2186,7 @@ mod tests {
         let resolvable = registry.resolvable_tool_names();
         for name in [
             "Audit",
+            "Council",
             "CronRunDue",
             "DebugHypothesis",
             "file_outline",

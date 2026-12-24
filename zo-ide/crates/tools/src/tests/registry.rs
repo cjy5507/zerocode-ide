@@ -171,7 +171,6 @@ fn exposes_mvp_tools() {
     assert!(names.contains(&"SendUserMessage"));
     assert!(names.contains(&"Brief"));
     assert!(names.contains(&"SpawnMultiAgent"));
-    assert!(names.contains(&"Council"));
     // Unimplemented orchestration tools are intentionally not exposed to the
     // model: exposing them would advertise behavior the build cannot honor.
     assert!(!names.contains(&"ForkSubagent"));
