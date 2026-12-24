@@ -1078,7 +1078,7 @@ fn subagent_runtime_executes_tool_loop_with_isolated_session() {
             input_path: path.display().to_string(),
         },
         SubagentToolExecutor::new(BTreeSet::from([String::from("read_file")])),
-        agent_permission_policy(runtime::PermissionMode::DangerFullAccess, None),
+        agent_permission_policy(runtime::PermissionMode::DangerFullAccess, None, None),
         vec![String::from("system prompt")],
     );
 
@@ -1116,7 +1116,7 @@ fn per_agent_permission_override_enforced_through_executor_policy() {
         vec!["bash(rm *)".to_string()],
         Vec::new(),
     );
-    let policy = agent_permission_policy(PermissionMode::ReadOnly, Some(&rules));
+    let policy = agent_permission_policy(PermissionMode::ReadOnly, Some(&rules), None);
     let enforcer = PermissionEnforcer::new(policy);
 
     // Denied by mode: read-only cannot satisfy the write tools' requirement.
@@ -1137,7 +1137,7 @@ fn per_agent_permission_override_enforced_through_executor_policy() {
 #[test]
 fn an_agent_refused_to_edit_changes_a_file_by_no_tool() {
     let rules = RuntimePermissionRuleConfig::new(Vec::new(), vec!["edit_file".to_string()], Vec::new());
-    let enforcer = PermissionEnforcer::new(agent_permission_policy(PermissionMode::DangerFullAccess, Some(&rules)));
+    let enforcer = PermissionEnforcer::new(agent_permission_policy(PermissionMode::DangerFullAccess, Some(&rules), None));
     for (tool, input) in [
         ("edit_file", json!({ "path": "a.rs" })),
         ("write_file", json!({ "path": "a.rs" })),
@@ -1154,7 +1154,7 @@ fn an_agent_refused_to_edit_changes_a_file_by_no_tool() {
 /// must keep the historical policy: `DangerFullAccess`, zero rules.
 #[test]
 fn builtin_agent_policy_is_byte_identical_default() {
-    let with_defaults = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+    let with_defaults = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
     assert_eq!(
         with_defaults.active_mode(),
         PermissionMode::DangerFullAccess

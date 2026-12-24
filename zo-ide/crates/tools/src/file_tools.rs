@@ -454,17 +454,11 @@ fn boundary_is_full_access(
 /// the canonical workspace root. Skipped when no workspace root is
 /// configured (tests, harness runs).
 pub(crate) fn additional_root_deny_check(ctx: &ToolContext, name: &str, input: &Value) -> Result<(), ToolError> {
-    let cwd = ctx.cwd.as_deref().or(ctx.workspace_root.as_deref()).unwrap_or_else(|| Path::new("."));
-    let config = runtime::ConfigLoader::default_for(cwd).load().map_err(|error| ToolError::PermissionDenied { tool:name.into(), reason:error.to_string() })?;
-    let mut canonical_input = input.clone();
-    for key in ["path", "notebook_path"] {
-        if let Some(path) = input.get(key).and_then(Value::as_str) {
-            canonical_input[key] = Value::String(ctx.resolved_workspace_path(path).to_string_lossy().into_owned());
-        }
-    }
-    let policy = runtime::PermissionPolicy::new(ctx.session_permission_mode().unwrap_or(PermissionMode::ReadOnly)).with_permission_rules(config.permission_rules());
-    if let Some(reason) = policy.deny_reason(name, &input.to_string()).or_else(|| policy.deny_reason(name, &canonical_input.to_string())) { return Err(ToolError::PermissionDenied { tool:name.into(),reason }); }
-    Ok(())
+    let cwd = ctx.cwd.as_deref().or(ctx.workspace_root.as_deref());
+    let config = runtime::ConfigLoader::default_for(cwd.unwrap_or_else(|| Path::new("."))).load().map_err(|error| ToolError::PermissionDenied { tool:name.into(), reason:error.to_string() })?;
+    let mode = ctx.session_permission_mode().unwrap_or(PermissionMode::ReadOnly);
+    let policy = runtime::PermissionPolicy::in_folder(mode, ctx.workspace_root.as_deref().or(cwd)).with_permission_rules(config.permission_rules());
+    policy.deny_reason(name, &input.to_string()).map_or(Ok(()), |reason| Err(ToolError::PermissionDenied { tool:name.into(), reason }))
 }
 
 pub(crate) fn enforce_workspace_boundary(
@@ -2193,12 +2187,9 @@ mod boundary_tests {
     /// bare policy asks full access of every tool it was not told of, and
     /// would turn a patch away at its first operation — before the boundary
     /// or a rule was ever asked about a later one.
-    fn session_enforcer(denied: &[&str]) -> PermissionEnforcer {
-        let rules = runtime::RuntimePermissionRuleConfig::new(
-            Vec::new(),
-            denied.iter().map(|rule| (*rule).to_string()).collect(),
-            Vec::new(),
-        );
+    fn session_enforcer(rules: &[&str]) -> PermissionEnforcer {
+        let rules = runtime::RuntimePermissionRuleConfig::default()
+            .with_rules(rules.iter().map(|rule| (*rule).to_string()).collect());
         let policy = crate::mvp_tool_specs()
             .iter()
             .fold(PermissionPolicy::new(PermissionMode::WorkspaceWrite), |policy, spec| {
@@ -2261,7 +2252,7 @@ mod boundary_tests {
         let secret = workspace.join(".env");
         std::fs::write(&notes, "one\n").expect("seed notes");
         std::fs::write(&secret, "TOKEN=1\n").expect("seed secret");
-        let enforcer = session_enforcer(&["edit_file(*.env)"]);
+        let enforcer = session_enforcer(&["edit_file(*.env)=deny"]);
         let ctx = context(Some(&workspace));
         let twice = format!(
             "*** Update File: {0}\n-one\n+ONE\n*** Update File: {0}\n-ONE\n+1\n",
@@ -2298,7 +2289,7 @@ mod boundary_tests {
         let notes = workspace.join("notes.txt");
         std::fs::write(&secret, "HOST=db\nTOKEN=s3cret-value\nPORT=5432\n").expect("seed secret");
         std::fs::write(&notes, "HOST=db\nTOKEN=plain-value\nPORT=5432\n").expect("seed notes");
-        let enforcer = session_enforcer(&["read_file(*.env)"]);
+        let enforcer = session_enforcer(&["read_file(*.env)=deny", "edit_file=allow"]);
         let ctx = context(Some(&workspace));
         let nearly = |path: &std::path::Path| {
             format!(
@@ -2329,7 +2320,7 @@ mod boundary_tests {
     fn an_edit_refusal_does_not_quote_a_file_the_session_may_not_read() {
         let workspace = temp_dir("quote-edit-ws");
         std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let enforcer = session_enforcer(&["read_file(*.env)"]);
+        let enforcer = session_enforcer(&["read_file(*.env)=deny", "edit_file=allow"]);
         let ctx = context(Some(&workspace));
         let edit = |path: &std::path::Path, old: &str, new: &str| {
             run_edit_file(

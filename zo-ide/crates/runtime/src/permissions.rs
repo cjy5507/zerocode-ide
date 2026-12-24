@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use core_types::tool_input::{parse_sent_json, parse_tool_arguments};
 use core_types::tool_names::{
@@ -16,6 +16,8 @@ use crate::file_ops::glob_roots;
 use crate::BuiltinSubagentProfile;
 
 pub use core_types::PermissionMode;
+
+mod files;
 
 /// Hook-provided override applied before standard permission evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +293,8 @@ pub struct PermissionPolicy {
     /// OpenCode-compatible ordered rules. When non-empty, the last rule that
     /// matches a request wins and supersedes the category vectors above.
     ordered_rules: Vec<PermissionDecisionRule>,
+    /// The folder the file tools read a path from ([`Self::folder`]).
+    folder: Option<PathBuf>,
     /// Allow rules granted live this session via [`Self::grant_always`] that
     /// have not yet been persisted to a settings file. Drained by the host.
     newly_granted: Vec<String>,
@@ -300,8 +304,17 @@ pub struct PermissionPolicy {
 }
 
 impl PermissionPolicy {
+    /// A policy for tools that read a path from the folder the process stands in.
     #[must_use]
     pub fn new(active_mode: PermissionMode) -> Self {
+        Self::in_folder(active_mode, None)
+    }
+
+    /// A policy for tools that read a path from `folder`, or from the one the
+    /// process stands in when they are given none. Its rules read theirs from
+    /// there as well.
+    #[must_use]
+    pub fn in_folder(active_mode: PermissionMode, folder: Option<&Path>) -> Self {
         Self {
             active_mode,
             phase_clamp_base: None,
@@ -312,9 +325,16 @@ impl PermissionPolicy {
             deny_rules: Vec::new(),
             ask_rules: Vec::new(),
             ordered_rules: Vec::new(),
+            folder: folder.map(|folder| folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf())),
             newly_granted: Vec::new(),
             schedule_workspace: None,
         }
+    }
+
+    /// The folder the file tools read a path from.
+    fn folder(&self) -> Cow<'_, Path> {
+        let here = || std::env::current_dir().and_then(|folder| folder.canonicalize()).unwrap_or_default();
+        self.folder.as_deref().map_or_else(|| Cow::Owned(here()), Cow::Borrowed)
     }
 
     /// Grant a durable "always allow" for `tool_name`, scoped to the request's
@@ -329,7 +349,7 @@ impl PermissionPolicy {
             Some(subject) => format!("{tool_name}({})", escape_rule_subject(&literal_rule_content(subject))),
             None => tool_name.to_string(),
         };
-        let rule = PermissionRule::parse(&rule_str);
+        let rule = PermissionRule::parse(&rule_str).read_from(&self.folder());
         if !self.allow_rules.contains(&rule) {
             self.allow_rules.push(rule);
         }
@@ -355,7 +375,7 @@ impl PermissionPolicy {
     pub fn add_temporary_allow_rules(&mut self, specs: &[&str]) -> TemporaryAllowGrant {
         let mut added = Vec::new();
         for spec in specs {
-            let rule = PermissionRule::parse(spec);
+            let rule = PermissionRule::parse(spec).read_from(&self.folder());
             if !self.allow_rules.contains(&rule) {
                 self.allow_rules.push(rule.clone());
                 added.push(rule);
@@ -432,27 +452,20 @@ impl PermissionPolicy {
 
     #[must_use]
     pub fn with_permission_rules(mut self, config: &RuntimePermissionRuleConfig) -> Self {
-        self.allow_rules = config
-            .allow()
-            .iter()
-            .map(|rule| PermissionRule::parse(rule))
-            .collect();
-        self.deny_rules = config
-            .deny()
-            .iter()
-            .map(|rule| PermissionRule::parse(rule))
-            .collect();
-        self.ask_rules = config
-            .ask()
-            .iter()
-            .map(|rule| PermissionRule::parse(rule))
-            .collect();
+        let folder = self.folder().into_owned();
+        let read = |rules: &[String]| -> Vec<PermissionRule> {
+            rules.iter().map(|rule| PermissionRule::parse(rule).read_from(&folder)).collect()
+        };
+        self.allow_rules = read(config.allow());
+        self.deny_rules = read(config.deny());
+        self.ask_rules = read(config.ask());
         // Ordered specs are validated at config load (see config parsers), so a
         // parse failure here should not happen; skip rather than panic if it does.
         self.ordered_rules = config
             .rules()
             .iter()
             .filter_map(|spec| parse_decision_rule(spec).ok())
+            .map(|PermissionDecisionRule { rule, action }| PermissionDecisionRule { rule: rule.read_from(&folder), action })
             .collect();
         self
     }
@@ -1090,7 +1103,7 @@ impl PermissionPolicy {
             return RuleSignals::default();
         }
         let mut call = RuleSignals { deny: None, ask: None, allow: true };
-        for act in acts(tool_name, input) {
+        for act in acts(tool_name, input, &self.folder()) {
             let said = self.rules_on(&act);
             call.deny = call.deny.or(said.deny);
             call.ask = call.ask.or(said.ask);
@@ -1162,6 +1175,9 @@ struct ActName<'a> {
     /// Whether an allow of this name lets the act run, or only what is refused
     /// or asked about under it holds.
     grants: bool,
+    /// Whether what is refused or asked about under it holds only by the path of
+    /// the file, and says nothing about the act when the rule names the tool alone.
+    by_path: bool,
 }
 
 /// The texts a rule's subject is matched against.
@@ -1177,33 +1193,35 @@ struct About<'a> {
 /// What a call does, act by act, read as its tool reads it, so that what is
 /// judged is what runs. Each file a patch changes is an act of its own, and so
 /// is each helper a `SpawnMultiAgent` starts. Every other call is one act.
-fn acts<'a>(tool_name: &str, input: &'a str) -> Vec<Act<'a>> {
+fn acts<'a>(tool_name: &str, input: &'a str, folder: &Path) -> Vec<Act<'a>> {
     let tool = tool_key(tool_name);
     let arguments = arguments_as_read(tool_name, input).unwrap_or_default();
     let several = match tool.as_str() {
-        APPLY_PATCH => files_patched(tool_name, &arguments, input),
+        APPLY_PATCH => files_patched(tool_name, &arguments, input, folder),
         SPAWN_MULTI_AGENT => helpers_started(tool_name, &arguments, input),
         _ => Vec::new(),
     };
     if !several.is_empty() {
         return several;
     }
-    let about = subjects(&tool, &arguments, input);
+    let about = file_named(&tool, &arguments)
+        .map_or_else(|| subjects(&tool, &arguments, input), |path| files::touched(Path::new(path), folder));
     let searches = [CoreTool::Grep.handler(), CoreTool::Glob.handler()].contains(&tool.as_str());
-    let held = if searches {
-        About { named: places_searched(&tool, &arguments), ..About::default() }
-    } else {
-        about.clone()
-    };
+    let held = if searches { places_searched(&tool, &arguments, folder) } else { about.clone() };
     vec![Act { shown: tool_name.to_string(), names: names_of(&tool, about, held) }]
 }
 
-/// The names of an act of `tool`: its own, which is `about` this, and the one
-/// of the tool whose refusals hold for it, under which it is about `held`.
+/// The names of an act of `tool`: its own, which is `about` this, and those of
+/// the tools whose refusals hold for it, under which it is about `held`. A file
+/// the person refuses to have read is not changed either: a change says what the
+/// file holds, and may put anything in its place.
 fn names_of<'a>(tool: &str, about: About<'a>, held: About<'a>) -> Vec<ActName<'a>> {
-    let own = ActName { tool: tool.to_string(), about, grants: true };
-    let holder = held_by(tool).map(|holder| ActName { tool: holder.to_string(), about: held, grants: false });
-    std::iter::once(own).chain(holder).collect()
+    let (edit, read) = (CoreTool::Edit.handler(), CoreTool::Read.handler());
+    let holder = held_by(tool);
+    let changes = tool == edit || holder == Some(edit);
+    let known_as = |tool: &str, by_path| ActName { tool: tool.to_string(), about: held.clone(), grants: false, by_path };
+    let holders = holder.map(|holder| known_as(holder, false)).into_iter().chain(changes.then(|| known_as(read, true)));
+    std::iter::once(ActName { tool: tool.to_string(), about, grants: true, by_path: false }).chain(holders).collect()
 }
 
 /// The tool, by its key, whose refusals hold for `tool` as well. What the
@@ -1223,29 +1241,26 @@ fn held_by(tool: &str) -> Option<&'static str> {
 /// What a search reads: the folder or the file it looks in, and in it the folder
 /// its file pattern starts from, never what it looks for. Each with a slash at
 /// its end as well, the way a rule about all that a folder holds has it,
-/// `Read(secrets/**)`. The working folder is the empty text: that rule's `**`
-/// meets it, and a rule about files of some name in it does not.
-fn places_searched(tool: &str, arguments: &Value) -> Vec<Cow<'static, str>> {
+/// `Read(secrets/**)`.
+fn places_searched(tool: &str, arguments: &Value, folder: &Path) -> About<'static> {
     let text = |field: &str| arguments.get(field).and_then(Value::as_str).map(str::trim);
     let base = Path::new(text("path").unwrap_or_default());
     let pattern = if tool == CoreTool::Glob.handler() { "pattern" } else { "glob" };
     let below = text(pattern).filter(|pattern| !pattern.starts_with('!')).map(glob_roots);
-    std::iter::once(PathBuf::new())
+    let named = std::iter::once(PathBuf::new())
         .chain(below.unwrap_or_default())
-        .flat_map(|root| {
-            let place = base.join(root).components().filter(|part| *part != Component::CurDir).collect::<PathBuf>();
-            let place = place.to_string_lossy().into_owned();
-            let all_it_holds = (!place.is_empty()).then(|| format!("{}/", place.trim_end_matches('/')));
-            std::iter::once(place).chain(all_it_holds).map(Cow::Owned)
-        })
-        .collect()
+        .map(|root| files::touched(&base.join(root), folder))
+        .flat_map(|About { named, also }| named.into_iter().chain(also))
+        .flat_map(|place| [Cow::Owned(format!("{}/", place.trim_end_matches('/'))), place])
+        .collect();
+    About { named, ..About::default() }
 }
 
 /// The files a call of the patch tool changes. Each is known as the patch and
 /// as the `Edit` or `Write` its change amounts to: a file the patch puts there,
 /// deletes or moves onto is written. A patch the tool cannot read changes
 /// nothing and has none.
-fn files_patched<'a>(tool_name: &str, arguments: &Value, input: &'a str) -> Vec<Act<'a>> {
+fn files_patched<'a>(tool_name: &str, arguments: &Value, input: &'a str, folder: &Path) -> Vec<Act<'a>> {
     let patch = arguments.get("input").and_then(Value::as_str).unwrap_or_default();
     let operations = parse_patch(patch).unwrap_or_default();
     operations
@@ -1253,8 +1268,8 @@ fn files_patched<'a>(tool_name: &str, arguments: &Value, input: &'a str) -> Vec<
         .flat_map(PatchOperation::changes)
         .map(|(amounts_to, path)| {
             let whole = About { named: vec![Cow::Borrowed(input.trim())], ..About::default() };
-            let patch = ActName { tool: APPLY_PATCH.to_string(), about: whole, grants: true };
-            let file = About { named: vec![Cow::Owned(path.to_string())], ..About::default() };
+            let patch = ActName { tool: APPLY_PATCH.to_string(), about: whole, grants: true, by_path: false };
+            let file = files::touched(Path::new(path), folder);
             let change = names_of(amounts_to.handler(), file.clone(), file);
             Act { shown: format!("{tool_name} on {path}"), names: std::iter::once(patch).chain(change).collect() }
         })
@@ -1536,6 +1551,8 @@ enum PermissionRuleMatcher {
     Glob(glob::Pattern),
     /// The hosts a `WebFetch(domain:…)` rule names ([`host_matcher`]).
     Host(glob::Pattern),
+    /// The files the rule of a file tool names ([`PermissionRule::read_from`]).
+    Files(files::Files),
 }
 
 impl PermissionRule {
@@ -1551,6 +1568,16 @@ impl PermissionRule {
         Self { raw: trimmed.to_string(), tool_name, matcher }
     }
 
+    /// The rule with the path it names, when it is one of a file tool, read from
+    /// `folder`.
+    fn read_from(mut self, folder: &Path) -> Self {
+        let files = file_field(&self.tool_name).and_then(|_| files::Files::named_by(&self.matcher, folder));
+        if let Some(files) = files {
+            self.matcher = PermissionRuleMatcher::Files(files);
+        }
+        self
+    }
+
     /// Whether the rule, which stands for `action`, knows an act by `name`. An
     /// allow has to name what the act is about; a refusal or a question may name
     /// whatever else the call says.
@@ -1560,7 +1587,9 @@ impl PermissionRule {
         let any = |meets: &dyn Fn(&str) -> bool| named.iter().chain(also).any(|text| meets(text));
         self.tool_name == name.tool
             && match &self.matcher {
-                PermissionRuleMatcher::Any => true,
+                PermissionRuleMatcher::Any => !name.by_path || action == PermissionRuleAction::Allow,
+                PermissionRuleMatcher::Files(files) if action == PermissionRuleAction::Allow => any(&|text| files.let_through(text)),
+                PermissionRuleMatcher::Files(files) => any(&|text| files.hold_back(text)),
                 PermissionRuleMatcher::Exact(expected) => any(&|text| text == expected),
                 PermissionRuleMatcher::Prefix(prefix) => any(&|text| text.starts_with(prefix.as_str())),
                 PermissionRuleMatcher::Glob(pattern) => any(&|text| pattern.matches(text)),
@@ -1690,7 +1719,7 @@ pub fn rule_tool_names(config: &RuntimePermissionRuleConfig) -> Vec<RuleToolName
 
 fn parse_rule_matcher(content: &str) -> PermissionRuleMatcher {
     let unescaped = unescape_rule_content(content.trim());
-    if unescaped.is_empty() || unescaped == "*" {
+    if matches!(unescaped.as_str(), "" | "*" | ":*") {
         PermissionRuleMatcher::Any
     } else if let Some(prefix) = unescaped.strip_suffix(":*") {
         // Preserve the Claude Code `tool(prefix:*)` convention as a literal
@@ -1961,6 +1990,20 @@ fn fields_read_by(tool: &str) -> Option<&'static [&'static str]> {
         APPLY_PATCH | SPAWN_MULTI_AGENT => Some(&[]),
         _ => None,
     }
+}
+
+/// The field a file tool, by its key, has its one file in. `None` for any other.
+fn file_field(tool: &str) -> Option<&'static str> {
+    match tool {
+        "read_file" | "read_image" | "write_file" | "edit_file" | "multiedit" => Some("path"),
+        "notebookedit" => Some("notebook_path"),
+        _ => None,
+    }
+}
+
+/// The path of the file a call of a file tool names, as the tool opens it.
+fn file_named<'a>(tool: &str, arguments: &'a Value) -> Option<&'a str> {
+    arguments.get(file_field(tool)?)?.as_str()
 }
 
 /// The fields an allow of a call may name. They are the ones the tool reads, but

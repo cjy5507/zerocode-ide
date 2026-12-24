@@ -449,6 +449,7 @@ pub(super) fn build_agent_runtime_on<C: runtime::ApiClient>(
     let mut permission_policy = agent_permission_policy(
         AgentJob::harness_permission_mode(&harness),
         permission_rules.as_ref(),
+        job.cwd.as_deref(),
     );
     // Register each inherited MCP tool's own permission requirement so the
     // sub-agent's enforcer grades it exactly like the main session does — an
@@ -973,7 +974,7 @@ mod tests {
             job.manifest.subagent_type = Some(role.to_string());
             job.allowed_tools = allowed_tools_for_subagent(role);
             job.cwd = Some(dir.path().to_path_buf());
-            let policy = agent_permission_policy(mode, None);
+            let policy = agent_permission_policy(mode, None, None);
             let mut executor = build_subagent_tool_executor(&job, job.allowed_tools.clone(), &policy);
             let git = executor.execute("bash", r#"{"command":"git remote -v"}"#);
             if mode == PermissionMode::ReadOnly {
@@ -996,7 +997,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut job = job_with_parent_session(None);
         job.cwd = Some(dir.path().to_path_buf());
-        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
         let tools = allowed_tools_for_subagent("general-purpose");
         let mut executor = build_subagent_tool_executor(&job, tools, &policy);
         let mut told = |input: &str, stream: &str| {
@@ -1029,7 +1030,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut job = job_with_parent_session(None);
         job.cwd = Some(dir.path().to_path_buf());
-        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
         let mut executor =
             build_subagent_tool_executor(&job, BTreeSet::from(["bash".to_string()]), &policy);
         let output = executor
@@ -1053,7 +1054,7 @@ mod tests {
     #[test]
     fn subagent_tool_executor_inherits_parent_session_id_for_nested_delegation() {
         let job = job_with_parent_session(Some("session-visible-in-tui"));
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &permission_policy);
 
@@ -1067,7 +1068,7 @@ mod tests {
     #[test]
     fn subagent_tool_executor_keeps_unstamped_context_when_parent_session_is_absent() {
         let job = job_with_parent_session(None);
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &permission_policy);
 
@@ -1077,7 +1078,7 @@ mod tests {
     #[test]
     fn subagent_tool_executor_inherits_parent_model_for_nested_delegation() {
         let job = job_with_parent_session(Some("session-visible-in-tui"));
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &permission_policy);
 
@@ -1090,7 +1091,7 @@ mod tests {
 
     #[test]
     fn subagent_pin_cascades_to_nested_delegation_only_for_unrouted_models() {
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         // Un-routed model (pinned-session inherit or an explicit member-level
         // `model`): nested spawns must see the pin and inherit it verbatim.
@@ -1116,7 +1117,7 @@ mod tests {
         let mut job = job_with_parent_session(Some("session-visible-in-tui"));
         job.manifest.model = Some("   ".to_string());
         job.manifest.resolved_model = Some("claude-opus-4-8".to_string());
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &permission_policy);
 
@@ -1131,7 +1132,7 @@ mod tests {
         let mut job = job_with_parent_session(Some("session-visible-in-tui"));
         job.manifest.model = None;
         job.manifest.resolved_model = None;
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &permission_policy);
 
@@ -1220,7 +1221,7 @@ mod tests {
     fn subagent_boundary_rejects_legacy_aliases_and_preserves_saved_allowlist() {
         use runtime::ToolExecutor as _;
 
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
         let job = job_with_parent_session(Some("session"));
         // No built-in role holds the tool; a person's own definition may name it.
         let own_list: BTreeSet<String> = ["send_to_user".to_string()].into_iter().collect();

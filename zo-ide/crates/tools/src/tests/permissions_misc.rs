@@ -606,6 +606,74 @@ fn a_rule_knows_a_call_by_the_fields_its_tool_declares() {
     }
 }
 
+/// The file a tool opens is the one its rules are asked about, wherever its paths
+/// are read from: the session's folder, a helper's own, or the one the process
+/// stands in. For the first two the process stands in another, with the same
+/// files in it.
+#[test]
+fn a_tool_opens_the_file_its_rules_are_asked_about() {
+    let _guard = env_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stood = std::env::current_dir().expect("cwd");
+    let base = temp_path("opened-files");
+    let lay = |name: &str| {
+        let notes = base.join(name).join("notes");
+        std::fs::create_dir_all(&notes).expect("folders");
+        let notebook = json!({ "cells": [{ "cell_type": "code", "id": "a", "source": [name] }] });
+        std::fs::write(notes.join("a.txt"), format!("{name}\n")).expect("text");
+        std::fs::write(notes.join("n.ipynb"), notebook.to_string()).expect("notebook");
+        base.join(name).canonicalize().expect("its real path")
+    };
+    let texts = |folder: &Path| {
+        ["notes/a.txt", "notes/n.ipynb"].map(|file| std::fs::read_to_string(folder.join(file)).expect("still there"))
+    };
+    let edit = json!({ "old_string": "ours", "new_string": "changed" });
+    let calls = [
+        ("read_file", "Read", json!({ "path": "notes/a.txt" }), "ours"),
+        ("read_image", "Read", json!({ "path": "notes/p.png" }), "staged"),
+        ("grep_search", "Read", json!({ "pattern": "ours|other", "path": "notes", "output_mode": "content" }), "ours"),
+        ("glob_search", "Read", json!({ "pattern": "notes/*.txt" }), "ours"),
+        ("write_file", "Edit", json!({ "path": "notes/a.txt", "content": "changed" }), "a.txt"),
+        ("edit_file", "Edit", json!({ "path": "notes/a.txt", "old_string": "ours", "new_string": "changed" }), "a.txt"),
+        ("MultiEdit", "Edit", json!({ "path": "notes/a.txt", "edits": [edit] }), "a.txt"),
+        ("NotebookEdit", "Edit", json!({ "notebook_path": "notes/n.ipynb", "cell_id": "a", "new_source": "changed" }), "changed"),
+        ("apply_patch", "Edit", json!({ "input": "*** Begin Patch\n*** Update File: notes/a.txt\n@@\n-ours\n+changed\n*** End Patch" }), "a.txt"),
+    ];
+    for place in ["a session", "a helper", "the process"] {
+        for (tool, asked_as, input, answer) in &calls {
+            let (ours, other) = (lay("ours"), lay("other"));
+            image::DynamicImage::new_rgb8(1, 1).save(ours.join("notes/p.png")).expect("picture");
+            std::env::set_current_dir(if place == "the process" { &ours } else { &other }).expect("stand there");
+            let (ctx, folder) = match place {
+                "a session" => (ToolContext::new().with_workspace_root(&ours), Some(ours.as_path())),
+                "a helper" => (ToolContext::new().with_cwd(&ours), Some(ours.as_path())),
+                _ => (ToolContext::new(), None),
+            };
+            let asked_about = |named: &Path| {
+                let rule = vec![format!("{asked_as}({}/notes/**)", named.display())];
+                PermissionPolicy::in_folder(PermissionMode::DangerFullAccess, folder)
+                    .with_permission_rules(&RuntimePermissionRuleConfig::new(Vec::new(), rule, Vec::new()))
+                    .deny_reason(tool, &input.to_string())
+                    .is_some()
+            };
+            let (about_ours, about_other) = (asked_about(&ours), asked_about(&other));
+            for file in ["notes/a.txt", "notes/n.ipynb"] {
+                execute_tool(&ctx, "read_file", &json!({ "path": file })).expect("read before it is changed");
+            }
+            let (before, before_other) = (texts(&ours), texts(&other));
+            let told = execute_tool(&ctx, tool, input);
+            let (changed, changed_other) = (texts(&ours) != before, texts(&other) != before_other);
+            std::env::set_current_dir(&stood).expect("restore cwd");
+
+            assert!(told.as_ref().is_ok_and(|told| told.contains(answer)), "{tool} of {place}: {told:?}");
+            assert_eq!((changed, changed_other), (*asked_as == "Edit", false), "{tool} of {place}");
+            assert!(about_ours && !about_other, "{tool} of {place} is asked about the file it opens");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 // --- SendMessage tool tests ---
 
 #[test]

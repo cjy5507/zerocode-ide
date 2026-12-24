@@ -3185,14 +3185,16 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
 /// historical default); `rules` are optional per-agent allow/deny/ask rules
 /// from a custom-agent definition. With `mode == DangerFullAccess` and
 /// `rules == None` this is byte-identical to the original hard-coded policy, so
-/// built-in sub-agents are unaffected.
+/// built-in sub-agents are unaffected. `folder` is the agent's own, when it has
+/// one: its file tools and its rules read a path from there.
 pub(crate) fn agent_permission_policy(
     mode: PermissionMode,
     rules: Option<&runtime::RuntimePermissionRuleConfig>,
+    folder: Option<&std::path::Path>,
 ) -> PermissionPolicy {
     let policy = mvp_tool_specs()
         .iter()
-        .fold(PermissionPolicy::new(mode), |policy, spec| {
+        .fold(PermissionPolicy::in_folder(mode, folder), |policy, spec| {
             policy.with_tool_requirement(spec.name, spec.required_permission)
         });
     match rules {

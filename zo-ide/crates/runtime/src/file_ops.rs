@@ -2388,6 +2388,7 @@ mod tests {
     #[test]
     fn add_dir_roots_extend_workspace_boundary() {
         use super::{set_additional_workspace_roots, validate_workspace_boundary};
+        let _lock = crate::test_env_lock();
         let workspace = temp_path("boundary-ws");
         let extra = temp_path("boundary-extra");
         std::fs::create_dir_all(&workspace).expect("workspace");
