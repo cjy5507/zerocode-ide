@@ -69,7 +69,8 @@ pub const HEADER_DWELL: Duration = Duration::from_secs(3);
 /// How long after a request leaves the marks look names the wait
 /// ([`Status::name_the_wait_after`]): long enough that a model which answers
 /// at once never shows the phrase, short enough that a turn waiting on one
-/// says so before it reads as stopped.
+/// says so before it reads as stopped. The footer names the key that sends a
+/// command to the background after the same time.
 pub const WAIT_NAMED_AFTER: Duration = Duration::from_secs(2);
 
 /// 진행 중 표시. `header` 는 shimmer 가 훑는 글자다.

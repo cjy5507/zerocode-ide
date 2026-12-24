@@ -1991,7 +1991,7 @@ impl ToolGroup {
     }
 
     /// 가장 오래 도는 호출의 시작 시각 — 활동 표시가 이걸 훑는다.
-    fn active_started(&self) -> Option<Instant> {
+    pub(super) fn active_started(&self) -> Option<Instant> {
         self.calls
             .iter()
             .find(|call| call.done.is_none())

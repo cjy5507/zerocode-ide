@@ -4135,6 +4135,13 @@ impl Ui {
     /// under it names the transcript keys. An empty prompt names the running
     /// controls instead.
     fn footer_hints(&self) -> FooterHints {
+        self.footer_hints_at(Instant::now())
+    }
+
+    /// [`Self::footer_hints`] at `now`. The key that sends a command to the
+    /// background is named once the command has run a while: a name that came
+    /// and went with every short command would push the row's other names about.
+    fn footer_hints_at(&self, now: Instant) -> FooterHints {
         let running = self.turn_running();
         let overlay = matches!(self.footer_view(), Some(FooterView::Shortcuts));
         let mode = if overlay {
@@ -4145,7 +4152,10 @@ impl Ui {
             if running {
                 HintMode::Running {
                     live_details: !self.compact_turns(),
-                    to_background: keymap::background_key_reaches_zo() && self.tasks.has_foreground_run(),
+                    to_background: keymap::background_key_reaches_zo()
+                        && self.tasks.has_foreground_run()
+                        && self.tool_cell.as_ref().and_then(ToolGroup::active_started)
+                            .is_some_and(|started| now.saturating_duration_since(started) >= super::view::WAIT_NAMED_AFTER),
                 }
             } else {
                 HintMode::Empty
@@ -14015,12 +14025,13 @@ mod tests {
     }
 
     /// Ctrl+B types nothing and does nothing while no command runs, says so
-    /// when what runs cannot move, and sends a running command on.
+    /// when what runs cannot move, and sends a running command on. The footer
+    /// names it only for a command that has run a while.
     #[cfg(unix)]
     #[test]
     fn ctrl_b_sends_the_running_command_to_the_background() {
-        use super::{KeyCode, KeyEvent, KeyModifiers};
-        use crate::tui::{footer_hints::hint_row, strings::NOTHING_FOR_THE_BACKGROUND};
+        use super::{Instant, KeyCode, KeyEvent, KeyModifiers};
+        use crate::tui::{footer_hints::hint_row, strings::NOTHING_FOR_THE_BACKGROUND, view::WAIT_NAMED_AFTER};
         let until = |what: &str, done: &dyn Fn() -> bool| {
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
             while !done() {
@@ -14032,7 +14043,8 @@ mod tests {
             ui.turn_key(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), &NoopTurnControl, &mut false, None);
             assert_eq!(ui.composer.text(), "");
         };
-        let names_the_key = |ui: &super::Ui| hint_row(ui.footer_hints(), 100).plain().contains("ctrl+b background");
+        let names_the_key_at = |ui: &super::Ui, now: Instant| hint_row(ui.footer_hints_at(now), 100).plain().contains("ctrl+b background");
+        let names_the_key = |ui: &super::Ui| names_the_key_at(ui, Instant::now() + WAIT_NAMED_AFTER);
         let mut ui = marks_turn();
         press(&mut ui);
         assert!(history(&ui).is_empty(), "{:#?}", history(&ui));
@@ -14052,9 +14064,13 @@ mod tests {
             cwd: Some(folder.path().to_path_buf()),
             run_as_allowed: false,
         };
+        let before = Instant::now();
+        ui.tool_cell = None;
+        ui.block(tool_call(&BlockIdGen::default(), "shell", "bash", &json!({ "command": &command.command })));
         let tasks = std::sync::Arc::clone(&ui.tasks);
         let run = std::thread::spawn(move || runtime::execute_bash_with_tasks(command, Some(&tasks), Some("test-session")));
         until("the command starts", &|| names_the_key(&ui));
+        assert!(!names_the_key_at(&ui, before), "a command that has just started moves nothing in the row");
         press(&mut ui);
         let moved = run.join().expect("no panic").expect("the command runs");
         assert_eq!(moved.backgrounded_by_user, Some(true));

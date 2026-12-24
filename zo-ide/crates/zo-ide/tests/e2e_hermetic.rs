@@ -5775,9 +5775,11 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
     const ROWS: u16 = 30;
     const DRAFT_HINTS: &str = "enter to add to this turn · tab to queue next turn";
     let layout = Layout::new();
-    let service = ScriptedAnthropicService::slow_tool("### Done\n\n- slow work settled\n")
+    let hold = layout.root.path().join("hold");
+    fs::create_dir(&hold).expect("make the held command's folder");
+    let service = ScriptedAnthropicService::held_tool(&hold, "### Done\n\n- slow work settled\n")
         .await
-        .expect("start slow-tool provider");
+        .expect("start held-tool script");
     let args = interactive_args();
     let mut run = PtyRun::spawn_sized(
         ROWS,
@@ -5792,8 +5794,8 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
     )
     .expect("spawn zo in PTY");
     run.wait_for(READY, TEST_TIMEOUT);
-    run.send(b"Run the slow command\r").expect("send prompt");
-    run.wait_for("sleep 3", TEST_TIMEOUT);
+    run.send(b"Run the held command\r").expect("send prompt");
+    wait_for_path(&hold.join("started"), TEST_TIMEOUT);
     run.wait_for_screen("esc stop · ctrl+b background · ctrl+o details · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
     run.send(b"\x0f").expect("expand live details");
     run.wait_for_screen("esc stop · ctrl+b background · ctrl+o fold · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
@@ -5811,6 +5813,7 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
         "the model row and hint row stand under the field: {live:#?}"
     );
 
+    fs::write(hold.join("release"), "").expect("let the held command end");
     run.wait_for_history_row("slow work settled", TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
     let idle = settled_screen(&run.snapshot_output(), ROWS).visible();

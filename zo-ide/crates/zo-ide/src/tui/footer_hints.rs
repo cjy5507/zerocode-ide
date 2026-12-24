@@ -63,7 +63,7 @@ pub enum HintMode {
     /// `ComposerHasDraft` with no turn running: nothing on the left.
     Draft,
     /// An empty prompt while a turn runs. `to_background`: a shell command
-    /// runs that the key can send there.
+    /// has run a while that the key can send there.
     Running { live_details: bool, to_background: bool },
     /// `ComposerHasDraft` while a turn runs: what Enter does to this draft,
     /// and that Tab queues it as the next turn.
