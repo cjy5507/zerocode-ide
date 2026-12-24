@@ -15135,6 +15135,8 @@ struct AtItsWall {
     /// Whether the pane's last answer is a wall — and the next one will be.
     walled: std::sync::atomic::AtomicBool,
     cause: crate::quota_wall::StallCause,
+    /// How often the person at this pane was told that mail waits untyped.
+    told: std::sync::atomic::AtomicUsize,
 }
 
 impl AtItsWall {
@@ -15149,7 +15151,26 @@ impl AtItsWall {
             in_flight: Mutex::new(None),
             walled: std::sync::atomic::AtomicBool::new(walled),
             cause,
+            told: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn told(&self) -> usize {
+        self.told.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The guard's answer to the line in flight, on whatever beat the test
+    /// gives it: the line holds a person's draft.
+    fn refuses(&self) {
+        let settle = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .take()
+            .expect("a line in flight");
+        let _ = settle.send(zerocode_pty::DeliveryOutcome::Refused(
+            zerocode_pty::ready::Refusal::HoldsADraft,
+        ));
     }
 
     fn typed(&self) -> usize {
@@ -15234,6 +15255,16 @@ impl Host for AtItsWall {
     }
     fn agent_of(&self, _term: u32) -> Option<String> {
         Some(zerocode_core::AgentKind::Claude.slug().to_string())
+    }
+    fn mail_waiting_not_typed(&self, term: u32, _why: &str) {
+        // As beside a draft below: the letter that goes with it asks the ledger.
+        assert!(
+            !crate::agent_teams::table_is_held_by_current_thread(),
+            "mail that waits was told with the team table held"
+        );
+        if term == self.term {
+            self.told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
     fn pane_wall(&self, term: u32, agent: &str) -> Option<crate::quota_wall::PaneWall> {
         assert_eq!(agent, zerocode_core::AgentKind::Claude.slug());
@@ -15405,6 +15436,69 @@ fn a_pane_at_its_wall_is_told_once_while_it_stands_and_once_when_it_lifts() {
         host.typed(),
         while_it_stood + 1,
         "read mail was pointed at again"
+    );
+
+    super::pane_turn_began(LEADER, clock());
+    crate::agent_teams::forget_term(LEADER);
+    crate::agent_teams::forget_term(WORKER);
+    crate::orchestration_pointer_mailbox::forget_term(LEADER);
+}
+
+/// In the window the answer to a line comes beats after the beat that typed
+/// it, and it is read with the team table held. The pane and the sender are
+/// told once the table is down: the letter asks the ledger, and its actor may
+/// be waiting for that very table. On 2026-12-24 each waited for the other,
+/// and the ledger answered nobody until the window was started again.
+#[test]
+fn a_refusal_read_on_a_later_beat_is_told_with_the_team_table_down() {
+    const LEADER: u32 = 13_040;
+    const WORKER: u32 = 13_041;
+    let _window = the_window();
+    let _turn = one_beat_at_a_time();
+    let team = format!("team-late-refusal-{LEADER}");
+    let (_run_id, worker, pane) = a_worker_carrying_work(&team, LEADER, WORKER);
+    super::pane_turn_began(WORKER, clock());
+    let host = AtItsWall::new(LEADER, crate::quota_wall::StallCause::QuotaWall, false);
+    let held = crate::agent_teams::current_pane_capability(&team, &pane)
+        .expect("the split minted the worker a capability");
+    let worker_says = |line: &str| {
+        let said = run(
+            &host,
+            Vec::new(),
+            &team,
+            &pane,
+            &held,
+            &words(line),
+            clock(),
+        );
+        assert_eq!(said.exit_code, 0, "{}", said.stderr);
+        said.stdout
+    };
+    worker_says(&format!(
+        "send --type status --body late --retry-request late-{worker}"
+    ));
+    super::pane_turn_began(LEADER, clock());
+    super::pane_turn_ended(LEADER, clock(), false, clock());
+
+    super::tick(&host, &[], clock());
+    assert_eq!(
+        (host.typed(), host.told()),
+        (1, 0),
+        "(lines typed, notices) on the beat that typed the line"
+    );
+    host.refuses();
+    super::tick(&host, &[], clock());
+    assert_eq!(
+        (host.typed(), host.told()),
+        (1, 1),
+        "(lines typed, notices) on the beat that read the refusal"
+    );
+    assert_eq!(
+        worker_says("check --peek")
+            .matches("was NOT pointed")
+            .count(),
+        1,
+        "the sender was not told exactly once"
     );
 
     super::pane_turn_began(LEADER, clock());
