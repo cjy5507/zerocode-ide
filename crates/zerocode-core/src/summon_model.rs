@@ -14,7 +14,8 @@
 //! model a tier down at its top effort can beat a tier up at a low one, so
 //! the two are judged together). Code filters the answer, never the judge: a
 //! pair outside the offered set is refused by the reader, and an agent that
-//! cannot run a model never had it offered.
+//! cannot run a model never had it offered. A model holds a majority of the
+//! answer over all its efforts, or the ladder's default runs.
 //!
 //! A model this ledger has no record of cannot be chosen on evidence, so a
 //! share of easy and ordinary summonses tries one first ([`challenger`]); the
@@ -277,8 +278,8 @@ pub struct ModelAsk {
     scope: Option<String>,
 }
 
-/// A validated answer: a model and the effort it runs at, or `None` for
-/// `abstain`.
+/// A validated answer: the model that holds a majority of it and the effort
+/// it runs at, or `None` where no model does.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelPick {
     pub chosen: Option<(String, String)>,
@@ -407,6 +408,9 @@ fn ask_in(scope: Option<&str>, look: &Look, options: &[ModelOption]) -> Option<M
 
 impl ModelAsk {
     /// What `answers` says, read against the models offered and `abstain`.
+    /// A model stands in the question once for every effort it takes, which
+    /// splits its share of the answer: the model is read by the sum of its
+    /// shares, the effort by the largest of them.
     ///
     /// # Errors
     /// The first rule the answer broke.
@@ -418,11 +422,21 @@ impl ModelAsk {
             .chain([ABSTAIN.to_string()])
             .collect();
         let read = choice::read(answers, &self.question, &words)?;
+        let share =
+            |(model, effort): &(String, String)| read.probabilities[&option_word(model, effort)];
+        let has_majority = |model: &str| {
+            let of_model = self.offered.iter().filter(|(offered, _)| offered == model);
+            of_model.map(share).sum::<f64>() > 0.5
+        };
         Ok(ModelPick {
+            // The efforts lie lowest first, and `max_by` keeps the last of
+            // equals: read backwards, an even split runs the lower one.
             chosen: self
                 .offered
                 .iter()
-                .find(|(model, effort)| option_word(model, effort) == read.chosen)
+                .rev()
+                .filter(|(model, _)| has_majority(model))
+                .max_by(|a, b| share(a).total_cmp(&share(b)))
                 .cloned(),
             probabilities: read.probabilities,
             confidence: read.confidence,
@@ -722,6 +736,68 @@ mod tests {
         assert!(
             ask(&look(), &options[..1]).is_none(),
             "one model is no choice"
+        );
+    }
+
+    /// What a model gets is spread over its efforts, so the largest single
+    /// share says little: the model runs when its shares add up to a majority,
+    /// and short of one the ladder's default does.
+    #[test]
+    fn a_model_runs_when_its_efforts_together_hold_a_majority() {
+        let options = options(
+            "claude",
+            &lineup(),
+            None,
+            &BTreeMap::new(),
+            &["high"],
+            |_| None,
+            NOW,
+        );
+        let asked = ask(&look(), &options).expect("two models make a choice");
+        let chosen = |word: &str, shares: &[(&str, f64)]| {
+            let mut probabilities: Map<String, Value> = asked.questions[QUESTION]["criteria"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|option| (option.clone(), json!(0.0)))
+                .collect();
+            for (option, share) in shares {
+                probabilities.insert((*option).to_string(), json!(share));
+            }
+            let answer = json!({QUESTION: {
+                "type": "choice", "choice": word, "probabilities": probabilities, "confidence": 0.3,
+            }});
+            asked.read(&answer).unwrap().chosen
+        };
+        let [low, medium, high] =
+            ["low", "medium", "high"].map(|effort| option_word("model-b", effort));
+        let other = option_word("model-a", "max");
+        assert_eq!(
+            chosen(
+                ABSTAIN,
+                &[(&low, 0.15), (&medium, 0.25), (&high, 0.2), (ABSTAIN, 0.4)],
+            ),
+            Some(("model-b".to_string(), "medium".to_string())),
+            "0.6 is for the model, most of it at medium effort"
+        );
+        assert_eq!(
+            chosen(ABSTAIN, &[(&medium, 0.3), (&high, 0.3), (ABSTAIN, 0.4)],),
+            Some(("model-b".to_string(), "medium".to_string())),
+            "an even split runs the lower effort"
+        );
+        assert_eq!(
+            chosen(
+                &medium,
+                &[
+                    (&low, 0.05),
+                    (&medium, 0.3),
+                    (&high, 0.05),
+                    (&other, 0.35),
+                    (ABSTAIN, 0.25),
+                ],
+            ),
+            None,
+            "0.4 is no majority, though it is more than any other answer got"
         );
     }
 
