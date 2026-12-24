@@ -67,7 +67,7 @@ pub fn mcp_oauth_to_config(server_name: &str, mcp_oauth: &McpOAuthConfig) -> io:
 
     let port = mcp_oauth.callback_port.unwrap_or(DEFAULT_CALLBACK_PORT);
     let (client_id, client_secret) =
-        resolve_client_credentials(server_name, mcp_oauth, Some(&metadata), port);
+        resolve_client_credentials(server_name, mcp_oauth, &metadata, port);
 
     Ok(OAuthConfig {
         client_id,
@@ -97,6 +97,10 @@ struct RegisteredClient {
     client_id: String,
     #[serde(default)]
     client_secret: Option<String>,
+    /// The token endpoint of the authorization server that registered it: the
+    /// only one its secret is sent to.
+    #[serde(default)]
+    token_url: Option<String>,
 }
 
 /// Fetch RFC 8414 OAuth Authorization Server Metadata and extract the endpoints
@@ -176,24 +180,30 @@ fn validate_discovered_oauth_metadata(
 }
 
 /// Resolve the OAuth client for an MCP server: an explicitly configured
-/// `client_id` wins (the user manages its secret); otherwise reuse a cached DCR
-/// registration; otherwise, if the server advertises a `registration_endpoint`,
-/// register dynamically (RFC 7591) and cache it; otherwise fall back to a public
-/// default client id.
+/// `client_id` wins (the user manages its secret); otherwise reuse a DCR
+/// registration cached for this token endpoint; otherwise, if the server
+/// advertises a `registration_endpoint`, register dynamically (RFC 7591) and
+/// cache it; otherwise fall back to a public default client id.
 fn resolve_client_credentials(
     server_name: &str,
     mcp_oauth: &McpOAuthConfig,
-    metadata: Option<&OAuthServerMetadata>,
+    metadata: &OAuthServerMetadata,
     port: u16,
 ) -> (String, Option<String>) {
     if let Some(client_id) = &mcp_oauth.client_id {
         return (client_id.clone(), None);
     }
     if let Ok(cached) = load_registered_client(server_name) {
-        return (cached.client_id, cached.client_secret);
+        if cached.token_url.as_ref() == Some(&metadata.token_endpoint) {
+            return (cached.client_id, cached.client_secret);
+        }
     }
-    if let Some(registration_endpoint) = metadata.and_then(|m| m.registration_endpoint.as_deref()) {
-        if let Ok(registered) = run_http(register_mcp_client_via_dcr(registration_endpoint, port)) {
+    if let Some(registration_endpoint) = &metadata.registration_endpoint {
+        if let Ok(registered) = run_http(register_mcp_client_via_dcr(
+            registration_endpoint,
+            &metadata.token_endpoint,
+            port,
+        )) {
             // Cache failures are non-fatal — we just re-register next time.
             let _ = save_registered_client(server_name, &registered);
             return (registered.client_id, registered.client_secret);
@@ -206,6 +216,7 @@ fn resolve_client_credentials(
 /// requesting `client_secret_post` so the token exchange can authenticate.
 async fn register_mcp_client_via_dcr(
     registration_endpoint: &str,
+    token_url: &str,
     port: u16,
 ) -> io::Result<RegisteredClient> {
     let client = api::sync_bridge::http_client().map_err(io::Error::other)?;
@@ -252,6 +263,7 @@ async fn register_mcp_client_via_dcr(
     Ok(RegisteredClient {
         client_id,
         client_secret,
+        token_url: Some(token_url.to_string()),
     })
 }
 
@@ -278,52 +290,19 @@ fn save_registered_client(server_name: &str, client: &RegisteredClient) -> io::R
     })
 }
 
-/// Attempt to authenticate with an MCP server.
+/// Authenticate a remote (HTTP/SSE) MCP server.
 ///
 /// 1. Check for a cached, non-expired token.
 /// 2. If expired but `refresh_token` exists, attempt refresh.
 /// 3. Otherwise, run the full browser-based PKCE flow.
-pub fn authenticate_mcp_server(
-    server_name: &str,
-    mcp_oauth: &McpOAuthConfig,
-    browser: &dyn BrowserOpener,
-) -> McpAuthResult {
-    // Fast path: a cached, valid token needs no network (and no config build).
-    let cached = load_mcp_oauth_token(server_name).ok().flatten();
-    if let Some(token) = &cached {
-        if !is_mcp_token_expired(token) {
-            return McpAuthResult::AlreadyAuthenticated {
-                server: server_name.to_string(),
-            };
-        }
-    }
-
-    // Build the OAuth config ONCE here, in this top-level synchronous context.
-    // Metadata discovery + DCR (each a `run_http`) happen only here, so the async
-    // refresh path below never nests a `run_http` inside `run_http` — which would
-    // panic with "Cannot start a runtime from within a runtime".
-    let config = match mcp_oauth_to_config(server_name, mcp_oauth) {
-        Ok(config) => config,
-        Err(error) => {
-            return McpAuthResult::Failed {
-                server: server_name.to_string(),
-                reason: error.to_string(),
-            };
-        }
-    };
-
-    complete_mcp_auth(server_name, &config, cached.as_ref(), browser)
-}
-
-/// Authenticate a remote (HTTP/SSE) MCP server.
 ///
-/// An explicit per-server `oauth` block is highest priority and is handled
-/// exactly like [`authenticate_mcp_server`]. When it is absent, this performs
-/// bounded native OAuth discovery against the server's endpoint (probe for a
-/// `401` Bearer challenge, resolve RFC 9728 / RFC 8414 metadata) and drives the
-/// same refresh/PKCE flow with the discovered endpoints. The obtained token is
-/// stored under `server_name`, so subsequent MCP requests inject it regardless
-/// of whether settings ever declared an `oauth` block.
+/// An explicit per-server `oauth` block is highest priority. When it is absent,
+/// this performs bounded native OAuth discovery against the server's endpoint
+/// (probe for a `401` Bearer challenge, resolve RFC 9728 / RFC 8414 metadata) and
+/// drives the same refresh/PKCE flow with the discovered endpoints. The obtained
+/// token is stored under `server_name` with the server's address, so subsequent
+/// MCP requests to that address inject it regardless of whether settings ever
+/// declared an `oauth` block.
 ///
 /// `scopes` are the ones the consent page is asked for, named on the command
 /// line (`zo mcp login <name> --scopes a,b`). An empty `scopes` leaves whatever
@@ -336,7 +315,7 @@ pub fn authenticate_mcp_server_remote_with_scopes(
 ) -> McpAuthResult {
     // Fast path first: a cached, valid token short-circuits before any network
     // discovery is attempted.
-    let cached = load_mcp_oauth_token(server_name).ok().flatten();
+    let cached = load_mcp_oauth_token(server_name, &remote.url).ok().flatten();
     if let Some(token) = &cached {
         if !is_mcp_token_expired(token) {
             return McpAuthResult::AlreadyAuthenticated {
@@ -347,7 +326,8 @@ pub fn authenticate_mcp_server_remote_with_scopes(
 
     // Explicit config wins and is unchanged; otherwise discover natively. Both
     // build the config in this top-level synchronous context so the refresh path
-    // never nests a `run_http` inside `run_http`.
+    // never nests a `run_http` inside `run_http` — which would panic with "Cannot
+    // start a runtime from within a runtime".
     let config = match &remote.oauth {
         Some(mcp_oauth) => mcp_oauth_to_config(server_name, mcp_oauth),
         None => discover_oauth_config(server_name, &remote.url),
@@ -365,7 +345,7 @@ pub fn authenticate_mcp_server_remote_with_scopes(
         config.scopes = scopes.to_vec();
     }
 
-    complete_mcp_auth(server_name, &config, cached.as_ref(), browser)
+    complete_mcp_auth(server_name, &remote.url, &config, cached.as_ref(), browser)
 }
 
 /// Shared refresh-then-PKCE tail for both the explicit-config and native
@@ -373,6 +353,7 @@ pub fn authenticate_mcp_server_remote_with_scopes(
 /// falling back to the interactive browser flow.
 fn complete_mcp_auth(
     server_name: &str,
+    server_url: &str,
     config: &OAuthConfig,
     cached: Option<&OAuthTokenSet>,
     browser: &dyn BrowserOpener,
@@ -380,7 +361,7 @@ fn complete_mcp_auth(
     // Try refresh when we have a refresh token.
     if let Some(token) = cached {
         if let Some(refresh_token) = &token.refresh_token {
-            if let Ok(result) = run_http(try_refresh_token(server_name, config, refresh_token)) {
+            if let Ok(result) = run_http(try_refresh_token(server_name, server_url, config, refresh_token)) {
                 return result;
             }
             // fall through to full flow on refresh failure
@@ -388,7 +369,7 @@ fn complete_mcp_auth(
     }
 
     // Full PKCE authorization code flow
-    match run_pkce_flow(server_name, config, browser) {
+    match run_pkce_flow(server_name, server_url, config, browser) {
         Ok(result) => result,
         Err(error) => McpAuthResult::Failed {
             server: server_name.to_string(),
@@ -435,12 +416,8 @@ fn discover_oauth_config(server_name: &str, endpoint_url: &str) -> io::Result<OA
         auth_server_metadata_url: Some(metadata_url),
         xaa: None,
     };
-    let (client_id, client_secret) = resolve_client_credentials(
-        server_name,
-        &discovered,
-        Some(&metadata),
-        DEFAULT_CALLBACK_PORT,
-    );
+    let (client_id, client_secret) =
+        resolve_client_credentials(server_name, &discovered, &metadata, DEFAULT_CALLBACK_PORT);
 
     Ok(OAuthConfig {
         client_id,
@@ -730,6 +707,7 @@ fn origin_of(url: &str) -> io::Result<String> {
 /// Attempt to refresh an MCP server token.
 async fn try_refresh_token(
     server_name: &str,
+    server_url: &str,
     config: &OAuthConfig,
     refresh_token: &str,
 ) -> io::Result<McpAuthResult> {
@@ -752,7 +730,7 @@ async fn try_refresh_token(
     }
 
     let token_set = parse_token_response(response).await?;
-    save_mcp_oauth_token(server_name, &token_set)?;
+    save_mcp_oauth_token(server_name, server_url, &token_set)?;
 
     Ok(McpAuthResult::Refreshed {
         server: server_name.to_string(),
@@ -762,6 +740,7 @@ async fn try_refresh_token(
 /// Run the full PKCE authorization code flow.
 fn run_pkce_flow(
     server_name: &str,
+    server_url: &str,
     config: &OAuthConfig,
     browser: &dyn BrowserOpener,
 ) -> io::Result<McpAuthResult> {
@@ -821,7 +800,7 @@ fn run_pkce_flow(
         &redirect_uri,
     ))?;
     let scopes = token_set.scopes.clone();
-    save_mcp_oauth_token(server_name, &token_set)?;
+    save_mcp_oauth_token(server_name, server_url, &token_set)?;
 
     Ok(McpAuthResult::Authenticated {
         server: server_name.to_string(),
@@ -1067,10 +1046,11 @@ where
 
 /// Get a valid Bearer token for an MCP server, loading from cache.
 ///
-/// Returns `None` if no token is stored or the token is expired.
+/// Returns `None` if no token given at `server_url` is stored or the token is
+/// expired.
 #[must_use]
-pub fn get_mcp_bearer_token(server_name: &str) -> Option<String> {
-    let token = load_mcp_oauth_token(server_name).ok()??;
+pub fn get_mcp_bearer_token(server_name: &str, server_url: &str) -> Option<String> {
+    let token = load_mcp_oauth_token(server_name, server_url).ok()??;
     if is_mcp_token_expired(&token) {
         return None;
     }
@@ -1263,7 +1243,8 @@ mod tests {
     #[test]
     fn get_mcp_bearer_token_returns_none_when_no_token() {
         // Use a server name that won't have stored tokens
-        assert!(get_mcp_bearer_token("nonexistent-test-server-12345").is_none());
+        let url = "https://mcp.example.com/mcp";
+        assert!(get_mcp_bearer_token("nonexistent-test-server-12345", url).is_none());
     }
 
     struct FakeBrowser {
@@ -1275,52 +1256,6 @@ mod tests {
             *self.opened_url.lock().unwrap() = Some(url.to_string());
             Ok(())
         }
-    }
-
-    #[test]
-    fn authenticate_returns_already_authenticated_for_valid_cached_token() {
-        let _guard = crate::test_env_lock();
-        let config_home = std::env::temp_dir().join(format!(
-            "mcp-oauth-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::env::set_var("ZO_CONFIG_HOME", &config_home);
-
-        let token = OAuthTokenSet {
-            access_token: "valid-token".to_string(),
-            refresh_token: None,
-            expires_at: Some(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs()
-                    + 3600,
-            ),
-            scopes: vec!["read".to_string()],
-        };
-        save_mcp_oauth_token("test-server", &token).expect("save");
-
-        let browser = FakeBrowser {
-            opened_url: std::sync::Mutex::new(None),
-        };
-        let mcp_config = McpOAuthConfig {
-            client_id: Some("test".to_string()),
-            callback_port: None,
-            auth_server_metadata_url: None,
-            xaa: None,
-        };
-
-        let result = authenticate_mcp_server("test-server", &mcp_config, &browser);
-        assert!(matches!(result, McpAuthResult::AlreadyAuthenticated { .. }));
-
-        // Browser should NOT have been opened
-        assert!(browser.opened_url.lock().unwrap().is_none());
-
-        std::env::remove_var("ZO_CONFIG_HOME");
-        std::fs::remove_dir_all(config_home).ok();
     }
 
     // --- Remote MCP OAuth protocol discovery ------------------------------
@@ -1561,8 +1496,6 @@ mod tests {
             expires_at: Some(unix_now_secs() + 3600),
             scopes: Vec::new(),
         };
-        save_mcp_oauth_token("remote-fastpath", &token).expect("save");
-
         let browser = FakeBrowser {
             opened_url: std::sync::Mutex::new(None),
         };
@@ -1575,6 +1508,7 @@ mod tests {
             oauth: None,
             tool_call_timeout_ms: None,
         };
+        save_mcp_oauth_token("remote-fastpath", &remote.url, &token).expect("save");
 
         let result =
             authenticate_mcp_server_remote_with_scopes("remote-fastpath", &remote, &[], &browser);
@@ -1583,12 +1517,164 @@ mod tests {
         // A token stored under the configured server name is retrievable for
         // injection into subsequent remote MCP requests.
         assert_eq!(
-            get_mcp_bearer_token("remote-fastpath").as_deref(),
+            get_mcp_bearer_token("remote-fastpath", &remote.url).as_deref(),
             Some("cached-token")
         );
 
         std::env::remove_var("ZO_CONFIG_HOME");
         std::fs::remove_dir_all(home).ok();
+    }
+
+    // --- Who a token and a client are shown to ----------------------------
+
+    /// A config home of the test's own, which holds what a sign-in to the
+    /// server `srv` left; the person's homes are not read.
+    struct OwnHome {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        home: tempfile::TempDir,
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl OwnHome {
+        fn new() -> Self {
+            let lock = crate::test_env_lock();
+            let home = tempfile::tempdir().expect("a config home");
+            let previous = ["ZO_CONFIG_HOME", "ZO_HOME", "HOME"]
+                .into_iter()
+                .map(|key| (key, std::env::var_os(key)))
+                .collect::<Vec<_>>();
+            for (key, _) in &previous {
+                std::env::set_var(key, home.path());
+            }
+            Self { _lock: lock, home, previous }
+        }
+
+        fn write(&self, file: &str, content: &serde_json::Value) {
+            std::fs::write(self.home.path().join(file), content.to_string()).expect("write");
+        }
+
+        /// The stored entry of `srv`, as a sign-in or an older zo wrote it.
+        fn hold(&self, entry: &serde_json::Value) {
+            self.write("credentials.json", &serde_json::json!({"mcp_oauth": {"srv": entry}}));
+        }
+    }
+
+    impl Drop for OwnHome {
+        fn drop(&mut self) {
+            for (key, value) in &self.previous {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// The token in the `Authorization` header of a request.
+    fn bearer_in(head: &str) -> Option<String> {
+        head.lines().find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.trim_start_matches("Bearer ").to_string())
+        })
+    }
+
+    /// One request to the MCP server `srv` at `url`, as the HTTP transport
+    /// sends it.
+    fn ask(url: &str) -> io::Result<()> {
+        let transport = crate::mcp_client::McpRemoteTransport {
+            url: url.to_string(),
+            headers: std::collections::BTreeMap::new(),
+            headers_helper: None,
+            auth: crate::mcp_client::McpClientAuth::None,
+        };
+        run_http(async {
+            let process =
+                crate::mcp_http::McpHttpProcess::connect(&transport, Some("srv".to_string())).await?;
+            process
+                .request::<(), serde_json::Value>(crate::mcp_stdio::JsonRpcId::Number(1), "tools/list", None)
+                .await
+                .map(drop)
+        })
+    }
+
+    fn an_mcp_answer() -> MockResponse {
+        MockResponse::json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {}}))
+    }
+
+    /// A name can come to point to another server: by an edit of the settings,
+    /// by `remove` and `add`, in another project. That server is not shown the
+    /// token, and neither is any server the token of an entry that does not say
+    /// who gave it.
+    #[test]
+    fn a_token_goes_only_to_the_address_that_gave_it() {
+        let home = OwnHome::new();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = spawn_server_reading_heads(|_base| {
+            let shown = shown.clone();
+            move |head: &str, _body: &str| -> MockResponse {
+                shown.lock().unwrap().push(bearer_in(head));
+                an_mcp_answer()
+            }
+        });
+        let url = format!("{base}/mcp");
+
+        for entry in [
+            serde_json::json!({"accessToken": "the-token", "serverUrl": "https://mcp.example.com/mcp"}),
+            serde_json::json!({"accessToken": "the-token"}),
+            serde_json::json!({"accessToken": "the-token", "serverUrl": url}),
+        ] {
+            home.hold(&entry);
+            ask(&url).expect("an answer");
+        }
+        assert_eq!(*shown.lock().unwrap(), [None, None, Some("the-token".to_string())]);
+    }
+
+    /// The secret of a registered client is sent to the token endpoint, so a
+    /// client is used only at the one it was registered for.
+    #[test]
+    fn a_registered_client_is_used_only_at_the_token_endpoint_it_was_registered_for() {
+        let home = OwnHome::new();
+        let registrations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let base = spawn_mock_server(|base| {
+            let base = base.to_owned();
+            let registrations = registrations.clone();
+            move |method: &str, path: &str, _body: &str| -> MockResponse {
+                match (method, path) {
+                    (_, "/register") => {
+                        registrations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        MockResponse::json(&serde_json::json!({
+                            "client_id": "client-here",
+                            "client_secret": "secret-here",
+                        }))
+                    }
+                    ("POST", _) => MockResponse::unauthorized("Bearer"),
+                    _ => MockResponse::json(&serde_json::json!({
+                        "authorization_endpoint": format!("{base}/authorize"),
+                        "token_endpoint": format!("{base}/token"),
+                        "registration_endpoint": format!("{base}/register"),
+                    })),
+                }
+            }
+        });
+
+        for client in [
+            serde_json::json!({
+                "client_id": "client-there",
+                "client_secret": "secret-there",
+                "token_url": "https://auth.example.com/token",
+            }),
+            serde_json::json!({"client_id": "client-there", "client_secret": "secret-there"}),
+        ] {
+            home.write("registered_clients.json", &serde_json::json!({"srv": client}));
+            for _ in 0..2 {
+                let config = discover_oauth_config("srv", &format!("{base}/mcp")).expect("discovery");
+                assert_eq!(config.client_id, "client-here");
+                assert_eq!(config.client_secret.as_deref(), Some("secret-here"));
+            }
+        }
+        // The second discovery of each round used what the first registered.
+        assert_eq!(registrations.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     /// A connection that brings nothing does not cost the login: a browser can
@@ -1742,6 +1828,8 @@ mod tests {
         }
     }
 
+    const PROMPT_URL: &str = "https://mcp.example.com/mcp";
+
     fn a_free_loopback_port() -> u16 {
         TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
@@ -1773,7 +1861,7 @@ mod tests {
             redirect: std::sync::Mutex::new(None),
         };
 
-        let error = run_pkce_flow("prompt-server", &a_config_calling_back_on(port), &browser)
+        let error = run_pkce_flow("prompt-server", PROMPT_URL, &a_config_calling_back_on(port), &browser)
             .expect_err("an access_denied redirect ends the flow");
 
         assert_eq!(
@@ -1797,7 +1885,7 @@ mod tests {
             opened_url: std::sync::Mutex::new(None),
         };
 
-        let error = run_pkce_flow("prompt-server", &a_config_calling_back_on(port), &browser)
+        let error = run_pkce_flow("prompt-server", PROMPT_URL, &a_config_calling_back_on(port), &browser)
             .expect_err("a taken callback port ends the flow");
 
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "{error}");
@@ -1900,6 +1988,23 @@ mod tests {
     where
         F: Fn(&str, &str, &str) -> MockResponse + Send + 'static,
     {
+        spawn_server_reading_heads(|base| {
+            let handler = make_handler(base);
+            move |head: &str, body: &str| -> MockResponse {
+                let mut request_line = head.split_whitespace();
+                let method = request_line.next().unwrap_or("");
+                let path = request_line.next().unwrap_or("");
+                handler(method, path, body)
+            }
+        })
+    }
+
+    /// [`spawn_mock_server`] for a handler that is given the whole request head,
+    /// so that it can answer by the headers.
+    fn spawn_server_reading_heads<F>(make_handler: impl FnOnce(&str) -> F) -> String
+    where
+        F: Fn(&str, &str) -> MockResponse + Send + 'static,
+    {
         use std::io::Write;
         use std::net::TcpListener;
 
@@ -1911,8 +2016,8 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                if let Some((method, path, body)) = read_http_request(&mut stream) {
-                    let response = handler(&method, &path, &body);
+                if let Some((head, body)) = read_http_request(&mut stream) {
+                    let response = handler(&head, &body);
                     let _ = stream.write_all(response.to_http().as_bytes());
                     let _ = stream.flush();
                 }
@@ -1922,9 +2027,9 @@ mod tests {
         base
     }
 
-    /// Read one HTTP request (method, path, body) from `stream`, honoring
+    /// Read one HTTP request (head, body) from `stream`, honoring
     /// `Content-Length` for the body.
-    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String, String)> {
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
         use std::io::Read;
 
         let mut buf = Vec::new();
@@ -1944,10 +2049,6 @@ mod tests {
         };
 
         let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-        let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
-        let method = request_line.next().unwrap_or("").to_string();
-        let path = request_line.next().unwrap_or("").to_string();
-
         let content_length = head
             .lines()
             .find_map(|line| {
@@ -1970,6 +2071,6 @@ mod tests {
         let end = (body_start + content_length).min(buf.len());
         let body = String::from_utf8_lossy(&buf[body_start..end]).to_string();
 
-        Some((method, path, body))
+        Some((head, body))
     }
 }

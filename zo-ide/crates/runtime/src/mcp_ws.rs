@@ -43,6 +43,8 @@ impl McpWsProcess {
     /// OAuth-authenticated server). Unlike SSE/HTTP, a WebSocket carries auth only
     /// in the opening handshake — frames have no headers — so the bearer is
     /// attached here; an externally refreshed token is picked up on reconnect.
+    /// It is attached only if it was given at this `ws` address, and today
+    /// `zo mcp login` signs in to `http` and `sse` servers only.
     pub async fn connect(
         transport: &McpRemoteTransport,
         auth_server_name: Option<String>,
@@ -58,7 +60,7 @@ impl McpWsProcess {
         merged_headers.extend(helper_headers);
         if let Some(token) = auth_server_name
             .as_deref()
-            .and_then(crate::mcp_oauth::get_mcp_bearer_token)
+            .and_then(|name| crate::mcp_oauth::get_mcp_bearer_token(name, &transport.url))
         {
             merged_headers.insert("Authorization".to_string(), format!("Bearer {token}"));
         }

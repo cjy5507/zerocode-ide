@@ -122,28 +122,33 @@ impl Scratch {
 /// A token store in memory. `forget` records what it was asked to forget, so a
 /// test can see the store was reached without a credentials file existing.
 struct Tokens {
-    held: RefCell<BTreeSet<String>>,
+    /// Each server's name and the address it gave its token at.
+    held: RefCell<BTreeMap<String, String>>,
     forgotten: RefCell<Vec<String>>,
 }
 
 impl Tokens {
     fn empty() -> Self {
         Self {
-            held: RefCell::new(BTreeSet::new()),
+            held: RefCell::new(BTreeMap::new()),
             forgotten: RefCell::new(Vec::new()),
         }
     }
 
-    fn holding(names: &[&str]) -> Self {
+    fn holding(name: &str, url: &str) -> Self {
         let store = Self::empty();
-        *store.held.borrow_mut() = names.iter().map(|name| (*name).to_string()).collect();
+        store.held.borrow_mut().insert(name.to_string(), url.to_string());
         store
     }
 }
 
 impl TokenStore for Tokens {
     fn names(&self) -> Result<BTreeSet<String>, String> {
-        Ok(self.held.borrow().clone())
+        Ok(self.held.borrow().keys().cloned().collect())
+    }
+
+    fn held_for(&self, name: &str, url: &str) -> Result<bool, String> {
+        Ok(self.held.borrow().get(name).is_some_and(|given_at| given_at == url))
     }
 
     fn forget(&self, name: &str) -> Result<(), String> {
@@ -434,13 +439,20 @@ fn a_stored_token_shows_up_against_its_server() {
     scratch
         .run(&["add", "remote", "--url", "https://example.test/mcp"])
         .expect("add");
-    let tokens = Tokens::holding(&["remote"]);
+    let tokens = Tokens::holding("remote", "https://example.test/mcp");
     let printed = scratch.run_with(&["get", "remote"], &tokens).expect("report");
     assert!(printed.contains("token stored"), "{printed}");
     let printed = scratch
         .run_with(&["get", "remote", "--json"], &tokens)
         .expect("report");
     assert!(printed.contains("\"authenticated\":true"), "{printed}");
+
+    // The name points to another server now, which gave no token.
+    scratch
+        .run(&["add", "remote", "--url", "https://other.example.test/mcp"])
+        .expect("add");
+    let printed = scratch.run_with(&["get", "remote"], &tokens).expect("report");
+    assert!(printed.contains("no token stored"), "{printed}");
 }
 
 // --- writing edge cases ------------------------------------------------
@@ -564,7 +576,7 @@ fn the_scopes_flag_is_split_on_commas() {
 #[test]
 fn logout_forgets_a_stored_token_and_says_so_when_there_was_none() {
     let scratch = Scratch::new();
-    let tokens = Tokens::holding(&["remote"]);
+    let tokens = Tokens::holding("remote", "https://example.test/mcp");
     let printed = scratch
         .run_with(&["logout", "remote"], &tokens)
         .expect("logout");

@@ -283,7 +283,7 @@ impl McpHttpProcess {
     /// the current `Authorization: Bearer` token. The single point every request
     /// routes through, so a request can never silently skip auth.
     fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        apply_headers_with_auth(builder, &self.headers, self.auth_server_name.as_deref())
+        apply_headers_with_auth(builder, &self.headers, self.auth_server_name.as_deref(), &self.url)
     }
 
     /// Scan a response body — plain JSON or an SSE `data:` stream — for inbound

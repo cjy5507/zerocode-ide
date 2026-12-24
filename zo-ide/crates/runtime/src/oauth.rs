@@ -28,27 +28,35 @@ pub use core_types::{
 //
 // MCP tokens are keyed by server name under a nested `mcp_oauth` object in the
 // shared credentials file, built on the public `api::oauth_store` primitives.
+// Beside the token an entry keeps the address of the server that gave it.
 
 const MCP_OAUTH_KEY: &str = "mcp_oauth";
+const SERVER_URL_KEY: &str = "serverUrl";
 
-/// Load OAuth tokens for a specific MCP server.
-pub fn load_mcp_oauth_token(server_name: &str) -> io::Result<Option<OAuthTokenSet>> {
+/// Load the OAuth token that the MCP server `server_name` gave at `server_url`.
+///
+/// A name can come to point to another address, and a token is a secret
+/// between zo and the server that gave it: at another address there is none.
+/// Nor is there one in an entry without an address, as older versions of zo
+/// write it, because nobody can tell which server gave it.
+pub fn load_mcp_oauth_token(
+    server_name: &str,
+    server_url: &str,
+) -> io::Result<Option<OAuthTokenSet>> {
     let root = api::oauth_store::read_credentials_root(&credentials_path()?)?;
-    let Some(entry) = root
-        .get(MCP_OAUTH_KEY)
-        .and_then(Value::as_object)
+    root.get(MCP_OAUTH_KEY)
         .and_then(|servers| servers.get(server_name))
-    else {
-        return Ok(None);
-    };
-    if entry.is_null() {
-        return Ok(None);
-    }
-    api::oauth_store::token_set_from_value(entry).map(Some)
+        .filter(|entry| entry.get(SERVER_URL_KEY).and_then(Value::as_str) == Some(server_url))
+        .map(api::oauth_store::token_set_from_value)
+        .transpose()
 }
 
-/// Save OAuth tokens for a specific MCP server.
-pub fn save_mcp_oauth_token(server_name: &str, token_set: &OAuthTokenSet) -> io::Result<()> {
+/// Save the OAuth token that the MCP server `server_name` gave at `server_url`.
+pub fn save_mcp_oauth_token(
+    server_name: &str,
+    server_url: &str,
+    token_set: &OAuthTokenSet,
+) -> io::Result<()> {
     api::oauth_store::update_credentials_root(&credentials_path()?, |root| {
         let mcp_oauth = root
             .entry(MCP_OAUTH_KEY)
@@ -56,10 +64,9 @@ pub fn save_mcp_oauth_token(server_name: &str, token_set: &OAuthTokenSet) -> io:
         let servers = mcp_oauth.as_object_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "mcp_oauth must be an object")
         })?;
-        servers.insert(
-            server_name.to_owned(),
-            api::oauth_store::token_set_to_value(token_set)?,
-        );
+        let mut entry = api::oauth_store::token_set_to_value(token_set)?;
+        entry[SERVER_URL_KEY] = Value::from(server_url);
+        servers.insert(server_name.to_owned(), entry);
         Ok(())
     })
 }
@@ -105,6 +112,8 @@ mod tests {
         is_mcp_token_expired, list_mcp_oauth_servers, load_mcp_oauth_token, save_mcp_oauth_token,
         OAuthTokenSet,
     };
+
+    const URL: &str = "https://mcp.example.com/mcp";
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::test_env_lock()
@@ -175,18 +184,18 @@ mod tests {
             scopes: vec![],
         };
 
-        save_mcp_oauth_token("server-a", &token_a).expect("save a");
-        save_mcp_oauth_token("server-b", &token_b).expect("save b");
+        save_mcp_oauth_token("server-a", URL, &token_a).expect("save a");
+        save_mcp_oauth_token("server-b", URL, &token_b).expect("save b");
 
         assert_eq!(
-            load_mcp_oauth_token("server-a").expect("load a"),
+            load_mcp_oauth_token("server-a", URL).expect("load a"),
             Some(token_a)
         );
         assert_eq!(
-            load_mcp_oauth_token("server-b").expect("load b"),
+            load_mcp_oauth_token("server-b", URL).expect("load b"),
             Some(token_b)
         );
-        assert_eq!(load_mcp_oauth_token("server-c").expect("load c"), None);
+        assert_eq!(load_mcp_oauth_token("server-c", URL).expect("load c"), None);
 
         let servers = list_mcp_oauth_servers().expect("list");
         assert!(servers.contains(&"server-a".to_string()));
@@ -194,10 +203,10 @@ mod tests {
 
         super::clear_mcp_oauth_token("server-a").expect("clear a");
         assert_eq!(
-            load_mcp_oauth_token("server-a").expect("load cleared"),
+            load_mcp_oauth_token("server-a", URL).expect("load cleared"),
             None
         );
-        assert!(load_mcp_oauth_token("server-b")
+        assert!(load_mcp_oauth_token("server-b", URL)
             .expect("load b after clear a")
             .is_some());
 
@@ -252,14 +261,14 @@ mod tests {
         std::fs::create_dir_all(&lower).expect("lower dir");
         std::fs::write(
             lower.join("credentials.json"),
-            r#"{"mcp_oauth":{"server-a":{"accessToken":"tok-a","refreshToken":"ref-a","expiresAt":9999999999,"scopes":["read"]},"server-b":{"accessToken":"tok-b","refreshToken":null,"expiresAt":null,"scopes":[]}}}
+            r#"{"mcp_oauth":{"server-a":{"accessToken":"tok-a","refreshToken":"ref-a","expiresAt":9999999999,"scopes":["read"],"serverUrl":"https://mcp.example.com/mcp"},"server-b":{"accessToken":"tok-b","refreshToken":null,"expiresAt":null,"scopes":[],"serverUrl":"https://mcp.example.com/mcp"}}}
 "#,
         )
         .expect("seed lower mcp tokens");
 
         // Both lower-root servers are visible through the merged view.
-        assert!(load_mcp_oauth_token("server-a").expect("load a").is_some());
-        assert!(load_mcp_oauth_token("server-b").expect("load b").is_some());
+        assert!(load_mcp_oauth_token("server-a", URL).expect("load a").is_some());
+        assert!(load_mcp_oauth_token("server-b", URL).expect("load b").is_some());
         let servers = list_mcp_oauth_servers().expect("list");
         assert!(servers.contains(&"server-a".to_string()));
         assert!(servers.contains(&"server-b".to_string()));
@@ -269,8 +278,8 @@ mod tests {
 
         // A fresh read re-merges the untouched lower root; server-a stays gone
         // while the other per-server entry survives.
-        assert!(load_mcp_oauth_token("server-a").expect("reload a").is_none());
-        assert!(load_mcp_oauth_token("server-b").expect("reload b").is_some());
+        assert!(load_mcp_oauth_token("server-a", URL).expect("reload a").is_none());
+        assert!(load_mcp_oauth_token("server-b", URL).expect("reload b").is_some());
         assert!(!list_mcp_oauth_servers()
             .expect("relist")
             .contains(&"server-a".to_string()));

@@ -36,6 +36,8 @@ use crate::mcp_stdio::{
 /// 4. Responses arrive either as SSE `message` events or as HTTP response bodies.
 #[derive(Debug)]
 pub struct McpSseProcess {
+    /// The address in the settings: the one an OAuth token is kept for.
+    url: String,
     /// POST endpoint for sending JSON-RPC messages, discovered from the SSE stream.
     message_endpoint: String,
     /// HTTP client used for all requests.
@@ -88,7 +90,7 @@ impl McpSseProcess {
         let client = build_http_client(&merged_headers)?;
 
         let mut request = client.get(&transport.url);
-        request = apply_headers_with_auth(request, &merged_headers, auth_server_name.as_deref());
+        request = apply_headers_with_auth(request, &merged_headers, auth_server_name.as_deref(), &transport.url);
         request = request.header("Accept", "text/event-stream");
 
         let mut response = request
@@ -147,6 +149,7 @@ impl McpSseProcess {
         };
 
         Ok(Self {
+            url: transport.url.clone(),
             message_endpoint,
             client,
             headers: merged_headers,
@@ -374,7 +377,7 @@ impl McpSseProcess {
     /// the current `Authorization: Bearer` token. The single point every POST
     /// routes through, so a request can never silently skip auth.
     fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        apply_headers_with_auth(builder, &self.headers, self.auth_server_name.as_deref())
+        apply_headers_with_auth(builder, &self.headers, self.auth_server_name.as_deref(), &self.url)
     }
 
     /// Drain inbound events captured off the GET stream since the last poll.

@@ -157,6 +157,8 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Report, String> {
 /// of its own rather than reaching into the person's `~/.zo/credentials.json`.
 trait TokenStore {
     fn names(&self) -> Result<BTreeSet<String>, String>;
+    /// Whether the server `name` gave a token at `url`.
+    fn held_for(&self, name: &str, url: &str) -> Result<bool, String>;
     fn forget(&self, name: &str) -> Result<(), String>;
 }
 
@@ -166,6 +168,12 @@ impl TokenStore for CredentialFile {
     fn names(&self) -> Result<BTreeSet<String>, String> {
         runtime::list_mcp_oauth_servers()
             .map(|names| names.into_iter().collect())
+            .map_err(|error| format!("could not read the stored MCP tokens: {error}"))
+    }
+
+    fn held_for(&self, name: &str, url: &str) -> Result<bool, String> {
+        runtime::load_mcp_oauth_token(name, url)
+            .map(|token| token.is_some())
             .map_err(|error| format!("could not read the stored MCP tokens: {error}"))
     }
 
@@ -342,12 +350,12 @@ fn answer(
 ) -> Result<Report, String> {
     match &request.verb {
         Verb::List => {
-            let rows = rows(&load(loader)?, &tokens.names()?);
+            let rows = rows(&load(loader)?, tokens)?;
             Ok(render(request.json, &list_json(&rows), || list_text(&rows)))
         }
         Verb::Get { name } => {
             let config = load(loader)?;
-            let row = rows(&config, &tokens.names()?)
+            let row = rows(&config, tokens)?
                 .into_iter()
                 .find(|row| row.name == *name)
                 .ok_or_else(|| unknown_server(name, &config))?;
@@ -394,7 +402,8 @@ fn unknown_server(name: &str, config: &RuntimeConfig) -> String {
 // --- reading -----------------------------------------------------------
 
 /// One server as this CLI reports it: what the loader knows, plus whether a
-/// token is stored for it. Never a value out of `env` or `headers`.
+/// token it gave at its address is stored. Never a value out of `env` or
+/// `headers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     name: String,
@@ -406,30 +415,35 @@ struct Row {
     authenticated: bool,
 }
 
-fn rows(config: &RuntimeConfig, authenticated: &BTreeSet<String>) -> Vec<Row> {
-    let mut rows: Vec<Row> = config
-        .mcp()
-        .servers()
-        .iter()
-        .map(|(name, scoped)| Row {
+fn rows(config: &RuntimeConfig, tokens: &dyn TokenStore) -> Result<Vec<Row>, String> {
+    let mut rows = Vec::new();
+    for (name, scoped) in config.mcp().servers() {
+        let authenticated = match &scoped.config {
+            McpServerConfig::Sse(remote) | McpServerConfig::Http(remote) => {
+                tokens.held_for(name, &remote.url)?
+            }
+            _ => false,
+        };
+        rows.push(Row {
             name: name.clone(),
             scope: scoped.scope,
             config: Some(scoped.config.clone()),
             gated_by: None,
-            authenticated: authenticated.contains(name),
-        })
-        .collect();
+            authenticated,
+        });
+    }
     rows.extend(config.mcp().untrusted_project_servers().iter().map(|entry| {
         Row {
             name: entry.name.clone(),
             scope: ConfigSource::Project,
             config: None,
             gated_by: Some(entry.path.clone()),
-            authenticated: authenticated.contains(&entry.name),
+            // Its address was not read, and it is sent no request.
+            authenticated: false,
         }
     }));
     rows.sort_by(|left, right| left.name.cmp(&right.name));
-    rows
+    Ok(rows)
 }
 
 const fn scope_label(scope: ConfigSource) -> &'static str {

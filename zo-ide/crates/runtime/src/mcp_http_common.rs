@@ -98,16 +98,18 @@ pub(crate) fn apply_headers(
 
 /// Apply per-request headers **and** inject a Bearer token for OAuth-configured servers.
 ///
-/// If the server has a cached, non-expired OAuth token, this adds an
-/// `Authorization: Bearer <token>` header automatically.
+/// If the server has a cached, non-expired OAuth token, given at the
+/// `server_url` of its settings, this adds an `Authorization: Bearer <token>`
+/// header automatically.
 pub fn apply_headers_with_auth(
     builder: reqwest::RequestBuilder,
     headers: &BTreeMap<String, String>,
     server_name: Option<&str>,
+    server_url: &str,
 ) -> reqwest::RequestBuilder {
     let builder = apply_headers(builder, headers);
     if let Some(name) = server_name {
-        if let Some(token) = crate::mcp_oauth::get_mcp_bearer_token(name) {
+        if let Some(token) = crate::mcp_oauth::get_mcp_bearer_token(name, server_url) {
             return builder.header("Authorization", format!("Bearer {token}"));
         }
     }
