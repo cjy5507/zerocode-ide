@@ -4263,12 +4263,12 @@ impl Ui {
     }
 
     /// `/help`: the `?` card, printed into the transcript whole, where no
-    /// window height cuts it.
+    /// window height cuts it, and no row cut at the right edge.
     fn help_card(&mut self) {
         if self.parked.is_some() {
             return;
         }
-        let card = shortcuts::card(self.width(), self.turn_running());
+        let card = shortcuts::whole_card(self.width(), self.turn_running());
         self.history(&card);
     }
 
@@ -24998,7 +24998,7 @@ mod footer_key_tests {
         let mut ui = test_ui();
         ui.help_card();
         let history: Vec<String> = ui.pending_history.iter().map(super::Line::plain).collect();
-        for row in crate::tui::shortcuts::card(ui.width(), false) {
+        for row in crate::tui::shortcuts::whole_card(ui.width(), false) {
             let row = row.plain();
             assert!(history.contains(&row), "{row:?} missing: {history:#?}");
         }

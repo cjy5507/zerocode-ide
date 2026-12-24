@@ -2880,40 +2880,27 @@ fn clip_newest(active: &[Line], budget: usize, skipped: usize) -> Vec<Line> {
     lines
 }
 
-/// The keep-list of slash commands — the `?` card's last section
+/// Where a row of [`shortcut_card`] starts its words: one cell past the
+/// longest call.
+pub const COMMAND_COLUMN: usize = 22;
+
+/// The keep-list of slash commands in the words the popup shows, and the two
+/// prefixes that are no command — the `?` card's last section
 /// ([`super::shortcuts::card`]), where codex prints `/keymap customize`.
 #[must_use]
 pub fn shortcut_card() -> Vec<String> {
-    let catalog_row = |command: crate::slash::Slash| format!("{:<22}{}", command.name(), command.description());
-    vec![
-        "/model [alias]        switch model — no alias opens the model + effort picker".to_string(),
-        "/permissions <mode>   read-only · workspace-write · danger-full-access".to_string(),
-        "/plan off|on          approve the plan · back to plan mode".to_string(),
-        format!("/fast                 {}", super::fast::COMMAND_DESCRIPTION),
-        format!("/thinking             {}", super::strings::THINKING_COMMAND_DESCRIPTION),
-        "/theme [name]         choose zo's color theme — no name opens the picker".to_string(),
-        "/new [name]           start a new chat — optional name".to_string(),
-        "/resume [id]          resume a saved chat — no id opens the picker".to_string(),
-        "/find [text]          search saved conversation and tool output".to_string(),
-        "/diff                 review this turn’s recorded file changes".to_string(),
-        "/fork [name]          fork this chat into independent saved history".to_string(),
-        "/rename <name>        rename this saved chat".to_string(),
-        "/export <new-file>    export this chat as JSONL".to_string(),
-        "/copy                 copy the last answer as markdown".to_string(),
-        "/compact [focus]      compact the conversation".to_string(),
-        "/rewind [list|N|turn] preview recovery · list checkpoints · legacy file restore".to_string(),
-        "/goal [command]       persistent goal · bounded autonomous gates · read-only without --allow-writes unless Full Access".to_string(),
-        "/loop [command]       bounded count · interval · file-watch loops · read-only without --allow-writes unless Full Access".to_string(),
-        "/status               model · permissions · effort · session · context".to_string(),
-        "/context              what fills the context window · when it compacts".to_string(),
-        catalog_row(crate::slash::Slash::Harness),
-        catalog_row(crate::slash::Slash::Result),
-        "/warnings             this conversation's warnings, one page each (F2 too)".to_string(),
-        "/help                 this list          /exit  quit (Ctrl-D too)".to_string(),
-        "/clear [name]         clear terminal + start a new chat".to_string(),
-        "//text                send a literal leading slash".to_string(),
-        "@name                 mention a file, skill or vault page — ↑↓ pick · tab/enter insert · esc close".to_string(),
-    ]
+    let row = |call: &str, words: &str| format!("{call:<COMMAND_COLUMN$}{words}");
+    crate::slash::Slash::CATALOG
+        .iter()
+        .map(|command| {
+            let call = format!("{} {}", command.name(), command.arguments());
+            row(call.trim_end(), command.description())
+        })
+        .chain([
+            row("//text", "send a literal leading slash"),
+            row("@name", "mention a file, skill or vault page — ↑↓ pick · tab/enter insert · esc close"),
+        ])
+        .collect()
 }
 
 /// 집 폴더(`HOME`) 아래의 cwd 는 `~/…` 로 줄이고, 그 밖의 경로는 그대로 둔다 —
@@ -4239,14 +4226,13 @@ mod tests {
 
     #[test]
     fn the_shortcut_card_covers_the_keep_list() {
-        let card = shortcut_card().join("\n");
-        // 목록은 카탈로그에서 읽는다 — 카드와 keep-list 가 갈라지면 여기서 잡힌다.
+        let rows = shortcut_card();
+        let card = rows.join("\n");
+        // 줄마다 팝업과 같은 말을 쓰고, 부르는 꼴이 설명 칸을 넘지 않는다.
         for command in crate::slash::Slash::CATALOG {
-            assert!(
-                card.contains(command.name()),
-                "missing {} in {card}",
-                command.name()
-            );
+            let row = rows.iter().find(|row| row.split(' ').next() == Some(command.name()));
+            let words = row.and_then(|row| row.get(super::COMMAND_COLUMN..));
+            assert_eq!(words, Some(command.description()), "{} in {card}", command.name());
         }
         assert!(card.contains("//"), "the escape hatch is missing: {card}");
         assert!(!card.contains("/effort"), "the card still offers /effort: {card}");

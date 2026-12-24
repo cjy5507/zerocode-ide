@@ -329,16 +329,36 @@ impl Slash {
             Self::Compact => "compact the conversation to free context",
             Self::Rewind => crate::tui::strings::REWIND_COMMAND_DESCRIPTION,
             Self::Goal => "persist a goal and run bounded autonomous checks · read-only without --allow-writes unless Full Access",
-            Self::Loop => "repeat a prompt on a bounded session schedule · read-only without --allow-writes unless Full Access",
-            Self::Status => "model, account, limits, session and context",
+            Self::Loop => "repeat a prompt by count, interval or file watch · read-only without --allow-writes unless Full Access",
+            Self::Status => "model, effort, permissions, account, limits, session and context",
             Self::Context => "what fills the context window and when it compacts",
             Self::Harness => "show model roles, permissions and fixed request input",
             Self::Result => "inspect the last tool turn and its original result",
             // codex `slash_command.rs:117`.
             Self::Warnings => "view retained warnings and diagnostic details",
             Self::Help => "show the shortcut card",
-            Self::Exit => "exit zo",
+            Self::Exit => "exit zo (ctrl+d too)",
             Self::Clear => "clear the terminal and start a new chat",
+        }
+    }
+
+    /// What a person may type after the name, as the shortcut card shows it;
+    /// empty for a command that takes nothing.
+    #[must_use]
+    pub const fn arguments(self) -> &'static str {
+        match self {
+            Self::Model => "[alias]",
+            Self::Permissions => "<mode>",
+            Self::Plan => "off|on",
+            Self::Theme | Self::New | Self::Fork | Self::Clear => "[name]",
+            Self::Resume => "[id]",
+            Self::Find => "[text]",
+            Self::Rename => "<name>",
+            Self::Export => "<new-file>",
+            Self::Compact => "[focus]",
+            Self::Rewind => "[list|N|turn]",
+            Self::Goal | Self::Loop => "[command]",
+            _ => "",
         }
     }
 

@@ -13930,7 +13930,7 @@ async fn e2e_help_in_a_short_window_prints_the_whole_card() {
     run.send(b"\x1b[1;1R").expect("answer cursor position query");
     run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/help\r").expect("ask for help");
-    // The card's last row, which 80 columns cut at the right edge.
+    // The card's last entry, whose words go on in a second row at 80 columns.
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         settled_screen(bytes, ROWS)
             .transcript()
