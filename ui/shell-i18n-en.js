@@ -7925,6 +7925,7 @@ registerI18nCatalog("en", {
     "worker.findChanged": "The conversation changed. Search again.",
     "worker.recoveryBusy": "Finish running work and queued messages first.",
     "worker.recoveryChanged": "The conversation changed. Review the target again.",
+    "worker.recoveryNoEdits": "No file changes are recorded from this turn on. Files changed by shell commands, or before zo was reopened, are not on record.",
     "worker.recoveryUnmapped": "This conversation cannot be matched to a file checkpoint.",
     "worker.recoveryReadOnly": "Files cannot be restored in a read-only session.",
     "worker.recoveryConflict": "Files have other changes and were not restored. Review those changes first.",

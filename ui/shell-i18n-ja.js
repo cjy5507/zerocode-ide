@@ -7925,6 +7925,7 @@ registerI18nCatalog("ja", {
     "worker.findChanged": "会話が変わりました。もう一度検索してください。",
     "worker.recoveryBusy": "実行中の作業と待機中のメッセージが終わってから使用できます。",
     "worker.recoveryChanged": "会話が変わりました。対象をもう一度確認してください。",
+    "worker.recoveryNoEdits": "このターン以降に記録されたファイル変更はありません。シェルコマンドによる変更と、zoを開き直す前の変更は記録にありません。",
     "worker.recoveryUnmapped": "この会話に対応するファイルのチェックポイントを確認できません。",
     "worker.recoveryReadOnly": "読み取り専用セッションではファイルを復元できません。",
     "worker.recoveryConflict": "ファイルに別の変更があるため復元しませんでした。変更内容を確認してください。",

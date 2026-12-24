@@ -80,6 +80,8 @@ pub struct WorkspaceCheckpoint {
     /// Exclusive message end of the model turn, including any mid-turn steers.
     pub message_end_index: Option<u32>,
     pub created_at_epoch_secs: u64,
+    /// Something other than a file tool may have written files, in this turn or
+    /// in a later one that recorded no edit and so has no checkpoint.
     pub incomplete: bool,
     pub files: Vec<WorkspaceCheckpointFile>,
 }
@@ -125,7 +127,7 @@ pub struct WorkspaceRestorePreview {
     pub paths: Vec<PathBuf>,
     pub conflicted: Vec<PathBuf>,
     pub skipped: Vec<WorkspaceRestoreSkippedPath>,
-    /// Shell writes may exist outside the file tools' recorded edits.
+    /// Writes may exist outside the file tools' recorded edits.
     pub incomplete_range: bool,
 }
 
@@ -199,7 +201,7 @@ pub fn render_workspace_restore_summary(summary: &WorkspaceRestoreSummary) -> St
     }
     if summary.incomplete_range {
         output.push_str(
-            "\n  Warning          range is incomplete because a shell command may have written files",
+            "\n  Warning          only recorded file-tool edits are put back; a shell, the REPL or a helper may have written more",
         );
     }
     if !summary.conflicted.is_empty() {
@@ -383,6 +385,14 @@ impl WorkspaceCheckpointStore {
             });
         }
         if files.is_empty() {
+            // There is nothing to restore in this turn, so it gets no row. A
+            // restore from before it still leaves what a shell wrote in it:
+            // the last checkpoint says so.
+            if active.incomplete {
+                if let Some(last) = self.checkpoints.back_mut() {
+                    last.incomplete = true;
+                }
+            }
             return Ok(None);
         }
         let checkpoint = WorkspaceCheckpoint {
@@ -685,6 +695,21 @@ mod tests {
         store.record_before(&path).unwrap();
         assert!(store.finish_turn().unwrap().is_none());
         assert!(store.checkpoints().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_turn_that_only_ran_a_shell_marks_the_last_checkpoint_and_adds_none() {
+        let (dir, context) = history("shell-only");
+        let incomplete = |turn| context.preview_workspace_restore(turn).unwrap().incomplete_range;
+        assert!(!incomplete(1));
+
+        context.begin_workspace_checkpoint(4);
+        context.mark_workspace_checkpoint_incomplete();
+        assert!(context.finish_workspace_checkpoint().unwrap().is_none());
+
+        assert_eq!(context.workspace_checkpoints().len(), 3);
+        assert!(incomplete(1) && incomplete(3), "each range runs past the shell's turn");
         let _ = fs::remove_dir_all(dir);
     }
 

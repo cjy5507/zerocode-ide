@@ -326,25 +326,30 @@ fn unknown_scheduled_outcome_blocks_future_automation_after_reload() {
     assert!(executor.block_on(provider.captured_requests()).is_empty());
 }
 
-/// A session whose first prompt changed one file, recorded the way a turn
-/// records it: the edit tool writes inside an open checkpoint, which is then
-/// bound to the turn's messages, `0..message_end`.
-fn session_with_recorded_edit(world: &World, message_end: u32) -> (PlainSession, PathBuf) {
+/// One turn of `messages` messages, recorded the way a turn is: the tools work
+/// inside an open checkpoint, which is then bound to the turn's messages.
+fn record_turn(session: &mut PlainSession, messages: u32, work: impl FnOnce(&tools::GlobalToolRegistry)) {
     use core_types::ContentBlock;
     use core_types::session::ConversationMessage;
+    let rt = session.runtime.try_runtime_mut().unwrap();
+    let from = u32::try_from(rt.session().messages.len()).unwrap();
+    rt.session_mut().push_message(ConversationMessage::user_text("change the file")).unwrap();
+    let registry = rt.tool_executor().tool_registry();
+    registry.context().begin_workspace_checkpoint(1);
+    work(registry);
+    registry.context().bind_workspace_checkpoint_message(from, from + messages);
+    registry.context().finish_workspace_checkpoint().unwrap();
+    rt.session_mut().push_message(ConversationMessage::assistant(vec![ContentBlock::Text { text: "changed".into() }])).unwrap();
+}
+
+/// A session whose first turn, of `messages` messages, changed one file.
+fn session_with_recorded_edit(world: &World, messages: u32) -> (PlainSession, PathBuf) {
     let mut session = world.open(PermissionMode::DangerFullAccess);
     let file = world.cwd.join("recovery.txt");
     fs::write(&file, "before").unwrap();
-    {
-        let rt = session.runtime.try_runtime_mut().unwrap();
-        rt.session_mut().push_message(ConversationMessage::user_text("change the file")).unwrap();
-        let registry = rt.tool_executor().tool_registry();
-        registry.context().begin_workspace_checkpoint(1);
+    record_turn(&mut session, messages, |registry| {
         registry.execute("edit_file", &json!({"path":file, "old_string":"before", "new_string":"after"})).unwrap();
-        registry.context().bind_workspace_checkpoint_message(0, message_end);
-        registry.context().finish_workspace_checkpoint().unwrap().expect("the edit is recorded");
-        rt.session_mut().push_message(ConversationMessage::assistant(vec![ContentBlock::Text { text: "changed".into() }])).unwrap();
-    }
+    });
     session.persist().unwrap();
     (session, file)
 }
@@ -410,6 +415,47 @@ fn conversation_recovery_keeps_the_unselected_scope_and_retires_old_anchors() {
             assert_eq!(preview["files_available"], false, "discarded history must not be mistaken for this new prompt's edits");
         }
     }
+}
+
+#[test]
+fn conversation_recovery_offers_no_files_where_no_edit_was_recorded() {
+    use zerocode_core::conversation_control::{Action, RestoreScope};
+    let _lock = crate::test_env_lock();
+    let world = World::new("http://127.0.0.1:1");
+    let (mut session, file) = session_with_recorded_edit(&world, 2);
+    let id = session.handle.id.clone();
+    record_turn(&mut session, 2, |_| {});
+    let preview = session.conversation_action(&id, &Action::Preview { message_index: 2 }).unwrap().response;
+    assert_eq!(preview["conversation_available"], true);
+    assert_eq!(preview["files_available"], false);
+    assert_eq!(preview["file_problem"], "conversation-checkpoint-unmapped-no-edits");
+    let revision = preview["revision"].as_str().unwrap().to_string();
+    for scope in [RestoreScope::Files, RestoreScope::Both] {
+        let restore = Action::Restore { message_index: 2, revision: revision.clone(), scope };
+        assert!(session.conversation_action(&id, &restore).is_err(), "no file was put back, so nothing is \"restored\"");
+    }
+    assert_eq!(session.runtime.session().messages.len(), 4, "a refused restore keeps the conversation");
+    assert_eq!(fs::read_to_string(file).unwrap(), "after");
+}
+
+#[test]
+fn conversation_recovery_says_that_the_changes_of_a_shell_only_turn_stay() {
+    use zerocode_core::conversation_control::Action;
+    let _lock = crate::test_env_lock();
+    let world = World::new("http://127.0.0.1:1");
+    let (mut session, file) = session_with_recorded_edit(&world, 2);
+    let id = session.handle.id.clone();
+    let says_so = |session: &mut PlainSession, message_index| {
+        session.conversation_action(&id, &Action::Preview { message_index }).unwrap().response["files"]["incomplete_range"] == true
+    };
+    assert!(!says_so(&mut session, 0));
+    record_turn(&mut session, 2, |registry| registry.context().mark_workspace_checkpoint_incomplete());
+    assert!(says_so(&mut session, 0), "the range runs past the shell's turn");
+    record_turn(&mut session, 2, |registry| {
+        registry.execute("edit_file", &json!({"path":file, "old_string":"after", "new_string":"later"})).unwrap();
+    });
+    assert!(says_so(&mut session, 2), "the range starts at the shell's turn, which has no checkpoint");
+    assert!(!says_so(&mut session, 4), "the range starts after the shell's turn");
 }
 
 #[test]

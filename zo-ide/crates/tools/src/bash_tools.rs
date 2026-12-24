@@ -236,7 +236,10 @@ pub(crate) fn dispatch_result(
                 let session_id = ctx.session_id();
                 let bridge = super::misc_tools::dispatch::DispatchKernelBridge { ctx, enforcer };
                 from_value::<ReplInput>(input)
-                    .and_then(|inp| run_repl(inp, cwd, session_id.as_deref(), Some(&bridge)))
+                    .and_then(|inp| {
+                        ctx.mark_workspace_checkpoint_incomplete();
+                        run_repl(inp, cwd, session_id.as_deref(), Some(&bridge))
+                    })
                     .map(ToolExecutionResult::from)
             }),
         ),
@@ -1097,8 +1100,9 @@ mod tests {
         assert!(!tag.contains(':'), "a Windows file name cannot hold `:`: {tag}");
     }
 
-    #[test]
-    fn shell_write_intent_marks_a_file_checkpoint_incomplete() {
+    /// Whether the checkpoint of a turn that recorded one file is incomplete
+    /// after `work`.
+    fn checkpoint_is_incomplete_after(work: impl FnOnce(&ToolContext)) -> bool {
         let path = std::env::temp_dir().join(format!(
             "zo-shell-checkpoint-{}-{}",
             std::process::id(),
@@ -1113,14 +1117,30 @@ mod tests {
         std::fs::write(&path, b"created").expect("write fixture");
         context.record_workspace_checkpoint_write(&path);
 
-        mark_shell_checkpoint_if_write_intent(&context, "printf changed > file.txt");
+        work(&context);
 
         let checkpoint = context
             .finish_workspace_checkpoint()
             .expect("finish checkpoint")
             .expect("checkpoint");
-        assert!(checkpoint.incomplete);
         let _ = std::fs::remove_file(path);
+        checkpoint.incomplete
+    }
+
+    #[test]
+    fn shell_write_intent_marks_a_file_checkpoint_incomplete() {
+        assert!(checkpoint_is_incomplete_after(|context| {
+            mark_shell_checkpoint_if_write_intent(context, "printf changed > file.txt");
+        }));
+    }
+
+    #[test]
+    fn a_repl_call_marks_a_file_checkpoint_incomplete() {
+        assert!(checkpoint_is_incomplete_after(|context| {
+            // Refused for its language, so the test starts no program.
+            let input = json!({ "language": "ruby", "code": "puts 1" });
+            let _ = dispatch(context, None, "REPL", &input).expect("REPL is a known tool");
+        }));
     }
 
     #[test]

@@ -834,7 +834,8 @@ impl ToolContext {
             .retire_messages(from);
     }
 
-    /// Mark the active checkpoint incomplete because a shell command may write.
+    /// Mark the active checkpoint incomplete because a shell command or REPL
+    /// code may write.
     pub fn mark_workspace_checkpoint_incomplete(&self) {
         self.workspace_checkpoints
             .lock()

@@ -79,6 +79,15 @@ fn checkpoint_for(checkpoints: &[tools::WorkspaceCheckpoint], message: u32) -> R
     Ok(None)
 }
 
+/// Whether something other than a file tool may have written files in the
+/// chosen turn, when that turn recorded no edit. Its mark is on the checkpoint
+/// before it, which a range that starts at this turn does not hold.
+fn marked_before(checkpoints: &[tools::WorkspaceCheckpoint], message: u32) -> bool {
+    !checkpoints.iter().any(|checkpoint| checkpoint.message_index == Some(message))
+        && checkpoints.iter().rfind(|checkpoint| checkpoint.message_index < Some(message))
+            .is_some_and(|checkpoint| checkpoint.incomplete)
+}
+
 fn can_rewind(session: &Session, target: &Target) -> bool {
     let expected = session.messages[..target.local].iter().filter(|message| message.is_user_prompt()).count();
     // A fork has no persistence binding, so this preflight cannot touch the
@@ -101,15 +110,19 @@ impl PlainSession {
             if *revision != selected.revision { return Err("conversation-preview-stale".into()); }
         }
         let checkpoint = checkpoint_for(&checkpoints, action.message_index());
-        let preview = match &checkpoint {
+        let mut preview = match &checkpoint {
             Ok(Some(index)) => Some(context.preview_workspace_restore(*index).map_err(|error| error.to_string())?),
             _ => None,
         };
+        if let Some(preview) = &mut preview { preview.incomplete_range |= marked_before(&checkpoints, action.message_index()); }
         let conversation_available = can_rewind(snapshot, &selected);
         let file_problem = if self.permission_mode == PermissionMode::ReadOnly {
             Some("conversation-files-read-only")
         } else if checkpoint.is_err() {
             Some("conversation-checkpoint-unmapped")
+        } else if preview.is_none() {
+            // A window that does not know this word shows the one above.
+            Some("conversation-checkpoint-unmapped-no-edits")
         } else if preview.as_ref().is_some_and(|preview| !preview.conflicted.is_empty() || !preview.skipped.is_empty()) {
             Some("conversation-files-conflicted")
         } else { None };

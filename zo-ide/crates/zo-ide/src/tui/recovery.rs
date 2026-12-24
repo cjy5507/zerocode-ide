@@ -28,6 +28,17 @@ const SCOPES: [(RestoreScope, &str, &str); 3] = [
     (RestoreScope::Files, "Files only", "Keep the conversation and restore tracked file edits."),
 ];
 
+/// Why the files cannot be restored, in words.
+fn file_problem_words(problem: &str) -> &str {
+    match problem {
+        "conversation-checkpoint-unmapped-no-edits" => "No file edits are recorded from this turn on.",
+        "conversation-checkpoint-unmapped" => "This prompt cannot be matched to a file checkpoint.",
+        "conversation-files-read-only" => "Files cannot be restored in a read-only session.",
+        "conversation-files-conflicted" => "Files have other changes and cannot be restored.",
+        other => other,
+    }
+}
+
 impl View {
     pub(crate) fn new(session: String, mut turns: Vec<(u32, String)>) -> Self {
         turns.reverse();
@@ -103,9 +114,9 @@ impl View {
             if let Some(paths) = paths {
                 for path in paths.iter().take(3).filter_map(Value::as_str) { lines.push(Line::from_text(format!("    {path}"))); }
             }
-            if let Some(problem) = preview["file_problem"].as_str() { lines.push(Line::from_text(format!("  {problem}"))); }
+            if let Some(problem) = preview["file_problem"].as_str() { lines.push(Line::from_text(format!("  {}", file_problem_words(problem)))); }
             if preview.pointer("/files/incomplete_range").and_then(Value::as_bool) == Some(true) {
-                lines.push(Line::from_text("  Untracked shell changes are not included."));
+                lines.push(Line::from_text("  Untracked changes, such as a shell's or a helper's, are not included."));
             }
             hint = "  ↑↓ / 1–3 choose · enter restore · d changes · f fork · esc back";
         } else {
@@ -142,5 +153,14 @@ mod tests {
         for width in [20, 40, 80] {
             assert!(view.lines(width, 12).iter().all(|line| line.width() <= width));
         }
+    }
+
+    #[test]
+    fn a_turn_without_recorded_edits_says_so_in_words() {
+        let mut view = View::new("s".into(), vec![(27, "a question".into())]);
+        view.set_preview(serde_json::json!({"message_index":27,"revision":"v1","conversation_available":true,"files_available":false,
+            "file_problem":"conversation-checkpoint-unmapped-no-edits","files":null,"prompt":"a question"}));
+        let shown: Vec<String> = view.lines(80, 24).iter().map(Line::plain).collect();
+        assert!(shown.iter().any(|line| line.trim() == "No file edits are recorded from this turn on."), "{shown:#?}");
     }
 }

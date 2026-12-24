@@ -7924,6 +7924,7 @@ registerI18nCatalog("zh", {
     "worker.findChanged": "对话已更改，请重新搜索。",
     "worker.recoveryBusy": "请先完成正在运行的任务和排队的消息。",
     "worker.recoveryChanged": "对话已更改，请重新确认目标。",
+    "worker.recoveryNoEdits": "从此轮起没有已记录的文件更改。由Shell命令产生的更改，以及重新打开zo之前的更改，均不在记录中。",
     "worker.recoveryUnmapped": "无法确认此对话对应的文件检查点。",
     "worker.recoveryReadOnly": "只读会话无法恢复文件。",
     "worker.recoveryConflict": "文件包含其他更改，未进行恢复。请先检查这些更改。",

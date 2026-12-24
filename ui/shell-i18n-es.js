@@ -7931,6 +7931,7 @@ registerI18nCatalog("es", {
     "worker.findChanged": "La conversación ha cambiado. Vuelve a buscar.",
     "worker.recoveryBusy": "Espera a que terminen el trabajo y los mensajes en cola.",
     "worker.recoveryChanged": "La conversación ha cambiado. Revisa de nuevo el destino.",
+    "worker.recoveryNoEdits": "No hay cambios de archivos registrados desde este turno. No constan los hechos por comandos de shell ni los anteriores a reabrir zo.",
     "worker.recoveryUnmapped": "No se puede vincular esta conversación a un punto de restauración de archivos.",
     "worker.recoveryReadOnly": "No se pueden restaurar archivos en una sesión de solo lectura.",
     "worker.recoveryConflict": "Hay otros cambios en los archivos y no se han restaurado. Revísalos primero.",
