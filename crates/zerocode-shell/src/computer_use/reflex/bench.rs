@@ -642,7 +642,7 @@ impl Bench<'_> {
                     keeper: &mut keeper,
                     now_ms: steady_ms(),
                     wall_ms: crate::project_runtime::now_epoch_ms(),
-                    stopped: None,
+                    stopped: &crate::computer_use::guard::stopped_reason,
                     cover: &mut cover,
                     pause: &mut pause,
                     person: &mut person,

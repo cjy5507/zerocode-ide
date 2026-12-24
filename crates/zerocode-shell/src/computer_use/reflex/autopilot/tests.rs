@@ -508,6 +508,7 @@ impl Fake {
         };
         let mut read_standing = move || (mode, applies);
         let mut read_enabled = || *enabled;
+        let read_stopped = || stopped.clone();
         let mut record = |rows: Vec<Value>| decisions.extend(rows);
         let mut write = |rows: Vec<Value>| plans.extend(rows);
         let mut keeper = |_run: &str| {
@@ -537,7 +538,7 @@ impl Fake {
             keeper: &mut keeper,
             now_ms: *now,
             wall_ms: WALL + i64::try_from(*now).unwrap_or(0),
-            stopped: stopped.clone(),
+            stopped: &read_stopped,
             cover: &mut unasked,
             pause: &mut pause,
             person: &mut person,
