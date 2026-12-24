@@ -738,16 +738,15 @@ async function checkConversationLayout(page, baseUrl) {
     try {
       expect(await railToggle.getAttribute("aria-controls") === "bots-rail" && await railToggle.getAttribute("aria-expanded") === "false", "the list toggle starts collapsed");
       await railToggle.press("Enter");
-      await page.locator('#bots-rail [aria-current="true"]:focus').waitFor();
-      expect(await railToggle.getAttribute("aria-expanded") === "true", "opening the list focuses a selection and announces the expanded state");
+      expect(await focused('#bots-rail [aria-current="true"]') && await railToggle.getAttribute("aria-expanded") === "true", "the press that opens the list has the focus on a selection and announces the expanded state");
       const bots = page.getByRole("list", { name: "내 봇" });
       const rooms = page.getByRole("list", { name: "공유 대화방" });
       await bots.getByRole("button", { name: /^디자이너/ }).press("Enter");
       expect(await focused("#btn-close-card") && await card.isVisible() && await railToggle.getAttribute("aria-expanded") === "false", "on a narrow window the card takes the list's place and the focus");
       await page.keyboard.press("Escape");
       expect(await card.isHidden() && await focused("#btn-toggle-rail"), "closing the card returns to the button that brings the list");
+      await rail.waitFor({ state: "hidden" });
       await railToggle.press("Enter");
-      await page.locator('#bots-rail [aria-current="true"]:focus').waitFor();
       expect(await focused('#bots-list [data-bot-id="bot-reviewer"]') && await bots.getByRole("listitem").count() === 3, "the chosen bot keeps focus in a native list");
       await page.keyboard.press("Tab");
       await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "bot_mood", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working" }));
@@ -1643,6 +1642,7 @@ async function checkBotsRoomUxAndCharts(page, baseUrl) {
     await box.fill("모두 확인해 주세요");
     await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-reviewer", mood: "working" }));
     await pick("모두에게").click();
+    await page.locator("#btn-send[disabled]").waitFor();
     expect(await send.isDisabled() && await foot.innerText() === "지금 하는 답이 끝나면 모두에게 보낼 수 있습니다", `held, with the reason: ${await foot.innerText()}`);
     await pick("주제 토론").click();
     expect(await send.isDisabled() && await foot.innerText() === "지금 하는 답이 끝나면 토론을 시작할 수 있습니다", "a discussion waits too");

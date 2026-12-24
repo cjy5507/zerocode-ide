@@ -7530,15 +7530,7 @@
       if (mobileRail.matches && dom.rail.contains(document.activeElement)) dom.btnToggleRail.focus();
       return;
     }
-    const opener = document.activeElement;
-    const focusSelection = () => {
-      if (dom.rail.classList.contains("is-open") && document.activeElement === opener) {
-        (dom.rail.querySelector('[aria-current="true"]') || dom.btnNewRoom).focus();
-      }
-    };
-    focusSelection();
-    // The visibility transition can leave the list unfocusable until the next frame.
-    if (document.activeElement === opener) requestAnimationFrame(focusSelection);
+    (dom.rail.querySelector('[aria-current="true"]') || dom.btnNewRoom).focus();
   }
 
   function onRailKeydown(ev) {

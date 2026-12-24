@@ -4383,8 +4383,10 @@ h3.bots-md-h {
       transform var(--motion-fast) var(--ease-standard),
       visibility var(--motion-fast) var(--ease-standard);
   }
+  /* Visible at once: the focus goes to a row of it as it opens. */
   .bots-rail.is-open {
     visibility: visible;
+    transition-property: transform;
     transform: translateX(0);
   }
 }
