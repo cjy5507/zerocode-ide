@@ -954,10 +954,26 @@ fn press_behind(
         let (ms, answer) = call(session, "click", &press);
         presses.push(json!({"button": name, "ms": ms.round(), "refused": answer.err()}));
     }
-    // A press's effect reaches the page a moment after its answer.
+    // A press's effect reaches the page a moment after its answer: a long one
+    // on a loaded Mac, where a page nobody sees runs behind the others.
+    let pressed: Vec<&str> = TREES
+        .into_iter()
+        .zip(&presses)
+        .filter(|(_, press)| press["refused"].is_null())
+        .map(|(tree, _)| tree)
+        .collect();
+    let (pressed, asked) = (pressed.join(" "), Instant::now());
+    let mut said = said_in(session, app, back);
+    while said.as_deref() != Some(pressed.as_str()) && asked.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+        said = said_in(session, app, back);
+    }
+    let said_after = (asked.elapsed().as_secs_f64() * 1e3).round();
+    // Long enough for a press nobody asked for to show as well.
     std::thread::sleep(Duration::from_millis(500));
     Some(json!({
         "presses": presses,
+        "said_after_ms": said_after,
         "said_behind": said_in(session, app, back),
         "said_in_front": said_in(session, app, front),
         "windows_stood": standing(session, app) == before,
