@@ -63,6 +63,32 @@ fn completion_waits_for_independent_acceptance_and_survives_rebuild() {
     }
 }
 
+/// Most verified work merges nothing — an audit, a review, a design. It counts
+/// as a pass once the coordinator says so, not only where it fails.
+#[test]
+fn a_verified_work_with_nothing_to_merge_passed_its_first_attempt() {
+    let (mut bench, task, dispatch) = reported();
+    bench.clock = 9_000;
+    for (review, passed) in [
+        ("{\"verified\":true}", None),
+        ("{\"verified\":true,\"nothingToLand\":true}", Some(true)),
+    ] {
+        bench.json(&format!(
+            "task-update --task {task} --result {review} --attempt {dispatch} --source abc1234"
+        ));
+        let total = cost(&bench.ledger, &task);
+        let run = &bench.ledger.runs()[0];
+        let outcome = crate::summon_difficulty::outcomes::observe(
+            run,
+            &run.dispatches[0],
+            &total.generation,
+            &total,
+        )
+        .unwrap();
+        assert_eq!(outcome.first_attempt_success, passed, "{review}");
+    }
+}
+
 #[test]
 fn later_deployment_keeps_completion_time_but_a_retracted_review_revokes_it() {
     let (mut bench, task, dispatch) = reported();

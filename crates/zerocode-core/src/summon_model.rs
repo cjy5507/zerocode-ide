@@ -107,6 +107,11 @@ pub fn records<'a>(
         if row["agent"].as_str() != Some(agent) || row.get(KEY).is_none() {
             continue;
         }
+        // Every attempt of a work tried twice says that its first one failed,
+        // so a later one is no mark of the model that took the work up.
+        if row["attempt"].as_u64().is_some_and(|before| before > 0) || row["retryOf"] == true {
+            continue;
+        }
         let (Some(run), Some(dispatch)) = (row["run"].as_str(), row["dispatch"].as_str()) else {
             continue;
         };
@@ -587,6 +592,26 @@ mod tests {
         assert_eq!(a.passed_first_try, 1);
         assert!(a.median_tokens.is_some());
         assert!(!records.contains_key("model-alias"));
+    }
+
+    /// A work tried twice failed for the model that began it, and not for the
+    /// one that took it up: whatever that one did, its row says "failed" too.
+    #[test]
+    fn a_work_taken_up_again_is_no_mark_of_the_model_that_took_it_up() {
+        let attempt = |model: &str, dispatch: &str, before: u64, retry: bool| {
+            let mut row = outcome("claude", model, dispatch, Some(false), 100);
+            row["attempt"] = json!(before);
+            row["retryOf"] = json!(retry);
+            row
+        };
+        let rows = [
+            attempt("model-a", "dp-1", 0, false),
+            attempt("model-b", "dp-2", 1, false),
+            attempt("model-b", "dp-3", 0, true),
+        ];
+        let records = records(rows.iter(), "claude", str::to_string);
+        assert_eq!(records["model-a"].overall.ended, 1);
+        assert!(!records.contains_key("model-b"), "{records:?}");
     }
 
     #[test]

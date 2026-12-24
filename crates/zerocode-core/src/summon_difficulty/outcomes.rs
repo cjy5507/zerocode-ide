@@ -71,6 +71,10 @@ pub fn observe(
             Some(false)
         } else if landed && dispatch.ended_ms.is_some() {
             Some(done_with_receipts)
+        } else if review.verified && review.nothing_to_land && done_with_receipts {
+            // An audit, a review or a design has nothing to merge, so the
+            // coordinator's verification of its report ends it.
+            Some(true)
         } else {
             None
         };
