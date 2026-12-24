@@ -1025,7 +1025,7 @@ fn decode_html_entities(input: &str) -> String {
         let tail = &rest[amp..];
         // A valid entity ends at the next ';' within a short window; anything
         // longer is a stray '&' and is emitted literally.
-        if let Some(semi) = tail[1..].find(';').filter(|&idx| idx <= 12) {
+        if let Some(semi) = tail.bytes().skip(1).take(13).position(|byte| byte == b';') {
             let entity = &tail[1..=semi];
             if let Some(decoded) = decode_one_entity(entity) {
                 out.push_str(&decoded);
@@ -1350,6 +1350,9 @@ mod tests {
         assert_eq!(decode_html_entities("a&#38;b"), "a&b"); // decimal
         assert_eq!(decode_html_entities("smile&#x1F600;!"), "smile\u{1F600}!"); // hex
         assert_eq!(decode_html_entities("m&mdash;n"), "m—n");
+        // The window an entity ends in: twelve characters, and one too many.
+        assert_eq!(decode_html_entities("a&#00000000038;b"), "a&b");
+        assert_eq!(decode_html_entities("a&#000000000038;b"), "a&#000000000038;b");
         // A stray ampersand with no valid entity is preserved literally.
         assert_eq!(decode_html_entities("Tom & Jerry"), "Tom & Jerry");
         assert_eq!(decode_html_entities("no entities here"), "no entities here");
