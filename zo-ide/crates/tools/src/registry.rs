@@ -28,7 +28,7 @@ use crate::dispatch::{
 };
 use crate::error::ToolError;
 use crate::{
-    bash_tools, codegraph_tools, cron_tools, file_tools, misc_tools, plan_mode_v2, task_tools,
+    bash_tools, cron_tools, file_tools, misc_tools, plan_mode_v2, task_tools,
     web_tools, workflow_tools, worktree_tools,
 };
 
@@ -249,7 +249,7 @@ const CORE_TOOL_SPEC_FACTORIES: &[ToolSpecFactory] = &[
 
 /// Builtin tool families kept out of the per-request wire advertisement and
 /// surfaced on demand through `ToolSearch` instead — capabilities a typical
-/// turn does not need (codegraph, git worktrees, workflow runs, cron,
+/// turn does not need (git worktrees, workflow runs, cron,
 /// web, image generation). They stay registered and
 /// fully executable (execution resolves by name, not by advertisement);
 /// deferral only drops their schemas from the cached prefix so a simple task
@@ -258,7 +258,6 @@ const DEFERRED_TOOL_SPEC_FACTORIES: &[ToolSpecFactory] = &[
     crate::image_tools::tool_specs,
     crate::computer_tools::tool_specs,
     crate::artifact_tools::tool_specs,
-    codegraph_tools::tool_specs,
     worktree_tools::tool_specs,
     workflow_tools::tool_specs,
     cron_tools::tool_specs,
@@ -693,10 +692,6 @@ const DEFERRED_TOOL_HOOKS: &[(&str, &str)] = &[
     // left under its r49 line when this seat landed (2,005 of 2,010) and the
     // manifest is billed there; the schema behind the door says the rest.
     ("Jev", "typed judge"),
-    (
-        "find_symbol",
-        "find_symbol/find_references/file_outline: structure grep lacks.",
-    ),
     (
         "WebSearch",
         "WebSearch/WebFetch: stale or external facts.",
@@ -2056,10 +2051,6 @@ mod tests {
             DEFERRED_TOOL_HOOKS.iter().copied().collect();
         for (anchor, clues) in [
             ("Council", &["anonymized", "tie"][..]),
-            (
-                "find_symbol",
-                &["find_references", "file_outline", "grep"][..],
-            ),
             ("WebSearch", &["WebFetch", "stale"][..]),
             ("SkillDistill", &["repeatable", "proposed", "skill"][..]),
             ("SkillReview", &["approve", "discard", "active"][..]),
@@ -2240,6 +2231,10 @@ mod tests {
         for name in [
             "Audit",
             "CronRunDue",
+            "file_outline",
+            "find_references",
+            "find_symbol",
+            "impact",
             "LSP",
             "MCPTool",
             "TaskCreate",

@@ -33,7 +33,7 @@ use crate::aliases::canonical_tool_name;
 use crate::context::{disabled_tool_error, ToolContext};
 use crate::error::ToolError;
 use crate::{
-    artifact_tools, bash_tools, codegraph_tools, computer_tools, cron_tools, file_tools, image_tools, misc_tools,
+    artifact_tools, bash_tools, computer_tools, cron_tools, file_tools, image_tools, misc_tools,
     plan_mode_v2, task_tools, web_tools, workflow_tools, worktree_tools,
 };
 
@@ -45,7 +45,6 @@ type BuiltinDispatcher = fn(
 ) -> Option<Result<String, ToolError>>;
 
 const BUILTIN_DISPATCHERS: &[BuiltinDispatcher] = &[
-    codegraph_tools::dispatch,
     file_tools::dispatch,
     image_tools::dispatch,
     artifact_tools::dispatch,

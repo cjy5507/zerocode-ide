@@ -654,9 +654,13 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
 }
 
 /// The tools that left zo, as the lists saved before spell them.
-const REMOVED_TOOLS: [&str; 25] = [
+const REMOVED_TOOLS: [&str; 29] = [
     "Audit",
     "CronRunDue",
+    "file_outline",
+    "find_references",
+    "find_symbol",
+    "impact",
     "LSP",
     "Monitor",
     "RunTaskPacket",
@@ -969,7 +973,8 @@ mod tests {
         };
         assert!(typo.contains("Computr"), "{typo}");
         // A list saved before a tool left zo opens with the rest of it.
-        let reopened = parse(&args(&["--allowed-tools", "read_file,Monitor,LSP"])).expect("parse");
+        let saved = "read_file,Monitor,LSP,file_outline,find_references,find_symbol,impact";
+        let reopened = parse(&args(&["--allowed-tools", saved])).expect("parse");
         assert_eq!(
             reopened.open.allowed_tools,
             Some(["read_file".to_string()].into_iter().collect())
