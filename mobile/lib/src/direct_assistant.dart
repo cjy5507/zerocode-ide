@@ -1402,6 +1402,9 @@ class DirectAssistantService extends ChangeNotifier {
   WebEvidence _evidence = WebEvidence();
   FoundPlaces _found = FoundPlaces();
   bool _checkingWeb = false;
+
+  /// The models that answered only once no tools came along.
+  final _toolless = <String>{};
   String _skillIndex = '';
   List<AssistantSkill> _cachedSkills = const [];
   List<AssistantMiniApp> _cachedMiniApps = const [];
@@ -2696,7 +2699,7 @@ class DirectAssistantService extends ChangeNotifier {
       _picked = null;
       _clearStorage();
       unawaited(_appInput.discardAppInput());
-      if (_pending != null || _queue.isNotEmpty || _tool != null || (_team?.search == true && _status == 'working')) {
+      if (_pending != null || _queue.isNotEmpty || _tool != null) {
         _cancel(persist: false);
       } else {
         _bump();
@@ -2932,8 +2935,7 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   /// The words a conversation begins with, fixed at its first message: the
-  /// assistant's name then, and phone tool rules without promising tools
-  /// before explicit consent.
+  /// assistant's name then, and the rules, which promise no tool.
   String _frozenSystem() {
     // One written anew keeps the time its first message was sent.
     final first = _log.firstOrNull?['at'];
@@ -2951,14 +2953,6 @@ class DirectAssistantService extends ChangeNotifier {
             'the person for a town or a station.',
       'Your assistant name is "$name". Use it when you introduce yourself.',
       answerRules,
-      if (offered.isNotEmpty)
-        'Use only the phone tools provided in this request, and only when they help; if no phone tools are provided, '
-            'phone access is off and you cannot search the web or access phone data or actions — tell the person that '
-            'allowing phone access on this phone turns these on.'
-      else
-        "Phone access requires the person's permission on this phone. Use phone tools only if they are provided in this request; "
-            'when no phone tools are provided, do not claim to search the web or to access phone data or actions, and tell '
-            'the person that allowing phone access on this phone turns these on.',
       if (offered.containsAll(const {'contact_pick', 'phone_dial'}))
         local
             ? 'To call someone, use contact_pick first. On success call phone_dial with just the reason. '
@@ -3118,12 +3112,10 @@ class DirectAssistantService extends ChangeNotifier {
         'When the user explicitly corrects a recurring workflow, read the matching skill and propose '
         'the corrected checklist through skill_save for review. Keep one-off requests and personal data out.',
     ].join(' ');
-    if (offered.isEmpty) {
-      return frozen.contains('contact_pick') || frozen.contains('skill_install')
-          ? '$frozen Phone access is currently off on this phone; no phone tools are available in this request.'
-          : frozen;
-    }
-    final hints = <String>[];
+    final hints = <String>[
+      if (!tools.granted && (frozen.contains('contact_pick') || frozen.contains('skill_install')))
+        'Phone access is currently off on this phone; the phone tools named above are not available in this request.',
+    ];
     if (offered.any((spec) => spec.wire == 'device_storage')) hints.add(_storageSystemHint);
     final offersSkillsAndMiniApps =
         offered.any((spec) => spec.wire == 'skill_install') &&
@@ -3785,25 +3777,22 @@ class DirectAssistantService extends ChangeNotifier {
   Future<Reply> _checkWeb(Map<String, dynamic> body) async {
     final wire = body['tool'];
     final input = body['input'];
-    if ((wire != 'web_search' && wire != 'web_fetch') || input is! String || input.trim().isEmpty) {
+    if (!webTools.contains(wire) || input is! String || input.trim().isEmpty) {
       return _invalid;
     }
     if (_checkingWeb || _status == 'working' || _pending != null) return _refuse('assistant-busy');
     final spec = toolByWire(wire as String);
     if (spec == null || spec.confirm || spec.tier != 1 || spec.params.length != 1) return _invalid;
+    if (!_onScreen) return _refuse('web-unavailable');
     final key = _key;
     final scope = _scope;
-    final epoch = _appAccessEpoch;
-    bool permitted() => device != null && pageOpen() && tools.offered().contains(spec);
-    if (!permitted()) return _refuse('phone-access-off');
     _checkingWeb = true;
     try {
       final args = spec.check({spec.params.single.name: input.trim()});
       final page = spec.wire == 'web_fetch';
       if (page && parseAnswerLink(input.trim()) == null) return _invalid;
       final result = await spec.run(args, _Runtime(this, _run), null);
-      if (key != _key || scope != _scope || epoch != _appAccessEpoch) return _refuse('assistant-changed');
-      if (!permitted()) return _refuse('phone-access-off');
+      if (key != _key || scope != _scope) return _refuse('assistant-changed');
       final sources = WebEvidence()..add(result.text, asked: page ? input.trim() : null);
       return _ok(null, {
         'sources': sources.rows,
@@ -4028,7 +4017,6 @@ class DirectAssistantService extends ChangeNotifier {
     if (_agent == null || !body.containsKey('team')) return _invalid;
     final selected = _selectTeam(body['team'], body);
     if (body['team'] != null && selected == null) return _refuse('team-changed');
-    if (selected?.search == true && !_canResearchWeb) return _refuse('phone-access-off');
     final lead = agent!;
     final previous = _book.teams[lead];
     if (selected == null && previous == null) return _ok(null);
@@ -4180,7 +4168,6 @@ class DirectAssistantService extends ChangeNotifier {
       }
     } else if (hasTeamOptions) {
       if (photo != null || _pending != null || _status == 'asking') return _invalid;
-      if (body['search'] == true && !_canResearchWeb) return _refuse('phone-access-off');
       team = _selectTeam(body['team'], body);
       if (team == null) return _refuse('team-changed');
     }
@@ -4359,6 +4346,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (_status == 'failed') 'failure': ?_failure,
       if (_unanswered != null) ...{'unanswered': true, if (_log.last['cut'] == true) 'cut': true},
       'events': _log.sublist(from),
+      'searched': ?_book.searched,
       if (_compacting) 'compacting': true,
       if (_summarized) 'summarized': true,
       if (change != null && _status == 'idle') ...{
@@ -4450,8 +4438,7 @@ class DirectAssistantService extends ChangeNotifier {
     final team = _team;
     if (team != null && pending.spec.deviceAction == DeviceAction.location) {
       if (!confirm) return _cancel();
-      if (device == null || !pageOpen() || !tools.offered().contains(pending.spec) ||
-          (team.search && !_canResearchWeb)) {
+      if (!_onScreen || !tools.offered().contains(pending.spec)) {
         _cancel();
         return _refuse('action-changed');
       }
@@ -4777,7 +4764,15 @@ class DirectAssistantService extends ChangeNotifier {
     }
     final abort = StreamAbort();
     _requests.add(abort);
-    final offered = input == null ? tools.offered() : planningTools;
+    // The web tools come unasked. A model on the person's own server, or one
+    // that takes no tools, gets them only with phone access.
+    final model = modelName(credential);
+    final unasked = input == null && !tools.granted;
+    final offered = input != null
+        ? planningTools
+        : unasked && (provider.isModelServer || _toolless.contains(model))
+        ? const <ToolSpec>[]
+        : tools.offered();
     final words = system ?? _systemFor(offered);
     if (input == null) _keepThinking(words, offered);
     var started = false;
@@ -4802,6 +4797,22 @@ class DirectAssistantService extends ChangeNotifier {
         if (cut > 0) {
           await _compact(run, provider, cut);
           return _request(run, provider, onText: onText, refreshed: refreshed, retriedContext: true);
+        }
+      }
+      // A model that takes no tools refuses the question outright: it is asked
+      // once more without them, and from then on when that was why.
+      if (unasked &&
+          offered.isNotEmpty &&
+          !started &&
+          run == _run &&
+          error.reason == 'http' &&
+          (error.status == 400 || error.status == 404)) {
+        _toolless.add(model);
+        try {
+          return await _request(run, provider, onText: onText, refreshed: refreshed, retriedContext: retriedContext);
+        } catch (_) {
+          _toolless.remove(model);
+          rethrow;
         }
       }
       if (error.status == 401 &&
@@ -4833,7 +4844,12 @@ class DirectAssistantService extends ChangeNotifier {
     _bump();
   }
 
-  bool get _canResearchWeb => device != null && pageOpen() && tools.offered().any((spec) => spec.wire == 'web_search');
+  /// Nothing runs, and nothing is looked up, while the page is out of sight.
+  bool get _onScreen => device != null && pageOpen();
+
+  /// Marks the question whose words were the first to go to a search service.
+  void _noteSearch() =>
+      _book.searched ??= _log.lastWhere((entry) => entry['role'] == 'user')['at']! as int;
 
   Future<void> _research(int run, ResearchTeam team, String words, {String? area}) async {
     bool ownsTurn() => run == _run && identical(_team, team);
@@ -4849,9 +4865,10 @@ class DirectAssistantService extends ChangeNotifier {
         changed: _bump,
         style: [if (_memory != null) _memory.preferences.instructions, if (_voiceTurn) _voiceTurnSuffix].join(' '),
         lookup: (query) async {
-          if (!current() || !_canResearchWeb) return null;
-          final result = await _web.lookup(query);
-          return current() && _canResearchWeb ? result : null;
+          if (!current() || !_onScreen) return null;
+          _noteSearch();
+          _bump();
+          return _web.lookup(query);
         },
         onSummary: _appendLive,
         ask: (provider, system, input, {onText}) async {
@@ -4863,7 +4880,7 @@ class DirectAssistantService extends ChangeNotifier {
               area == null &&
               !_log[team.turn].containsKey('mentions');
           // The team search switch governs web retrieval through lookup.
-          final offered = planning && device != null && pageOpen()
+          final offered = planning && _onScreen
               ? tools.offered().where((s) => !publicTools.contains(s.wire)).toList()
               : const <ToolSpec>[];
           final appTools = offered.any((spec) => spec.wire == 'app_open');
@@ -5073,7 +5090,7 @@ class DirectAssistantService extends ChangeNotifier {
     final session = tools;
     final spec = _findSpec(call.name, session);
     if (spec == null) throw ToolInputError('there is no tool named ${call.name}.');
-    if (!session.granted) throw ToolAuthorizationError(spec.wire);
+    if (!session.allows(spec)) throw ToolAuthorizationError(spec.wire);
     if (!session.isAvailable(spec)) throw ToolUnavailableError('${spec.wire} is not available on this phone now.');
     if (_localResults && spec.deviceAction == DeviceAction.dial) {
       final picked = _picked;
@@ -5117,7 +5134,7 @@ class DirectAssistantService extends ChangeNotifier {
       }
       if (run != _run) return;
       _tool = null;
-      if (card != null && spec != null && (!tools.granted || !tools.isAvailable(spec))) {
+      if (card != null && spec != null && (!tools.allows(spec) || !tools.isAvailable(spec))) {
         refusal = ToolAuthorizationError(spec.wire).message;
         card = null;
       }
@@ -5147,12 +5164,13 @@ class DirectAssistantService extends ChangeNotifier {
   /// Runs one checked call while the page is on screen: never in the
   /// background.
   Future<ToolResult> _execute(int run, ToolCall call, ToolSpec spec, Map<String, dynamic> args, ToolCard? card) async {
-    if (device == null || !pageOpen()) return ToolResult(call, 'The phone cannot do this right now.', error: true);
+    if (!_onScreen) return ToolResult(call, 'The phone cannot do this right now.', error: true);
     // A card may have been prepared before access was withdrawn.
     final session = tools;
-    if (!session.granted || !session.isAvailable(spec)) {
+    if (!session.allows(spec) || !session.isAvailable(spec)) {
       return ToolResult(call, ToolAuthorizationError(spec.wire).message, error: true);
     }
+    if (spec.wire == 'web_search') _noteSearch();
     final storageEpoch = _storageEpoch;
     final accessEpoch = _appAccessEpoch;
     if (_localResults && spec.deviceAction == DeviceAction.contact) _picked = null;
@@ -5169,8 +5187,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
     _tool = null;
     if (output != null) {
-      if ((spec.wire == 'web_search' || spec.wire == 'web_fetch') &&
-          accessEpoch == _appAccessEpoch && pageOpen() && tools.granted) {
+      if (webTools.contains(spec.wire)) {
         _evidence.add(output.text, asked: spec.wire == 'web_fetch' ? args['url'] as String : null);
       }
       _found.addAll(output.places ?? const {});

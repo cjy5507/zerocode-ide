@@ -377,8 +377,8 @@ attached by this flow. Cancel to stop the request without sharing the area.
 **Phone access** is off until you allow the assistant to use tools on this
 phone. Expand the list to review the supported actions. Neither signing in
 nor granting full access on a PC turns this on. Turn it off to stop new tool
-calls and cancel pending confirmations. Chat and manual attachments remain
-available. The OS still controls access to the microphone, camera, calendar,
+calls and cancel pending confirmations. Chat, web search and manual
+attachments remain available. The OS still controls access to the microphone, camera, calendar,
 location and other protected resources when you use those features. The
 app does not request all OS permissions at sign-in.
 
@@ -392,11 +392,15 @@ only the result of the action, not the measurements.
 
 ### Web search
 
-With **Phone access** on, the assistant can search the web and read public
-pages, with any sign-in and no API key. The phone sends the search terms to
-[Exa](https://exa.ai/privacy-policy), or to
-[Parallel](https://parallel.ai/privacy-policy) when Exa is busy or out of
-reach. Both may use the terms to improve their services. The assistant is
+The assistant can search the web and read public pages, with any sign-in, no
+API key and **Phone access** off. A model on your own server searches by
+itself only with **Phone access** on. A model that takes no tools answers
+without searching.
+
+The phone sends the search terms to [Exa](https://exa.ai/privacy-policy), or
+to [Parallel](https://parallel.ai/privacy-policy) when Exa is busy or out of
+reach. Both may use the terms to improve their services. The first search
+says under its question where the terms go. The assistant is
 told to leave names, contacts and plans out of a search. The phone reads the
 pages itself. Exa reads a page that a search found and the phone cannot, such
 as a PDF or one that a script writes: it gets the address of that page. If
@@ -427,10 +431,11 @@ chart provider, and viewing the chart doesn't give the AI a live price feed.
 
 ### Search on this phone
 
-With **Phone access** on, choose **+ → Search or read a page**. Select a
-site, enter a search and tap **Open search on phone**. The site receives
-the search terms. Your draft stays in the conversation. This works on iOS
-and Android without a PC.
+Choose **+ → Search or read a page** and enter a search or an HTTPS link. The
+results open in the sheet. With **Phone access** on you can also select a
+site and tap **Open search on phone**. The site receives the search terms.
+Your draft stays in the conversation. This works on iOS and Android without
+a PC.
 
 Scroll to the result, choose **Review visible text** and remove any private
 details. **Add to draft** appends the text so you can edit it before sending.

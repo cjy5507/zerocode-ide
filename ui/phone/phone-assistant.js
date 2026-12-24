@@ -148,6 +148,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   let asking = false;
   let learnedStyle = null;
   let noted = null;
+  // When the question was sent that the phone first searched the web for.
+  let searched = 0, searchNote = null;
   let unanswered = false;
   // The question whether to remember the person, or the line its answer left;
   // whether it waits for a later answer or was passed over on this visit.
@@ -279,6 +281,14 @@ self.phoneAssistant = function phoneAssistant(context) {
       ...noted ? [learningReceipt("notes", [...say("memory.noted", kept), ...say("memory.dropped", dropped)],
         { action: "undoNoted", id }, "memory.restored")] : [],
     ];
+  }
+
+  // Where the words of a search go: once for all conversations, under the
+  // question the phone first searched for.
+  function searchReceipt() {
+    const receipt = node("aside", "work-learned", icon("search"), node("span", "work-body", t("web.sent")));
+    receipt.setAttribute("role", "status");
+    return receipt;
   }
 
   function learningReceipt(glyph, words, body, undone) {
@@ -449,6 +459,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     card = null;
     asking = false;
     learnedStyle = noted = null;
+    searched = 0;
+    searchNote = null;
     unanswered = false;
     memoryNode = null;
     teamReport = null;
@@ -1501,7 +1513,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const sites = searchSites();
     const where = node("select", "work-entry");
     where.setAttribute("aria-label", t("web.where"));
-    if (canUseTool("web_search") || canUseTool("web_fetch")) where.append(new Option(t("web.title"), ""));
+    where.append(new Option(t("web.title"), ""));
     for (const id of sites) where.append(new Option(t("app." + id), id));
     const field = entry(t("web.query"), () => submit.click());
     field.type = "search";
@@ -1519,10 +1531,9 @@ self.phoneAssistant = function phoneAssistant(context) {
         notice.textContent = t("web.siteHint");
         return;
       }
-      const type = wire();
-      submit.textContent = t("tool.name." + type);
-      submit.disabled = !field.value.trim() || !canUseTool(type);
-      notice.textContent = field.value.trim() && !canUseTool(type) ? t("device.off") : t("web.private");
+      submit.textContent = t("tool.name." + wire());
+      submit.disabled = !field.value.trim();
+      notice.textContent = t("web.private");
     }
     const submit = button("work-primary", "", async () => {
       if (submit.disabled || start !== generation || key !== binding?.key) return;
@@ -1546,7 +1557,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       where.disabled = field.disabled = false;
       refreshButton();
       if (status !== 200 || value?.key !== key || value.scope !== scope) {
-        notice.textContent = t(status === 400 ? "web.invalid" : value?.error === "phone-access-off" ? "device.off" : "web.failed");
+        notice.textContent = t(status === 400 ? "web.invalid" : "web.failed");
         return;
       }
       if (app) {
@@ -1644,7 +1655,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!device) return sheet(t("assistant.actions"), empty(t("assistant.appOnly")));
     const pictures = node("div", "work-attach", choice("photo"), choice("camera"));
     const items = [pictures, ...["pasteImage", "location", "today", "addEvent"].map(choice), choice("contact")];
-    if (searchSites().length || canUseTool("web_search") || canUseTool("web_fetch")) {
+    if (binding?.direct) {
       const search = button("work-choice", t("web.title"), checkWeb, "search");
       search.dataset.webAction = "open";
       items.push(search);
@@ -4454,8 +4465,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const stamp = teamStamp();
     const selected = roster();
     const included = new Set(selected?.ids ?? []);
-    const canSearch = canUseTool("web_search");
-    let search = canSearch && selected?.search === true;
+    let search = selected?.search === true;
     // A saved team keeps the participation the person chose before Auto existed.
     let mode = !selected || selected.adaptive ? "auto" : selected.discuss ? "debate" : "all";
     const modes = node("div", "work-tabs work-team-modes");
@@ -4502,9 +4512,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     web.setAttribute("role", "switch");
     web.setAttribute("aria-checked", String(search));
     refreshApply();
-    sheet(t("team.title"), title, ...choices, modes, hint,
-      canSearch ? web : node("p", "work-sub", t("team.noSearch")),
-      node("p", "work-sub", t("team.notice")), apply);
+    sheet(t("team.title"), title, ...choices, modes, hint, web, node("p", "work-sub", t("team.notice")), apply);
   }
 
   // Keep each speaker's node across deltas. Only the spoken text streams.
@@ -4758,6 +4766,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     for (let i = turns.length - 1; i >= 0; i--) {
       if (turns[i].teamNode) parts.splice(i + 1, 0, turns[i].teamNode);
     }
+    const searcher = searched && drawn.get(turns.find((item) => item.role === "user" && item.at === searched));
+    if (searcher) parts.splice(parts.indexOf(searcher) + 1, 0, searchNote ??= searchReceipt());
     if (live || (waiting && !teamReport)) {
       if (!stream) {
         stream = node("article", "work-message work-stream", replyHeading(liveVia),
@@ -5352,9 +5362,10 @@ self.phoneAssistant = function phoneAssistant(context) {
       caughtUp = generation;
       if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
-      const wasLearned = learnedStyle, wasNoted = noted?.id, wasUnanswered = unanswered;
+      const wasLearned = learnedStyle, wasNoted = noted?.id, wasUnanswered = unanswered, wasSearched = searched;
       unanswered = page.unanswered === true && (page.cut === true ? "assistant.cut" : "assistant.unanswered");
       noted = binding.direct && page.noted || null;
+      searched = binding.direct && page.searched || 0;
       learnedStyle = binding.direct && page.styleUpdated === true && page.status === "idle"
         ? (Array.isArray(page.styleChanges) ? page.styleChanges.join(" · ") : "") : null;
       const team = binding.direct && Array.isArray(page.team?.jobs) && page.team.jobs.some(job => job.task) ? page.team : null;
@@ -5375,7 +5386,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const nextStorage = canShowStorage() && (value.key == null || value.key === key)
         ? parseStorage(page.storage) : null;
       const changed = first || teamChanged || learnedStyle !== wasLearned || noted?.id !== wasNoted ||
-        unanswered !== wasUnanswered || page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
+        unanswered !== wasUnanswered || searched !== wasSearched || page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
         || asking !== isAsking || (card && card.key !== binding.key)
         || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "")
         || storageKey(storage) !== storageKey(nextStorage);

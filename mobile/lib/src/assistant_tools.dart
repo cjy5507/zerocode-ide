@@ -320,6 +320,9 @@ class ToolSession {
 
   bool get granted => automation == true;
 
+  /// Whether [spec] may run as the switch stands. The web needs no grant.
+  bool allows(ToolSpec spec) => granted || webTools.contains(spec.wire);
+
   /// Usable now on this phone, whatever the grant switch says.
   bool isAvailable(ToolSpec spec) {
     // Picker tools exist to show a photo to the model. An explicit attachment
@@ -338,9 +341,8 @@ class ToolSession {
 
   /// What the model is offered in this conversation.
   List<ToolSpec> offered() => [
-    if (granted)
-      for (final spec in assistantTools.followedBy(mcpTools))
-        if (isAvailable(spec)) spec,
+    for (final spec in assistantTools.followedBy(mcpTools))
+      if (allows(spec) && isAvailable(spec)) spec,
   ];
 }
 
@@ -640,7 +642,7 @@ class ToolSpec {
     'label': labelKey,
     'progress': ?progressKey,
     if (draftIcon != null) ...{'draft': draftKey, 'icon': draftIcon},
-    'on': session.granted,
+    'on': session.allows(this),
     'available': session.isAvailable(this),
   };
 }
@@ -663,9 +665,12 @@ List<Map<String, Object?>> permissionGroups(ToolSession session) => [
 
 const _closed = 'The person closed it without choosing anything.';
 
+/// These look up public pages. They touch nothing on the phone.
+const webTools = {'web_search', 'web_fetch'};
+
 /// What these bring is public, nothing of the person's or their phone's. A
 /// model reads it even where the phone keeps its own results to itself.
-const publicTools = {'web_search', 'web_fetch', 'place_search'};
+const publicTools = {...webTools, 'place_search'};
 
 /// A tool that runs on one of the page's phone actions.
 ToolRun _onDevice(

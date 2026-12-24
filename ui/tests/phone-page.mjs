@@ -4161,11 +4161,20 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
         await page.locator('.work-nav button[data-tab="assistant"]').click();
-        await update({ tool: "web_search", events: [{ role: "user", text: "근처 약국" }] });
-        await update({ tool: "place_search" });
-        await update({ tool: "web_search" });
-        await update({ live: "가까운 곳은" });
-        await update({ next: 2, status: "idle", events: [{ role: "assistant", text: "가까운 곳은 다온입니다." }] });
+        await update({ events: [{ role: "user", text: "근처 약국", at: 5 }] });
+        const told = page.locator(".work-log .work-learned");
+        const beside = () => told.evaluate((el) => [el.previousElementSibling, el.nextElementSibling].map((one) => one?.dataset.role));
+        const before = await told.count();
+        await update({ tool: "web_search", searched: 5 });
+        ok("the first search of all says under its question where the words go",
+          before === 0 && (await told.innerText()).trim() === await said(page, "web.sent") &&
+          JSON.stringify(await beside()) === '["user","assistant"]');
+        await update({ tool: "place_search", searched: 5 });
+        await update({ tool: "web_search", searched: 5 });
+        await update({ live: "가까운 곳은", searched: 5 });
+        await update({ next: 2, status: "idle", searched: 5, events: [{ role: "assistant", text: "가까운 곳은 다온입니다.", at: 6 }] });
+        ok("the line stays there with the answer below it, and stands once",
+          await told.count() === 1 && JSON.stringify(await beside()) === '["user","assistant"]');
         const line = page.locator(".work-turn-log summary");
         const words = [await said(page, "tool.name.web_search"), await said(page, "tool.name.place_search")].join(" · ");
         ok("a search and a look for places each stand once, in the order they began",
@@ -4227,8 +4236,7 @@ export async function testPhonePage(browser, ok) {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 660 }, colorScheme: "dark", locale: "ko-KR" });
       const { page, answer, sent } = phone;
       const agent = { id: "direct:gemini", name: "Gemini" };
-      const assistant = { direct: true, key: "web", scope: "conversation", automation: true, agent: agent.id, providers: [agent],
-        tools: [{ tools: ["web_search", "web_fetch"].map(wire => ({ wire, on: true, available: true })) }] };
+      const assistant = { direct: true, key: "web", scope: "conversation", automation: false, agent: agent.id, providers: [agent] };
       const endpoint = "/api/assistant";
       const url = "https://example.com/item";
       const sources = [{ url, title: "정류장별 시간표", kind: "page" }, { url, kind: "search" }, { url: "javascript:alert(0)" }];
