@@ -323,10 +323,12 @@ impl ResponsesWebsocket {
                 .map_err(|error| handshake_error(format!("invalid header {name}: {error}")))?;
             request.headers_mut().insert(name, value);
         }
-        let (stream, _response) = tokio::time::timeout(CONNECT_LIMIT, connect_async(request))
-            .await
-            .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
-            .map_err(|error| ws_error(&error))?;
+        let Ok(connected) = tokio::time::timeout(CONNECT_LIMIT, connect_async(request)).await
+        else {
+            let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
+            return Err(ws_error(&timed_out.into()));
+        };
+        let (stream, _response) = connected.map_err(|error| ws_error(&error))?;
         Ok(Self {
             stream,
             sent: None,

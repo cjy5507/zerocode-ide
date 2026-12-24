@@ -2961,7 +2961,7 @@ const SUBAGENT_COMMON_TOOLS: &[&str] = &["SendMessage", "retrieve_tool_output"];
 #[allow(clippy::too_many_lines)] // a flat per-role tool table, clearer unsplit
 pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
     let tools = match subagent_type {
-        "Explore" => vec![
+        "Explore" | "zo-guide" => vec![
             "read_file",
             "glob_search",
             "grep_search",
@@ -3051,16 +3051,6 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "TodoWrite",
             "StructuredOutput",
             "PowerShell",
-        ],
-        "zo-guide" => vec![
-            "read_file",
-            "glob_search",
-            "grep_search",
-            "WebFetch",
-            "WebSearch",
-            "ToolSearch",
-            "Skill",
-            "StructuredOutput",
         ],
         "statusline-setup" => vec![
             "bash",

@@ -382,8 +382,10 @@ fn hour_named(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LEFT_OUT_DAYS, count_left_out, forget_left_out, left_out_over, left_out_path, lock_hours,
+        LEFT_OUT_DAYS, count_left_out, count_one, day_before, forget_left_out, left_out_over,
+        left_out_path, lock_hours, requests_path,
     };
+    use std::fs;
 
     /// A process launch on another thread that forks before it execs holds a
     /// copy of the hour lock until the exec; the duplicate here is that copy,
