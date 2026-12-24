@@ -9016,12 +9016,13 @@
     dom.btnSend.addEventListener("click", (ev) => {
       if (dom.btnSend.dataset.mode === "queue") void enqueueComposerMessage(ev);
     });
-    const pressQueue = (cmd, items, ev) => {
+    const pressQueue = (items, ev, press) => {
       const bots = [...new Set(items.map((item) => item.bot_id))];
-      void actOnQueue(bots, ev, () => Promise.all(bots.map((bot_id) => invokePerson(cmd, { bot_id }, ev))));
+      void actOnQueue(bots, ev, () => Promise.all(bots.map(press)));
     };
-    dom.btnQueueResume.addEventListener("click", (ev) => pressQueue("bots_queue_resume", queuedHere().filter((item) => queueStatusLabel(item.status)), ev));
-    dom.btnQueueClear.addEventListener("click", (ev) => pressQueue("bots_queue_clear", queuedHere(), ev));
+    dom.btnQueueResume.addEventListener("click", (ev) => pressQueue(queuedHere().filter((item) => queueStatusLabel(item.status)), ev,
+      (bot_id) => invokePerson("bots_queue_resume", { bot_id }, ev)));
+    dom.btnQueueClear.addEventListener("click", (ev) => pressQueue(queuedHere(), ev, (bot_id) => invokePerson("bots_queue_clear", { bot_id }, ev)));
 
     dom.btnMoreRound.addEventListener("click", (ev) => void moreRound(ev));
     dom.roomForkBadge?.addEventListener("click", () => {
