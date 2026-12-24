@@ -1964,7 +1964,6 @@ self.phoneAssistant = function phoneAssistant(context) {
   ]);
 
   const MCP_PRESETS = Object.freeze([
-    { slug: "exa", label: "Exa", url: "https://mcp.exa.ai/mcp", keyless: true },
     { slug: "context7", label: "Context7", url: "https://mcp.context7.com/mcp", keyless: true },
     { slug: "deepwiki", label: "DeepWiki", url: "https://mcp.deepwiki.com/mcp", keyless: true },
     { slug: "huggingface", label: "Hugging Face", url: "https://huggingface.co/mcp", keyless: true },
@@ -2004,12 +2003,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     const seq = ++hubSeq;
     const body = node("div", "work-hub");
     body.dataset.hub = "true";
-    const sub = node("p", "work-sub", t("hub.sub"));
     const tabBar = node("div", "work-hub-tabs");
     tabBar.setAttribute("role", "tablist");
     const panel = node("div", "work-hub-panel");
     panel.setAttribute("role", "tabpanel");
-    body.append(sub, tabBar, panel);
+    body.append(tabBar, panel);
 
     let activeTab = ["mcp", "skills", "miniapps", "email"].includes(initialTab) ? initialTab : "mcp";
     let dialog = null;
@@ -2065,9 +2063,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     let emailError = "";
     let emailInbox = null;
     let emailPreview = null;
-
-    let appsBusy = false;
-    let appsStatus = null;
 
     const skillsEndpoint = "/api/assistant/skills";
     const skillsDeleteEndpoint = "/api/assistant/skills/delete";
@@ -2261,64 +2256,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       });
     }
 
-    function appendQuickDeviceActions(targetNodes) {
-      if (!device) return;
-      const pasteImgBtn = button("work-choice", t("assistant.pasteImage"), once(async () => {
-        if (appsBusy) return;
-        appsBusy = true;
-        appsStatus = null;
-        renderPanel();
-        await pasteClipboardImage((msg, isErr) => {
-          if (!sameHub(seq)) return;
-          appsStatus = { text: msg, error: isErr };
-        });
-        if (!sameHub(seq)) return;
-        appsBusy = false;
-        renderPanel();
-      }), "photo");
-      pasteImgBtn.dataset.hubAction = "pasteImage";
-      pasteImgBtn.disabled = appsBusy;
-      targetNodes.push(pasteImgBtn);
-
-      if (binding?.direct && binding?.automation === true && !isPairedIde()) {
-        const pasteTextBtn = button("work-choice", t("apps.pasteText"), once(async () => {
-          if (appsBusy) return;
-          appsBusy = true;
-          appsStatus = null;
-          renderPanel();
-          const res = await request(endpoint, { action: "pasteAppText", key: hubKey() });
-          if (!sameHub(seq)) return;
-          appsBusy = false;
-          if (res.value?.text) {
-            const out = insertDraftText(res.value.text);
-            if (out.ok) return;
-            appsStatus = { text: out.error, error: true };
-          } else {
-            appsStatus = res.value?.empty ? { text: t("apps.emptyResult"), error: false } : { text: t("apps.error"), error: true };
-          }
-          renderPanel();
-        }), "edit");
-        pasteTextBtn.dataset.hubAction = "pasteText";
-        pasteTextBtn.disabled = appsBusy;
-        targetNodes.push(pasteTextBtn);
-      }
-
-      if (appPlatform()) {
-        const appsBtn = button("work-choice", t("apps.connect"), () => openAppSheet(), "work");
-        appsBtn.dataset.hubAction = "openApps";
-        appsBtn.disabled = appsBusy;
-        targetNodes.push(appsBtn);
-      }
-
-      if (appsStatus) {
-        const statusEl = node("p", "work-sub", appsStatus.text);
-        statusEl.setAttribute("role", "status");
-        statusEl.dataset.hubAppsStatus = "true";
-        if (appsStatus.error) statusEl.dataset.error = "true";
-        targetNodes.push(statusEl);
-      }
-    }
-
     function renderMcpTab() {
       if (!mcpLoaded && !mcpLoading && !mcpError) void loadMcp();
       const nodes = [];
@@ -2471,7 +2408,6 @@ self.phoneAssistant = function phoneAssistant(context) {
         nodes.push(form);
       }
 
-      appendQuickDeviceActions(nodes);
       panel.replaceChildren(...nodes);
       if (mcpFocusAuth && authInputToFocus) {
         mcpFocusAuth = false;
@@ -5947,32 +5883,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     return true;
   }
 
-  async function pasteClipboardImage(report = null) {
-    if (!device) return;
-    const tell = (key) => {
-      fail(key);
-      report?.(t(key), true);
-    };
-    if (photo) return tell("apps.photoExists");
+  async function pasteClipboardImage() {
+    if (photo) return fail("apps.photoExists");
     const start = generation;
-    const expectedKey = binding?.key;
     const { status, value } = await device("pasteImage", {});
-    if (start !== generation || (expectedKey !== undefined && binding?.key !== expectedKey)) return;
-    if (status === 204) return tell("assistant.noClipboardImage");
-    const clean = status === 200 && validPhotoData(value?.photo);
-    if (!clean) return tell("assistant.noPhoto");
-    if (!binding || !chosen() || !ready()) {
-      report?.(t("settings.assistantAccessPick"), true);
-      return;
-    }
-    if (!visible || !editor) {
-      if (!openAssistantView()) {
-        report?.(t("apps.routeAssistantFailed"), true);
-        return;
-      }
-    }
-    dismiss();
-    attach("photo", clean);
+    if (start !== generation) return;
+    if (status === 204) return fail("assistant.noClipboardImage");
+    attach("photo", status === 200 ? value?.photo : "");
   }
 
   async function addPhoto(source) {

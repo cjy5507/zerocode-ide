@@ -6419,13 +6419,12 @@ export async function testPhonePage(browser, ok) {
         const typed = await page.locator(".work-private .work-entry").inputValue();
         ok("a choice that writes in the message leaves the keyboard there", typed === "@Ge" && !phone.faults.length,
           JSON.stringify({ typed, faults: phone.faults }));
-        await page.locator("[data-open-hub]").press("Enter");
-        await answer("/api/assistant", 200, { servers: [] });
-        await page.locator('[data-hub-action="pasteImage"]').click();
+        await menu.press("Enter");
+        await page.getByRole("button", { name: await said(page, "assistant.pasteImage"), exact: true }).click();
         await answer("pasteImage", 200, { photo: "/9j/AAAA" });
         await page.keyboard.type("m");
         const after = await page.locator(".work-private .work-entry").inputValue();
-        ok("so does a picture pasted from the connections", after === "@Gem" &&
+        ok("so does a picture pasted from the clipboard", after === "@Gem" &&
           await page.locator(".work-private .work-attachment img").isVisible() && !phone.faults.length,
           JSON.stringify({ after, faults: phone.faults }));
       } finally { await phone.close(); }
@@ -12143,19 +12142,14 @@ export async function testPhonePage(browser, ok) {
         await answer(endpoint, 200, { connected: false });
         const backToForm = await sheet.locator('[data-email-form="true"]').isVisible();
         await sheet.locator('[data-hub-tab="mcp"]').click();
-        await sheet.locator('[data-hub-action="pasteImage"]').click();
-        await answer("pasteImage", 204, null);
-        const hubSaid = async () => (await sheet.locator('[data-hub-apps-status="true"]').innerText()).trim();
-        const hubNoClip = await hubSaid();
-        await sheet.locator('[data-hub-action="pasteText"]').click();
-        await answer(endpoint, 200, { key: "hub-k1", empty: true });
-        const hubNoText = await hubSaid();
-        await page.clock.runFor(400);
-        await sheet.locator('[data-hub-action="pasteText"]').click();
-        await answer(endpoint, 200, { key: "hub-k1", text: "복사한 글" });
-        await page.clock.runFor(400);
+        const actionsLeft = await sheet.locator("[data-hub-action]").count();
+        await page.keyboard.press("Escape");
         await sheet.waitFor({ state: "detached" });
-        const pasted = await editor.inputValue();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.getByRole("button", { name: await said(page, "assistant.pasteImage"), exact: true }).click();
+        await answer("pasteImage", 204, null);
+        const noClip = (await page.locator(".work-private").innerText()).includes(await said(page, "assistant.noClipboardImage"));
 
         ok("Email tab connects via preset, reads inbox/message, inserts draft without auto-sending, opens from Settings, and disconnects",
           connectedText.includes(expectedGmail) &&
@@ -12164,12 +12158,13 @@ export async function testPhonePage(browser, ok) {
           typedOn &&
           draftValue.includes("Weekly Update") && draftValue.includes("Project milestone completed.") &&
           sendsBeforeDraft === sendsAfterDraft &&
-          backToForm && hubNoClip === await said(page, "assistant.noClipboardImage") &&
-          hubNoText === await said(page, "apps.emptyResult") && pasted.endsWith("복사한 글") && !phone.faults.length,
-          JSON.stringify({ connectedText, previewBody, draftValue, sendsBeforeDraft, sendsAfterDraft, backToForm, hubNoClip, hubNoText, pasted, faults: phone.faults }));
+          backToForm && !phone.faults.length,
+          JSON.stringify({ connectedText, previewBody, draftValue, sendsBeforeDraft, sendsAfterDraft, backToForm, faults: phone.faults }));
+        ok("pasting a picture is offered beside the message alone, and an empty clipboard is said there", !actionsLeft && noClip,
+          JSON.stringify({ actionsLeft, noClip }));
 
         // 2g. Assistant pendingAction with allowAlways: true renders [data-allow-always="true"] and sends mode: "always" on click,
-        // while default confirm button omits mode. The pasted words led back to the conversation.
+        // while default confirm button omits mode.
         await answer(endpoint, 200, {
           ...directAssistant,
           page: {
@@ -13184,26 +13179,26 @@ export async function testPhonePage(browser, ok) {
         await answer(endpoint, 200, { ...baseDirect, page: quiet() });
 
         await editor.fill("카페 두 곳");
-        // 2. MCP 1-tap presets: 7 presets; keyless Exa fills https://mcp.exa.ai/mcp & triggers mcpSave; GitHub fills URL & focuses token without auto-submit.
+        // 2. MCP 1-tap presets: the presets; keyless Context7 fills https://mcp.context7.com/mcp & triggers mcpSave; GitHub fills URL & focuses token without auto-submit.
         await page.locator("[data-open-hub]").click();
         await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
         await answer(endpoint, 200, { servers: [] });
 
         const presetSlugs = await sheet.locator("[data-mcp-preset]").evaluateAll((els) => els.map((el) => el.dataset.mcpPreset));
-        const savesBeforeExa = (await actions(sent, "mcpSave")).length;
-        await sheet.locator('[data-mcp-preset="exa"]').click();
-        const urlDuringExa = await sheet.locator('[data-mcp-field="url"]').inputValue();
-        const nameDuringExa = await sheet.locator('[data-mcp-field="name"]').inputValue();
-        const savesAfterExa = await actions(sent, "mcpSave");
-        const exaSaveBody = savesAfterExa.at(-1)?.body;
+        const savesBeforeKeyless = (await actions(sent, "mcpSave")).length;
+        await sheet.locator('[data-mcp-preset="context7"]').click();
+        const urlDuringKeyless = await sheet.locator('[data-mcp-field="url"]').inputValue();
+        const nameDuringKeyless = await sheet.locator('[data-mcp-field="name"]').inputValue();
+        const savesAfterKeyless = await actions(sent, "mcpSave");
+        const keylessSaveBody = savesAfterKeyless.at(-1)?.body;
         await answer(endpoint, 200, {
-          servers: [{ id: "mcp-exa", name: "Exa", url: "https://mcp.exa.ai/mcp", enabled: true, tools: ["web_search_exa"] }],
+          servers: [{ id: "mcp-context7", name: "Context7", url: "https://mcp.context7.com/mcp", enabled: true, tools: ["query-docs"] }],
         });
-        const exaConnectedAttr = await sheet.locator('[data-mcp-preset="exa"]').getAttribute("data-mcp-connected");
+        const keylessConnectedAttr = await sheet.locator('[data-mcp-preset="context7"]').getAttribute("data-mcp-connected");
 
-        // Tapping connected Exa again does not trigger a duplicate mcpSave.
-        await sheet.locator('[data-mcp-preset="exa"]').click();
-        const savesAfterRetapExa = (await actions(sent, "mcpSave")).length;
+        // Tapping a connected one again does not trigger a duplicate mcpSave.
+        await sheet.locator('[data-mcp-preset="context7"]').click();
+        const savesAfterRetapKeyless = (await actions(sent, "mcpSave")).length;
 
         // Tapping token-auth GitHub fills name + URL and focuses authToken without auto-submitting.
         await sheet.locator('[data-mcp-preset="github"]').click();
@@ -13214,17 +13209,17 @@ export async function testPhonePage(browser, ok) {
         const mcpSmall = await smallControls(page);
         const mcpOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
 
-        ok("MCP tab renders 7 presets; keyless Exa fills https://mcp.exa.ai/mcp and connects in 1 tap; GitHub fills https://api.githubcopilot.com/mcp/ and focuses token without submitting",
-          JSON.stringify(presetSlugs) === '["exa","context7","deepwiki","huggingface","github","notion","linear"]' &&
-          savesBeforeExa === 0 &&
-          urlDuringExa === "https://mcp.exa.ai/mcp" &&
-          nameDuringExa === "Exa" &&
-          savesAfterExa.length === 1 &&
-          exaSaveBody?.url === "https://mcp.exa.ai/mcp" &&
-          exaSaveBody?.name === "Exa" &&
-          !("authToken" in (exaSaveBody ?? {})) &&
-          exaConnectedAttr === "true" &&
-          savesAfterRetapExa === 1 &&
+        ok("MCP tab renders the presets; keyless Context7 fills https://mcp.context7.com/mcp and connects in 1 tap; GitHub fills https://api.githubcopilot.com/mcp/ and focuses token without submitting",
+          JSON.stringify(presetSlugs) === '["context7","deepwiki","huggingface","github","notion","linear"]' &&
+          savesBeforeKeyless === 0 &&
+          urlDuringKeyless === "https://mcp.context7.com/mcp" &&
+          nameDuringKeyless === "Context7" &&
+          savesAfterKeyless.length === 1 &&
+          keylessSaveBody?.url === "https://mcp.context7.com/mcp" &&
+          keylessSaveBody?.name === "Context7" &&
+          !("authToken" in (keylessSaveBody ?? {})) &&
+          keylessConnectedAttr === "true" &&
+          savesAfterRetapKeyless === 1 &&
           githubUrl === "https://api.githubcopilot.com/mcp/" &&
           githubName === "GitHub" &&
           focusedField === "authToken" &&
@@ -13232,8 +13227,8 @@ export async function testPhonePage(browser, ok) {
           mcpSmall.length === 0 &&
           mcpOverflow <= 0,
           JSON.stringify({
-            presetSlugs, urlDuringExa, nameDuringExa, exaSaveBody, exaConnectedAttr,
-            savesAfterRetapExa, githubUrl, githubName, focusedField, savesAfterGithub, mcpSmall, mcpOverflow,
+            presetSlugs, urlDuringKeyless, nameDuringKeyless, keylessSaveBody, keylessConnectedAttr,
+            savesAfterRetapKeyless, githubUrl, githubName, focusedField, savesAfterGithub, mcpSmall, mcpOverflow,
           }));
 
         // 3. Skills drawer tab: GET /api/assistant/skills, installed + catalog, 1-tap 설치 -> POST { starterSlug }, 바로 쓰기 -> inserts '/slug ' into composer.
