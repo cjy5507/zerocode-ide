@@ -156,6 +156,7 @@ pub use config::{
     RECORDED_LOCAL_FILES,
 };
 pub use conversation::{adjustable_mode_skip, is_fan_out_tool, SteeringObserver, SteeringQueue, WindowNotices};
+pub use conversation::{NoSideQuestion, SentRequest, SideAnswer, SideQuestion};
 pub use conversation::{
     step_questions, step_request, step_state, EffortStep,
     RungMove, StepAsk, StepAskContext, StepBatch, StepDecision, StepEffortConfig,

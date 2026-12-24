@@ -19,6 +19,7 @@ mod overflow_recovery;
 mod reminders;
 mod repetition;
 mod guarded_tool;
+mod side_question;
 mod step_effort;
 mod streaming;
 mod streaming_turn;
@@ -52,6 +53,7 @@ pub use config::{
     ClassifierFallback, DEFAULT_TURN_DEADLINE_SECS,
     DEFAULT_TURN_INPUT_TOKEN_BUDGET, DEFAULT_TURN_OUTPUT_TOKEN_BUDGET,
 };
+pub use side_question::{NoSideQuestion, SentRequest, SideAnswer, SideQuestion};
 pub use turn_loop::bash_result_exited_zero;
 // `parse_auto_compaction_threshold` is only touched from `#[cfg(test)]`,
 // re-exported here so the test mod's `super::` paths keep working.
@@ -890,6 +892,9 @@ pub struct ConversationRuntime<C, T> {
     tool_cancel_signal: crate::tool_cancel::ToolCancelSignal,
     session_tracer: Option<SessionTracer>,
     async_api_client: Option<Arc<dyn AsyncApiClient>>,
+    /// The last request sent, where a screen that may ask a side question
+    /// keeps it ([`Self::share_sent_request`]). Dangling when none does.
+    last_sent: std::sync::Weak<Mutex<side_question::Sent>>,
     /// Optional dispatch function for parallel tool execution.
     /// When set, concurrency-safe tools (Read, Glob, Grep, etc.) are
     /// executed in parallel via `spawn_blocking` instead of sequentially.
@@ -1793,6 +1798,7 @@ where
             tool_cancel_signal: crate::tool_cancel::ToolCancelSignal::default(),
             session_tracer: None,
             async_api_client: None,
+            last_sent: std::sync::Weak::new(),
             concurrent_dispatch: None,
             concurrent_result_dispatch: None,
             surface_repetition_state: SurfaceRepetitionState::default(),

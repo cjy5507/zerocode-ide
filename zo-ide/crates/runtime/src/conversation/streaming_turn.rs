@@ -1723,6 +1723,7 @@ where
                 ));
             }
             self.sent_to = self.request_destination(super::fallback::TurnLoop::Streaming);
+            self.note_sent_request(&request);
             // Drop the one-shot compaction/resume status reminder only once
             // this request crosses the actual dispatch boundary so pre-send
             // cancellations keep it for the next real request.
