@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use runtime::{
     auto_format::{self, FormatOutcome},
-    context_compression::{compress_tool_output, compression_enabled},
+    context_compression::{compress_tool_output, compression_enabled, folds_a_test_log},
     permission_enforcer::{EnforcementResult, PermissionEnforcer},
     truncate_tool_output, TruncationConfig,
 };
@@ -362,7 +362,17 @@ pub(crate) fn finish_successful_tool_output(
     // With the wire's own pass switched off the envelope would go out as it
     // is, however long: the view is stored instead.
     if compression_enabled() && measured.is_some_and(|text| text.chars().count() <= limit) {
-        return enriched;
+        // A long test log fits because its fold is short, and the fold leaves
+        // lines out: the log is kept, and the model told where.
+        let kept = shell_run
+            .as_ref()
+            .filter(|run| enriched.chars().count() > limit && folds_a_test_log(run))
+            .and_then(runtime::BashCommandOutput::printed)
+            .and_then(|log| crate::artifacts::keep_cut_output(artifact_dir, &log));
+        return match kept {
+            Some(sha256) => embed_recovery_notice(enriched, &recovery_notice(&sha256)),
+            None => enriched,
+        };
     }
     let truncated = truncate_tool_output(text.unwrap_or(&enriched), canonical_ref, global_truncation_config());
     // A read that was cut is read again, as its note says: the file is there,
@@ -1525,6 +1535,42 @@ mod auto_format_guard_tests {
         let shown = wire_tool_output(&content, "bash", false, WireRewrite::Full);
         assert!(shown.chars().count() <= cap && shown.contains("\"row\" 0650\n"), "{shown}");
         assert!(!shown.contains("retrieve_tool_output"), "nothing is missing from it");
+    }
+
+    /// A test log whose fold fits is not cut, and the fold still leaves lines
+    /// out: the model is told where the log is.
+    #[test]
+    fn a_long_test_log_the_model_reads_folded_can_be_asked_for() {
+        use runtime::context_compression::{wire_tool_output, WireRewrite};
+
+        let artifact_dir = unique_temp_path("folded-test-log");
+        // The bash call spawns from the process cwd, which the tests that
+        // move it change only while they hold `env_lock` (t-47231).
+        let _guard = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctx = crate::ToolContext::new();
+        // Under the cap as text, over it as JSON.
+        let command = "echo 'running 725 tests'; i=0; while [ $i -lt 725 ]; do printf 'test pass_%04d ... ok\n' \"$i\"; i=$((i+1)); done; echo 'test result: ok. 725 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'";
+
+        let content = super::execute_tool_with_context_and_artifact_dir(
+            &ctx,
+            None,
+            "bash",
+            &serde_json::json!({ "command": command, "timeout": 20000 }),
+            Some(&artifact_dir),
+        )
+        .expect("bash dispatch succeeds");
+
+        let run: runtime::BashCommandOutput =
+            serde_json::from_str(&content).expect("the result is still the run's own");
+        assert_eq!(run.stdout.lines().count(), 727);
+        let shown = wire_tool_output(&content, "bash", false, WireRewrite::Full);
+        assert!(shown.contains("725 passed tests collapsed") && !shown.contains("pass_0700"), "{shown}");
+        let log = std::fs::read_to_string(artifact_dir.join(extract_notice_sha(&shown)))
+            .expect("the notice resolves");
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+        assert!(log.contains("test pass_0700 ... ok\n"), "{log}");
     }
 
     /// What was cut can be asked for by line: a run is kept as what it printed,

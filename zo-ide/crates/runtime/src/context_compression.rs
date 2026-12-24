@@ -1178,6 +1178,15 @@ fn compact_log_text(text: &str) -> String {
     compact_bash_stream(text)
 }
 
+/// Whether the model reads this run as the fold of a test log: its results and
+/// failures, without the names of the tests that passed and what they printed.
+#[must_use]
+pub fn folds_a_test_log(run: &BashCommandOutput) -> bool {
+    [&run.stdout, &run.stderr]
+        .into_iter()
+        .any(|stream| compact_cargo_test_log(&strip_ansi(stream)).is_some())
+}
+
 fn compact_cargo_test_log(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() || !looks_like_cargo_test_log(&lines) {
