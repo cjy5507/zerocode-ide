@@ -199,9 +199,10 @@ void main() {
       });
       expect(spec.responses['strict'], isFalse);
       expect(spec.anthropic, {'name': spec.wire, 'description': spec.description, 'input_schema': schema});
-      expect(spec.gemini['parameters'], schema);
-      expect(toolByWire('device_context')!.gemini.containsKey('parameters'), isFalse);
-      expect(toolByWire('device_storage')!.gemini.containsKey('parameters'), isFalse);
+      expect(spec.geminiDeclaration(localResults: false)['parameters'], schema);
+      for (final bare in ['device_context', 'device_storage']) {
+        expect(toolByWire(bare)!.geminiDeclaration(localResults: false).containsKey('parameters'), isFalse);
+      }
       expect(toolByWire('device_storage')!.tier, 1);
       expect(toolByWire('device_storage')!.group, ToolGroup.device);
       expect(toolByWire('device_storage')!.params, isEmpty);
@@ -228,7 +229,7 @@ void main() {
           'web_search',
         ]),
       );
-      for (final off in ['memory_save', 'mail_recent', 'email_list', 'email_read', 'reminder_create', 'pc_work_status', 'pc_task_create']) {
+      for (final off in ['memory_save', 'email_list', 'email_read', 'reminder_create', 'pc_work_status', 'pc_task_create']) {
         expect(granted, isNot(contains(off)));
       }
       expect(
@@ -1415,109 +1416,14 @@ void main() {
     });
   });
 
-  group('the mail check', () {
-    late HttpServer server;
-    late List<Uri> asked;
-    late Map<String, ({int status, Object? body})> answers;
-
-    setUp(() async {
-      asked = [];
-      answers = {};
-      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      server.listen((request) async {
-        asked.add(request.uri);
-        final answer = answers[request.uri.path] ?? (status: 404, body: null);
-        request.response.statusCode = answer.status;
-        request.response.write(jsonEncode(answer.body));
-        await request.response.close();
-      });
-    });
-    tearDown(() => server.close(force: true));
-
-    GmailSync gmail(FakeVault vault) => GmailSync(
-      vault,
-      http: SafeHttp(allow: (uri) => uri.host == '127.0.0.1'),
-      base: 'http://127.0.0.1:${server.port}/u',
-    );
-
-    Map<String, Object> metadata(String from, String subject) => {
-      'id': 'x',
-      'snippet': 'BODY TEXT NEVER KEPT',
-      'payload': {
-        'headers': [
-          {'name': 'From', 'value': from},
-          {'name': 'Subject', 'value': subject},
-          {'name': 'Date', 'value': 'Thu, 17 Dec 2026 09:00:00 +0900'},
-        ],
-      },
-    };
-
-    test('reads only what is new since its historyId, as sender, subject and date, and keeps only ids', () async {
-      final vault = FakeVault();
-      final sync = gmail(vault);
-      await sync.connect('mail-test-token');
-      vault.data[GmailSync.key] = jsonEncode({'v': 1, 'token': 'mail-test-token', 'historyId': '100', 'seen': ['m0']});
-      answers['/u/history'] = (
-        status: 200,
-        body: {
-          'historyId': '130',
-          'history': [
-            {
-              'messagesAdded': [
-                {'message': {'id': 'm0'}},
-                {'message': {'id': 'm1'}},
-              ],
-            },
-          ],
-        },
-      );
-      answers['/u/messages/m1'] = (status: 200, body: metadata('Ana <ana@example.com>', 'Lunch?'));
-      final mail = await sync.recent();
-      expect([for (final one in mail) one.toJson()], [
-        {'from': 'Ana <ana@example.com>', 'subject': 'Lunch?', 'date': 'Thu, 17 Dec 2026 09:00:00 +0900'},
-      ]);
-      expect(asked.first.queryParameters, {'startHistoryId': '100', 'historyTypes': 'messageAdded', 'labelId': 'UNREAD'});
-      expect(asked.last.queryParametersAll['metadataHeaders'], ['From', 'Subject', 'Date']);
-      expect(asked.last.queryParameters['format'], 'metadata');
-      final kept = vault.data[GmailSync.key]!;
-      expect(jsonDecode(kept), {'v': 1, 'token': 'mail-test-token', 'historyId': '130', 'seen': ['m0', 'm1']});
-      expect(kept, isNot(contains('Lunch')));
-      expect(kept, isNot(contains('BODY')));
-    });
-
-    test('a historyId Gmail forgot (404) falls back to the unread mail of the last day', () async {
-      final vault = FakeVault();
-      final sync = gmail(vault);
-      vault.data[GmailSync.key] = jsonEncode({'v': 1, 'token': 'mail-test-token', 'historyId': '1', 'seen': <String>[]});
-      answers['/u/profile'] = (status: 200, body: {'historyId': '900'});
-      answers['/u/messages'] = (
-        status: 200,
-        body: {
-          'messages': [
-            {'id': 'a'},
-            {'id': 'b'},
-          ],
-        },
-      );
-      answers['/u/messages/a'] = (status: 200, body: metadata('A', 'one'));
-      answers['/u/messages/b'] = (status: 200, body: metadata('B', 'two'));
-      final mail = await sync.recent();
-      expect([for (final one in mail) one.subject], ['one', 'two']);
-      final list = asked.firstWhere((uri) => uri.path == '/u/messages');
-      expect(list.queryParameters, {'q': 'is:unread newer_than:1d', 'maxResults': '10'});
-      expect(jsonDecode(vault.data[GmailSync.key]!)['historyId'], '900');
-      expect(await sync.recent(), isEmpty, reason: 'mail told once is not told again');
-    });
-
-    test('only HTTPS to its two hosts on port 443 without userinfo', () {
-      expect(isLookupUri(Uri.parse('https://gmail.googleapis.com/gmail/v1/users/me/profile')), isTrue);
-      expect(isLookupUri(Uri.parse('https://registry.modelcontextprotocol.io/v0.1/servers')), isTrue);
-      expect(isLookupUri(Uri.parse('http://gmail.googleapis.com/')), isFalse);
-      expect(isLookupUri(Uri.parse('https://169.254.169.254/latest')), isFalse);
-      expect(isLookupUri(Uri.parse('https://example.com/search')), isFalse);
-      expect(isLookupUri(Uri.parse('https://gmail.googleapis.com:8443/')), isFalse);
-      expect(isLookupUri(Uri.https('gmail.googleapis.com', '/').replace(userInfo: 'user')), isFalse);
-    });
+  test('only HTTPS to its two hosts on port 443 without userinfo', () {
+    expect(isLookupUri(Uri.parse('https://gmail.googleapis.com/gmail/v1/users/me/profile')), isTrue);
+    expect(isLookupUri(Uri.parse('https://registry.modelcontextprotocol.io/v0.1/servers')), isTrue);
+    expect(isLookupUri(Uri.parse('http://gmail.googleapis.com/')), isFalse);
+    expect(isLookupUri(Uri.parse('https://169.254.169.254/latest')), isFalse);
+    expect(isLookupUri(Uri.parse('https://example.com/search')), isFalse);
+    expect(isLookupUri(Uri.parse('https://gmail.googleapis.com:8443/')), isFalse);
+    expect(isLookupUri(Uri.https('gmail.googleapis.com', '/').replace(userInfo: 'user')), isFalse);
   });
 
   group('web_search and SafeHttp', () {

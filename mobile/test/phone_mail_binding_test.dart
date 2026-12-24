@@ -304,7 +304,7 @@ void main() {
       expect(granted['appPlatform'], 'ios');
       expect(granted['gmail'], 'off');
 
-      // Connect local Gmail preview: gmail='connected', no token/email/metadata in binding, legacy mail_recent still off.
+      // Connect local Gmail preview: gmail='connected', no token/email/metadata in binding.
       final connected = await post(direct, {'action': 'gmailConnect'});
       expect(connected['gmail'], 'connected');
       final desc = direct.describe();
@@ -313,7 +313,6 @@ void main() {
       expect(encodedDesc, isNot(contains('reader@example.test')));
       expect(encodedDesc, isNot(contains('ya-synth-gmail-token')));
       expect(encodedDesc, isNot(contains('acct-synth-1')));
-      expect(direct.tools.mailConnected, isFalse);
 
       // Revoke grant: appAccess disappears, appPlatform and gmail='connected' stay advertised for discovery/disconnect.
       final revoked = await post(direct, {'action': 'setAutomation', 'on': false});
@@ -361,23 +360,6 @@ void main() {
       addTearDown(noMail.dispose);
       expect(noMail.describe()['appPlatform'], 'android');
       expect(noMail.describe()['gmail'], 'unconfigured');
-
-      // Legacy mail.connect() stays isolated from previewConnected and never advertises gmail='connected'.
-      final legacyVault = FakeVault();
-      final legacySdk = _SyntheticGoogleSdk();
-      final legacyMail = makeMail(legacyVault, legacySdk, configured: true, platform: TargetPlatform.android);
-      await legacyMail.connect('legacy-token-only');
-      final legacyDirect = await _makeService(
-        provider,
-        platform: TargetPlatform.android,
-        vault: legacyVault,
-        mail: legacyMail,
-        grantAccess: true,
-      );
-      addTearDown(legacyDirect.dispose);
-      expect(legacyMail.connected, isTrue);
-      expect(legacyMail.previewConnected, isFalse);
-      expect(legacyDirect.describe()['gmail'], 'off');
 
       // Desktop platforms never advertise appAccess, appPlatform, or gmail.
       for (final desktop in [TargetPlatform.macOS, TargetPlatform.windows, TargetPlatform.linux]) {
@@ -934,12 +916,12 @@ void main() {
       expect(((decoded[1][2]! as Map)['messages'] as List).single['subject'], secretSubject);
       expect((decoded[2][2]! as Map)['text'], secretBody);
 
-      // Send a normal chat message afterwards: mail_recent is not offered and zero mail data leaks anywhere.
+      // Send a normal chat message afterwards: nothing that reads mail is offered and zero mail data leaks anywhere.
       provider.replies.add(chatText('Hello!'));
       await post(direct, {'action': 'send', 'text': 'hello'});
       final finished = await settled(direct);
 
-      expect(_offeredNames(provider), isNot(contains('mail_recent')));
+      expect(_offeredNames(provider).toSet().intersection({'email_list', 'email_read'}), isEmpty);
       expect(rig.links.single.calls, isEmpty);
       expect(deviceCalls, isEmpty);
 
@@ -952,8 +934,7 @@ void main() {
         expect(modelAndChat, isNot(contains(sensitive)), reason: 'must never leak $sensitive');
       }
 
-      // Persisted vault contains no mail content/headers/ids and never wrote legacy GmailSync.key.
-      expect(sharedVault.data.containsKey(GmailSync.key), isFalse);
+      // Persisted vault contains no mail content/headers/ids.
       final persisted = jsonEncode(sharedVault.data);
       for (final mailData in [secretSender, secretSubject, secretBody, secretId]) {
         expect(persisted, isNot(contains(mailData)), reason: 'vault must never persist $mailData');

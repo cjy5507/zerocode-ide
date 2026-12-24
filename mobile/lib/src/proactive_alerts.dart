@@ -838,25 +838,10 @@ class SafeHttp {
   }
 }
 
-/// One unread mail as the assistant may see it: never its text.
-class MailSummary {
-  const MailSummary({required this.from, required this.subject, required this.date});
-
-  final String from;
-  final String subject;
-  final String date;
-
-  Map<String, String> toJson() => {'from': from, 'subject': subject, 'date': date};
-}
-
-/// The phone's Gmail access:
-/// 1. Separate native Google read-only preview grant (`previewKey`, local-only):
-///    explicitly requests only `gmail.readonly` through its own [NativeGoogleAuth],
-///    never signs out Gemini, never exposes `mail_recent` to the model, and never
-///    persists mail data.
-/// 2. Isolated legacy unread-mail cursor (`key`, used by `mail_recent` tests):
-///    keeps only the mailbox's last `historyId` and seen ids; no mail text ever
-///    reaches disk.
+/// The phone's Gmail access: a native Google read-only preview grant of its own
+/// (`previewKey`, local-only). It asks only for `gmail.readonly` through its own
+/// [NativeGoogleAuth], never signs out Gemini, never reaches a model, and never
+/// persists mail data.
 class GmailSync {
   GmailSync(
     this._vault, {
@@ -868,11 +853,8 @@ class GmailSync {
        _google = google ?? NativeGoogleAuth(),
        _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch);
 
-  static const key = 'zeroide.gmail_sync.v1';
   static const previewKey = 'zeroide.gmail_preview.v1';
   static const _revokedTombstone = '{"v":0,"revoked":true}';
-  static const maxSeen = 50;
-  static const maxNew = 10;
   static const maxInbox = gmailPreviewMaxInbox;
   static const maxPreviewBytes = gmailPreviewMaxUtf8Bytes;
 
@@ -882,11 +864,9 @@ class GmailSync {
   final int Function() _nowMs;
   final String base;
 
-  bool _legacyConnected = false;
   GmailPreviewGrant? _preview;
   final Set<String> _selectableIds = <String>{};
 
-  int _legacyEpoch = 0;
   int _previewAuthEpoch = 0;
   int _opEpoch = 0;
   int _inboxEpoch = 0;
@@ -895,14 +875,6 @@ class GmailSync {
 
   /// Whether the native Gmail read-only preview account is connected (local-only).
   bool get previewConnected => _preview != null;
-
-  /// Whether a legacy `mail_recent` token is stored in [key].
-  bool get legacyConnected => _legacyConnected;
-
-  /// Legacy `mail_recent` connection state only (never true for native Gmail
-  /// preview, so `DirectAssistantService` does not offer `mail_recent` for
-  /// preview accounts).
-  bool get connected => _legacyConnected;
 
   /// Signed-in Google account email for the native Gmail preview grant, or null.
   String? get accountEmail => _preview?.accountEmail;
@@ -972,18 +944,7 @@ class GmailSync {
     return done.future;
   }
 
-  Future<Map<String, dynamic>> _record(int legacyEpoch) async {
-    final text = await _vault.read(key);
-    final record = text == null ? null : jsonDecode(text);
-    final usable = record is Map<String, dynamic> && record['v'] == 1;
-    if (legacyEpoch == _legacyEpoch) {
-      _legacyConnected = usable && record['token'] is String;
-    }
-    return usable ? record : {'v': 1};
-  }
-
   Future<void> load() async {
-    final legacyEpoch = ++_legacyEpoch;
     final previewEpoch = ++_previewAuthEpoch;
     _opEpoch++;
     _inboxEpoch++;
@@ -992,14 +953,6 @@ class GmailSync {
     _google.cancelPending();
 
     await _vaultOp(() async {
-      if (legacyEpoch == _legacyEpoch) {
-        try {
-          await _record(legacyEpoch);
-        } catch (_) {
-          if (legacyEpoch == _legacyEpoch) _legacyConnected = false;
-        }
-      }
-
       if (previewEpoch == _previewAuthEpoch) {
         try {
           final raw = await _vault.read(previewKey);
@@ -1010,16 +963,6 @@ class GmailSync {
           if (previewEpoch == _previewAuthEpoch) _preview = null;
         }
       }
-    });
-  }
-
-  /// Legacy opt-in with [token]; the mailbox's place is read on the first check.
-  Future<void> connect(String token) async {
-    final legacyEpoch = ++_legacyEpoch;
-    await _vaultOp(() async {
-      if (legacyEpoch != _legacyEpoch) return;
-      await _vault.write(key, jsonEncode({'v': 1, 'token': token, 'seen': <String>[]}));
-      if (legacyEpoch == _legacyEpoch) _legacyConnected = true;
     });
   }
 
@@ -1096,27 +1039,21 @@ class GmailSync {
     _google.cancelPending();
   }
 
-  /// Clears local state and Vault records immediately (falling back to a
+  /// Clears local state and the Vault record immediately (falling back to a
   /// non-secret tombstone if deletion fails), then best-effort evicts only the
   /// Gmail access token without SDK-wide `signOut` or `disconnect`. Throws a
   /// generic [StateError] if Vault revocation cannot be persisted.
   Future<void> disconnect() async {
     final previous = _preview;
     _previewAuthEpoch++;
-    _legacyEpoch++;
     _opEpoch++;
     _inboxEpoch++;
     _preview = null;
-    _legacyConnected = false;
     _selectableIds.clear();
     _cancelOps();
     _google.cancelPending();
 
-    final revoked = await _vaultOp(() async {
-      final previewCleared = await _purgeKey(previewKey);
-      final legacyCleared = await _purgeKey(key);
-      return previewCleared && legacyCleared;
-    });
+    final revoked = await _vaultOp(() => _purgeKey(previewKey));
 
     if (previous != null && previous.accessToken.isNotEmpty) {
       await _google.clearToken(accountId: previous.accountId, accessToken: previous.accessToken);
@@ -1334,88 +1271,5 @@ class GmailSync {
     final text = extractGmailPlainTextPreview(reply.value, maxBytes: maxPreviewBytes);
     if (text == null) throw StateError('plain text unavailable');
     return text;
-  }
-
-  /// Legacy unread mail that came since the last check, newest Gmail lists first.
-  Future<List<MailSummary>> recent() async {
-    final legacyEpoch = _legacyEpoch;
-    final record = await _vaultOp(() => _record(legacyEpoch));
-    if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-    final token = record['token'];
-    if (token is! String) throw StateError('not connected');
-    final seen = [for (final id in record['seen'] is List ? record['seen'] as List : const []) '$id'];
-    var ids = <String>[];
-    String? historyId = record['historyId'] is String ? record['historyId'] as String : null;
-    var fresh = historyId == null;
-    if (historyId != null) {
-      final history = await _get('/history', token, {
-        'startHistoryId': historyId,
-        'historyTypes': 'messageAdded',
-        'labelId': 'UNREAD',
-      });
-      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-      final value = history.value;
-      if (history.status == 404) {
-        fresh = true;
-      } else if (history.status != 200 || value is! Map) {
-        throw StateError('history ${history.status}');
-      } else {
-        historyId = '${value['historyId'] ?? historyId}';
-        for (final change in value['history'] is List ? value['history'] as List : const []) {
-          for (final added in change is Map && change['messagesAdded'] is List ? change['messagesAdded'] as List : const []) {
-            final id = added is Map && added['message'] is Map ? (added['message'] as Map)['id'] : null;
-            if (id is String && !ids.contains(id)) ids.add(id);
-          }
-        }
-      }
-    }
-    if (fresh) {
-      final profile = await _get('/profile', token);
-      final list = await _get('/messages', token, {'q': 'is:unread newer_than:1d', 'maxResults': '$maxNew'});
-      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-      final listed = list.value;
-      if (list.status != 200 || listed is! Map) throw StateError('messages ${list.status}');
-      final place = profile.value;
-      if (place is Map && place['historyId'] != null) historyId = '${place['historyId']}';
-      ids = [
-        for (final one in listed['messages'] is List ? listed['messages'] as List : const [])
-          if (one is Map && one['id'] is String) one['id'] as String,
-      ];
-    }
-    final out = <MailSummary>[];
-    for (final id in ids.where((id) => !seen.contains(id)).take(maxNew)) {
-      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-      final message = await _get('/messages/${Uri.encodeComponent(id)}', token, {
-        'format': 'metadata',
-        'metadataHeaders': ['From', 'Subject', 'Date'],
-      });
-      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-      final value = message.value;
-      if (message.status != 200 || value is! Map) continue;
-      final headers = value['payload'] is Map && (value['payload'] as Map)['headers'] is List
-          ? (value['payload'] as Map)['headers'] as List
-          : const [];
-      String header(String name) =>
-          headers.whereType<Map>().where((one) => '${one['name']}'.toLowerCase() == name.toLowerCase()).firstOrNull?['value']
-              as String? ??
-          '';
-      out.add(MailSummary(from: header('From'), subject: header('Subject'), date: header('Date')));
-      seen.add(id);
-    }
-    if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-    await _vaultOp(() async {
-      if (legacyEpoch != _legacyEpoch) return;
-      await _vault.write(
-        key,
-        jsonEncode({
-          'v': 1,
-          'token': token,
-          'historyId': ?historyId,
-          'seen': seen.sublist(seen.length > maxSeen ? seen.length - maxSeen : 0),
-        }),
-      );
-    });
-    if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-    return out;
   }
 }

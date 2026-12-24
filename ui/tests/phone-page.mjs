@@ -6930,7 +6930,7 @@ export async function testPhonePage(browser, ok) {
     // The rows as permissionGroups() sends them (assistant_tools_test pins the shape).
     const mobileTools = (webOn = false) => [
       { group: "schedule", tools: [mobileRow("schedule", "calendar_list_today", 1, true, true, "tool.today"),
-        mobileRow("schedule", "reminder_create", 2), mobileRow("schedule", "mail_recent", 1, false, false)] },
+        mobileRow("schedule", "reminder_create", 2), mobileRow("schedule", "email_list", 1, false, false)] },
       { group: "comms", tools: [mobileRow("comms", "contact_pick", 2, true, true, "tool.contact"),
         mobileRow("comms", "phone_dial", 3, true, true, "tool.dial"), mobileRow("comms", "app_open", 2),
         mobileRow("comms", "web_search", 1, webOn)] },
@@ -7246,7 +7246,7 @@ export async function testPhonePage(browser, ok) {
         const tiers = await sheet.locator("[data-tool] .work-tier").allInnerTexts();
         ok("the detail gets its three sections and usable tools from the phone with no further switches",
           JSON.stringify(sections) === JSON.stringify(["일정 · 알림", "대화 · 앱", "기기 · 기억"]) &&
-          (await sheet.locator("[data-tool]").count()) === 9 && (await sheet.locator("[data-tool='mail_recent']").count()) === 0 &&
+          (await sheet.locator("[data-tool]").count()) === 9 && (await sheet.locator("[data-tool='email_list']").count()) === 0 &&
           tiers.length === 9 && (await sheet.locator("[data-tool='phone_dial'] .work-tier").innerText()) === "확인" &&
           (await sheet.locator("[data-tool='web_search'] .work-tier").innerText()) === "읽기", JSON.stringify({ sections, tiers }));
         await shootMobile(page, "grouped-sheet");

@@ -189,9 +189,6 @@ abstract class ToolRuntime {
   /// Where in the conversations a notification set now is asked for.
   AlertOrigin? get alertOrigin => null;
 
-  /// The person's opted-in mail check; null when there is none.
-  GmailSync? get mail;
-
   /// The public web, bounded.
   SafeHttp get web;
 
@@ -274,7 +271,6 @@ typedef ToolPrepare = Future<ToolCard?> Function(Map<String, dynamic> args, Tool
 class ToolSession {
   const ToolSession({
     this.platform = TargetPlatform.android,
-    this.mailConnected = false,
     this.imapConnected = false,
     this.memory = false,
     this.learnStyle = false,
@@ -290,7 +286,6 @@ class ToolSession {
   });
 
   final TargetPlatform platform;
-  final bool mailConnected;
   final bool imapConnected;
   final bool memory;
   final bool learnStyle;
@@ -358,7 +353,6 @@ final _iosVersion =
     int.tryParse(RegExp(r'\d+').stringMatch(Platform.isIOS ? Platform.operatingSystemVersion : '') ?? '') ?? 18;
 bool _mobileOnly(ToolSession session) =>
     session.platform == TargetPlatform.iOS || session.platform == TargetPlatform.android;
-bool _mailbox(ToolSession session) => session.mailConnected;
 bool _imap(ToolSession session) => session.imapConnected;
 bool _notes(ToolSession session) => session.memory;
 bool _noteCards(ToolSession session) => session.memory && session.noteCards;
@@ -621,8 +615,6 @@ class ToolSpec {
 
   Map<String, dynamic> get anthropic => {'name': wire, 'description': description, 'input_schema': schema};
 
-  Map<String, dynamic> get gemini => geminiDeclaration(localResults: false);
-
   Map<String, dynamic> geminiDeclaration({required bool localResults}) {
     if (localResults && deviceAction == DeviceAction.dial) {
       return {
@@ -792,14 +784,6 @@ void _mustRing(AlertResult result) => switch (result) {
   ),
   AlertResult.refused => throw const ToolUnavailableError(),
 };
-
-Future<ToolOutput> _mail(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
-  final mail = rt.mail;
-  if (mail == null) throw const ToolUnavailableError();
-  final list = await mail.recent();
-  if (list.isEmpty) return say('No new unread mail since the last check.');
-  return say(jsonEncode([for (final one in list) one.toJson()]));
-}
 
 Future<ToolOutput> _emailList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
   final list = await rt.emailList();
@@ -1672,14 +1656,6 @@ final assistantTools = <ToolSpec>[
     ],
     prepare: _alertCard,
     run: _alert,
-  ),
-  const ToolSpec(
-    wire: 'mail_recent',
-    group: ToolGroup.schedule,
-    tier: 1,
-    checkAvailable: _mailbox,
-    description: 'Summarizes unread mail that arrived since the last check: sender, subject and date only, never the text.',
-    run: _mail,
   ),
   // Conversations and apps.
   const ToolSpec(

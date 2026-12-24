@@ -1682,7 +1682,6 @@ class DirectAssistantService extends ChangeNotifier {
   /// What decides the tools of this conversation now.
   ToolSession get tools => ToolSession(
     platform: _phone.platform,
-    mailConnected: _mail?.connected ?? false,
     imapConnected: _imapConfig != null && _imapPassword != null,
     memory: _memory != null,
     learnStyle: _memory?.preferences.learn == true,
@@ -5488,9 +5487,6 @@ class _Runtime implements ToolRuntime {
           thread.account == null || thread.account == _service._accountOf(thread, _service._credentials[_service._agent]),
     );
   }
-
-  @override
-  GmailSync? get mail => _service._mail;
 
   @override
   SafeHttp get web => _service._web;

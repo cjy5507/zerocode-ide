@@ -291,7 +291,7 @@ const List<StarterSkill> mobileStarterSkills = [
     category: 'daily',
     steps:
         '1. Check today\'s schedule with calendar_list_today and open tasks with reminder_list when available.\n'
-        '2. If mailbox tools are connected, check recent unread headers via email_list or mail_recent.\n'
+        '2. If mailbox tools are connected, check recent unread headers via email_list.\n'
         '3. Fetch top headlines for today via web_search.\n'
         '4. Deliver a crisp, natural spoken-friendly morning briefing in 4-5 short points.',
   ),
