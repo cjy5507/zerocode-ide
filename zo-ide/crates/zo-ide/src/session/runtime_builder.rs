@@ -5,7 +5,9 @@ use runtime::ConfigLoader;
 use tools::{GlobalToolRegistry, ToolContext};
 
 use super::{
-    build_runtime_mcp_state, tool_toggles::load_disabled_tool_names, BuiltRuntime,
+    build_runtime_mcp_state,
+    tool_toggles::{load_disabled_tool_names, warn_of_unknown_names},
+    BuiltRuntime,
     RuntimePluginState,
 };
 use crate::cli_args::AllowedToolSet;
@@ -95,6 +97,7 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
             .with_runtime_tools(runtime_tools)
             .map_err(|e| e.to_string())?
             .with_context(tool_context);
+    warn_of_unknown_names(cwd, &tool_registry);
     crate::runtime_support::log_boot_stage("plugin-state/tool-registry", stage);
     Ok(RuntimePluginState {
         feature_config,
