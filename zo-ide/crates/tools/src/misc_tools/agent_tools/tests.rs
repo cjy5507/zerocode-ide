@@ -1492,23 +1492,6 @@ fn infers_and_normalizes_expanded_roster() {
 }
 
 #[test]
-fn debugger_toolset_includes_the_debug_mode_pair() {
-    // The debugger is the only role granted debug-mode tooling: InstrumentLog
-    // for throwaway probes and DebugHypothesis for tracking root-cause guesses.
-    let debugger = allowed_tools_for_subagent("debugger");
-    assert!(debugger.contains("InstrumentLog"));
-    assert!(debugger.contains("DebugHypothesis"));
-
-    // No other role gets DebugHypothesis — it is debugger-only, like InstrumentLog.
-    for role in ["general-purpose", "Explore", "code-reviewer", "refactor"] {
-        assert!(
-            !allowed_tools_for_subagent(role).contains("DebugHypothesis"),
-            "{role} must not be granted DebugHypothesis"
-        );
-    }
-}
-
-#[test]
 fn infers_harness_type_from_task_text() {
     assert_eq!(
         resolve_subagent_type(None, "Run the test suite", "cargo test the runtime crate"),

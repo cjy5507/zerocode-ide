@@ -11,7 +11,6 @@ use super::custom::CustomAgent;
 use super::manifest::{record_current_tool, record_tool_finished};
 use super::provider_client::ProviderRuntimeClient;
 use super::{agent_permission_policy, allowed_tools_for_subagent, AgentJob, DEFAULT_AGENT_MODEL};
-use crate::context::Probe;
 
 pub(crate) struct SubagentToolExecutor {
     allowed_tools: BTreeSet<String>,
@@ -148,14 +147,6 @@ impl SubagentToolExecutor {
         self
     }
 
-    /// Revert every instrumentation probe this agent staged via `InstrumentLog`
-    /// (see [`ToolContext::revert_probes`]). Called at run completion - on both
-    /// the success and error paths - so debug markers never survive into the
-    /// working tree. Returns the number of probes reverted.
-    pub(crate) fn revert_probes(&self) -> usize {
-        self.context.revert_probes()
-    }
-
     /// Release every write lease this agent holds (track 4-2), so its edited
     /// paths free up for the next sequential agent without waiting out the TTL.
     /// A no-op unless the context carries a lease owner (guard opt-in enabled);
@@ -172,13 +163,6 @@ impl SubagentToolExecutor {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         crate::release_write_leases(owner, &cwd);
-    }
-
-    /// Clone of this executor's probe-sink `Arc`, for building a
-    /// `ProbeRevertGuard` that reverts instrumentation even on a panic unwind
-    /// (the `catch_unwind` path where an explicit `revert_probes()` is skipped).
-    pub(crate) fn probe_sink_handle(&self) -> std::sync::Arc<std::sync::Mutex<Vec<Probe>>> {
-        self.context.probe_sink.clone()
     }
 }
 

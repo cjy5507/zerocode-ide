@@ -14,7 +14,6 @@ use super::manifest::{
 use super::unregister_agent_cancel_signal;
 use super::{AgentOutput, final_assistant_text, final_structured_output};
 use crate::ToolError;
-use crate::context::ProbeRevertGuard;
 
 #[derive(Debug, Clone)]
 pub(crate) struct AgentJob {
@@ -1428,14 +1427,6 @@ fn run_agent_job_on<C: runtime::ApiClient>(
     let (_, output_budget, input_budget) = runtime::env_turn_budgets(attendance);
     runtime.set_turn_output_token_budget(output_budget);
     runtime.set_turn_input_token_budget(input_budget);
-    // Debug mode: revert any `InstrumentLog` probes so a debugger sub-agent's
-    // tracing never leaks into the working tree. The explicit call below covers
-    // the normal success/returned-error paths; the guard - built from a clone of
-    // the sink before the turn - covers the PANIC path, where an unwind inside
-    // `run_turn` would otherwise skip the explicit call and drop the runtime
-    // (and its sink) with markers still on disk. A no-op for agents that never
-    // instrumented (the ledger is empty).
-    let probe_guard = ProbeRevertGuard::new(runtime.tool_executor().probe_sink_handle());
     let mut next_prompt = job.prompt.clone();
     let schema_requested = job.schema.is_some();
     let allow_text_progress = subagent_allows_text_progress(
@@ -1445,7 +1436,6 @@ fn run_agent_job_on<C: runtime::ApiClient>(
     let mut continuation = AgentContinuationState::for_caps(caps);
     let summary_result = loop {
         let result = runtime.run_turn(next_prompt, None);
-        runtime.tool_executor().revert_probes();
         match result {
             Ok(summary) => {
                 continuation.observe(&summary, job.schema.as_ref());
@@ -1493,7 +1483,6 @@ fn run_agent_job_on<C: runtime::ApiClient>(
     // edited are immediately available to the next sequential agent instead of
     // waiting out the lease TTL. No-op unless the guard was opt-in enabled.
     runtime.tool_executor().release_write_leases();
-    drop(probe_guard);
     // Full-snapshot the conversation for `SendMessage` resume, on EVERY exit
     // (completed, budget-cut, returned error). `push_message`'s incremental
     // append misses direct message mutations (steer folds, compaction

@@ -3047,16 +3047,12 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "StructuredOutput",
             "send_to_user",
         ],
-        // Reproduce → root-cause → fix: needs the full edit + run toolset, plus
-        // `InstrumentLog` for throwaway tracing that auto-reverts at run end and
-        // `DebugHypothesis` to track root-cause guesses across iterations.
+        // Reproduce → root-cause → fix: needs the full edit + run toolset.
         "debugger" => vec![
             "bash",
             "read_file",
             "write_file",
             "edit_file",
-            "InstrumentLog",
-            "DebugHypothesis",
             "glob_search",
             "grep_search",
             "WebFetch",
@@ -3240,71 +3236,6 @@ mod subagent_image_tests {
         assert!(exec.take_pending_images().is_empty());
 
         let _ = std::fs::remove_file(&path);
-    }
-}
-
-#[cfg(test)]
-mod subagent_instrument_tests {
-    use runtime::ToolExecutor;
-    use std::collections::BTreeSet;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn subagent_instrument_log_probe_is_reverted_at_run_end() {
-        // The debugger sub-agent inserts a probe through the executor, and
-        // `revert_probes` (called at run completion in `run_agent_job`) strips it
-        // byte-for-byte — proving the executor's context is the very one
-        // `InstrumentLog` wrote to, so the auto-revert wiring is not dead code.
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("zo-g23-sub-{unique}.rs"));
-        let original = "fn f() {\n    work();\n}\n";
-        std::fs::write(&path, original).expect("write fixture");
-
-        let mut allowed = BTreeSet::new();
-        allowed.insert("InstrumentLog".to_string());
-        let mut exec = crate::tests::subagent_executor_outside_cwd_windows(allowed);
-
-        let input = serde_json::json!({
-            "path": path.to_string_lossy(),
-            "anchor": "work();",
-            "statement": "eprintln!(\"reached f\");",
-        })
-        .to_string();
-        let out = exec
-            .execute("InstrumentLog", &input)
-            .expect("InstrumentLog runs for an allowed sub-agent");
-        assert!(out.contains("ZO_PROBE"), "marker reported: {out}");
-        assert!(
-            std::fs::read_to_string(&path)
-                .expect("read")
-                .contains("ZO_PROBE"),
-            "probe inserted into the file",
-        );
-
-        assert_eq!(exec.revert_probes(), 1, "one probe reverted at run end");
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            original,
-            "file restored byte-for-byte",
-        );
-        // Idempotent: a second revert finds an empty ledger.
-        assert_eq!(exec.revert_probes(), 0);
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn instrument_log_is_denied_for_a_subagent_without_it() {
-        // A sub-agent whose allow-list omits InstrumentLog cannot call it, so the
-        // probe path is unreachable outside the debugger.
-        let mut exec = crate::tests::subagent_executor_outside_cwd_windows(BTreeSet::new());
-        let err = exec
-            .execute("InstrumentLog", "{}")
-            .expect_err("InstrumentLog must be gated by the allow-list");
-        assert!(err.to_string().contains("not enabled"), "reason: {err}");
     }
 }
 

@@ -1243,7 +1243,6 @@ impl GlobalToolRegistry {
     pub fn toggleable_tools(&self) -> Vec<ToggleableTool> {
         let builtin = mvp_tool_specs()
             .iter()
-            .filter(|spec| !is_agent_only_tool(spec.name))
             .map(|spec| ToggleableTool {
                 name: spec.name.to_string(),
                 description: Some(spec.description.to_string()),
@@ -1341,7 +1340,7 @@ impl GlobalToolRegistry {
 
     /// Full definition (description + input schema) for one registered tool,
     /// searched across builtin, runtime (MCP), and plugin tools. `None` for
-    /// unknown or agent-only names.
+    /// unknown names.
     fn definition_for_name(&self, name: &str) -> Option<api::ToolDefinition> {
         let handler = crate::aliases::canonical_tool_name(name);
         if let Some(spec) = self
@@ -1421,8 +1420,8 @@ impl GlobalToolRegistry {
         self.execute_result_inner(name, input, false)
     }
 
-    // The linear order of toggle, agent-only, plan-mode, builtin, and plugin
-    // gates is security-significant.
+    // The linear order of toggle, plan-mode, builtin, and plugin gates is
+    // security-significant.
     fn execute_result_inner(&self, name: &str, input: &Value, host_raw: bool) -> Result<runtime::ToolExecutionResult, ToolError> {
         // Accept PascalCase (`Read`, `Write`, ...) and short forms (`read`)
         // by resolving to the canonical handler name before lookup/dispatch.
@@ -1440,16 +1439,6 @@ impl GlobalToolRegistry {
         }
         if self.is_tool_disabled(canonical_ref) {
             return Err(disabled_tool_error(canonical_ref));
-        }
-        // Agent-only tools are never runnable through this registry (the main /
-        // headless / serve session). `InstrumentLog` is hidden from advertisement
-        // and search, but a model could still emit the name out-of-band; running
-        // it here would stage a probe in a context that has NO revert lifecycle —
-        // leaking the marker AND (via the auto-format guard) suppressing
-        // formatting session-wide. The debugger sub-agent reaches it through
-        // `execute_tool_with_context` directly, not this path, so it is unaffected.
-        if is_agent_only_tool(canonical_ref) {
-            return Err(ToolError::NotFound(name.to_owned()));
         }
         // Authoritative plan gate. When the user has explicitly selected Plan the
         // toggle tools are dropped from advertisement (`builtin_tool_specs`), but a
@@ -1597,7 +1586,6 @@ impl GlobalToolRegistry {
         mvp_tool_specs()
             .iter()
             .filter(|spec| spec.name != "imagegen" || imagegen_available)
-            .filter(|spec| !is_agent_only_tool(spec.name))
             .filter(|spec| !self.is_tool_disabled(spec.name))
             .filter(|spec| !plan_selected || !is_plan_reentry_tool(spec.name))
             // Only a session built with an advisor model offers `Advisor`; a
@@ -1690,29 +1678,6 @@ fn closest_tool_names(name: &str, candidates: &[String]) -> Vec<String> {
         .map(|(_, candidate)| candidate.to_string())
         .take(2)
         .collect()
-}
-
-/// Tools that exist for sub-agents only and must never be surfaced to the
-/// main (interactive / headless / serve) session through this registry —
-/// neither advertised ([`GlobalToolRegistry::definitions`]) nor discoverable
-/// ([`GlobalToolRegistry::search`]).
-///
-/// `InstrumentLog` inserts auto-reverted debug probes whose cleanup is bound to
-/// a sub-agent's run lifecycle (`SubagentToolExecutor::revert_probes`, drained
-/// at completion). The main session has no such boundary, so offering it there
-/// would leak `/*ZO_PROBE*/` markers into the user's files. Sub-agents reach
-/// it via their own explicit allow-list path (`tool_specs_for_allowed_tools` +
-/// `execute_tool_with_context`), which does not go through `builtin_tool_specs`
-/// or this registry's [`GlobalToolRegistry::execute`], so the debugger is
-/// unaffected. [`GlobalToolRegistry::execute`] additionally REJECTS these names
-/// so an out-of-band call from the main session cannot run them.
-///
-/// `DebugHypothesis` is hidden for the same reason of scope, not safety: it is a
-/// debugger sub-agent's per-run hypothesis ledger (paired with `InstrumentLog`),
-/// meaningless to the main interactive session, which has no debugging run to
-/// track. Same policy as `InstrumentLog` keeps debug-mode tooling sub-agent-only.
-fn is_agent_only_tool(name: &str) -> bool {
-    matches!(name, "InstrumentLog" | "DebugHypothesis")
 }
 
 /// Legacy tool aliases kept registered and executable for backward
@@ -2230,10 +2195,12 @@ mod tests {
         for name in [
             "Audit",
             "CronRunDue",
+            "DebugHypothesis",
             "file_outline",
             "find_references",
             "find_symbol",
             "impact",
+            "InstrumentLog",
             "LSP",
             "MCPTool",
             "TaskCreate",
@@ -2336,45 +2303,6 @@ mod tests {
     }
 
     #[test]
-    fn instrument_log_is_hidden_from_the_main_session() {
-        // Agent-only: it exists as a builtin spec (so dispatch and sub-agents
-        // can resolve it) but must never be advertised to or discoverable by the
-        // main session — there is no run boundary to auto-revert its probes.
-        assert!(
-            super::mvp_tool_specs()
-                .iter()
-                .any(|s| s.name == "InstrumentLog"),
-            "InstrumentLog must exist as a builtin spec",
-        );
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-        assert!(
-            !registry
-                .definitions(None)
-                .iter()
-                .any(|t| t.name == "InstrumentLog"),
-            "InstrumentLog must not be advertised to the main session",
-        );
-        assert!(
-            !registry
-                .searchable_tool_specs()
-                .iter()
-                .any(|t| t.name == "InstrumentLog"),
-            "InstrumentLog must not be discoverable via search",
-        );
-        // And it is not RUNNABLE through the registry: an out-of-band call (a
-        // hallucinated name) is rejected before dispatch, so the main session can
-        // never stage a probe it has no lifecycle to revert.
-        let result = registry.execute(
-            "InstrumentLog",
-            &json!({ "path": "x.rs", "anchor": "a", "statement": "b" }),
-        );
-        assert!(
-            matches!(result, Err(super::ToolError::NotFound(_))),
-            "main-session InstrumentLog must be rejected, got: {result:?}",
-        );
-    }
-
-    #[test]
     fn normalize_allowed_tools_accepts_claude_code_permission_specs() {
         // A custom command's `allowed-tools: Bash(git status:*), Read` frontmatter
         // reaches the parser as the spec `Bash(git status:*)` plus `Read`. The
@@ -2390,42 +2318,6 @@ mod tests {
             allowed,
             BTreeSet::from(["bash".to_string(), "read_file".to_string()]),
             "Bash(git status:*) must reduce to the bare bash tool offer",
-        );
-    }
-
-    #[test]
-    fn debug_hypothesis_is_hidden_from_the_main_session() {
-        // Like InstrumentLog, the debugger's hypothesis ledger is a sub-agent-only
-        // tool: it exists as a builtin spec (so the debugger can resolve it) but is
-        // never advertised, discoverable, or runnable through the main session.
-        assert!(
-            super::mvp_tool_specs()
-                .iter()
-                .any(|s| s.name == "DebugHypothesis"),
-            "DebugHypothesis must exist as a builtin spec",
-        );
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-        assert!(
-            !registry
-                .definitions(None)
-                .iter()
-                .any(|t| t.name == "DebugHypothesis"),
-            "DebugHypothesis must not be advertised to the main session",
-        );
-        assert!(
-            !registry
-                .searchable_tool_specs()
-                .iter()
-                .any(|t| t.name == "DebugHypothesis"),
-            "DebugHypothesis must not be discoverable via search",
-        );
-        let result = registry.execute(
-            "DebugHypothesis",
-            &json!({ "hypothesis": "x", "status": "open" }),
-        );
-        assert!(
-            matches!(result, Err(super::ToolError::NotFound(_))),
-            "main-session DebugHypothesis must be rejected, got: {result:?}",
         );
     }
 

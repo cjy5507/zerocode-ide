@@ -2016,11 +2016,11 @@ mod tests {
     #[test]
     fn argumentless_tools_summarize_to_nothing_not_braces() {
         for empty in [json!({}), json!([]), json!(null), json!(""), json!({"args": {}})] {
-            let preview = preview_tool_input("InstrumentLog", &empty);
+            let preview = preview_tool_input("SomethingNew", &empty);
             let ToolPreview::Generic { name, input_summary } = preview else {
                 panic!("an unrecognised tool falls through to Generic");
             };
-            assert_eq!(name, "InstrumentLog", "the tool still names itself");
+            assert_eq!(name, "SomethingNew", "the tool still names itself");
             assert!(
                 input_summary.is_empty(),
                 "no arguments must read as no arguments, got {input_summary:?} for {empty}"

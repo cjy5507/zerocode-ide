@@ -508,17 +508,6 @@ fn embed_recovery_notice(content: String, notice: &str) -> String {
 /// 5 s is generous for any single-file format.
 const AUTO_FORMAT_BUDGET_MS: u64 = 5_000;
 
-/// Whether any instrumentation probe is currently staged in the context. Used
-/// to suppress in-place auto-formatting that would corrupt a debugger's probe
-/// snippet before it can be reverted. Only the debugger sub-agent stages probes,
-/// so this is always false for the main session.
-fn file_has_staged_probe(ctx: &ToolContext) -> bool {
-    !ctx.probe_sink
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty()
-}
-
 /// Resolve the file that post-write enrichment should inspect/format.
 ///
 /// Keep this path calculation in terms of the original tool input instead of
@@ -610,15 +599,8 @@ fn enrich_written_file(
     enrichment: &mut FileEnrichment,
     format_file: impl FnOnce(&str) -> Option<FormatOutcome>,
 ) {
-    // Auto-format rewrites the file in place. While an instrumentation probe is
-    // staged (debugger debug-mode), skip it: a reformat (e.g. rustfmt re-indenting
-    // or line-splitting a column-0 `/*ZO_PROBE*/` line) would shift the probe's
-    // bytes out from under `ToolContext::revert_probes`, which strips the exact
-    // inserted snippet — leaving the marker stranded in the diff. Probes are
-    // reverted at run end, so formatting resumes after the debug window. Only the
-    // debugger sub-agent can stage probes, so the main session is unaffected.
     let target = Path::new(path);
-    if !file_has_staged_probe(ctx) && auto_format::formatter_for_path(target).is_some() {
+    if auto_format::formatter_for_path(target).is_some() {
         let written = std::fs::read(target);
         let refresh_observation = match format_file(path) {
             Some(FormatOutcome::Finished(result)) => {
@@ -1060,8 +1042,8 @@ mod patched_file_paths_tests {
 
 #[cfg(test)]
 mod auto_format_guard_tests {
-    use super::{enrichment_target_path, file_has_staged_probe, maybe_enrich_file_tool_result, FileEnrichment};
-    use crate::context::{Probe, ToolContext};
+    use super::{enrichment_target_path, FileEnrichment};
+    use crate::context::ToolContext;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1074,24 +1056,6 @@ mod auto_format_guard_tests {
             "zo-tools-{name}-{}-{unique}",
             std::process::id()
         ))
-    }
-
-    fn stage_probe(ctx: &ToolContext, path: std::path::PathBuf, snippet: &str) {
-        ctx.probe_sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Probe {
-                path,
-                snippet: snippet.to_string(),
-            });
-    }
-
-    #[test]
-    fn file_has_staged_probe_reflects_the_sink() {
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        assert!(!file_has_staged_probe(&ctx), "empty sink → false");
-        stage_probe(&ctx, "x.rs".into(), "\n/*ZO_PROBE:1*/ x");
-        assert!(file_has_staged_probe(&ctx), "staged probe → true");
     }
 
     #[test]
@@ -1155,32 +1119,6 @@ mod auto_format_guard_tests {
             "enrichment must normalize `..` even when an intermediate path segment is missing"
         );
         let _ = std::fs::remove_dir_all(&workspace);
-    }
-
-    #[test]
-    fn enrich_skips_autoformat_while_a_probe_is_staged() {
-        // A staged probe must suppress in-place formatting so the probe's bytes
-        // survive for revert (rustfmt would reflow a column-0 marker line). The
-        // enrich step then adds nothing and returns the raw output, leaving the
-        // file untouched — deterministic regardless of whether a formatter is
-        // installed.
-        let path = unique_temp_path("fmt").with_extension("rs");
-        let misformatted = "fn   f( ){let x=1;}\n"; // rustfmt would rewrite this
-        std::fs::write(&path, misformatted).expect("write fixture");
-
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        stage_probe(&ctx, path.clone(), "\n/*ZO_PROBE:1*/ //p");
-
-        let input = serde_json::json!({ "path": path.to_string_lossy() });
-        let out = maybe_enrich_file_tool_result(&ctx, "edit_file", &input, "RAW".to_string());
-
-        assert_eq!(out, "RAW", "no enrichment while a probe is staged");
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            misformatted,
-            "file left unformatted while a probe is staged"
-        );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

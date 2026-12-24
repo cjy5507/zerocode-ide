@@ -96,58 +96,6 @@ pub trait UserQuestionChannel: Send + Sync {
     }
 }
 
-/// A single instrumentation probe recorded by `InstrumentLog` (debug mode).
-///
-/// `snippet` is the exact text inserted into `path` (a `/*ZO_PROBE:<id>*/`
-/// marker plus the caller's statement, on its own line). Recording it verbatim
-/// lets [`ToolContext::revert_probes`] strip it with a literal replace,
-/// restoring the file byte-for-byte so debug instrumentation never leaks into
-/// the final diff.
-#[derive(Clone, Debug)]
-pub struct Probe {
-    pub path: PathBuf,
-    pub snippet: String,
-}
-
-/// Verdict for a [`DebugHypothesis`] in debug mode.
-///
-/// A debugger sub-agent records a root-cause guess as `Open`, then flips it to
-/// `Confirmed` or `Refuted` as evidence arrives. The wire form is the lowercase
-/// variant name, matching the `DebugHypothesis` tool's input-schema enum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HypothesisStatus {
-    Open,
-    Confirmed,
-    Refuted,
-}
-
-impl HypothesisStatus {
-    /// Lowercase label used both on the wire and in the rendered ledger.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Confirmed => "confirmed",
-            Self::Refuted => "refuted",
-        }
-    }
-}
-
-/// One root-cause hypothesis tracked by `DebugHypothesis` (debug mode).
-///
-/// A debugger sub-agent records guesses with a stable `id` and updates their
-/// `status`/`evidence` as it gathers proof. The whole ledger is rendered back
-/// into the agent's context on every call (so its reasoning persists across
-/// iterations) and mirrored to a scratch file for post-run inspection.
-#[derive(Clone, Debug)]
-pub struct DebugHypothesis {
-    pub id: String,
-    pub statement: String,
-    pub status: HypothesisStatus,
-    pub evidence: Option<String>,
-}
-
 /// Per-turn agent-delegation policy signals, computed from the USER's turn by
 /// the host's classifiers and threaded to tool dispatch so the `Agent` spawn
 /// can honor the model the person named. Set fresh at the start of every
@@ -496,23 +444,6 @@ pub struct ToolContext {
     /// the same sink; single-threaded in practice — image tools stay off the
     /// concurrency-safe path.
     pub image_sink: Arc<Mutex<Vec<(String, String)>>>,
-    /// Out-of-band ledger of instrumentation probes staged by `InstrumentLog`
-    /// (debug mode). Each entry records the file and the exact snippet inserted;
-    /// a debugger sub-agent's run drains this via [`Self::revert_probes`] at
-    /// completion so markers never survive into the working tree. Shared
-    /// (`Arc`) so a cloned context drains the same ledger; single-threaded in
-    /// practice — `InstrumentLog` stays off the concurrency-safe path.
-    pub probe_sink: Arc<Mutex<Vec<Probe>>>,
-    /// Out-of-band ledger of debugging hypotheses recorded by `DebugHypothesis`
-    /// (debug mode). Each entry is a root-cause guess with a status
-    /// (open/confirmed/refuted) and optional evidence; the tool upserts by id
-    /// and renders the whole ledger back into the sub-agent's context so its
-    /// reasoning persists across iterations. Shared (`Arc`) so a cloned context
-    /// reads the same ledger; single-threaded in practice — like `probe_sink`,
-    /// debug tools stay off the concurrency-safe path. Unlike probes there is
-    /// nothing to revert: the ledger is pure bookkeeping and never touches the
-    /// working tree (it mirrors to an OS-temp scratch file instead).
-    pub hypothesis_sink: Arc<Mutex<Vec<DebugHypothesis>>>,
     /// Parent-session MCP passthrough for spawned sub-agents (see
     /// `crate::registry::McpPassthrough`). Shared `Arc<Mutex<…>>` like the
     /// model fields so the session host's one-time install (after MCP
@@ -590,8 +521,6 @@ impl fmt::Debug for ToolContext {
                 &self.background_agent_default(),
             )
             .field("image_sink", &"..")
-            .field("probe_sink", &"..")
-            .field("hypothesis_sink", &"..")
             .field("file_reads", &"..")
             .field("workspace_checkpoints", &"..")
             .finish_non_exhaustive()
@@ -776,8 +705,6 @@ impl ToolContext {
             artifact_skill_reads: Arc::default(),
             turn_agent_policy: Arc::new(Mutex::new(None)),
             image_sink: Arc::new(Mutex::new(Vec::new())),
-            probe_sink: Arc::new(Mutex::new(Vec::new())),
-            hypothesis_sink: Arc::new(Mutex::new(Vec::new())),
             mcp_passthrough: Arc::new(Mutex::new(None)),
             background_agent_default: Arc::new(Mutex::new(false)),
             turn_stop: Arc::new(Mutex::new(None)),
@@ -935,20 +862,6 @@ impl ToolContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-    }
-
-    /// Drain every staged instrumentation probe and remove its marker snippet
-    /// from the file it was inserted into, restoring the file byte-for-byte
-    /// (the snippet was recorded verbatim, so a literal strip is exact and
-    /// idempotent — the unique `/*ZO_PROBE:<id>*/` marker means it matches
-    /// nothing else). Any unrelated edits the agent made around the probe are
-    /// preserved; only the probe line vanishes. Called when a debugger
-    /// sub-agent's run ends so instrumentation never leaks into the diff.
-    /// Best-effort per file (a read/write error skips that probe); returns the
-    /// number of probes actually reverted.
-    #[must_use]
-    pub fn revert_probes(&self) -> usize {
-        revert_probe_sink(&self.probe_sink)
     }
 
     /// Bind the workspace root used for file-tool boundary enforcement.
@@ -1518,138 +1431,6 @@ fn canonical_disabled_tools(tools: BTreeSet<String>) -> BTreeSet<String> {
 impl Default for ToolContext {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Drain `sink` and strip each probe's marker snippet from the file it was
-/// inserted into, restoring it byte-for-byte. Shared by
-/// [`ToolContext::revert_probes`] and [`ProbeRevertGuard`] so cleanup is
-/// identical whether it runs explicitly at run end or via the guard's `Drop`
-/// during a panic unwind. Best-effort per file; returns the count reverted.
-pub fn revert_probe_sink(sink: &Mutex<Vec<Probe>>) -> usize {
-    let probes = std::mem::take(
-        &mut *sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    let mut reverted = 0;
-    for probe in probes {
-        let Ok(content) = std::fs::read_to_string(&probe.path) else {
-            continue;
-        };
-        if !content.contains(&probe.snippet) {
-            continue;
-        }
-        let restored = content.replace(&probe.snippet, "");
-        if std::fs::write(&probe.path, restored).is_ok() {
-            reverted += 1;
-        }
-    }
-    reverted
-}
-
-/// RAII guard that reverts staged instrumentation probes when dropped.
-///
-/// Holds a clone of the shared probe-sink `Arc`, so it reverts the same ledger
-/// the tools wrote to. Its `Drop` runs on every exit path — normal return, an
-/// error `?`, and a **panic unwind** — which a plain `revert_probes()` call does
-/// not cover: a panic inside the turn jumps past that call, and the runtime
-/// (owning the sink) is then dropped with the markers still on disk. On the
-/// normal path the explicit `revert_probes()` drains the sink first, so the
-/// guard's `Drop` is a harmless no-op (the ledger is already empty).
-pub struct ProbeRevertGuard {
-    sink: Arc<Mutex<Vec<Probe>>>,
-}
-
-impl ProbeRevertGuard {
-    /// Build a guard from a clone of the executor's probe-sink `Arc`.
-    #[must_use]
-    pub fn new(sink: Arc<Mutex<Vec<Probe>>>) -> Self {
-        Self { sink }
-    }
-}
-
-impl Drop for ProbeRevertGuard {
-    fn drop(&mut self) {
-        revert_probe_sink(&self.sink);
-    }
-}
-
-#[cfg(test)]
-mod probe_guard_tests {
-    use super::{Probe, ProbeRevertGuard, revert_probe_sink};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_with_probe(body: &str, snippet: &str) -> (std::path::PathBuf, Arc<Mutex<Vec<Probe>>>) {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("zo-g23-guard-{unique}-{counter}.rs"));
-        std::fs::write(&path, format!("{body}{snippet}")).expect("write fixture");
-        let sink = Arc::new(Mutex::new(vec![Probe {
-            path: path.clone(),
-            snippet: snippet.to_string(),
-        }]));
-        (path, sink)
-    }
-
-    #[test]
-    fn guard_reverts_probes_on_panic_unwind() {
-        // The exact gap a bare `revert_probes()` call misses: a panic while the
-        // guard is alive must still strip the probe during the unwind, so a
-        // sub-agent that panics mid-turn never leaks a marker into the tree.
-        let original = "fn f() {}\n";
-        let snippet = "\n/*ZO_PROBE:1*/ eprintln!(\"x\");";
-        let (path, sink) = temp_with_probe(original, snippet);
-        assert!(
-            std::fs::read_to_string(&path)
-                .expect("read")
-                .contains("ZO_PROBE")
-        );
-
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = ProbeRevertGuard::new(sink.clone());
-            panic!("simulated turn panic");
-        }));
-        assert!(result.is_err(), "panic propagated past the guard");
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            original,
-            "probe reverted during the unwind"
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn explicit_revert_then_guard_drop_is_idempotent() {
-        // Normal path: the explicit revert drains the ledger first, so the
-        // guard's later drop is a harmless no-op (no error, no double-strip).
-        let original = "let a = 1;\n";
-        let snippet = "\n/*ZO_PROBE:2*/ // trace";
-        let (path, sink) = temp_with_probe(original, snippet);
-
-        let guard = ProbeRevertGuard::new(sink.clone());
-        assert_eq!(revert_probe_sink(&sink), 1, "explicit revert strips it");
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), original);
-        drop(guard); // ledger already drained → no-op
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            original,
-            "still restored after the guard drops"
-        );
-        assert!(
-            sink.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty()
-        );
-        let _ = std::fs::remove_file(&path);
     }
 }
 
