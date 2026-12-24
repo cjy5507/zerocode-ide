@@ -9844,7 +9844,7 @@ fn denies_tool_use_when_pre_tool_hook_fails() {
         "hook failure should produce an error result: {output}"
     );
     assert!(
-        output.contains("exited with status 1") || output.contains("broken hook"),
+        output.contains("broken hook"),
         "unexpected hook failure output: {output:?}"
     );
 }

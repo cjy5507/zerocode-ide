@@ -95,7 +95,7 @@ MCP 도구 호출 하나의 한도는 60초다. 서버 설정의 `toolCallTimeou
 | `TurnEnd`(`Stop`) | 까닭을 새 입력으로 삼아 이어서 일한다 | 턴이 끝난다 |
 | `PreCompact` | 자동 압축을 건너뛴다 | 그대로 압축한다 |
 
-JSON의 다른 칸은 종료 코드가 `0`일 때 `hookSpecificOutput` 안에 적는다: `additionalContext`(모델만 읽는 글), `permissionDecision`과 `updatedInput`(`PreToolUse`), `updatedMCPToolOutput`(`PostToolUse`, 도구의 결과를 바꾼다). `systemMessage`는 맨 바깥에 적는다.
+JSON의 다른 칸은 종료 코드가 `0`일 때 `hookSpecificOutput` 안에 적는다: `additionalContext`(모델만 읽는 글), `permissionDecision`과 `updatedInput`(`PreToolUse`), `updatedMCPToolOutput`(`PostToolUse`, 도구의 결과를 바꾼다). `systemMessage`는 맨 바깥에 적는다. `{"continue": false, "stopReason": …}`도 맨 바깥에 적으며 그 까닭으로 거절한다. `TurnEnd`에서는 턴을 그대로 끝낸다.
 
 권한 모드 `read-only | workspace-write | danger-full-access`(Claude Code 별칭 수용), effort `off…max|ultra|smart`.
 

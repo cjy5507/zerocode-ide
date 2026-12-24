@@ -814,8 +814,12 @@ impl HookRunner {
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 let parsed = parse_hook_output(&stdout);
-                let primary_message = parsed.primary_message().map(ToOwned::to_owned);
                 match output.status.code() {
+                    // `continue: false` at the end of a turn asks for the end
+                    // it stands at: no word of it is the next input.
+                    Some(0) if parsed.ends_turn && event == HookEvent::TurnEnd => {
+                        HookCommandOutcome::Allow { parsed: ParsedHookOutput { followup: None, ..parsed } }
+                    }
                     Some(0) => {
                         if parsed.deny
                             || parsed.permission_override == Some(PermissionOverride::Deny)
@@ -842,20 +846,12 @@ impl HookRunner {
                             )),
                         }
                     }
-                    Some(code) => HookCommandOutcome::Failed {
-                        parsed: parsed.with_fallback_message(format_hook_failure(
-                            command,
-                            code,
-                            primary_message.as_deref(),
-                            stderr.as_str(),
-                        )),
-                    },
-                    None => HookCommandOutcome::Failed {
-                        parsed: parsed.with_fallback_message(format!(
-                            "{} hook `{command}` terminated by signal while handling `{}`",
-                            event.as_str(),
-                            tool_name
-                        )),
+                    // Any other status, or a signal.
+                    _ => HookCommandOutcome::Failed {
+                        parsed: ParsedHookOutput {
+                            messages: vec![format_hook_failure(command, output.status, &parsed.messages, stderr)],
+                            ..parsed
+                        },
                     },
                 }
             }
@@ -902,6 +898,8 @@ struct ParsedHookOutput {
     additional_context: Vec<String>,
     denial_reason: Option<String>,
     deny: bool,
+    /// The hook printed `continue: false`.
+    ends_turn: bool,
     permission_override: Option<PermissionOverride>,
     permission_reason: Option<String>,
     updated_input: Option<String>,
@@ -915,10 +913,6 @@ impl ParsedHookOutput {
             self.messages.push(fallback);
         }
         self
-    }
-
-    fn primary_message(&self) -> Option<&str> {
-        self.messages.first().map(String::as_str)
     }
 }
 
@@ -1009,9 +1003,14 @@ fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
             parsed.denial_reason = Some(message.to_string());
         }
     }
-    if root.get("continue").and_then(Value::as_bool) == Some(false) || decision == Some("block") {
-        parsed.deny = true;
+    if root.get("continue").and_then(Value::as_bool) == Some(false) {
+        parsed.ends_turn = true;
+        if let Some(reason) = root.get("stopReason").and_then(Value::as_str) {
+            parsed.messages.push(reason.to_string());
+            parsed.denial_reason.get_or_insert_with(|| reason.to_string());
+        }
     }
+    parsed.deny = parsed.ends_turn || decision == Some("block");
     // A `TurnEnd` (Stop) hook can ask the agent to keep working by returning a
     // `followupMessage`, accepted either at the root or under
     // `hookSpecificOutput` (the convention shared with the other camelCase
@@ -1200,16 +1199,17 @@ fn parse_tool_input(tool_input: &str) -> Value {
     serde_json::from_str(tool_input).unwrap_or_else(|_| json!({ "raw": tool_input }))
 }
 
-fn format_hook_failure(command: &str, code: i32, stdout: Option<&str>, stderr: &str) -> String {
-    let mut message = format!("Hook `{command}` exited with status {code}");
-    if let Some(stdout) = stdout.filter(|stdout| !stdout.is_empty()) {
-        message.push_str(": ");
-        message.push_str(stdout);
-    } else if !stderr.is_empty() {
-        message.push_str(": ");
-        message.push_str(stderr);
+/// How a hook failed and all it said: what it wrote to stderr, where most
+/// programs put the reason, then what it printed. The command comes last,
+/// since the end is what a cut takes and a command can be a whole script.
+fn format_hook_failure(command: &str, status: std::process::ExitStatus, printed: &[String], stderr: String) -> String {
+    let mut lines = vec![format!("Hook failed ({status})")];
+    if !stderr.is_empty() {
+        lines.push(stderr);
     }
-    message
+    lines.extend_from_slice(printed);
+    lines.push(format!("Command: {command}"));
+    lines.join("\n")
 }
 
 fn shell_command(command: &str) -> CommandWithStdin {
@@ -2161,7 +2161,8 @@ mod tests {
 
         // then
         assert!(result.is_failed() && !result.is_denied());
-        assert_eq!(result.messages(), ["broken failure hook", "later failure hook"]);
+        assert!(result.messages()[0].contains("broken failure hook"), "{:?}", result.messages());
+        assert_eq!(result.messages()[1..], ["later failure hook"]);
     }
 
     #[test]
@@ -2262,6 +2263,49 @@ mod tests {
         assert_eq!(result.permission_override(), Some(PermissionOverride::Deny));
         assert_eq!(result.denial_reason(), Some("policy forbid"));
         assert!(!result.messages().iter().any(|m| m.contains("second hook should not run")));
+    }
+
+    /// What a failing hook wrote to stderr is told beside what it printed, with
+    /// the status it ended with.
+    #[test]
+    fn a_failing_hook_tells_both_outputs_and_its_status() {
+        let runner = HookRunner::new(RuntimeHookConfig::new(
+            Vec::new(),
+            vec![shell_snippet("printf 'checking'; printf 'no such module' >&2; exit 7")],
+            Vec::new(),
+        ));
+        let result = runner.run_post_tool_use_with_context("Edit", "{}", "done", false, None);
+        assert!(result.is_failed());
+        let [message] = result.messages() else {
+            panic!("one message: {:?}", result.messages());
+        };
+        for part in ["7", "checking", "no such module"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
+    /// `continue: false` stops with its `stopReason`. At the end of a turn it
+    /// asks for that end, so the reason is not the next input, and neither is
+    /// that of a `decision` or a `followupMessage` beside it.
+    #[test]
+    fn a_stop_tells_its_reason_and_ends_a_turn() {
+        let runner = HookRunner::new(
+            RuntimeHookConfig::new(
+                vec![shell_snippet(r#"printf '{"continue":false,"stopReason":"build failed"}'"#)],
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_turn_end(vec![shell_snippet(
+                r#"printf '{"continue":false,"stopReason":"enough","decision":"block","reason":"go on","followupMessage":"more"}'"#,
+            )]),
+        );
+        let stopped = runner.run_pre_tool_use("Bash", "{}");
+        assert!(stopped.is_denied());
+        assert_eq!(stopped.denial_reason(), Some("build failed"));
+        assert_eq!(stopped.messages(), ["build failed"]);
+
+        let ended = runner.run_lifecycle_event(HookEvent::TurnEnd, &serde_json::json!({}));
+        assert!(!ended.is_denied() && ended.followup().is_none(), "{ended:?}");
     }
 
     #[test]
