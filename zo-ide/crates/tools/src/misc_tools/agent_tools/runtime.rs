@@ -456,7 +456,9 @@ pub(super) fn build_agent_runtime_on<C: runtime::ApiClient>(
         .with_plan_owner(&session.session_id);
     let feature_config = RuntimeFeatureConfig::default()
         .with_hooks(job.hook_config.clone())
-        .with_model(model.clone());
+        // The name of the model itself, as `set_context_model` keeps it: a
+        // `latest` alias names no family, and the limits are read from it.
+        .with_model(api::resolve_model_alias(&model));
     // The receipt's other half (t-2513 contract 2): a `SendMessage` to this
     // agent answers `queued` the moment it is pushed; the manifest flips to
     // `consumed` here, when a boundary actually READS the queue.
@@ -926,6 +928,27 @@ mod tests {
                 .trim(),
             "child fixture"
         );
+    }
+
+    #[test]
+    fn a_helper_on_a_latest_alias_has_the_limits_of_the_model_it_names() {
+        struct Silent;
+        impl runtime::ApiClient for Silent {
+            fn stream(
+                &mut self,
+                _: runtime::ApiRequest,
+            ) -> Result<Vec<runtime::AssistantEvent>, runtime::RuntimeError> {
+                Ok(vec![runtime::AssistantEvent::MessageStop])
+            }
+        }
+        let limits = |model: &str| {
+            let mut job = job_with_parent_session(None);
+            job.manifest.model = Some(model.to_string());
+            let helper = build_agent_runtime_on(&job, |_, _, _| Ok(Silent)).expect("a helper runtime");
+            (helper.auto_compaction_input_tokens_threshold(), helper.precompaction_input_tokens_threshold())
+        };
+        let alias = api::ANTHROPIC_LATEST_MODEL_ALIAS;
+        assert_eq!(limits(alias), limits(&api::resolve_model_alias(alias)));
     }
 
     /// The inspection roles inspect directly and refuse mutations. git reaches
