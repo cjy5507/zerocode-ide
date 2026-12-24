@@ -278,7 +278,7 @@ pub fn left_out_over(config_home: &Path, id: &str, day: &str, days: usize) -> Ve
 
 /// Remove every day file of the decision `id`'s left-out moments — what a
 /// deleted decision leaves behind, since nothing counts it again to clear
-/// them (t-107869). Best effort, as [`forget_earlier_days`].
+/// them (t-107869). Best effort, as `forget_earlier_days`.
 pub fn forget_left_out(config_home: &Path, id: &str) {
     let prefix = format!("{LEFT_OUT_PREFIX}{id}-");
     let Ok(entries) = fs::read_dir(config_home.join(REQUESTS_DIR)) else {

@@ -111,7 +111,7 @@ model from the agent's list today, where an easier row runs a cheaper model
 when there is one. In the place of a row of the list another model of that
 list may run: the agent's own default, the one the model question picks, or a
 newer one on trial (one summons in four, at `low` and `mid`).
-`dials.modelFrom` says which, and says `cli-default` for an agent whose list
+`dials.modelFrom` says which; `modelFrom: cli-default` is an agent whose list
 the window cannot read. An omitted effort is the CLI's default, unless the
 person's row or the model question sets one.
 
