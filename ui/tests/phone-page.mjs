@@ -12903,6 +12903,29 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "a skill offers no use where the PC's AI would refuse it", async () => {
+      const assistant = { providers: [{ id: "codex", name: "Codex" }], key: "pc", scope: "pc", agent: "codex",
+        voice: null, inCall: false, hasCall: false, name: "", nameMax: 32 };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer } = phone;
+      const sheet = page.locator("dialog.work-sheet[open]");
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, { ...instructList(NOW, []), workVersion: 2, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer("/api/assistant", 200, { ...assistant, page: quiet() });
+        await page.locator("[data-open-hub]").click();
+        await answer("/api/assistant", 200, { servers: [] });
+        await sheet.locator('[data-hub-tab="skills"]').click();
+        await answer("/api/assistant/skills", 200, { installed: [{ slug: "morning", name: "Morning", trigger: "Brief" }], catalog: [] });
+        const seen = { use: await sheet.locator("[data-skill-use]").count(), kept: await sheet.locator("[data-skill-delete]").count(),
+          words: await sheet.locator("[data-skills-voice-hint]").innerText() };
+        ok("with the PC's AI the skills tab says whose skills they are instead",
+          seen.use === 0 && seen.kept === 1 && seen.words === await said(page, "hub.skillsPhoneOnly") && !phone.faults.length,
+          JSON.stringify({ seen, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "1-tap MCP presets, Skills drawer tab, and Sandboxed Mini-App Studio tab at 320px dark & light", async () => {
       const endpoint = "/api/assistant";
       const skillsEndpoint = "/api/assistant/skills";
@@ -13002,6 +13025,7 @@ export async function testPhonePage(browser, ok) {
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(endpoint, 200, { ...baseDirect, page: quiet() });
 
+        await editor.fill("카페 두 곳");
         // 2. MCP 1-tap presets: 7 presets; keyless Exa fills https://mcp.exa.ai/mcp & triggers mcpSave; GitHub fills URL & focuses token without auto-submit.
         await page.locator("[data-open-hub]").click();
         await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
@@ -13109,7 +13133,7 @@ export async function testPhonePage(browser, ok) {
         const skillsSmall = await smallControls(page);
         const skillsOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
 
-        // 바로 쓰기 closes Hub and inserts '/nearby ' into composer without sending.
+        // 바로 쓰기 closes Hub and puts '/nearby ' before what is typed, without sending.
         const sendsBeforeUse = (await actions(sent, "send")).length;
         await sheet.locator('[data-skill-use="nearby"]').click();
         await sheet.waitFor({ state: "detached" });
@@ -13123,7 +13147,7 @@ export async function testPhonePage(browser, ok) {
         const bangSendDisabled = await sendBtn.isDisabled();
         await editor.fill("");
 
-        ok("Skills tab renders installed + 6 catalog skills, installs starter via POST /api/assistant/skills { starterSlug }, supports custom create/delete, and 바로 쓰기 inserts '/nearby ' into composer",
+        ok("Skills tab renders installed + 6 catalog skills, installs starter via POST /api/assistant/skills { starterSlug }, supports custom create/delete, and 바로 쓰기 puts '/nearby ' before what is typed",
           JSON.stringify(initialInstalledSlugs) === '["morning"]' &&
           catalogSlugs.length === 6 &&
           morningAlreadyBadge &&
@@ -13135,7 +13159,7 @@ export async function testPhonePage(browser, ok) {
           JSON.stringify(deleteSkillBody) === '{"slug":"focus-note"}' &&
           skillsSmall.length === 0 &&
           skillsOverflow <= 0 &&
-          composerAfterUse === "/nearby " &&
+          composerAfterUse === "/nearby 카페 두 곳" &&
           sendsBeforeUse === sendsAfterUse &&
           slashSendEnabled &&
           bangSendDisabled,

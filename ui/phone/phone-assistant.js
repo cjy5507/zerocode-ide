@@ -2918,7 +2918,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       const prefix = `/${clean} `;
       pickedSkill = prefix;
       skillDismissed = true;
-      text = editor.value = prefix;
+      // What is typed already is what the skill is for.
+      text = editor.value = prefix + text.replace(/^\/\S*\s*/, "");
       failure = "";
       paintInput();
       editor.focus();
@@ -2940,8 +2941,10 @@ self.phoneAssistant = function phoneAssistant(context) {
         skillsInstalled.map((s) => String(s?.slug || "").trim()).filter(Boolean),
       );
 
+      // Only an AI of the phone's own reads them.
+      const usable = binding?.direct && chosen();
       const installedTitle = node("p", "work-group", t("hub.skillsInstalled"));
-      const voiceHint = node("p", "work-sub", t("hub.skillsVoiceHint"));
+      const voiceHint = node("p", "work-sub", t(usable ? "hub.skillsVoiceHint" : "hub.skillsPhoneOnly"));
       voiceHint.dataset.skillsVoiceHint = "true";
       const installedBox = node("div", "work-hub-list");
       installedBox.dataset.skillsInstalled = "true";
@@ -2966,7 +2969,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           const card = node("section", "work-hub-card",
             head,
             ...(sk.trigger ? [node("p", "work-sub", sk.trigger)] : []),
-            node("div", "work-hub-card-actions", useBtn, delBtn));
+            node("div", "work-hub-card-actions", ...(usable ? [useBtn] : []), delBtn));
           card.dataset.skillCard = slug;
           installedBox.append(card);
         }
