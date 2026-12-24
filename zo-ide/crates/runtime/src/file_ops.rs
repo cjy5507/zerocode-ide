@@ -920,8 +920,7 @@ pub fn multi_edit_file(
                 format!("edit[{index}] failed: old_string and new_string must differ"),
             ));
         }
-        let new_string = replacement_with_line_ending(&updated, new_string);
-        updated = apply_text_edit(&updated, old_string, &new_string, *replace_all).map_err(|error| {
+        updated = apply_text_edit(&updated, old_string, new_string, *replace_all).map_err(|error| {
             io::Error::new(error.kind(), format!("edit[{index}] failed: {error}"))
         })?;
     }
@@ -959,6 +958,14 @@ fn apply_text_edit(
             "old_string and new_string must differ",
         ));
     }
+    // An empty text stands between every two characters. In an empty file it
+    // stands once, and an edit there writes the file.
+    if old_string.is_empty() && !original.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "old_string must not be empty in a file that has text",
+        ));
+    }
     let occurrences = original.matches(old_string).count();
     if occurrences == 0 {
         return whitespace_tolerant_replace(original, old_string, new_string, replace_all)?
@@ -975,11 +982,28 @@ fn apply_text_edit(
         ));
     }
 
-    Ok(if replace_all {
-        original.replace(old_string, new_string)
-    } else {
-        original.replacen(old_string, new_string, 1)
-    })
+    // `Read` shows no `\r`, so a model that writes `\n` into a CRLF file does
+    // not know: it means the line ending of the place. A text that spells a
+    // `\r` itself is taken as written.
+    let means_the_places_ending =
+        new_string.contains('\n') && !new_string.contains('\r') && original.contains("\r\n");
+    let mut updated = String::with_capacity(original.len() + new_string.len());
+    let mut cursor = 0usize;
+    for (at, found) in original.match_indices(old_string) {
+        // A match that opens on the `\n` of a `\r\n` takes the `\r` with it.
+        let splits_a_break = found.starts_with('\n') && original[cursor..at].ends_with('\r');
+        let start = at - usize::from(splits_a_break);
+        let end = at + found.len();
+        updated.push_str(&original[cursor..start]);
+        // The same text once converted: the edit is of the endings themselves.
+        let converted = means_the_places_ending
+            .then(|| new_string.replace('\n', line_ending_at(original, at)))
+            .filter(|converted| converted != &original[start..end]);
+        updated.push_str(converted.as_deref().unwrap_or(new_string));
+        cursor = end;
+    }
+    updated.push_str(&original[cursor..]);
+    Ok(updated)
 }
 
 /// Per-line trailing-whitespace + line-ending normalization, used only to
@@ -1033,25 +1057,23 @@ fn line_spans(text: &str) -> Vec<LineSpan<'_>> {
     lines
 }
 
-fn preferred_line_ending(text: &str) -> &'static str {
-    text.find('\n').map_or("\n", |index| {
-        if index > 0 && text.as_bytes()[index - 1] == b'\r' {
-            "\r\n"
-        } else {
-            "\n"
-        }
-    })
-}
-
-fn replacement_with_line_ending(original: &str, replacement: &str) -> String {
-    replacement
-        .replace("\r\n", "\n")
-        .replace('\n', preferred_line_ending(original))
+/// The ending of the line `at` stands on, or on an unfinished last line the
+/// ending of the line before. A file may mix them.
+fn line_ending_at(text: &str, at: usize) -> &'static str {
+    let line_break = text[at..]
+        .find('\n')
+        .map(|found| at + found)
+        .or_else(|| text[..at].rfind('\n'));
+    match line_break {
+        Some(end) if text[..end].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
 }
 
 /// Attempt a whitespace-tolerant replacement when the exact `old_string` was
 /// not found. Untouched bytes are copied verbatim and replacement newlines use
-/// the file's existing style, so tolerant matching never normalizes a CRLF file.
+/// the style of the place they go to, so tolerant matching never normalizes a
+/// CRLF file.
 fn whitespace_tolerant_replace(
     original: &str,
     old_string: &str,
@@ -1094,10 +1116,8 @@ fn whitespace_tolerant_replace(
         ));
     }
 
-    let replacement = replacement_with_line_ending(original, new_string);
-    let mut updated = String::with_capacity(
-        original.len().saturating_sub(needle.len()) + replacement.len(),
-    );
+    let new_string = new_string.replace("\r\n", "\n");
+    let mut updated = String::with_capacity(original.len() + new_string.len());
     let mut cursor = 0usize;
     let mut next_available_line = 0usize;
     for start_line in match_line_starts {
@@ -1106,7 +1126,8 @@ fn whitespace_tolerant_replace(
         }
         let end_line = start_line + needle_lines.len() - 1;
         updated.push_str(&original[cursor..lines[start_line].start]);
-        updated.push_str(&replacement);
+        let ending = line_ending_at(original, lines[start_line].start);
+        updated.push_str(&new_string.replace('\n', ending));
         cursor = lines[end_line].content_end;
         next_available_line = end_line + 1;
         if !replace_all {
@@ -2215,6 +2236,57 @@ mod tests {
             b"ALPHA\r\nBETA\r\ngamma\r\n",
             "tolerant edit must preserve CRLF line endings"
         );
+    }
+
+    /// What `edit_file` and `multi_edit_file` make of `original`, one edit each.
+    fn edited(original: &str, old: &str, new: &str, replace_all: bool) -> io::Result<String> {
+        // Several tests call this at once, and a clock tick may be shared.
+        let path = temp_path(&format!("edit-bytes-{:?}", std::thread::current().id()));
+        std::fs::write(&path, original).expect("seed");
+        let one = edit_file(path.to_string_lossy().as_ref(), old, new, replace_all);
+        let by_one = std::fs::read_to_string(&path).expect("read back");
+        std::fs::write(&path, original).expect("seed");
+        let multi = super::multi_edit_file(path.to_string_lossy().as_ref(), &[(old, new, replace_all)]);
+        let by_multi = std::fs::read_to_string(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(by_one, by_multi, "the two tools agree");
+        if one.is_err() {
+            assert_eq!(by_one, original, "a refused edit writes nothing");
+        }
+        one.and(multi).map(|_| by_one)
+    }
+
+    /// `Read` shows no `\r`, so a model's `\n` is the ending of the place it
+    /// goes to: `\n` stood in a CRLF file wherever `old_string` was one line,
+    /// and a file that mixes both got the ending of its first line.
+    #[test]
+    fn an_edit_takes_the_line_ending_of_the_place_it_goes_to() {
+        let to = |original: &str, old: &str, new: &str| edited(original, old, new, false).expect("edits");
+        assert_eq!(to("a\r\nb\r\n", "b", "b\nc"), "a\r\nb\r\nc\r\n");
+        assert_eq!(to("a\r\nb", "b", "b\nc"), "a\r\nb\r\nc");
+        assert_eq!(to("a\nb\r\nc\n", "b", "b\nx"), "a\nb\r\nx\r\nc\n");
+        assert_eq!(to("a\r\nb\nc\r\n", "b", "b\nx"), "a\r\nb\nx\nc\r\n");
+        assert_eq!(to("a\nb \r\nc\r\nd\n", "b\nc", "x\ny"), "a\nx\r\ny\r\nd\n");
+        assert_eq!(to("a\r\nb\r\n", "\nb", "\nx\nb"), "a\r\nx\r\nb\r\n");
+        assert_eq!(to("a\nb\n", "b", "b\nc"), "a\nb\nc\n");
+    }
+
+    /// Changing the line endings themselves is an edit too.
+    #[test]
+    fn an_edit_that_spells_the_line_ending_is_taken_as_written() {
+        assert_eq!(edited("a\r\nb\r\n", "\r\n", "\n", true).expect("edits"), "a\nb\n");
+        assert_eq!(edited("a\nb\n", "\n", "\r\n", true).expect("edits"), "a\r\nb\r\n");
+    }
+
+    /// An empty text stands between every two characters: with `replace_all`
+    /// the new text went into each of those places.
+    #[test]
+    fn an_empty_old_string_is_refused_in_a_file_that_has_text() {
+        for replace_all in [false, true] {
+            let refused = edited("abc\n", "", "x", replace_all).expect_err("nothing is named");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(edited("", "", "first\n", false).expect("an empty file is written"), "first\n");
     }
 
     #[test]
