@@ -124,6 +124,7 @@ impl Scratch {
 struct Tokens {
     /// Each server's name and the address it gave its token at.
     held: RefCell<BTreeMap<String, String>>,
+    expired: bool,
     forgotten: RefCell<Vec<String>>,
 }
 
@@ -131,6 +132,7 @@ impl Tokens {
     fn empty() -> Self {
         Self {
             held: RefCell::new(BTreeMap::new()),
+            expired: false,
             forgotten: RefCell::new(Vec::new()),
         }
     }
@@ -147,8 +149,12 @@ impl TokenStore for Tokens {
         Ok(self.held.borrow().keys().cloned().collect())
     }
 
-    fn held_for(&self, name: &str, url: &str) -> Result<bool, String> {
-        Ok(self.held.borrow().get(name).is_some_and(|given_at| given_at == url))
+    fn held_for(&self, name: &str, url: &str) -> Result<SignIn, String> {
+        Ok(match self.held.borrow().get(name) {
+            Some(given_at) if given_at == url && self.expired => SignIn::Expired,
+            Some(given_at) if given_at == url => SignIn::Token,
+            _ => SignIn::None,
+        })
     }
 
     fn forget(&self, name: &str) -> Result<(), String> {
@@ -453,6 +459,28 @@ fn a_stored_token_shows_up_against_its_server() {
         .expect("add");
     let printed = scratch.run_with(&["get", "remote"], &tokens).expect("report");
     assert!(printed.contains("no token stored"), "{printed}");
+}
+
+/// A token that zo no longer sends does not count as a sign-in, and `get` names
+/// the way to a new one.
+#[test]
+fn an_expired_token_is_said_to_be_expired() {
+    let scratch = Scratch::new();
+    scratch
+        .run(&["add", "remote", "--url", "https://example.test/mcp"])
+        .expect("add");
+    let tokens = Tokens {
+        expired: true,
+        ..Tokens::holding("remote", "https://example.test/mcp")
+    };
+    let printed = scratch.run_with(&["list"], &tokens).expect("report");
+    assert!(printed.contains(" expired "), "{printed}");
+    let printed = scratch.run_with(&["get", "remote"], &tokens).expect("report");
+    assert!(printed.contains("`zo mcp login remote`"), "{printed}");
+    let printed = scratch
+        .run_with(&["list", "--json"], &tokens)
+        .expect("report");
+    assert!(printed.contains("\"authenticated\":false"), "{printed}");
 }
 
 // --- writing edge cases ------------------------------------------------

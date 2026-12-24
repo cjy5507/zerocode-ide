@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::mcp_client::McpRemoteTransport;
 use crate::mcp_http_common::{
     apply_headers_with_auth, broken_stream, build_http_client, read_bounded_body, resolve_headers_helper,
-    select_jsonrpc_response_frame, InboundBuffer,
+    select_jsonrpc_response_frame, sign_in_hint, InboundBuffer,
 };
 use crate::mcp_stdio::{
     inbound_event_for_notification, notification_message, InboundEvent, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
@@ -114,8 +114,9 @@ impl McpHttpProcess {
 
         if !response.status().is_success() {
             return Err(io::Error::other(format!(
-                "HTTP POST for {method} failed with status {}",
-                response.status()
+                "HTTP POST for {method} failed with status {}{}",
+                response.status(),
+                self.sign_in_hint(&response)
             )));
         }
 
@@ -204,8 +205,9 @@ impl McpHttpProcess {
 
         if !response.status().is_success() {
             return Err(io::Error::other(format!(
-                "HTTP POST notification {method} failed with status {}",
-                response.status()
+                "HTTP POST notification {method} failed with status {}{}",
+                response.status(),
+                self.sign_in_hint(&response)
             )));
         }
         Ok(())
@@ -284,6 +286,10 @@ impl McpHttpProcess {
     /// routes through, so a request can never silently skip auth.
     fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         apply_headers_with_auth(builder, &self.headers, self.auth_server_name.as_deref(), &self.url)
+    }
+
+    fn sign_in_hint(&self, refusal: &reqwest::Response) -> String {
+        sign_in_hint(refusal.status(), &self.headers, self.auth_server_name.as_deref())
     }
 
     /// Scan a response body — plain JSON or an SSE `data:` stream — for inbound

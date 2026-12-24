@@ -116,6 +116,23 @@ pub fn apply_headers_with_auth(
     builder
 }
 
+/// What ends the error of a request that `server_name` answered with `status`:
+/// after a 401 the way to sign in, else nothing. A server whose settings hold
+/// an `Authorization` header of their own does not sign in that way.
+pub(crate) fn sign_in_hint(
+    status: reqwest::StatusCode,
+    headers: &BTreeMap<String, String>,
+    server_name: Option<&str>,
+) -> String {
+    let own_authorization = headers.keys().any(|key| key.eq_ignore_ascii_case("authorization"));
+    match server_name {
+        Some(name) if status == reqwest::StatusCode::UNAUTHORIZED && !own_authorization => {
+            format!("; sign in with `zo mcp login {name}`")
+        }
+        _ => String::new(),
+    }
+}
+
 /// Run the optional `headers_helper` script and parse its `KEY=VALUE` output
 /// into a header map that can be merged with the statically configured headers.
 ///

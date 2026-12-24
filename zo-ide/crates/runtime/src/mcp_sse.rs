@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use crate::mcp_client::McpRemoteTransport;
 use crate::mcp_http_common::{
     CONNECT_TIMEOUT, InboundBuffer, apply_headers_with_auth, broken_stream, build_http_client, read_bounded_body,
-    resolve_headers_helper, select_jsonrpc_response_frame,
+    resolve_headers_helper, select_jsonrpc_response_frame, sign_in_hint,
 };
 use crate::mcp_limits::guard_mcp_read_growth;
 use crate::mcp_stdio::{
@@ -102,8 +102,9 @@ impl McpSseProcess {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!(
-                    "SSE connection failed with status {}",
-                    response.status()
+                    "SSE connection failed with status {}{}",
+                    response.status(),
+                    sign_in_hint(response.status(), &merged_headers, auth_server_name.as_deref())
                 ),
             ));
         }
@@ -188,8 +189,9 @@ impl McpSseProcess {
 
         if !response.status().is_success() {
             return Err(io::Error::other(format!(
-                "SSE POST for {method} failed with status {}",
-                response.status()
+                "SSE POST for {method} failed with status {}{}",
+                response.status(),
+                self.sign_in_hint(&response)
             )));
         }
 
@@ -317,8 +319,9 @@ impl McpSseProcess {
 
         if !response.status().is_success() {
             return Err(io::Error::other(format!(
-                "SSE POST notification {method} failed with status {}",
-                response.status()
+                "SSE POST notification {method} failed with status {}{}",
+                response.status(),
+                self.sign_in_hint(&response)
             )));
         }
         Ok(())
@@ -378,6 +381,10 @@ impl McpSseProcess {
     /// routes through, so a request can never silently skip auth.
     fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         apply_headers_with_auth(builder, &self.headers, self.auth_server_name.as_deref(), &self.url)
+    }
+
+    fn sign_in_hint(&self, refusal: &reqwest::Response) -> String {
+        sign_in_hint(refusal.status(), &self.headers, self.auth_server_name.as_deref())
     }
 
     /// Drain inbound events captured off the GET stream since the last poll.

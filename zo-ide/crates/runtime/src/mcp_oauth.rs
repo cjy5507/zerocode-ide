@@ -292,7 +292,7 @@ fn save_registered_client(server_name: &str, client: &RegisteredClient) -> io::R
 
 /// Authenticate a remote (HTTP/SSE) MCP server.
 ///
-/// 1. Check for a cached, non-expired token.
+/// 1. Check for a cached, non-expired token that the server still takes.
 /// 2. If expired but `refresh_token` exists, attempt refresh.
 /// 3. Otherwise, run the full browser-based PKCE flow.
 ///
@@ -314,10 +314,12 @@ pub fn authenticate_mcp_server_remote_with_scopes(
     browser: &dyn BrowserOpener,
 ) -> McpAuthResult {
     // Fast path first: a cached, valid token short-circuits before any network
-    // discovery is attempted.
+    // discovery is attempted. Only the server knows of a token it took back, or
+    // of the end of one it gave without a date.
     let cached = load_mcp_oauth_token(server_name, &remote.url).ok().flatten();
     if let Some(token) = &cached {
-        if !is_mcp_token_expired(token) {
+        let refused = || run_http(probe_oauth_challenge(&remote.url, Some(&token.access_token))).is_ok();
+        if !is_mcp_token_expired(token) && !refused() {
             return McpAuthResult::AlreadyAuthenticated {
                 server: server_name.to_string(),
             };
@@ -406,7 +408,7 @@ struct BearerChallenge {
 /// never falls back to placeholder `example.com` endpoints.
 fn discover_oauth_config(server_name: &str, endpoint_url: &str) -> io::Result<OAuthConfig> {
     let endpoint = require_web_url(endpoint_url, "MCP endpoint")?;
-    let challenge = run_http(probe_oauth_challenge(&endpoint))?;
+    let challenge = run_http(probe_oauth_challenge(&endpoint, None))?;
     let metadata_url = resolve_authorization_metadata_url(&endpoint, &challenge)?;
     let metadata = fetch_oauth_metadata(&metadata_url)?;
     let metadata = validate_discovered_oauth_metadata(&metadata)?;
@@ -431,14 +433,22 @@ fn discover_oauth_config(server_name: &str, endpoint_url: &str) -> io::Result<OA
     })
 }
 
-/// Probe a remote MCP endpoint for an OAuth (`401` Bearer) challenge.
+/// Probe a remote MCP endpoint for an OAuth (`401` Bearer) challenge, sending
+/// `token` when one is given.
 ///
 /// The primary probe is a minimal valid JSON-RPC `initialize` POST carrying a
 /// JSON content type and MCP-appropriate `Accept`. If that yields no Bearer
 /// challenge, an SSE `text/event-stream` GET is tried as a fallback for servers
 /// that only challenge on the event stream.
-async fn probe_oauth_challenge(endpoint_url: &str) -> io::Result<BearerChallenge> {
+async fn probe_oauth_challenge(
+    endpoint_url: &str,
+    token: Option<&str>,
+) -> io::Result<BearerChallenge> {
     let client = api::sync_bridge::http_client().map_err(io::Error::other)?;
+    let with_token = |request: reqwest::RequestBuilder| match token {
+        Some(token) => request.bearer_auth(token),
+        None => request,
+    };
 
     let initialize = serde_json::json!({
         "jsonrpc": "2.0",
@@ -451,8 +461,7 @@ async fn probe_oauth_challenge(endpoint_url: &str) -> io::Result<BearerChallenge
         },
     });
 
-    let post = client
-        .post(endpoint_url)
+    let post = with_token(client.post(endpoint_url))
         .timeout(std::time::Duration::from_secs(DISCOVERY_TIMEOUT_SECS))
         .header(
             reqwest::header::ACCEPT,
@@ -466,8 +475,7 @@ async fn probe_oauth_challenge(endpoint_url: &str) -> io::Result<BearerChallenge
         return Ok(challenge);
     }
 
-    let get = client
-        .get(endpoint_url)
+    let get = with_token(client.get(endpoint_url))
         .timeout(std::time::Duration::from_secs(DISCOVERY_TIMEOUT_SECS))
         .header(reqwest::header::ACCEPT, "text/event-stream")
         .send()
@@ -1509,10 +1517,11 @@ mod tests {
         let browser = FakeBrowser {
             opened_url: std::sync::Mutex::new(None),
         };
-        // A deliberately unreachable URL: discovery would fail, so returning
-        // AlreadyAuthenticated proves the fast path skips the network entirely.
+        // Nobody listens there: discovery would fail, so AlreadyAuthenticated
+        // proves that the fast path needs none, and that a server which cannot
+        // be reached has not refused the token.
         let remote = McpRemoteServerConfig {
-            url: "https://unreachable.invalid/mcp".to_string(),
+            url: format!("http://127.0.0.1:{}/mcp", a_free_loopback_port()),
             headers: std::collections::BTreeMap::new(),
             headers_helper: None,
             oauth: None,
@@ -1664,6 +1673,64 @@ mod tests {
             ask(&url).expect("an answer");
         }
         assert_eq!(*shown.lock().unwrap(), [None, None, Some("the-token".to_string())]);
+    }
+
+    /// Whoever reads the error of a refused request, the person or the model, is
+    /// told how to sign in. Another failure says nothing of a sign-in, and
+    /// neither does a server whose settings hold its `Authorization` header.
+    #[test]
+    fn a_refused_request_names_the_way_to_sign_in() {
+        let _home = OwnHome::new();
+        let answers = |answer: MockResponse| {
+            let base = spawn_mock_server(|_base| {
+                move |_method: &str, _path: &str, _body: &str| -> MockResponse { answer.clone() }
+            });
+            format!("{base}/mcp")
+        };
+        let refusing = answers(MockResponse::unauthorized("Bearer"));
+        let error = ask(&refusing).expect_err("a 401").to_string();
+        assert!(error.contains("401"), "{error}");
+        assert!(error.ends_with("; sign in with `zo mcp login srv`"), "{error}");
+
+        let failing = answers(MockResponse { status: 500, ..MockResponse::ok_empty() });
+        let error = ask(&failing).expect_err("a 500").to_string();
+        assert!(!error.contains("zo mcp login"), "{error}");
+
+        let transport = crate::mcp_client::McpRemoteTransport {
+            url: refusing,
+            headers: std::collections::BTreeMap::new(),
+            headers_helper: None,
+            auth: crate::mcp_client::McpClientAuth::None,
+        };
+        let error = run_http(crate::mcp_sse::connect_mcp_sse(&transport, Some("srv".to_string())))
+            .expect_err("a 401")
+            .to_string();
+        assert!(error.ends_with("; sign in with `zo mcp login srv`"), "{error}");
+
+        let keyed = crate::mcp_client::McpRemoteTransport {
+            headers: std::collections::BTreeMap::from([("authorization".to_string(), "a key".to_string())]),
+            ..transport
+        };
+        let error = run_http(crate::mcp_sse::connect_mcp_sse(&keyed, Some("srv".to_string())))
+            .expect_err("a 401")
+            .to_string();
+        assert!(!error.contains("zo mcp login"), "{error}");
+    }
+
+    /// The sign-in that the error names has to be one: a token that has not
+    /// expired, but that the server refuses, does not count as signed in.
+    #[test]
+    fn a_login_does_not_stop_at_a_token_that_the_server_refuses() {
+        let home = OwnHome::new();
+        let base = spawn_mock_server(|_base| {
+            |_method: &str, _path: &str, _body: &str| -> MockResponse { MockResponse::unauthorized("Bearer") }
+        });
+        let remote = a_remote_at(&format!("{base}/mcp"));
+        home.hold(&serde_json::json!({"accessToken": "taken-back", "serverUrl": remote.url}));
+
+        let result = authenticate_mcp_server_remote_with_scopes("srv", &remote, &[], &NoBrowser);
+
+        assert!(matches!(result, McpAuthResult::Failed { .. }), "{result:?}");
     }
 
     /// A server may answer a refresh with a new access token alone. What it left
@@ -2004,6 +2071,7 @@ mod tests {
         ))
     }
 
+    #[derive(Clone)]
     struct MockResponse {
         status: u16,
         www_authenticate: Option<String>,
