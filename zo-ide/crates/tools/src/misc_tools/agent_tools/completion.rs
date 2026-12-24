@@ -60,11 +60,9 @@ pub fn provider_error_class_metadata(
     provider_error_class: api::ProviderErrorClass,
 ) -> serde_json::Value {
     let label = match provider_error_class {
-        // The scope rides the label so the parent can tell a sub-agent's account
-        // throttle (ride it out) from a provider overload (escape to a lighter
-        // model). A pre-scope `"rateLimit"` from an older peer still decodes, as
-        // the account case — the conservative direction, since reading a 429 as an
-        // overload would swap models on a window every model here shares.
+        // The scope rides the label so the parent model can tell a sub-agent's
+        // account throttle (ride it out) from a provider overload (escape to a
+        // lighter model).
         api::ProviderErrorClass::RateLimit {
             scope: api::CapacityScope::Account,
             ..
@@ -85,80 +83,23 @@ pub fn provider_error_class_metadata(
     serde_json::json!({ PROVIDER_ERROR_CLASS_FIELD: label })
 }
 
-#[must_use]
-pub fn provider_error_class_from_completion(
-    completion: &AgentCompletion,
-) -> Option<api::ProviderErrorClass> {
-    let value = completion
-        .structured
-        .as_ref()?
-        .get(PROVIDER_ERROR_CLASS_FIELD)?
-        .as_str()?;
-    match value {
-        "rateLimit" => Some(api::ProviderErrorClass::account_rate_limit(None)),
-        "providerOverloaded" => Some(api::ProviderErrorClass::provider_overloaded(None)),
-        "transient" => Some(api::ProviderErrorClass::Transient),
-        "authExpired" => Some(api::ProviderErrorClass::AuthExpired),
-        "contextOverflow" => Some(api::ProviderErrorClass::ContextOverflow),
-        "invalidToolProtocol" => Some(api::ProviderErrorClass::InvalidToolProtocol),
-        "invalidToolSchema" => Some(api::ProviderErrorClass::InvalidToolSchema),
-        "safetyBlocked" => Some(api::ProviderErrorClass::SafetyBlocked),
-        "contentRefused" => Some(api::ProviderErrorClass::ContentRefused),
-        "nonRetryable" => Some(api::ProviderErrorClass::NonRetryable),
-        _ => None,
-    }
-}
-
-/// The sub-agent → parent wire label must round-trip the capacity **scope**.
-///
-/// The parent reacts to these two capacity classes in opposite ways (ride the
-/// window out vs escape to a lighter model), so collapsing both onto `"rateLimit"`
-/// would silently downgrade every sub-agent overload into an account throttle at
-/// the process boundary.
 #[cfg(test)]
-mod provider_error_class_wire_tests {
-    use super::{
-        provider_error_class_from_completion, provider_error_class_metadata, AgentCompletion,
-        HelperRun,
-    };
+mod provider_error_class_label_tests {
+    use super::provider_error_class_metadata;
 
-    fn completion_with(structured: serde_json::Value) -> AgentCompletion {
-        AgentCompletion {
-            agent_id: "agent-1".to_string(),
-            name: "probe".to_string(),
-            status: "failed".to_string(),
-            result: None,
-            structured: Some(structured),
-            error: None,
-            run: HelperRun::default(),
-        }
-    }
-
+    /// The router's outcome ledger reads these four words as the provider's
+    /// trouble and not the model's, and the parent model reads an account limit
+    /// apart from an overload.
     #[test]
-    fn capacity_scope_round_trips_through_the_completion_metadata() {
-        for class in [
-            api::ProviderErrorClass::account_rate_limit(None),
-            api::ProviderErrorClass::provider_overloaded(None),
-            api::ProviderErrorClass::Transient,
-            api::ProviderErrorClass::NonRetryable,
+    fn the_labels_others_read_keep_their_words() {
+        for (class, label) in [
+            (api::ProviderErrorClass::account_rate_limit(None), "rateLimit"),
+            (api::ProviderErrorClass::provider_overloaded(None), "providerOverloaded"),
+            (api::ProviderErrorClass::Transient, "transient"),
+            (api::ProviderErrorClass::AuthExpired, "authExpired"),
         ] {
-            let encoded = provider_error_class_metadata(class);
-            let decoded = provider_error_class_from_completion(&completion_with(encoded))
-                .expect("every emitted label must decode");
-            assert_eq!(decoded, class, "round-trip lost information for {class:?}");
+            assert_eq!(provider_error_class_metadata(class)["providerErrorClass"], label);
         }
-    }
-
-    /// Forward compatibility in the safe direction: a peer built before the split
-    /// emits the bare `"rateLimit"`, which decodes as the account scope. Guessing
-    /// "overload" there would swap models on a window they all share.
-    #[test]
-    fn legacy_rate_limit_label_decodes_as_the_account_scope() {
-        let decoded = provider_error_class_from_completion(&completion_with(
-            serde_json::json!({ "providerErrorClass": "rateLimit" }),
-        ))
-        .expect("legacy label still decodes");
-        assert_eq!(decoded, api::ProviderErrorClass::account_rate_limit(None));
     }
 }
 
@@ -334,9 +275,9 @@ pub fn clear_background_agent(agent_id: &str) {
     tell_background_count(marks.len());
 }
 
-/// Snapshot of the currently-marked background agent ids. Used by hosts
-/// without an idle re-injection pump (serve) to sweep for completions at the
-/// next turn boundary. Cheap — the set only holds in-flight detached agents.
+/// Snapshot of the currently-marked background agent ids: what the stall watch
+/// and a closing session go through. Cheap — the set only holds in-flight
+/// detached agents.
 #[must_use]
 pub fn background_agent_ids_snapshot() -> Vec<String> {
     background_agent_ids()
@@ -857,8 +798,9 @@ pub(super) fn notify_agent_completion(
         // Delivery edge per host: an interactive host's re-injection is driven
         // by this channel (the TUI loop consumes it and re-injects the result
         // as a fresh parent turn), so there the wakeup send must SUCCEED to
-        // count as delivered. Channel-less hosts (serve, headless) sweep the
-        // polling store directly, so for them store publication IS delivery.
+        // count as delivered. A run without a screen has no channel: whoever
+        // waits on the agent there reads the store, so for it store publication
+        // is all the delivery there is.
         let delivered = match agent_completion_sender() {
             Some(tx) => {
                 let compact = AgentCompletion {
@@ -902,8 +844,8 @@ pub fn notify_background_task_completion(
 /// a finished background process, the verify-by-default loop's stop receipt —
 /// to the session that owns it, by the one push path both use: stamp the id
 /// with that session (a foreign or unstamped session fails closed), then
-/// publish, so the interactive pump re-injects it and channel-less hosts find
-/// it in their sweep. The id must be one no agent owns.
+/// publish, so the interactive pump re-injects it. A run without a screen has
+/// no pump, and there it stays in the store. The id must be one no agent owns.
 pub(super) fn notify_session_fact(fact: AgentCompletion, session_id: Option<String>) {
     mark_background_task(fact.agent_id.clone(), session_id);
     notify_agent_completion(fact, None, None);

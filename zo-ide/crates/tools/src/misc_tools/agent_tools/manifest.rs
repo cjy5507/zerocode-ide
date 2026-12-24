@@ -583,12 +583,11 @@ pub(super) fn persist_agent_resumed_state_with(
 }
 
 /// Best-effort post-mortem marker: stamp the manifest when a completion for
-/// this agent crossed the host's delivery edge — store publication on
-/// channel-less hosts (serve/headless sweep the store at turn boundaries)
-/// plus a successful interactive wakeup send where a channel is registered
-/// (the notify caller gates on that). A terminal manifest WITHOUT this stamp
-/// is the "died without delivering a result" signature that made the
-/// silent-death incident undiagnosable.
+/// this agent crossed the host's delivery edge — a successful wakeup send where
+/// an interactive session registered its channel, store publication where none
+/// did (the notify caller gates on that). A terminal manifest WITHOUT this
+/// stamp is a helper that died without handing over its answer; what the stamp
+/// does not say stands on the field, `completion_published_at`.
 ///
 /// The stamp is generation-safe: only a TERMINAL manifest whose
 /// `run_generation` matches the publishing run may carry it, so a delayed

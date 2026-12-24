@@ -122,12 +122,11 @@ pub use misc_tools::{
 pub use misc_tools::{stranded_proposed_skills, ProposedSkill};
 pub use misc_tools::{live_pane_children, PaneChildChannel};
 pub use misc_tools::{
-    send_agent_message, send_agent_message_for_session, AgentSendOutcome,
+    send_agent_message_for_session, AgentSendOutcome,
 };
 pub use misc_tools::{
     agent_terminal_summary, background_agent_notification_header,
-    clear_background_completion_marks_for_session, drain_background_completions_for_session,
-    fold_background_completions_into_input, AGENT_NOTIFICATION_EMPTY_RESULT,
+    clear_background_completion_marks_for_session, AGENT_NOTIFICATION_EMPTY_RESULT,
 };
 pub use misc_tools::{
     assess_turn, user_named_model,
@@ -148,7 +147,7 @@ pub use misc_tools::{
     reap_orphaned_agents, stop_agent_for_session, wait_for_agent_completions, AgentCompletion,
     AgentStopOutcome, StopReason,
     ConfigInput, ConfigOutput, ConfigValue,
-    AGENT_MESSAGE_STATUS, AGENT_STALLED_STATUS, AGENT_STARVED_STATUS, provider_error_class_from_completion,
+    AGENT_MESSAGE_STATUS, AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
     provider_error_class_metadata,
 };
 pub use misc_tools::push_notification::{

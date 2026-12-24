@@ -127,13 +127,13 @@ pub use self::completion::{
     register_agent_completion_channel, wait_for_agent_completions,
     wait_for_agent_completions_cancellable, AgentCompletion, AGENT_MESSAGE_STATUS,
     AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
-    provider_error_class_from_completion, provider_error_class_metadata,
+    provider_error_class_metadata,
 };
 pub(crate) use self::completion::{BackgroundTaskSession, background_task_session_id, wait_for_next_agent_completions};
 pub(crate) use self::completion::{hand_agent_to_background, MainMessageReceipt};
 #[cfg(test)]
 pub(crate) use self::completion::{
-    clear_agent_completion_channel_for_tests, inject_completion_for_tests,
+    clear_agent_completion_channel_for_tests,
     lock_completion_store_for_tests, publish_agent_completion_for_tests,
 };
 pub(crate) use self::manifest::{
@@ -2270,7 +2270,7 @@ fn zo_pids_in_ps_listing(listing: &str) -> std::collections::HashSet<u32> {
 // NOTE: there is deliberately no "steer every running agent" broadcast here.
 // A mid-turn user message is addressed to the MAIN conversation (CC parity);
 // reaching a specific agent is an explicit act — the agents viewer's message
-// box (Alt+A → m → `send_agent_message`) or the model relaying via
+// box (Alt+A → m → `send_agent_message_for_session`) or the model relaying via
 // `SendMessage`. The old broadcast made workers act on asides meant for the
 // main model (live report: a model-choice remark steered a running agent).
 

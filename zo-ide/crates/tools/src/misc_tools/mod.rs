@@ -80,7 +80,7 @@ pub use agent_tools::{
     mark_background_agent, runs_on_the_helper_model,
     background_task_completion, notify_background_task_completion,
     live_pane_children, PaneChildChannel,
-    parent_session_belongs, provider_error_class_from_completion, provider_error_class_metadata,
+    parent_session_belongs, provider_error_class_metadata,
     reap_orphaned_agents, register_agent_completion_channel,
     stop_agent_for_session, wait_for_agent_completions,
     AgentCompletion, AgentStopOutcome, StopReason, AGENT_MESSAGE_STATUS,
@@ -3045,7 +3045,7 @@ fn steer_receipt_response(
     to_pretty_json(response)
 }
 
-/// Outcome of a host-initiated agent send ([`send_agent_message`]), shaped for
+/// Outcome of a host-initiated agent send ([`send_agent_message_for_session`]), shaped for
 /// direct display (the Alt+A viewer's footer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentSendOutcome {
@@ -3073,41 +3073,16 @@ pub enum AgentSendOutcome {
 /// the resumed agent's builtin toolset does not depend on it.
 /// `parent_permission_mode` is the host session's active mode — a resume
 /// re-clamps to it, so the fresh-spawn clamp is not escapable via the viewer.
-#[must_use]
-pub fn send_agent_message(
-    registry: &std::sync::Arc<agent_tools::AgentRegistry>,
-    target: &str,
-    message: &str,
-    parent_permission_mode: Option<runtime::PermissionMode>,
-) -> AgentSendOutcome {
-    send_agent_message_scoped(registry, target, message, None, parent_permission_mode)
-}
-
-/// Session-strict host send for the agents viewer. Unlike the model-facing
-/// tool, a human selects a concrete row that was filtered to one foreground
-/// session, so a race or forged id must not cross that ownership boundary.
+///
+/// Session-strict, unlike the model-facing tool: a human selects a concrete row
+/// that was filtered to one foreground session, so a race or forged id must not
+/// cross that ownership boundary.
 #[must_use]
 pub fn send_agent_message_for_session(
     registry: &std::sync::Arc<agent_tools::AgentRegistry>,
     target: &str,
     message: &str,
     session_id: &str,
-    parent_permission_mode: Option<runtime::PermissionMode>,
-) -> AgentSendOutcome {
-    send_agent_message_scoped(
-        registry,
-        target,
-        message,
-        Some(session_id),
-        parent_permission_mode,
-    )
-}
-
-fn send_agent_message_scoped(
-    registry: &std::sync::Arc<agent_tools::AgentRegistry>,
-    target: &str,
-    message: &str,
-    session_id: Option<&str>,
     parent_permission_mode: Option<runtime::PermissionMode>,
 ) -> AgentSendOutcome {
     let message = message.trim();
@@ -3124,13 +3099,11 @@ fn send_agent_message_scoped(
         .label
         .clone()
         .unwrap_or_else(|| manifest.name.clone());
-    if session_id.is_some()
-        && !agent_tools::parent_session_belongs(
-            manifest.parent_session_id.as_deref(),
-            session_id,
-            false,
-        )
-    {
+    if !agent_tools::parent_session_belongs(
+        manifest.parent_session_id.as_deref(),
+        Some(session_id),
+        false,
+    ) {
         return AgentSendOutcome::NotOwned { name };
     }
     if manifest.status == "running" {
@@ -3171,51 +3144,6 @@ fn send_agent_message_scoped(
             error: error.to_string(),
         },
     }
-}
-
-/// Drain terminal background-agent completions belonging to `session_id`,
-/// clearing their background marks. Hosts WITHOUT an idle re-injection pump
-/// (serve — the interactive REPL consumes the completion channel instead)
-/// sweep this at the next turn boundary and fold the results into the turn
-/// input via [`fold_background_completions_into_input`], so a detached
-/// agent's answer is never lost. Agents stamped with a different (or no)
-/// session are left marked for their own host to consume.
-#[must_use]
-pub fn drain_background_completions_for_session(
-    registry: &agent_tools::AgentRegistry,
-    session_id: &str,
-) -> Vec<AgentCompletion> {
-    let mut drained = Vec::new();
-    for agent_id in agent_tools::background_agent_ids_snapshot() {
-        let belongs_to_session = match agent_tools::background_task_session_id(&agent_id) {
-            agent_tools::BackgroundTaskSession::Session(task_session_id) => {
-                task_session_id == session_id
-            }
-            agent_tools::BackgroundTaskSession::Unstamped => false,
-            agent_tools::BackgroundTaskSession::NotTask => {
-                manifest_by_id(registry, &agent_id).is_some_and(|manifest| {
-                    manifest.parent_session_id.as_deref() == Some(session_id)
-                        && matches!(manifest.status.as_str(), "completed" | "failed")
-                })
-            }
-        };
-        if !belongs_to_session {
-            continue;
-        }
-        let Some(completion) = agent_tools::wait_for_agent_completions(
-            std::slice::from_ref(&agent_id),
-            std::time::Duration::ZERO,
-        )
-        .into_iter()
-        .find(|completion| {
-            completion.agent_id == agent_id && completion.status != "still_running"
-        }) else {
-            continue;
-        };
-        clear_background_agent(&agent_id);
-        drained.push(completion);
-    }
-    drained
 }
 
 /// Retire every background-completion delivery claim owned by `session_id`.
@@ -3293,12 +3221,11 @@ pub fn agent_terminal_summary(status: &str, error: Option<&str>) -> String {
     }
 }
 
-/// The ONE header every background-agent notification leads with, in every
-/// host: the interactive mid-turn fold, the interactive idle follow-up turn,
-/// and the headless/serve turn-boundary sweep below. It names the agent's NAME
-/// and its ID (either one addresses it) and carries the continuation hint, so
-/// the model reaches for a context-preserving resume instead of re-spawning
-/// and re-explaining the task.
+/// The ONE header every background-agent notification leads with, whether it
+/// joins the running turn or opens a follow-up turn of an idle session. It names
+/// the agent's NAME and its ID (either one addresses it) and carries the
+/// continuation hint, so the model reaches for a context-preserving resume
+/// instead of re-spawning and re-explaining the task.
 #[must_use]
 pub fn background_agent_notification_header(
     agent_id: &str,
@@ -3321,49 +3248,6 @@ pub fn background_agent_notification_header(
          follow up without losing its context, use SendMessage with that id/name as `to` to \
          continue this agent]"
     )
-}
-
-/// Render drained background completions plus the user's input as ONE turn
-/// input — each completion leads with the same
-/// [`background_agent_notification_header`] the interactive re-injection uses,
-/// so the model reads byte-identical framing on every host. Pure, for
-/// testability.
-#[must_use]
-pub fn fold_background_completions_into_input(
-    completions: &[AgentCompletion],
-    input: &str,
-) -> String {
-    if completions.is_empty() {
-        return input.to_string();
-    }
-    let mut sections = Vec::with_capacity(completions.len() + 1);
-    for completion in completions {
-        let body = completion
-            .result
-            .as_deref()
-            .map(str::trim)
-            .filter(|result| !result.is_empty())
-            .or_else(|| {
-                (completion.status != "completed")
-                    .then(|| completion.error.as_deref().map(str::trim))
-                    .flatten()
-                    .filter(|error| !error.is_empty())
-            })
-            .unwrap_or(AGENT_NOTIFICATION_EMPTY_RESULT);
-        sections.push(format!(
-            "{header}\n{body}",
-            header = background_agent_notification_header(
-                &completion.agent_id,
-                &completion.name,
-                &completion.status,
-                completion.error.as_deref(),
-                completion.run,
-            ),
-            body = core_types::text::elide_middle(body, AGENT_RESULT_RELAY_CHARS),
-        ));
-    }
-    sections.push(input.to_string());
-    sections.join("\n\n---\n\n")
 }
 
 /// The manifest for one agent id, read straight from its store path (no

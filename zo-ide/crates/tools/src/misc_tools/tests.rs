@@ -1370,10 +1370,12 @@ fn blocking_agent_timeout_detaches_and_delivers_completion_once() {
         ),
         "duplicate publication must not enqueue a second completion"
     );
-    let delivered = super::drain_background_completions_for_session(&test_registry(), "timeout-session");
-    assert_eq!(delivered.len(), 1);
-    assert_eq!(delivered[0].result.as_deref(), Some("late result"));
-    assert!(super::drain_background_completions_for_session(&test_registry(), "timeout-session").is_empty());
+    let stored = super::wait_for_agent_completions(
+        std::slice::from_ref(&manifest.agent_id),
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(stored[0].result.as_deref(), Some("late result"), "the pump reads the answer from the store");
+    super::clear_background_agent(&manifest.agent_id);
 
     match prior_store {
         Some(value) => std::env::set_var("ZO_AGENT_STORE", value),
@@ -1387,8 +1389,7 @@ fn resolve_option_choice_no_options_returns_trimmed() {
     assert_eq!(resolve_option_choice("  answer  ", &[]), "answer");
 }
 
-// --- serve background-completion sweep (drain + fold) ---
-
+/// An agent's record in the test store: its id, its session and how it stands.
 fn write_manifest_for_drain(dir: &std::path::Path, id: &str, session: &str, status: &str) {
     let manifest = serde_json::json!({
         "agentId": id,
@@ -1407,67 +1408,6 @@ fn write_manifest_for_drain(dir: &std::path::Path, id: &str, session: &str, stat
         serde_json::to_string(&manifest).expect("manifest json"),
     )
     .expect("write manifest");
-}
-
-/// The serve-side sweep must take EXACTLY this session's terminal background
-/// agents — clearing their marks — and leave other sessions' agents and
-/// still-running agents marked for their own hosts.
-#[test]
-fn drain_background_completions_sweeps_only_this_sessions_terminal_agents() {
-    let _guard = env_lock();
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("time should be after epoch")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("zo-drain-{}-{unique}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("store dir");
-    let prior_store = std::env::var_os("ZO_AGENT_STORE");
-    std::env::set_var("ZO_AGENT_STORE", &dir);
-
-    let mine = format!("bg-mine-{unique}");
-    let other = format!("bg-other-{unique}");
-    let running = format!("bg-running-{unique}");
-    write_manifest_for_drain(&dir, &mine, "sess-me", "completed");
-    write_manifest_for_drain(&dir, &other, "sess-other", "completed");
-    write_manifest_for_drain(&dir, &running, "sess-me", "running");
-    for (id, result) in [(&mine, "the answer"), (&other, "not yours"), (&running, "partial")] {
-        super::mark_background_agent(id.clone());
-        super::agent_tools::inject_completion_for_tests(super::AgentCompletion {
-            agent_id: id.clone(),
-            name: id.clone(),
-            status: "completed".to_string(),
-            result: Some(result.to_string()),
-            structured: None,
-            error: None,
-            run: HelperRun::default(),
-        });
-    }
-
-    let drained = super::drain_background_completions_for_session(&test_registry(), "sess-me");
-
-    assert_eq!(drained.len(), 1, "exactly this session's terminal agent");
-    assert_eq!(drained[0].agent_id, mine);
-    assert_eq!(drained[0].result.as_deref(), Some("the answer"));
-    assert!(
-        !super::is_background_agent(&mine),
-        "a drained completion clears its mark"
-    );
-    assert!(
-        super::is_background_agent(&other),
-        "another session's agent stays marked for its own host"
-    );
-    assert!(
-        super::is_background_agent(&running),
-        "a still-running manifest is not swept even with a store entry"
-    );
-
-    super::clear_background_agent(&other);
-    super::clear_background_agent(&running);
-    match prior_store {
-        Some(value) => std::env::set_var("ZO_AGENT_STORE", value),
-        None => std::env::remove_var("ZO_AGENT_STORE"),
-    }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Closing or replacing one interactive session retires all of ITS delivery
@@ -1514,15 +1454,17 @@ fn closing_a_session_clears_only_its_background_delivery_marks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A finished background command belongs to the session that started it: the
+/// pump asks this before it puts the output into a conversation.
 #[test]
-fn drain_background_task_completion_waits_for_its_session() {
+fn a_finished_background_command_belongs_to_the_session_that_started_it() {
     // This publishes to the same process-wide channel the timeout test owns.
     let _guard = env_lock();
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time should be after epoch")
         .as_nanos();
-    let task_id = format!("task-session-drain-{unique}");
+    let task_id = format!("task-session-{unique}");
     super::notify_background_task_completion(
         task_id.clone(),
         "completed",
@@ -1531,87 +1473,20 @@ fn drain_background_task_completion_waits_for_its_session() {
     );
 
     assert!(
-        super::drain_background_completions_for_session(&test_registry(), "session-b").is_empty(),
+        !super::background_completion_matches_session(&task_id, "session-b"),
         "another session must not consume the completion"
     );
     assert!(
         super::is_background_agent(&task_id),
-        "the matching session may still drain the queued completion"
+        "the matching session may still take the queued completion"
     );
+    assert!(super::background_completion_matches_session(&task_id, "session-a"));
 
-    let drained = super::drain_background_completions_for_session(&test_registry(), "session-a");
-    assert_eq!(drained.len(), 1);
-    assert_eq!(drained[0].agent_id, task_id);
-    let (body, notice) = runtime::background_log::split_completion_notice(drained[0].result.as_deref().unwrap());
+    let stored = super::wait_for_agent_completions(std::slice::from_ref(&task_id), std::time::Duration::ZERO);
+    let (body, notice) = runtime::background_log::split_completion_notice(stored[0].result.as_deref().unwrap());
     assert_eq!(body.trim(), "session-a result");
     assert!(notice.unwrap().contains(&task_id));
-    assert!(!super::is_background_agent(&drained[0].agent_id));
-}
-
-#[test]
-fn fold_background_completions_points_at_send_message_and_keeps_input_last() {
-    // Empty sweep: the input passes through untouched.
-    assert_eq!(
-        super::fold_background_completions_into_input(&[], "just the prompt"),
-        "just the prompt"
-    );
-
-    let completion = |id: &str, status: &str, result: Option<&str>, error: Option<&str>| {
-        super::AgentCompletion {
-            agent_id: id.to_string(),
-            name: format!("name-{id}"),
-            status: status.to_string(),
-            result: result.map(str::to_string),
-            structured: None,
-            error: error.map(str::to_string),
-            run: HelperRun::default(),
-        }
-    };
-    let folded = super::fold_background_completions_into_input(
-        &[
-            completion("a1", "completed", Some("found 3 bugs"), None),
-            completion("a2", "failed", None, Some("time budget")),
-        ],
-        "and my next question",
-    );
-    // Every section names BOTH addresses (name and id) and carries the one
-    // continuation hint shared with the interactive re-injection header.
-    assert!(folded.contains("`name-a1` (id: a1) finished"), "{folded}");
-    assert!(
-        folded.contains("use SendMessage with that id/name as `to` to continue this agent"),
-        "{folded}"
-    );
-    assert!(folded.contains("found 3 bugs"), "{folded}");
-    assert!(
-        folded.contains("`name-a2` (id: a2) failed: time budget"),
-        "{folded}"
-    );
-    assert!(
-        folded.ends_with("and my next question"),
-        "the user's input stays last: {folded}"
-    );
-
-    // A stop with NOTHING to show still produces a full notification section —
-    // silence used to leave the model believing the agent was still running.
-    let empty = super::fold_background_completions_into_input(
-        &[completion("a3", "stopped", None, Some("cancelled by foreground turn"))],
-        "next",
-    );
-    assert!(
-        empty.contains("`name-a3` (id: a3) was stopped by user"),
-        "{empty}"
-    );
-    assert!(empty.contains("cancelled by foreground turn"), "{empty}");
-
-    let silent = super::fold_background_completions_into_input(
-        &[completion("a4", "completed", None, None)],
-        "next",
-    );
-    assert!(silent.contains("`name-a4` (id: a4) finished"), "{silent}");
-    assert!(
-        silent.contains(super::AGENT_NOTIFICATION_EMPTY_RESULT),
-        "{silent}"
-    );
+    super::clear_background_agent(&task_id);
 }
 
 /// CC's summary grammar: `finished` / `failed: {err}` / `was stopped by user`
