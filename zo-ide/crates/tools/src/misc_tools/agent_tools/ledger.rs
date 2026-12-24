@@ -28,10 +28,12 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
+    /// The model a launch names: for zo the route's, and else the call's own.
+    /// Both stand only where the person named a model in this turn, and theirs
+    /// is the one that runs, as it is off the ledger.
     pub(crate) fn model(&self, input: &AgentInput) -> Option<String> {
-        input.model.clone().or_else(|| {
-            if self.agent.as_deref().unwrap_or("zo") == "zo" { input.route_model.clone() } else { None }
-        })
+        let zo_agent = self.agent.as_deref().unwrap_or("zo") == "zo";
+        input.route_model.clone().filter(|_| zo_agent).or_else(|| input.model.clone())
     }
 
     pub(crate) fn effective_effort(&self, input: &AgentInput, model: Option<&str>) -> Option<String> {

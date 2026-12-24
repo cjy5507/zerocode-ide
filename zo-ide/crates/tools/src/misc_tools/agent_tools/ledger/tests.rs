@@ -1143,6 +1143,26 @@ fn effective_effort_forwards_clamped_pinned_route_effort_for_zo_only() {
     assert_eq!(launch.effective_effort(&input, Some("gemini-3-flash")), None);
 }
 
+/// The person's word in this turn is the model that runs, over the one the
+/// call asked for; another CLI's launch keeps the call's own.
+#[test]
+fn a_launch_runs_the_model_the_person_named_over_the_calls() {
+    let mut input: AgentInput = serde_json::from_value(json!({
+        "description": "audit",
+        "prompt": "inspect module",
+        "model": "asked-model"
+    }))
+    .expect("agent input");
+    let codex = Launch {
+        agent: Some("codex".to_string()),
+        ..Launch::default()
+    };
+    assert_eq!(Launch::default().model(&input).as_deref(), Some("asked-model"));
+    input.route_model = Some("named-model".to_string());
+    assert_eq!(Launch::default().model(&input).as_deref(), Some("named-model"));
+    assert_eq!(codex.model(&input).as_deref(), Some("asked-model"));
+}
+
 #[test]
 fn read_only_roles_and_non_git_dirs_default_to_shared_worktree() {
     for role in ["code-reviewer", "Explore", "Plan", "deep-research", "research", "verifier"] {

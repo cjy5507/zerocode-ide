@@ -1407,7 +1407,7 @@ where
     if let Some(effort) = route_effort.filter(|_| route_is_person_pin) {
         thinking_budget_tokens = Some(effort.preset_budget_tokens());
     }
-    let requested_model = if input.launch.selected { input.launch.model(&input) } else { requested_agent_model(
+    let requested_model = if input.launch.selected { input.model.clone().or_else(|| input.launch.model(&input)) } else { requested_agent_model(
         input.model.as_deref(),
         custom_agent
             .as_ref()
