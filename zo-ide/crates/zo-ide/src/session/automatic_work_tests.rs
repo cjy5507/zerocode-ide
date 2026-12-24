@@ -326,6 +326,27 @@ fn unknown_scheduled_outcome_blocks_future_automation_after_reload() {
     assert!(executor.block_on(provider.captured_requests()).is_empty());
 }
 
+/// The person's next message renews the budget unattended turns run on; a line
+/// the window opened a turn with does not.
+#[test]
+fn the_persons_next_message_renews_the_unattended_budget() {
+    if isolated_process("the_persons_next_message_renews_the_unattended_budget") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::ReadOnly);
+    session.autonomy.record_usage(u64::MAX, 1).unwrap();
+    assert!(session.autonomy.exhaustion().is_some());
+
+    session.mark_notice_turn();
+    executor.block_on(run_streaming_text_turn(&mut session)).unwrap();
+    assert!(session.autonomy.exhaustion().is_some(), "the window's line renewed the budget");
+
+    executor.block_on(run_streaming_text_turn(&mut session)).unwrap();
+    assert_eq!(session.autonomy.exhaustion(), None);
+}
+
 /// One turn of `messages` messages, recorded the way a turn is: the tools work
 /// inside an open checkpoint, which is then bound to the turn's messages.
 fn record_turn(session: &mut PlainSession, messages: u32, work: impl FnOnce(&tools::GlobalToolRegistry)) {

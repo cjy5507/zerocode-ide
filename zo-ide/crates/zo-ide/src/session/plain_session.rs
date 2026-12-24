@@ -198,7 +198,7 @@ pub struct PlainSession {
     resumed: bool,
     /// 트랜스크립트 옆 sidecar에 사는 host 진행 원장. 대화 압축과 수명이
     /// 분리돼 있고 `/resume`은 같은 session path로 이것까지 되찾는다.
-    autonomy: Autonomy,
+    pub(super) autonomy: Autonomy,
     /// 도는 도구를 끊는 신호. 호스트가 쥐고 있고 **매 턴** 런타임에 다시
     /// 심는다 — 런타임을 다시 세우면(모델·권한 전환) 심어둔 것이 함께
     /// 사라져서, 한 번만 심으면 Esc 가 조용히 다시 죽는다.
@@ -1820,6 +1820,11 @@ impl PlainSession {
                 super::task_continuity::controller_standing(autonomy, label)
             })
         };
+        if origin == TurnOrigin::Person {
+            if let Err(error) = self.autonomy.renew_session_budget() {
+                eprintln!("[zo] the unattended budget could not be saved: {error}");
+            }
+        }
         if let Some(text) = held {
             let _ = block_tx
                 .send(RenderBlock::System {
@@ -2434,10 +2439,23 @@ impl PlainSession {
         self.autonomy.goal.is_running()
     }
 
+    /// The reason the session's budget is spent, once what ran on it is
+    /// paused; `None` while some is left. A loop is told here: neither its
+    /// dispatch nor its receipt has a line for this pause.
+    fn pause_on_spent_budget(&mut self) -> Result<Option<String>, String> {
+        let Some(reason) = self.autonomy.exhaustion() else {
+            return Ok(None);
+        };
+        self.autonomy.goal.pause_for_session_limit(&reason)?;
+        if self.autonomy.loops.pause_for_session_limit(&reason)? {
+            self.autonomy_notices
+                .push(format!("loop: paused · {reason} · /loop resume to keep going"));
+        }
+        Ok(Some(reason))
+    }
+
     pub fn dispatch_goal_turn(&mut self) -> Result<Option<GoalTurn>, String> {
-        if let Some(reason) = self.autonomy.exhaustion() {
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
+        if self.pause_on_spent_budget()?.is_some() {
             self.sync_goal_reminder();
             return Ok(None);
         }
@@ -2467,13 +2485,11 @@ impl PlainSession {
         self.autonomy
             .record_usage(usage.0, usage.1)
             .map_err(|error| error.to_string())?;
-        if let Some(reason) = self.autonomy.exhaustion() {
-            // A run still going stops here on the session's budget: its line
-            // says so, not the status from a moment before (t-122771).
-            let was_running = self.autonomy.goal.is_running();
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
-            if let Some(line) = was_running.then(|| self.autonomy.goal.stop_line()).flatten() {
+        // A run still going stops here on the session's budget: its line says
+        // so, not the status from a moment before (t-122771).
+        let was_running = self.autonomy.goal.is_running();
+        if self.pause_on_spent_budget()?.is_some() && was_running {
+            if let Some(line) = self.autonomy.goal.stop_line() {
                 result = line;
             }
         }
@@ -2506,7 +2522,17 @@ impl PlainSession {
                 | commands::LoopCommand::StartWatch { .. }
                 | commands::LoopCommand::StartUntil { .. }
         );
+        let goes_on = starts
+            || matches!(
+                command,
+                commands::LoopCommand::RunNow { .. } | commands::LoopCommand::Resume { .. }
+            );
         let notice = self.autonomy.loops.apply(command, now_unix_ms(), &self.cwd)?;
+        if goes_on {
+            self.autonomy
+                .renew_session_budget()
+                .map_err(|error| error.to_string())?;
+        }
         Ok(
             if starts
                 && self.autonomy.loops.newest_allows_writes() == Some(false)
@@ -2554,9 +2580,7 @@ impl PlainSession {
 
     pub fn dispatch_loop_turn(&mut self) -> Result<Option<LoopTurn>, String> {
         self.adopt_wakeups()?;
-        if let Some(reason) = self.autonomy.exhaustion() {
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
+        if self.pause_on_spent_budget()?.is_some() {
             return Ok(None);
         }
         let turn = self.autonomy.loops.dispatch_due(now_unix_ms(), &self.cwd)?;
@@ -2620,10 +2644,7 @@ impl PlainSession {
         self.autonomy
             .record_usage(usage.0, usage.1)
             .map_err(|error| error.to_string())?;
-        if let Some(reason) = self.autonomy.exhaustion() {
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
-        }
+        self.pause_on_spent_budget()?;
         Ok(result)
     }
 
@@ -2670,9 +2691,7 @@ impl PlainSession {
             return Ok(None);
         };
         let now = now_unix_ms();
-        if let Some(reason) = self.autonomy.exhaustion() {
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
+        if let Some(reason) = self.pause_on_spent_budget()? {
             return match crate::autonomy::crons::first_due(&registry, now) {
                 Some(id) => Err(format!(
                     "{} {id} is due but {reason}",
@@ -2710,10 +2729,7 @@ impl PlainSession {
         self.autonomy
             .record_usage(receipt.output_tokens, receipt.active_millis)
             .map_err(|error| error.to_string())?;
-        if let Some(reason) = self.autonomy.exhaustion() {
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
-        }
+        self.pause_on_spent_budget()?;
         let graph_status = if turn.workflow.is_some() {
             let status = self.last_scheduled_workflow_status.take();
             let blocked = status.as_deref().is_none_or(|status| status == "blocked");

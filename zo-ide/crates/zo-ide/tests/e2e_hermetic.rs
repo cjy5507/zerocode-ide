@@ -2043,6 +2043,39 @@ async fn e2e_a_spent_budget_says_why_and_the_persons_start_or_resume_goes_on() {
     assert!(layout.cwd.join("gate-ran").exists(), "the resumed goal's gate never ran:\n{capture}");
 }
 
+/// A loop goes on after the session's budget is spent: it says why it stopped,
+/// and `/loop resume` renews the budget as `/goal resume` does. The resume
+/// answered "resumed" and the next dispatch paused the loop again, for the rest
+/// of the session, with no word about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_loop_the_spent_budget_paused_says_why_and_goes_on_when_resumed() {
+    let layout = Layout::new();
+    let service = MockAnthropicService::spawn()
+        .await
+        .expect("start loop mock service");
+    let mut run = PtyRun::spawn_with_env(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        &service.base_url(),
+        &interactive_args(),
+        &[("ZO_AUTONOMY_MAX_CONTINUATIONS", "1")],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"/loop 3 PARITY_SCENARIO:streaming_text echo hi\r")
+        .expect("start fixed loop");
+    let paused = run.wait_for(
+        "loop: paused · session continuation limit reached (1/1) · /loop resume to keep going",
+        TEST_TIMEOUT,
+    );
+    run.send(b"/loop resume\r").expect("type the resume");
+    run.wait_for_after("runs 3/50", paused, TEST_TIMEOUT);
+    let _ = run.finish();
+    assert_mock_http_contract(&service.captured_requests().await, 3);
+}
+
 /// A prompt named on the command line is the person's words, never a
 /// command: one that starts with `/goal` reaches the model as text and
 /// starts no goal — a worker or headless run whose brief opens with it does
