@@ -705,7 +705,7 @@ struct StructuredOutputResult {
 // --- run_* entry points ---
 
 pub(crate) fn run_skill(input: SkillInput, ctx: &ToolContext) -> Result<String, ToolError> {
-    let output = skill_tools::execute_skill(input)?;
+    let output = skill_tools::execute_skill_at(input, &tool_cwd(ctx))?;
     let text = to_pretty_json(&output)?;
     ctx.note_artifact_skill_read(std::path::Path::new(&output.path));
     if let Some(cwd) = graded_turn(ctx) {

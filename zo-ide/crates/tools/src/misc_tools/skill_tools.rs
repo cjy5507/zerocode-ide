@@ -187,10 +187,10 @@ pub(crate) fn execute_skill(input: SkillInput) -> Result<SkillOutput, ToolError>
 
 /// [`execute_skill`], against a named working directory.
 ///
-/// The catalog is discovered from a directory, and the two callers that hand
-/// one in — `skill_search` and `skill_load` — have already discovered theirs
-/// from the tool context's. Resolving against the process's instead would
-/// rank a skill found in one project and load one found in another.
+/// The catalog is discovered from a directory, and the callers that hand one
+/// in — the skill tools — know the tool context's. Resolving against the
+/// process's instead would rank a skill found in one project and load one
+/// found in another.
 pub(crate) fn execute_skill_at(input: SkillInput, cwd: &Path) -> Result<SkillOutput, ToolError> {
     // A range rides in the name — `computer-use#L476-L1070` (t-116290) — and
     // is read off it only when no skill answers to the whole name, so a skill
@@ -251,7 +251,7 @@ fn find_skill(skill: &str, cwd: &Path) -> Result<FoundSkill, ToolError> {
                     });
                 }
             }
-            return Err(ToolError::NotFound(format!("unknown skill: {name}")));
+            resolve_skill_path(&installed_name(name, cwd)?, cwd)?
         }
         Err(error) => return Err(error),
     };
@@ -262,6 +262,21 @@ fn find_skill(skill: &str, cwd: &Path) -> Result<FoundSkill, ToolError> {
         )));
     }
     Ok(FoundSkill { name: resolved.name, path: resolved.path.display().to_string(), origin: resolved.origin, body })
+}
+
+/// The installed skill `asked` means once case and separators are set aside;
+/// for a name nothing answers to, a refusal that says the closest ones.
+fn installed_name(asked: &str, cwd: &Path) -> Result<String, ToolError> {
+    use runtime::skill_rank::{resolve_skill_names, NameMatch};
+    let names: Vec<String> = runtime::discover_all_skills(cwd).into_iter().map(|skill| skill.name).collect();
+    match resolve_skill_names(&[asked.to_string()], &names).pop() {
+        Some(NameMatch::Found(name)) => Ok(name),
+        Some(NameMatch::Unknown { suggestions, .. }) if !suggestions.is_empty() => Err(ToolError::NotFound(format!(
+            "unknown skill: {asked}. Closest installed: {}",
+            suggestions.join(", ")
+        ))),
+        _ => Err(ToolError::NotFound(format!("unknown skill: {asked}"))),
+    }
 }
 
 /// The range `offset` and `limit` ask, `None` when neither is given.
@@ -1184,6 +1199,29 @@ mod tests {
             "a search with no task is a call that asked nothing"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `Skill` takes a name whatever its separators, a range on it included,
+    /// and answers a typo with the name it was probably meant to be.
+    #[test]
+    fn a_skill_is_loaded_by_a_name_with_other_separators_and_a_typo_is_told_the_closest() {
+        let (root, cwd) = project_with_skills(&[("zq-flow", "zqflow things"), ("zqreport", "zqreport things")]);
+        let load = |skill: &str| {
+            execute_skill_at(SkillInput { skill: skill.to_string(), args: None, offset: None, limit: None }, &cwd)
+        };
+        let spelled: Vec<Option<String>> =
+            ["ZQ Flow", "/zq_flow", "zq flow#L1-L2"].map(|asked| load(asked).ok().map(|output| output.name)).to_vec();
+        let typo = load("zqfloww").expect_err("no such skill").to_string();
+        // A name nothing on any machine is a substring of, or a typo away from.
+        let nothing = load("qqqqqqqqqqqqqqqq").expect_err("no such skill").to_string();
+        // The tool looks from the folder of the turn that calls it, as the search does.
+        let ctx = crate::tests::tool_context_outside_cwd_windows().with_cwd(&cwd);
+        let called = crate::execute_tool(&ctx, "Skill", &serde_json::json!({"skill": "zqreport"}));
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(spelled, vec![Some("zq-flow".to_string()); 3]);
+        assert!(called.is_ok(), "{called:?}");
+        assert!(typo.contains("unknown skill: zqfloww") && typo.contains("zq-flow"), "{typo}");
+        assert!(nothing.contains("unknown skill: qqqqqqqqqqqqqqqq") && !nothing.contains("Closest"), "{nothing}");
     }
 
     /// (c) `skill_load` matches a name whatever its case and separators, and
