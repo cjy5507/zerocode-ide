@@ -341,8 +341,7 @@ void main() {
         'url': mcpServer.url(),
         'authToken': 'mcp-secret-token',
       });
-      expect(saved['mcpCount'], 1);
-      expect(saved['mcpToolCount'], 1);
+      expect((saved['servers'] as List).single['tools'], hasLength(1));
       expect((saved['server'] as Map)['hasAuth'], isTrue);
       expect(jsonEncode(saved), isNot(contains('mcp-secret-token')));
 
@@ -384,8 +383,7 @@ void main() {
 
       // Toggle off and delete.
       final toggled = await post(direct, {'action': 'mcpToggle', 'id': 'docs', 'enabled': false});
-      expect(toggled['mcpCount'], 0);
-      expect(toggled['mcpToolCount'], 0);
+      expect((toggled['servers'] as List).single['enabled'], isFalse);
       final deleted = await post(direct, {'action': 'mcpDelete', 'id': 'docs'});
       expect(deleted['servers'], isEmpty);
     });
@@ -460,7 +458,7 @@ void main() {
         refreshPageOpen: () {},
       );
       expect(mcpReply.status, 200);
-      expect((mcpReply.value as Map)['mcpCount'], 1);
+      expect((mcpReply.value as Map)['servers'], hasLength(1));
       expect(pcSent, isEmpty, reason: 'MCP config must never be forwarded to PC');
 
       final imapStatus = await router.apply(

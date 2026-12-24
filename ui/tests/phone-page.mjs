@@ -11764,8 +11764,6 @@ export async function testPhonePage(browser, ok) {
         inCall: false,
         hasCall: false,
         automation: true,
-        mcpCount: 1,
-        imapEmail: "dev@example.com",
         tools: [
           {
             group: "comms",
@@ -11821,8 +11819,7 @@ export async function testPhonePage(browser, ok) {
         ok("paired IDE shows inline switch banner and 1-tap [data-switch-phone] switches to direct:claude",
           hintVisible && switchSmall.length === 0 &&
           selectCalls.length === 1 && selectCalls[0].body.agent === "direct:claude" &&
-          (await page.locator("[data-ide-phone-hint]").isHidden()) &&
-          (await page.locator('[data-open-hub]').getAttribute("data-hub-active")) === "true",
+          (await page.locator("[data-ide-phone-hint]").isHidden()),
           JSON.stringify({ hintVisible, switchSmall, selectCalls }));
 
         // 2b. Composer paste: plain text triggers zero DEVICE calls; synthetic PNG File attaches photo preview.

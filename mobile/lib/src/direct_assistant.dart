@@ -2224,10 +2224,6 @@ class DirectAssistantService extends ChangeNotifier {
     final session = tools;
     final appPlatform = _appAccessRefusal(requireGrant: false) == null ? _appAccessPlatform() : null;
     final appAccess = appPlatform != null && _book.automation == true ? appPlatform : null;
-    final enabledMcpCount = _mcpServers.where((s) => s.enabled).length;
-    final activeMcpToolCount = _mcpServers
-        .where((s) => s.enabled)
-        .fold<int>(0, (sum, s) => sum + s.tools.length);
     return {
       'automation': session.automation,
       'tools': permissionGroups(session),
@@ -2254,9 +2250,6 @@ class DirectAssistantService extends ChangeNotifier {
       if (appAccess != null && searchBrowser != null) 'searchApps': searchableApps,
       if (appAccess != null && runScreenTask != null) 'screenActions': true,
       if (appPlatform != null) 'gmail': _gmailState(),
-      'mcpCount': enabledMcpCount,
-      'mcpToolCount': activeMcpToolCount,
-      'imapEmail': _imapConfig?.email,
       'pcAvailable': _hasPcCapability,
       if (!_localResults && _hasPhoneCuDriver) 'screenTargets': _screenTargets,
       'screenTarget': ?_screenTarget,
@@ -3449,17 +3442,9 @@ class DirectAssistantService extends ChangeNotifier {
     }
   }
 
-  Map<String, Object?> _mcpSummary() {
-    final enabledMcpCount = _mcpServers.where((s) => s.enabled).length;
-    final activeMcpToolCount = _mcpServers
-        .where((s) => s.enabled)
-        .fold<int>(0, (sum, s) => sum + s.tools.length);
-    return {
-      'servers': [for (final s in _mcpServers) s.toJson()],
-      'mcpCount': enabledMcpCount,
-      'mcpToolCount': activeMcpToolCount,
-    };
-  }
+  Map<String, Object?> _mcpSummary() => {
+    'servers': [for (final s in _mcpServers) s.toJson()],
+  };
 
   Reply _mcpList() => _ok(null, _mcpSummary());
 

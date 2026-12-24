@@ -502,7 +502,6 @@ self.phoneAssistant = function phoneAssistant(context) {
         next.appAccess !== binding?.appAccess || next.gmail !== binding?.gmail ||
         next.direct !== binding?.direct || next.screenTarget !== binding?.screenTarget ||
         JSON.stringify(next.screenTargets) !== JSON.stringify(binding?.screenTargets);
-      const hubChanged = appChanged || next.mcpCount !== binding?.mcpCount || next.imapEmail !== binding?.imapEmail;
       const memoryChanged = next.remember !== binding?.remember;
       const hadStorage = canShowStorage();
       binding = next;
@@ -532,7 +531,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       }
       if (visible && memoryChanged && turns.length) draw();
       if (visible && (providersChanged || moved) && chosen()) paintIdeHint();
-      if (visible && hubChanged) updateHubBadge();
       if (moved && visible && ready()) void read();
     }
     if (told) {
@@ -1068,20 +1066,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     return node("div", "work-line work-nameplate", title, node("div", "work-nameplate-words", node("h2", "work-subheading", label)));
   }
 
-  function updateHubBadge() {
-    if (!hubBtn) return;
-    const active = (binding?.mcpCount ?? 0) > 0 || !!binding?.imapEmail;
-    hubBtn.dataset.hubActive = active ? "true" : "false";
-    let badge = hubBtn.querySelector(".work-hub-badge");
-    if (active && !badge) {
-      badge = node("span", "work-hub-badge");
-      badge.setAttribute("aria-hidden", "true");
-      hubBtn.append(badge);
-    } else if (!active && badge) {
-      badge.remove();
-    }
-  }
-
   function render() {
     home?.close();
     if (turns.length && sticky && log?.isConnected) readingPosition = sticky.position();
@@ -1129,20 +1113,18 @@ self.phoneAssistant = function phoneAssistant(context) {
         sheet(t("team.actions"), row(first), ...memoryRow(),
           ...[["team.edit", chooseTeam, "people"], ["team.profiles", home.edit, "edit"], ...rest].map(row));
       };
-      hubBtn = button("work-icon work-hub-btn work-chat-more", t("team.actions"), menu, "more", true);
+      hubBtn = button("work-icon work-chat-more", t("team.actions"), menu, "more", true);
       header.append(hubBtn);
     } else {
       for (const [word, run, glyph] of shortcuts) {
         const item = button("work-icon", t(word), run, glyph, true);
         if (glyph === "hub") {
           hubBtn = item;
-          item.classList.add("work-hub-btn");
           item.dataset.openHub = "true";
         }
         header.append(item);
       }
     }
-    updateHubBadge();
     root.append(header);
     accessBanner = node("div", "");
     accessBanner.hidden = true;
@@ -2206,13 +2188,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       dialog.open && !dialog.classList.contains("work-leaving") && body.isConnected);
     const sameHub = (s) => s === seq && isHubLive();
 
-    const syncCounts = ({ mcpCount, imapEmail }) => {
-      if (!binding) return;
-      if (typeof mcpCount === "number") binding.mcpCount = mcpCount;
-      if (typeof imapEmail === "string") binding.imapEmail = imapEmail;
-      if (visible) updateHubBadge();
-    };
-
     const syncBindingSkills = (list) => {
       if (!binding || !binding.direct || !Array.isArray(list)) return;
       binding.skills = list
@@ -2282,7 +2257,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (res.status === 200 && Array.isArray(res.value?.servers)) {
         mcpLoaded = true;
         mcpServers = res.value.servers;
-        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
       } else {
         mcpLoaded = true;
         mcpError = mcpErrorMessage(res.value?.error);
@@ -2328,7 +2302,6 @@ self.phoneAssistant = function phoneAssistant(context) {
         mcpAllowLan = false;
         mcpFormOpen = false;
         mcpError = "";
-        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
       } else {
         mcpError = mcpErrorMessage(res.value?.error);
       }
@@ -2352,7 +2325,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (res.status === 200 && res.value) {
         if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
         else mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, ...(res.value.server || {}), enabled: nextEnabled } : one);
-        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
       } else {
         mcpError = mcpErrorMessage(res.value?.error);
       }
@@ -2376,7 +2348,6 @@ self.phoneAssistant = function phoneAssistant(context) {
         if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
         else if (res.value.server) mcpServers = mcpServers.map((one) => one.id === srv.id ? res.value.server : one);
         else if (Array.isArray(res.value.tools)) mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, tools: res.value.tools } : one);
-        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
       } else {
         mcpError = mcpErrorMessage(res.value?.error);
       }
@@ -2399,7 +2370,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (res.status === 200) {
         if (Array.isArray(res.value?.servers)) mcpServers = res.value.servers;
         else mcpServers = mcpServers.filter((one) => one.id !== srv.id);
-        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
       } else {
         mcpError = mcpErrorMessage(res.value?.error);
       }
@@ -2430,7 +2400,6 @@ self.phoneAssistant = function phoneAssistant(context) {
               port: typeof res.value.port === "number" ? res.value.port : 993,
             }
           : { connected: false, email: "", host: "", port: 993 };
-        syncCounts({ imapEmail: imapState.connected ? imapState.email : "" });
       } else {
         emailError = emailErrorMessage(res.value?.error);
       }
@@ -2479,7 +2448,6 @@ self.phoneAssistant = function phoneAssistant(context) {
         emailPassword = "";
         emailView = "status";
         emailError = "";
-        syncCounts({ imapEmail: connectedEmail });
       } else {
         emailError = emailErrorMessage(res.value?.error);
       }
@@ -2505,7 +2473,6 @@ self.phoneAssistant = function phoneAssistant(context) {
         emailInbox = null;
         emailPreview = null;
         emailError = "";
-        syncCounts({ imapEmail: "" });
       } else {
         emailError = emailErrorMessage(res.value?.error);
       }

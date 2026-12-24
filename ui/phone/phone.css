@@ -2493,21 +2493,7 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   margin-top: 0;
 }
 .work-os-perm-actions > :is(.work-primary, .work-choice) { margin: 0; }
-/* Dedicated Tools & Connections workspace, header badge, and IDE switch cue. */
-.work-hub-btn {
-  position: relative;
-}
-.work-hub-badge {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  width: 8px;
-  height: 8px;
-  border-radius: var(--radius-pill);
-  background: var(--signal-ready-solid);
-  box-shadow: 0 0 0 2px var(--surface-abyss);
-  pointer-events: none;
-}
+/* Dedicated Tools & Connections workspace and IDE switch cue. */
 .work-ide-hint {
   display: flex;
   flex-wrap: wrap;
@@ -2717,7 +2703,6 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 .work-email-suffix {
   flex: 0 0 auto;
   padding: 0 var(--space-3) 0 var(--space-1);
-  color: var(--ink-muted);
   font: var(--type-label-13);
   white-space: nowrap;
   user-select: none;
