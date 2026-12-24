@@ -76,6 +76,17 @@ const CEF_SWITCH_USE_MOCK_KEYCHAIN: &str = "use-mock-keychain";
 /// The trigger of the 2026-10-11 crash was not traced; the usage description
 /// covers any other road that reaches the adapter.
 ///
+/// `PMProcessPriorityPolicy` is off so that an agent's tab that is kept awake
+/// ([`BrowserPane::stay_awake`]) is let run as well. With it on, Chromium's
+/// performance manager sets the priority of every page's process by whether
+/// the tab is on the screen, over what the tab itself says
+/// (`RenderProcessHostImpl::SetPriorityOverride`): an awake page kept the
+/// lowest one, 4 (measured 2026-12-25), at which the same piece of work took
+/// 2.39 s instead of 0.42 s on a Mac with little to do (2026-12-24). Off,
+/// `RenderProcessHostImpl` goes by its own older rule: a page nobody sees and
+/// no agent works on stays at the lowest, one that is seen, awake or playing
+/// something does not.
+///
 /// `MacAppCodeSignClone` is deliberately NOT in this list (t-20243). At every
 /// start Chromium copies the whole app bundle into the per-user `X` folder
 /// (`<bundle id>.code_sign_clone`) and hard-links the running executable into
@@ -88,7 +99,8 @@ const CEF_SWITCH_USE_MOCK_KEYCHAIN: &str = "use-mock-keychain";
 /// copies nothing runs are swept instead, once the window has painted
 /// (`code_sign_clone::sweep_after_first_paint`).
 const CEF_SWITCH_DISABLE_FEATURES: &str = "disable-features";
-const CEF_DISABLED_FEATURES: &str = "HttpsUpgrades,HttpsFirstBalancedMode,WebBluetooth";
+const CEF_DISABLED_FEATURES: &str =
+    "HttpsUpgrades,HttpsFirstBalancedMode,WebBluetooth,PMProcessPriorityPolicy";
 /// Chromium's own popup blocker is off, and the window keeps its rule in
 /// [`crate::cmd::browser::admit_popup`]: one window for one press. The blocker
 /// stops a window that no person's press asked for before `on_before_popup`
@@ -634,7 +646,8 @@ impl BrowserPane {
     /// the window — its timers, its frames, the priority of its process — or
     /// let it go again. What Playwright asks of every page it drives; Chromium
     /// counts such a tab as one being captured
-    /// (`EmulationHandler::SetFocusEmulationEnabled`).
+    /// (`EmulationHandler::SetFocusEmulationEnabled`). The priority follows only
+    /// while `PMProcessPriorityPolicy` is off ([`CEF_DISABLED_FEATURES`]).
     ///
     /// Chromium holds back what a page would play until somebody has looked at
     /// it, and an awake page counts as looked at: until a person does, its
@@ -3453,5 +3466,18 @@ mod tests {
                 "`{feature}` is not turned off in the engine's command line: {CEF_DISABLED_FEATURES}"
             );
         }
+    }
+
+    /// A tab that is kept awake is let run as fast as one that is seen: the
+    /// engine's performance manager, which goes by the screen alone, does not
+    /// set the priority of its process.
+    #[test]
+    fn the_engine_starts_without_the_policy_that_holds_an_awake_tab_at_the_lowest_priority() {
+        assert!(
+            CEF_DISABLED_FEATURES
+                .split(',')
+                .any(|feature| feature == "PMProcessPriorityPolicy"),
+            "an awake tab stays at the lowest priority: {CEF_DISABLED_FEATURES}"
+        );
     }
 }

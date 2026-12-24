@@ -10266,7 +10266,8 @@ mod tests {
     /// one named constant spells them.
     fn disabled_chromium_features(chromium: &str) -> Vec<&str> {
         chromium
-            .split_once("const CEF_DISABLED_FEATURES: &str = \"")
+            .split_once("const CEF_DISABLED_FEATURES: &str =")
+            .and_then(|(_, rest)| rest.split_once('"'))
             .and_then(|(_, rest)| rest.split_once("\";"))
             .map(|(list, _)| list.split(',').collect())
             .expect("the disabled-features constant")
