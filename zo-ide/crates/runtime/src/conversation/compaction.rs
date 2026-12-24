@@ -9,8 +9,6 @@
 //!   `CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS` env var and fall back to a
 //!   percentage of the model's context window.
 
-use decision_core::deep_lane::VerifierParse;
-
 use crate::session::{seal_orphan_tool_uses, ContentBlock, ConversationMessage, MessageRole};
 use crate::usage::TokenUsage;
 
@@ -123,14 +121,6 @@ const AUTO_COMPACTION_TAIL_MAX_TOKENS: u64 = 40_000;
 /// Env override for the preserved-tail token budget (`0` = legacy 4-message tail).
 const COMPACT_TAIL_TOKENS_ENV: &str = "ZO_COMPACT_TAIL_TOKENS";
 
-/// P5 (default ON, opt out `0`/`false`/`off`/`no`): shape the summary request
-/// as an append-only continuation of the live conversation so provider prefix
-/// caching prices the bulk of its input at cache-read rates. Measured: the
-/// legacy shape re-bills the whole history (~150k tokens on a full session)
-/// as uncached input every compaction; the continuation shape reads the same
-/// prefix from cache at a tenth of that — see `compaction_summary_request`.
-const COMPACT_CACHED_PREFIX_ENV: &str = "ZO_COMPACT_CACHED_PREFIX";
-
 /// The summary instruction, naming the `kept_tail` messages the request ends
 /// on: they stay after the summary word for word, so summarizing them would
 /// carry them twice.
@@ -142,35 +132,6 @@ fn summary_instruction(focus: Option<&str>, kept_tail: usize) -> String {
     format!(
         "{instruction}\n\nBoundary: summarize only the messages before the last {kept_tail} messages of this conversation. Those last {kept_tail} messages stay verbatim right after your summary, so neither summarize nor repeat them."
     )
-}
-
-fn cached_prefix_summary_enabled() -> bool {
-    match std::env::var(COMPACT_CACHED_PREFIX_ENV) {
-        Ok(raw) => !matches!(raw.trim(), "0" | "false" | "off" | "no" | ""),
-        Err(_) => true,
-    }
-}
-
-/// P4: route the compaction summary to a cheaper model
-/// (`ZO_COMPACTION_MODEL`, for example a same-provider semantic alias). Same
-/// provider family only — the bound client cannot reach another provider's
-/// endpoint — so a cross-provider value is ignored rather than erroring the
-/// summary (which would silently degrade to the local extractor). Unset (the
-/// default) keeps the session model, which is also what lets the P5
-/// cached-prefix request shape hit the prompt cache; the two are mutually
-/// exclusive per round by construction.
-pub(super) fn compaction_model_override(context_model: Option<&str>) -> Option<String> {
-    let configured = std::env::var("ZO_COMPACTION_MODEL").ok()?;
-    let configured = configured.trim();
-    if configured.is_empty() {
-        return None;
-    }
-    let resolved = ::api::resolve_model_alias(configured);
-    let session_model = context_model?;
-    if ::api::detect_provider_kind(&resolved) != ::api::detect_provider_kind(session_model) {
-        return None;
-    }
-    Some(resolved)
 }
 
 /// Model-family context policy for compaction hygiene.
@@ -392,31 +353,10 @@ pub struct TurnSummary {
     /// cleared), if any. Independent of — and much cheaper than — the full
     /// LLM-summarize compaction reported in `auto_compaction`.
     pub microcompact: Option<MicrocompactEvent>,
-    /// The deep-lane adversarial verifier's semantic verdict for this turn,
-    /// sourced from [`crate::DeepOutcome::verification`] when a deep gate ran.
-    /// `Some(true)` = the change was verified-accepted, `Some(false)` =
-    /// rejected/gave up, `None` = no semantic judgment (no deep gate, or a
-    /// no-edit turn). Consumed by the goal controller to gate completion so a
-    /// `/goal` loop never claims success on an unverified turn. Carried as a
-    /// scalar (not the whole `DeepOutcome`) to keep this summary a plain,
-    /// `Eq`-comparable data record decoupled from deep-lane internals.
-    pub deep_verification: Option<bool>,
-    /// The concrete problems the adversarial verifier raised when it rejected
-    /// this turn (the final, unresolved rejection from `DeepOutcome::issues`).
-    /// Empty when the turn was accepted or no deep gate ran. Consumed by the
-    /// goal controller's repair prompt so a rejected `/goal` turn re-prompts the
-    /// model with *what specifically to fix* instead of a generic "try again".
+    /// What a step a host ran by itself reported as failed: the scheduled
+    /// workflow writes one line for a step that did not pass. Empty for a turn
+    /// of the model.
     pub verification_issues: Vec<String>,
-    /// Phase 4 verdict-channel seam: how this turn's VERIFY sub-turn's verdict
-    /// was recovered, sourced from [`crate::DeepOutcome::verifier_parse`].
-    /// `None` when no VERIFY sub-turn ran. See that field's doc for the exact
-    /// "when is this safe to record as a verdict outcome" contract — only
-    /// `Some(VerifierParse::Json | VerifierParse::Salvaged)` is.
-    pub deep_verifier_parse: Option<VerifierParse>,
-    /// The cross-model verifier's model id for this turn's VERIFY sub-turn,
-    /// sourced from [`crate::DeepOutcome::verifier_model`]. `None` = the leg
-    /// ran on the turn's own native model, or no VERIFY leg ran.
-    pub deep_verifier_model: Option<String>,
     /// Set when the turn ended because it exhausted a turn budget (iteration
     /// cap, wall-clock deadline, or tool-call budget) rather than reaching a
     /// natural stop. The work up to the cutoff is preserved in the session and
@@ -444,10 +384,7 @@ impl TurnSummary {
             usage,
             auto_compaction: None,
             microcompact: None,
-            deep_verification: None,
             verification_issues: Vec::new(),
-            deep_verifier_parse: None,
-            deep_verifier_model: None,
             budget_exhausted: None,
             unanswered_attempts: None,
         }
@@ -725,9 +662,7 @@ const MICROCOMPACT_LARGE_WINDOW_TOKENS: u64 = 400_000;
 /// a single incidental trim on a genuinely-progressing turn never trips it.
 pub(super) const MICROCOMPACT_THRASH_PROMOTION: usize = 3;
 /// Bodies smaller than this stay intact (clearing them saves nothing and
-/// costs information); image-bearing results are always clearable. The
-/// relevance seat spends no question under it either, for the same reason
-/// (`crate::compact::relevance`).
+/// costs information); image-bearing results are always clearable.
 pub const MICROCOMPACT_MIN_OUTPUT_BYTES: usize = 240;
 /// How many more requests a trim is assumed to have left to pay itself back,
 /// where nothing better is known.
@@ -950,8 +885,7 @@ pub(super) fn say_local_summary_on_stderr(local_summary: Option<&LocalSummary>) 
 /// The token budget of the preserved tail an auto round keeps verbatim for a
 /// session on `context_window`: 12% of the window capped at 40k tokens, or
 /// what `ZO_COMPACT_TAIL_TOKENS` says (`0` restores the legacy 4-message
-/// tail). The one number the runtime's tail and a replay of its boundaries
-/// (`tools/compaction-replay`) both cut by.
+/// tail).
 #[must_use]
 pub fn auto_compaction_tail_budget(context_window: u64) -> u64 {
     std::env::var(COMPACT_TAIL_TOKENS_ENV)
@@ -1348,10 +1282,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         None
     }
 
-    /// Whether the last full compaction left the context at or over Warn. A
-    /// retained compaction (a relevance trim that clears tool results and
-    /// writes no summary) returns before the figure is written, so it does not
-    /// move it.
+    /// Whether the last full compaction left the context at or over Warn.
     ///
     /// Compacting at Warn again would land on the same floor — system prompt,
     /// summary and kept tail — and summarize every turn for nothing: on a 32k
@@ -1872,8 +1803,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// Emit the pre-compaction early-warning line once, if the session has just
     /// crossed the warn band (see [`Self::precompaction_warning_line`]), then
     /// latch so it does not repeat until the next real compaction re-arms it.
-    /// Streaming-only: headless (`zo -p`) never reaches this seam, so the
-    /// warning is silently skipped there, as required.
+    /// Streaming-only: a helper inside zo's own process has no such turn, and
+    /// no screen for the warning.
     pub(super) async fn maybe_precompaction_warn_streaming(
         &mut self,
         render_tx: &mpsc::Sender<RenderBlock>,
@@ -1957,7 +1888,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         result: CompactionResult,
     ) -> Option<AutoCompactionEvent> {
         let removed_message_count = result.removed_message_count;
-        let retained = result.cleared_tool_results > 0;
         let tokens_before = crate::compact::estimate_session_tokens(&self.session);
         let event = self
             .finish_compaction_swap(result, POST_COMPACTION_SYSTEM_REMINDER)
@@ -1967,7 +1897,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 tokens_after: crate::compact::estimate_session_tokens(&self.session),
             });
         if let Some(event) = &event {
-            self.record_compaction_round(if retained { "retained_auto" } else { "full_auto" }, event.tokens_before, event.tokens_after, event.removed_message_count);
+            self.record_compaction_round("full_auto", event.tokens_before, event.tokens_after, event.removed_message_count);
         }
         event
     }
@@ -2033,11 +1963,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// untouched. Pure mutation apart from the best-effort todo/turn-trace
     /// reads.
     pub(super) fn finish_compaction_swap(&mut self, result: CompactionResult, status_reminder: &str) -> bool {
-        if result.removed_message_count == 0 && result.cleared_tool_results == 0 {
+        if result.removed_message_count == 0 {
             return false;
         }
-        let retained = result.cleared_tool_results > 0;
-        let before = estimate_session_tokens(&self.session);
         self.resolved_tool_use_fingerprints.get_mut().clear();
         self.session = result.compacted_session;
         // The stretches of dropped thinking name messages of the transcript
@@ -2048,16 +1976,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // in full — but compaction keeps a preserved tail, and a body still
         // sitting there is still in context, so clearing outright re-injects it.
         self.recalled_memory_slugs = super::recalled_slugs_from_session(&self.session);
-        if retained {
-            // A relevance trim preserved the conversation, so it must not erase
-            // repetition evidence or pretend that a new summary was generated.
-            api::note_context_trim(&self.session.session_id,
-                u64::try_from(before.saturating_sub(estimate_session_tokens(&self.session))).unwrap_or(u64::MAX),
-                None);
-            self.consecutive_microcompacts = self.consecutive_microcompacts.saturating_add(1);
-            self.precompaction_warned = false;
-            return true;
-        }
         // Full compaction summarized the transcript, breaking any microcompact
         // thrash cycle: reset the streak so the escape re-arms cleanly. The
         // estimate's ratio was measured on the history the summary replaced.
@@ -2217,8 +2135,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // Route the summarizing round-trip through the async client when one is
         // installed (the live TUI path) so it await-suspends instead of blocking
         // this `select!` drive-loop task — otherwise the spinner/reveal/input
-        // freeze for the entire summary stream. Headless `-p` (no async client)
-        // keeps the synchronous path.
+        // freeze for the entire summary stream. A turn without one keeps the
+        // synchronous path.
         let (result, local_summary) = if self.async_api_client.is_some() {
             self.compact_with_api_fallback_async(config, id_gen, None, Some(render_tx)).await
         } else {
@@ -2314,10 +2232,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// True while a quota cooldown is armed: `decide_quota_escape` set
     /// [`Self::quota_dry_until`] because a hard 429 on the main provider
     /// survived the retry budget this session. The compaction summary can only
-    /// reach that same provider — the bound client, or a same-provider P4 fast
-    /// model ([`compaction_model_override`] rejects cross-provider values) — so
-    /// an API round-trip here would spend the client's full multi-retry budget
-    /// (minutes) only to land on the local summarizer regardless. The window is
+    /// reach that same provider through the bound client, so an API round-trip
+    /// here would spend the client's full multi-retry budget (minutes) only to
+    /// land on the local summarizer regardless. The window is
     /// dropped naturally at turn start (`begin_turn_quota_fallback`), so this
     /// self-heals once the rate limit lifts.
     pub(super) fn compaction_provider_rate_limited(&self) -> bool {
@@ -2363,7 +2280,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// API-backed summary round-trip through the installed async client so it
     /// await-suspends instead of blocking the caller's `select!` drive-loop
     /// task — the synchronous [`Self::compact`] freezes the spinner/reveal/input
-    /// for the whole summary stream. Headless `-p` (no async client) keeps the
+    /// for the whole summary stream. Without an async client it keeps the
     /// synchronous path. Returns the [`ManualCompaction`] for the caller to
     /// apply; it never mutates `self`'s session in place, so `/compact`'s
     /// apply-in-place contract is preserved (the done report is surfaced by
@@ -2413,11 +2330,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// place: swap in the compacted session and re-assert the compaction
     /// reminder, as pure in-memory mutation. This replaces the former
     /// `build_runtime` + `replace_runtime` rebuild the CLI used to apply
-    /// `/compact`, which re-spawned LSP/MCP/plugins and tore down the old
+    /// `/compact`, which re-spawned MCP/plugins and tore down the old
     /// runtime synchronously on the drive-loop task — the post-summary "second
     /// freeze". Compaction changes nothing on disk, so rebuilding those
     /// subsystems was pure freeze with no payoff; keeping the live runtime
-    /// preserves its MCP/LSP/tools/usage and is strictly cheaper.
+    /// preserves its MCP/tools/usage and is strictly cheaper.
     ///
     /// Mirrors the compacted-session reminder that `new_with_context_window`
     /// injects on a cold rebuild (`COMPACTION_RESUME_REMINDER`, which surfaces
@@ -2449,102 +2366,15 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     ) -> Result<CompactionResult, RuntimeError> {
         let Some(plan) = prepare_compaction(&self.session, config) else {
             return Ok(CompactionResult {
-                cleared_tool_results: 0,
                 summary: String::new(),
                 formatted_summary: String::new(),
                 compacted_session: self.session.clone(),
                 removed_message_count: 0,
             });
         };
-        let plan = self.judged_compaction_plan_blocking(plan);
-
-        if self.retains_originals(&plan, focus) {
-            return crate::compact::retain_originals(plan).map_err(|error| RuntimeError::new(error.to_string()));
-        }
-
         let raw_summary = self.request_compaction_summary(&plan, focus)?;
         let raw_summary = Self::faithful_summary_or_local(raw_summary, &plan);
         Ok(apply_compaction(plan, &raw_summary))
-    }
-
-    /// The plan the summary reads, once the compaction seat has had its say
-    /// (t-6039): the same plan when no seat is installed, when there is
-    /// nothing to ask, when the seat's mode only records, or when its answer
-    /// did not arrive inside the row's wall; otherwise the plan with the
-    /// dropped blocks' bodies replaced by the microcompact placeholder — the
-    /// originals sealed to the vault first, so `apply_compaction` heals and
-    /// re-seals them and nothing is lost.
-    ///
-    /// Sits between `prepare_compaction` and the summary request on purpose:
-    /// the seat decides whether a summary is needed at all
-    /// ([`Self::retains_originals`]) and what a FRESH summary request reads,
-    /// never what the session holds. A summary that continues the live
-    /// conversation, and the local summarizer, read everything — which is
-    /// what a compaction did before the seat.
-    ///
-    /// `&mut self` rather than `&self`, although nothing here is written:
-    /// the future holds the borrow across the seat's await, and a shared
-    /// borrow of a runtime is `Send` only when the runtime is `Sync`, which
-    /// its hook reporter is not. The exclusive borrow is `Send` on the same
-    /// terms as every other awaiting method of this runtime.
-    pub(super) async fn judged_compaction_plan(&mut self, plan: CompactionPlan) -> CompactionPlan {
-        let Some(seat) = self.compaction_seat.as_ref().map(Arc::clone) else {
-            return plan;
-        };
-        let attempt = self.attempt().to_string();
-        let (plan, judged) = crate::compact::relevance::judge_plan(
-            seat.as_ref(),
-            &self.session,
-            plan,
-            MICROCOMPACT_MIN_OUTPUT_BYTES,
-            &attempt,
-        )
-        .await;
-        if judged.dropped > 0 {
-            self.record_compaction_round(
-                "relevance_drop",
-                judged.asked,
-                judged.asked.saturating_sub(judged.dropped),
-                judged.dropped,
-            );
-        }
-        plan
-    }
-
-    /// [`Self::judged_compaction_plan`] for the synchronous road, which
-    /// already blocks on the summary round-trip; a runtime with no seat pays
-    /// nothing here.
-    pub(super) fn judged_compaction_plan_blocking(&mut self, plan: CompactionPlan) -> CompactionPlan {
-        if self.compaction_seat.is_none() {
-            return plan;
-        }
-        ::api::sync_bridge::run_blocking(self.judged_compaction_plan(plan))
-    }
-
-    fn retains_originals(&self, plan: &CompactionPlan, focus: Option<&str>) -> bool {
-        let mut history_budget = None;
-        let assessment = if focus.is_some() {
-            crate::compact::RetentionAssessment::withheld("focus")
-        } else if self.consecutive_microcompacts >= MICROCOMPACT_THRASH_PROMOTION {
-            crate::compact::RetentionAssessment::withheld("streak")
-        } else {
-            let history = u64::try_from(estimate_session_tokens(&self.session)).unwrap_or(u64::MAX);
-            // Preserve the caller's thresholds and reserve request overhead.
-            let overhead = self.effective_context_tokens().saturating_sub(history);
-            let target = self.precompaction_input_tokens_threshold.min(u64::from(self.auto_compaction_input_tokens_threshold));
-            let budget = usize::try_from(target.saturating_sub(overhead)).unwrap_or(usize::MAX);
-            history_budget = Some(budget);
-            crate::compact::retention_assessment(plan, budget, MICROCOMPACT_PAYBACK_REQUESTS)
-        };
-        if let Some(tracer) = &self.session_tracer {
-            tracer.record_security_audit("retention_eligibility", trace_attrs(serde_json::json!({
-                "eligible":assessment.eligible,"reason":assessment.reason,"history_budget":history_budget,
-                "clearable_tokens":assessment.quote.map(|quote| quote.clearable_tokens),
-                "rebilled_tokens":assessment.quote.map(|quote| quote.rebilled_tokens),
-                "frontier":assessment.quote.and_then(|quote| quote.frontier),
-            })));
-        }
-        assessment.eligible
     }
 
     /// Guard against a hallucinated API summary (LAVA P1 verifier): if it cites
@@ -2553,7 +2383,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// is conservative (trips only on egregious fabrication), so a faithful
     /// summary passes through unchanged.
     pub(super) fn faithful_summary_or_local(raw_summary: String, plan: &CompactionPlan) -> String {
-        let evicted = plan.live_messages();
+        let evicted = plan.messages_to_compact.as_slice();
         if summary_fabricates_identifiers(&raw_summary, evicted, plan.existing_anchor.as_ref()) {
             LocalSummarizer.summarize(evicted)
         } else {
@@ -2603,17 +2433,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     ) -> Result<CompactionResult, RuntimeError> {
         let Some(plan) = prepare_compaction(&self.session, config) else {
             return Ok(CompactionResult {
-                cleared_tool_results: 0,
                 summary: String::new(),
                 formatted_summary: String::new(),
                 compacted_session: self.session.clone(),
                 removed_message_count: 0,
             });
         };
-        let plan = self.judged_compaction_plan(plan).await;
-        if self.retains_originals(&plan, focus) {
-            return crate::compact::retain_originals(plan).map_err(|error| RuntimeError::new(error.to_string()));
-        }
         let Some(async_client) = self.async_api_client.clone() else {
             // Defensive: callers only take this path when an async client is
             // present, but stay correct (sync round-trip) if that changes.
@@ -2628,37 +2453,26 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         Ok(apply_compaction(plan, &raw_summary))
     }
 
-    /// Build the summary round-trip request — the single place the P3/P4/P5
-    /// request-shaping decisions live, shared by the sync and async paths.
+    /// Build the summary round-trip request, shared by the sync and async
+    /// paths: an append-only continuation of the live conversation — the
+    /// session's own system prompt and *untrimmed* message prefix, with the
+    /// summary instruction as a final user turn — so provider prefix caching
+    /// prices the bulk of the input at cache-read rates. Byte fidelity to the
+    /// live requests is the whole point: a trimmed body ends the cached prefix
+    /// where it stands, and another model has another cache.
     ///
-    /// Default shape: a fresh request — the 8-section compaction prompt as the
-    /// system prompt, the compactable prefix pre-trimmed (P3: oversized tool
-    /// results elided, images dropped — the summary needs structural facts,
-    /// not 40k-char build logs), optionally routed to a configured
-    /// same-provider fast model (P4).
+    /// `plan.cache_prefix` goes ahead of the messages being summarized. That
+    /// prefix is the live index 0 — the previous round's continuation message —
+    /// which `prepare_compaction` excludes from the compaction set because it
+    /// is not being re-summarized. Byte fidelity is a property of the request
+    /// as a WHOLE: starting one message late diverges from the live
+    /// conversation at its very first message, so the provider matches nothing
+    /// and the entire history bills as fresh input. That once made the cached
+    /// shape work exactly once per session and quietly cost full price on every
+    /// round after it — invisibly, since the summary comes back fine either way.
     ///
-    /// P5 shape (`ZO_COMPACT_CACHED_PREFIX`, default ON):
-    /// an append-only continuation of the live conversation — the session's
-    /// own system prompt and *untrimmed* message prefix, with the summary
-    /// instruction as a final user turn — so provider prefix caching prices
-    /// the bulk of the input at cache-read rates. Byte fidelity to the live
-    /// requests is the whole point, so the P3 pretrim is skipped here (the
-    /// prefix is cache-read-priced anyway). Mutually exclusive with the P4
-    /// model override: a different model has a different cache, so the
-    /// override wins and the gate is ignored.
-    ///
-    /// P5 sends `plan.cache_prefix` ahead of the messages being summarized.
-    /// That prefix is the live index 0 — the previous round's continuation
-    /// message — which `prepare_compaction` excludes from the compaction set
-    /// because it is not being re-summarized. Byte fidelity is a property of
-    /// the request as a WHOLE: starting one message late diverges from the
-    /// live conversation at its very first message, so the provider matches
-    /// nothing and the entire history bills as fresh input. That made P5 work
-    /// exactly once per session and quietly cost full price on every round
-    /// after it — invisibly, since the summary comes back fine either way.
-    ///
-    /// Both shapes pass their messages through [`seal_orphan_tool_uses`] — the
-    /// same seal the live turn applies through
+    /// The messages pass through [`seal_orphan_tool_uses`] — the same seal the
+    /// live turn applies through
     /// `Session::tool_consistent_messages`. This is the SECOND door to the
     /// provider: a transcript carrying an orphan `tool_use` (a session killed
     /// between a call and its result — the record is append-only, so the orphan
@@ -2666,12 +2480,12 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// next full compaction. Sealing costs the summary model an
     /// `[Interrupted...]` result to read, which is the truth about that call.
     ///
-    /// It also HELPS P5 rather than costing it: the live request already
+    /// It also HELPS the cache rather than costing it: the live request already
     /// carries the seal, so an unsealed summary request diverged from the
     /// cached prefix at the orphan and re-billed everything after it. Sealing
     /// both sides puts the shared prefix back.
     ///
-    /// P5 also carries the kept tail up to its newest answer
+    /// The request also carries the kept tail up to its newest answer
     /// ([`SummaryShape::ContinueLive`]), so it repeats the last live request
     /// and its anchor stands on that request's rolling marker. The newest
     /// cache entry stands there, and the provider looks back only a bounded
@@ -2679,90 +2493,58 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// nothing and wrote the whole history again (15 of 22 summaries
     /// measured, 268k-460k tokens each). The instruction names the tail, so
     /// the summary leaves it out.
-    ///
-    /// And P5 sends the messages as the conversation holds them, relevance
-    /// drops included: a body blanked in the middle ends the cached prefix
-    /// there. All 31 summaries that followed a drop wrote the history again
-    /// (11.9M tokens, 2026-12-20 to 23), to save the cached read of 15k.
     pub(super) fn compaction_summary_request(
         &self,
         plan: &CompactionPlan,
         focus: Option<&str>,
     ) -> ApiRequest {
-        // P4: an explicitly configured same-provider fast model takes the
-        // summary; otherwise the client's bound model.
-        let model_override = compaction_model_override(self.context_model.as_deref());
-        if model_override.is_none() && cached_prefix_summary_enabled() {
-            let messages = plan.live_messages();
-            let kept_tail = match plan.summary_shape {
-                // Up to the newest answer: what the last live request sent.
-                // The answer and the prompt or results behind it were never
-                // cached, and they stay verbatim anyway.
-                SummaryShape::ContinueLive => {
-                    let tail = plan.preserved_tail.as_slice();
-                    let sent = tail
-                        .iter()
-                        .rposition(|message| message.role == MessageRole::Assistant)
-                        .unwrap_or(tail.len());
-                    &tail[..sent]
-                }
-                SummaryShape::CutAtTail => &[],
-            };
-            let mut request_messages = Vec::with_capacity(
-                plan.cache_prefix.len() + messages.len() + kept_tail.len() + 1,
-            );
-            request_messages.extend_from_slice(&plan.cache_prefix);
-            request_messages.extend_from_slice(messages);
-            request_messages.extend_from_slice(kept_tail);
-            // Seal the CONCATENATION, never the slices apart: a `tool_use`
-            // closing one slice and answered at the head of the next would
-            // otherwise read as an orphan in one slice and be answered
-            // twice in the joined body. Sealing before the instruction is
-            // appended keeps each synthetic result directly behind its use.
-            if let Some(sealed) = seal_orphan_tool_uses(&request_messages) {
-                request_messages = sealed;
+        let messages = plan.messages_to_compact.as_slice();
+        let kept_tail = match plan.summary_shape {
+            // Up to the newest answer: what the last live request sent.
+            // The answer and the prompt or results behind it were never
+            // cached, and they stay verbatim anyway.
+            SummaryShape::ContinueLive => {
+                let tail = plan.preserved_tail.as_slice();
+                let sent = tail
+                    .iter()
+                    .rposition(|message| message.role == MessageRole::Assistant)
+                    .unwrap_or(tail.len());
+                &tail[..sent]
             }
-            request_messages.push(ConversationMessage::user_text(summary_instruction(
-                focus,
-                kept_tail.len(),
-            )));
-            return ApiRequest {
-                system_prompt: self.system_prompt.clone(),
-                wire_reminders: Arc::from(Vec::new()),
-                messages: Arc::new(request_messages),
-                tool_choice: None,
-                // The live request's effort, so the thinking settings in
-                // front of the cached prefix are the ones it was written
-                // under. Do NOT disable thinking here either: a thinking-config
-                // change invalidates the provider's message-level prompt cache,
-                // so a summary request over a large conversation would re-bill
-                // the entire prefix as cache-write (measured: ~14-25k tokens
-                // per toggle).
-                effort_override: self.effective_effort_override(),
-                effort_step: self.effective_effort_step(),
-                effort_ceiling: self.effective_effort_ceiling(),
-                model_override: None,
-                picture_cap: None,
-                compaction_summary: true,
-            };
+            SummaryShape::CutAtTail => &[],
+        };
+        let mut request_messages =
+            Vec::with_capacity(plan.cache_prefix.len() + messages.len() + kept_tail.len() + 1);
+        request_messages.extend_from_slice(&plan.cache_prefix);
+        request_messages.extend_from_slice(messages);
+        request_messages.extend_from_slice(kept_tail);
+        // Seal the CONCATENATION, never the slices apart: a `tool_use`
+        // closing one slice and answered at the head of the next would
+        // otherwise read as an orphan in one slice and be answered
+        // twice in the joined body. Sealing before the instruction is
+        // appended keeps each synthetic result directly behind its use.
+        if let Some(sealed) = seal_orphan_tool_uses(&request_messages) {
+            request_messages = sealed;
         }
-        // Same seal on the fresh shape. It runs BEFORE the P3 pretrim only so
-        // the synthetic results (a few dozen chars) travel the same path any
-        // real result does; the pretrim never adds or drops a block, so the
-        // pairing is identical either way.
-        let sealed = seal_orphan_tool_uses(&plan.messages_to_compact);
-        let messages = sealed.as_deref().unwrap_or(&plan.messages_to_compact);
+        request_messages.push(ConversationMessage::user_text(summary_instruction(
+            focus,
+            kept_tail.len(),
+        )));
         ApiRequest {
-            system_prompt: Arc::from([compaction_system_prompt(focus)]),
+            system_prompt: self.system_prompt.clone(),
             wire_reminders: Arc::from(Vec::new()),
-            messages: Arc::new(crate::compact::pretrim_messages_for_summary(messages)),
+            messages: Arc::new(request_messages),
             tool_choice: None,
-            // Compaction summary never escalates effort (thinking stays
-            // untouched too — see the cache-invalidation note above).
-            effort_override: None,
-            effort_step: None,
-            effort_ceiling: None,
-            model_override,
+            // The live request's effort, so the thinking settings in
+            // front of the cached prefix are the ones it was written
+            // under. Do NOT disable thinking here either: a thinking-config
+            // change invalidates the provider's message-level prompt cache,
+            // so a summary request over a large conversation would re-bill
+            // the entire prefix as cache-write (measured: ~14-25k tokens
+            // per toggle).
+            effort_step: self.effective_effort_step(),
+            effort_ceiling: self.effective_effort_ceiling(),
+            model_override: None,
             picture_cap: None,
             compaction_summary: true,
         }

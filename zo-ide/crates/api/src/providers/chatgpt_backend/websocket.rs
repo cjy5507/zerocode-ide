@@ -28,9 +28,13 @@ use crate::error::ApiError;
 pub(super) const OPENAI_BETA_RESPONSES_WEBSOCKETS: &str = "responses_websockets=2026-02-06";
 
 /// `ZO_CHATGPT_TRANSPORT`: `auto` (default — WebSocket for an https backend,
-/// SSE for anything else, SSE for the rest of the session once a handshake
-/// fails), `ws` (WebSocket, no fallback), `sse`.
+/// SSE for anything else, SSE for the rest of the session once it gets through
+/// where the socket failed), `ws` (WebSocket, no fallback), `sse`.
 pub(super) const TRANSPORT_ENV: &str = "ZO_CHATGPT_TRANSPORT";
+
+/// How long the socket may take to open — codex's limit. The SSE request that
+/// follows a failure has its own, longer one.
+const CONNECT_LIMIT: Duration = Duration::from_secs(15);
 
 /// Frame `type` of the request that opens a response on the socket.
 const RESPONSE_CREATE: &str = "response.create";
@@ -160,8 +164,7 @@ impl HeldConnection {
 /// when `body` is not an extension of what the server holds: everything but
 /// `input` must equal `sent`'s, `input` must begin with `sent`'s input followed
 /// by items that say what the response's `output` said (reasoning items are
-/// compared on neither side — zo replays them from its own cache), and
-/// something new must follow.
+/// compared on neither side), and something new must follow.
 fn delta_after(sent: &SentRequest, output: &[Value], body: &Value) -> Option<Vec<Value>> {
     let input = body.get("input")?.as_array()?;
     if properties_of(body) != sent.properties {
@@ -320,7 +323,12 @@ impl ResponsesWebsocket {
                 .map_err(|error| handshake_error(format!("invalid header {name}: {error}")))?;
             request.headers_mut().insert(name, value);
         }
-        let (stream, _response) = connect_async(request).await.map_err(|error| ws_error(&error))?;
+        let Ok(connected) = tokio::time::timeout(CONNECT_LIMIT, connect_async(request)).await
+        else {
+            let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
+            return Err(ws_error(&timed_out.into()));
+        };
+        let (stream, _response) = connected.map_err(|error| ws_error(&error))?;
         Ok(Self {
             stream,
             sent: None,
@@ -570,9 +578,23 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        SentRequest, canonical_item, delta_after, error_frame, error_frame_with_reset,
-        is_terminal_event, output_span, websocket_url,
+        ResponsesWebsocket, SentRequest, canonical_item, delta_after, error_frame,
+        error_frame_with_reset, is_terminal_event, output_span, websocket_url,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_nobody_answers_is_given_up_long_before_the_stream_would_be() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a listener");
+        let url = format!("ws://{}", silent.local_addr().expect("its address"));
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(16),
+            ResponsesWebsocket::connect(&url, &[]),
+        )
+        .await
+        .expect("the opening is bounded")
+        .expect_err("nobody answers");
+        assert!(error.is_retryable(), "{error}");
+    }
 
     #[test]
     fn the_socket_url_keeps_host_and_path_and_swaps_the_scheme() {

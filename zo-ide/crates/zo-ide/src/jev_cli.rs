@@ -30,7 +30,6 @@ use crate::autonomy::limits::HEADLESS_LOOP_EXIT_DONE;
 
 mod decisions;
 mod learning;
-mod rules;
 
 pub const USAGE: &str = "\
 zo jev definition <feature-id> [--json]
@@ -43,9 +42,6 @@ zo jev review [--seat <id>] [--limit <n>] [--audit <n>] [--seed <n>] [--json]
 zo jev outcome <case-id> --question <id> --correct true|false --reviewer human|agent|execution --note <text> [--json]
 zo jev export [--seat <id>] [--json]
 zo jev archive <new-file> [--seat <id>] [--rubric-version <n>] [--include-unreviewed] [--json]
-zo jev rules show [--cwd <dir>] [--json]
-zo jev rules compile <definition.json> [--cwd <dir>] [--json]
-zo jev rules activate <definition-id> [--cwd <dir>] [--json]
 zo jev decisions list
 zo jev decisions ask-when <decision> (--word <word>... [--edited] | --edited | --always)
 zo jev decisions limit (<decision> --per-hour <n> | --all <n>)
@@ -176,7 +172,6 @@ enum Request {
     Judge(JudgeRequest),
     Decide(DecideRequest),
     Learning(learning::Request),
-    Rules(rules::Request),
     Decisions(decisions::Request),
 }
 
@@ -187,7 +182,6 @@ fn usage(exit: u8) -> Refused {
 fn parse(args: &[String]) -> Result<Request, Refused> {
     match args.first().map(String::as_str) {
         Some("review" | "outcome" | "export" | "archive") => learning::parse(args).map(Request::Learning),
-        Some("rules") => rules::parse(&args[1..]).map(Request::Rules),
         Some("decisions") => decisions::parse(&args[1..]).map(Request::Decisions),
         Some("definition") => match &args[1..] {
             [id] if zerocode_core::jev::builtin::seat(id).is_some() => Ok(Request::Definition { id: id.clone(), json: false }),
@@ -331,9 +325,7 @@ fn builtin_definition_questions(id: &str) -> Option<Vec<zerocode_core::jev::buil
         id if id == jev::RECALL.id => runtime::memory::rerank::question_definitions(),
         id if id == jev::SKILLS.id => runtime::skill_rank::search_question_definitions(),
         id if id == jev::SKILL_SUGGESTION.id => runtime::skill_rank::suggestion_question_definitions(),
-        id if id == jev::COMPACTION.id => runtime::compaction_relevance::question_definitions(),
         id if id == jev::ZO_STEP_EFFORT.id => D::from_questions(serde_json::to_value(runtime::step_questions()).ok()?).ok()?,
-        id if id == jev::ROUTING.id => D::from_questions(serde_json::to_value(runtime::routing_questions()).ok()?).ok()?,
         _ => return None,
     };
     Some(questions)
@@ -367,7 +359,6 @@ pub fn run(args: &[String], cwd: &Path, now_ms: i64, offset_s: i64) -> Result<Re
             Ok(Report { text, exit: 0 })
         }
         Request::Learning(request) => learning::run(&request, &runtime::default_config_home(), now_ms),
-        Request::Rules(request) => rules::run(&request, cwd, &runtime::default_config_home()),
         Request::Decisions(request) => decisions::run(&request, &runtime::default_config_home(), now_ms),
         Request::Summary(request) => Ok(run_summary(&request, cwd, now_ms, offset_s)),
         Request::Judge(request) => {
@@ -686,18 +677,11 @@ fn render_json(seats: &[SeatReport], act_lines: bool) -> Value {
                 // The window the verdict was read on, and the agreement over
                 // it — the numbers a seat is promoted on, which are not the
                 // week's.
-                "judged": seat.judged.as_ref().map(|judged| {
-                    let mut agreement = agreement_json(&judged.agreement, &judged.not_compared_by);
-                    // Control rows joined to the window for the comparison —
-                    // the probe run once more beside a judgment an active
-                    // turn acted on. They are in no other number here.
-                    agreement["controlRows"] = Value::from(judged.control_rows);
-                    json!({
-                        "window": tally_json(&judged.window),
-                        "windowWanted": judged.window_wanted,
-                        "agreement": agreement,
-                    })
-                }),
+                "judged": seat.judged.as_ref().map(|judged| json!({
+                    "window": tally_json(&judged.window),
+                    "windowWanted": judged.window_wanted,
+                    "agreement": agreement_json(&judged.agreement, &judged.not_compared_by),
+                })),
                 // Today and the six days before it, oldest first — the trend
                 // beside the week, counted by the week's own counter.
                 "days": seat
@@ -712,8 +696,7 @@ fn render_json(seats: &[SeatReport], act_lines: bool) -> Value {
                 // The last requests, newest first, when `--recent` asked.
                 "recent": seat.recent.iter().map(decision_json).collect::<Vec<Value>>(),
                 // Every `agreed` mark of the week, counted whether or not the
-                // seat rises — the recall seat's only agreement number, and
-                // the routing seat's turn labels beside its probe axes.
+                // seat rises.
                 "agreementWeek": agreement_json(&seat.agreement_week, &seat.not_compared_week),
                 // The week's requests by who asked them — zo, or the agent of
                 // a window pane (t-10916).
@@ -837,16 +820,6 @@ fn render_text(seats: &[SeatReport]) -> String {
             }
             if judged.agreement.not_compared > 0 {
                 let _ = write!(notes, " · {} not compared", judged.agreement.not_compared);
-            }
-            // The rows that comparison borrowed from the control sample, when
-            // it borrowed any: an acting seat's own rows compare nothing.
-            if judged.control_rows > 0 {
-                let _ = write!(
-                    notes,
-                    " ({} control row{})",
-                    judged.control_rows,
-                    if judged.control_rows == 1 { "" } else { "s" }
-                );
             }
         }
         if let Some(judged) = seat.judged.as_ref() {

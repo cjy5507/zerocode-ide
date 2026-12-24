@@ -4,20 +4,20 @@
 //!
 //! The door itself is shared with the window, which asks System One about a
 //! stopped browser walk down a wire of its own. This file reads what the door
-//! needs from zo's side of the machine and sends what it clears: the routing
-//! judgment in both modes, the recall judgment and a key check all pass
-//! [`JevDoor::pass`] or [`JevDoor::pass_key_check`] and leave through
-//! [`send`], and a source contract holds that nothing else in the workspace
-//! calls the wire.
+//! needs from zo's side of the machine and sends what it clears: every seat's
+//! request passes [`JevDoor::pass`] or [`JevDoor::pass_within_the_hour`] and
+//! leaves through [`send`], and a source contract holds that nothing else in
+//! the workspace calls the wire.
 //!
 //! Consent is read from zo's config home — the settings file the window's
 //! settings pane writes — and never from a project's `.zo/settings.json`,
 //! which arrives with a clone. zo reads it and never writes it: a consent is
 //! the person's to give and to take back.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use api::{SystemOneCall, SystemOneClient, SystemOneConfig, SystemOneFailure, SystemOneRequest};
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use zerocode_core::jev::door::{self, Cleared, JevSettings, Refused};
 use zerocode_core::jev::{count, rest, JevUse};
 use zerocode_core::jev::summary;
 
-use super::shadow_ledger::{last_shadow_lines, shadow_ledger_dir};
+use super::shadow_ledger::{last_shadow_lines, now_ms, shadow_ledger_dir};
 
 /// The person's settings file under zo's config home.
 const SETTINGS_FILE: &str = "settings.json";
@@ -105,17 +105,6 @@ impl GateClient {
         }
     }
 
-    pub(super) fn pass_error(&self, refusal: Refused) -> String {
-        match (refusal, self) {
-            (Refused::NoKey, Self::Refused(err))
-                if !matches!(err, SystemOneFailure::NoKey) =>
-            {
-                err.ledger_token()
-            }
-            _ => refusal.token().to_string(),
-        }
-    }
-
     pub(super) fn override_refusal(&self, outcome: &mut String) {
         if let Self::Refused(err) = self {
             if !matches!(err, SystemOneFailure::NoKey) && outcome == Refused::NoKey.token() {
@@ -129,11 +118,10 @@ impl GateClient {
 #[derive(Debug, Clone)]
 pub struct JevDoor {
     settings: JevSettings,
-    workspace: Option<String>,
+    workspace: String,
     requests: PathBuf,
-    /// Where this project's shadow ledgers are, `None` for a door that stands
-    /// in no project.
-    ledgers: Option<PathBuf>,
+    /// Where this project's shadow ledgers are.
+    ledgers: PathBuf,
     review_home: Option<PathBuf>,
     settings_file: Option<PathBuf>,
     review_origin: Option<(String, String)>,
@@ -155,43 +143,10 @@ impl JevDoor {
         let root = read_settings_root(&settings_path);
         Self {
             settings: JevSettings::from_root(&root).resolved(),
-            workspace: Some(door::resolved_path(cwd)),
+            workspace: door::resolved_path(cwd),
             requests: todays_requests(&home),
-            ledgers: Some(shadow_ledger_dir(cwd)),
+            ledgers: shadow_ledger_dir(cwd),
             review_home: zerocode_core::jev::promote::label_drafts_wanted(&root).then_some(home),
-            settings_file: Some(settings_path),
-            review_origin: None,
-        }
-    }
-
-    /// The door for a key check, which carries no workspace's words.
-    #[must_use]
-    pub fn for_key_check() -> Self {
-        let home = runtime::default_config_home();
-        Self {
-            settings: read_settings(&home.join(SETTINGS_FILE)),
-            workspace: None,
-            requests: todays_requests(&home),
-            ledgers: None,
-            review_home: None,
-            settings_file: Some(home.join(SETTINGS_FILE)),
-            review_origin: None,
-        }
-    }
-
-    /// The door for words from `cwd` as a reader of its state stands on it,
-    /// such as the summary that says why a seat rests (t-58193): it asks
-    /// nothing, so it keeps nothing for review.
-    #[must_use]
-    pub fn reading(cwd: &Path) -> Self {
-        let home = runtime::default_config_home();
-        let settings_path = home.join(SETTINGS_FILE);
-        Self {
-            settings: read_settings(&settings_path),
-            workspace: Some(door::resolved_path(cwd)),
-            requests: todays_requests(&home),
-            ledgers: Some(shadow_ledger_dir(cwd)),
-            review_home: None,
             settings_file: Some(settings_path),
             review_origin: None,
         }
@@ -203,9 +158,9 @@ impl JevDoor {
     pub(super) fn at(settings: JevSettings, workspace: &Path, config_home: &Path) -> Self {
         Self {
             settings,
-            workspace: Some(door::resolved_path(workspace)),
+            workspace: door::resolved_path(workspace),
             requests: count::requests_path(config_home, "2026-09-17"),
-            ledgers: Some(config_home.to_path_buf()),
+            ledgers: config_home.to_path_buf(),
             review_home: None,
             settings_file: None,
             review_origin: None,
@@ -228,7 +183,7 @@ impl JevDoor {
         let settings = self.settings_file.as_deref().map_or_else(|| self.settings.clone(), read_settings);
         settings.enabled && settings.model == self.settings.model
             && settings.decisions == self.settings.decisions
-            && self.workspace.as_deref().is_some_and(|workspace| settings.consents(workspace))
+            && settings.consents(&self.workspace)
     }
 
     /// Recheck the original pin and consent together with this seat's current
@@ -249,10 +204,14 @@ impl JevDoor {
                 })
     }
 
+    /// The settings zo merges for this door's workspace, `None` when they
+    /// cannot be read.
+    fn merged_settings(&self) -> Option<Value> {
+        super::settings::merged_settings_root_from(&runtime::ConfigLoader::default_for(Path::new(&self.workspace)))
+    }
+
     fn seat_asks_now(&self, seat: &JevUse) -> bool {
-        self.settings_file.is_none() || self.workspace.as_deref().and_then(|cwd|
-            super::settings::merged_settings_root_from(&runtime::ConfigLoader::default_for(Path::new(cwd))))
-            .is_some_and(|root| seat.mode_in(&root).asks())
+        self.settings_file.is_none() || self.merged_settings().is_some_and(|root| seat.mode_in(&root).asks())
     }
 
     /// [`Self::model`] as the fingerprint an in-process memo keys on
@@ -277,7 +236,7 @@ impl JevDoor {
             |asking| self.may_send_now(row, &settings, asking, body),
             key,
             &settings,
-            self.workspace.as_deref(),
+            Some(&self.workspace),
             &self.requests,
         ).map(|cleared| self.noting_rest(self.with_review(row, cleared)))
     }
@@ -310,7 +269,7 @@ impl JevDoor {
             |asking| self.may_send_now(row, &settings, asking, body),
             key,
             &settings,
-            self.workspace.as_deref(),
+            Some(&self.workspace),
             &self.requests,
             hour,
         ).map(|cleared| self.noting_rest(self.with_review(row, cleared)))
@@ -352,58 +311,33 @@ impl JevDoor {
     }
 
     fn with_review(&self, row: &JevUse, cleared: Cleared) -> Cleared {
-        match (&self.review_home, &self.workspace) {
-            (Some(home), Some(workspace)) => {
-                let cleared = cleared.with_review(home, row, workspace);
-                match &self.review_origin {
-                    Some((namespace, origin)) => cleared.with_review_origin(namespace, origin),
-                    None => cleared,
-                }
-            },
-            _ => cleared,
+        let Some(home) = &self.review_home else { return cleared };
+        let cleared = cleared.with_review(home, row, &self.workspace);
+        match &self.review_origin {
+            Some((namespace, origin)) => cleared.with_review_origin(namespace, origin),
+            None => cleared,
         }
     }
 
-    /// Clear `body` as a request of `row`'s — the key, the switch, the
-    /// workspace's consent and the day's budget asked, and every text the
-    /// row points at cleared as the door clears it (each line that may carry
-    /// a credential withheld, then cut to its cap) — without sending or
-    /// counting anything. For a seat whose words leave by another road
-    /// before they reach the judge: the challenger's design request carries
-    /// the head of the task to the person's own provider, and it is these
-    /// bytes, cleared by the door as it stands the moment before they
-    /// leave, that go — never the task as the spawn was handed it.
+    /// `body` as [`Self::pass`] would clear it now, without sending or
+    /// counting anything: what the review replay prices before it buys.
     ///
     /// # Errors
     /// The door's refusal, as [`Self::pass`] would answer it now.
+    #[cfg(test)]
     pub fn clear(&self, row: &JevUse, key: bool, body: Value) -> Result<Cleared, Refused> {
         let settings = self.settings_file.as_deref().map_or_else(|| self.settings.clone(), read_settings);
         let asking = door::Asking {
             key,
             settings: &settings,
-            workspace: self.workspace.as_deref(),
+            workspace: Some(&self.workspace),
             sent_today: count::sent(&self.requests),
         };
-        let cleared = door::may_send(row, &asking, body)?;
-        if !self.seat_asks_now(row) { Err(Refused::Off) }
-        else if settings.model != self.settings.model || settings.decisions != self.settings.decisions { Err(Refused::SettingsChanged) }
-        else if self.resting(row) { Err(Refused::Resting) }
-        else { Ok(self.noting_rest(cleared)) }
+        self.may_send_now(row, &settings, &asking, body)
     }
 
-    /// Ask the door about a key check; cleared, it is counted in the day.
-    ///
-    /// # Errors
-    /// The door's refusal.
-    pub fn pass_key_check(&self, key: bool, body: &Value) -> Result<Cleared, Refused> {
-        let settings = self.settings_file.as_deref().map_or_else(|| self.settings.clone(), read_settings);
-        door::pass(|asking| door::may_check_key(asking, body), key, &settings, None, &self.requests)
-            .map(|cleared| self.noting_rest(cleared))
-    }
-
-    fn ledger_path(&self, row: &JevUse) -> Option<PathBuf> {
-        super::tool_guard::guard_ledger_of(row)
-            .or_else(|| self.ledgers.as_deref().map(|dir| dir.join(row.ledger)))
+    fn ledger_path(&self, row: &JevUse) -> PathBuf {
+        super::tool_guard::guard_ledger_of(row).unwrap_or_else(|| self.ledgers.join(row.ledger))
     }
 
     /// Whether `row`'s seat rests now ([`Self::resting_now`]).
@@ -424,8 +358,8 @@ impl JevDoor {
             return Some(Resting { until_ms, cause: RestCause::Waiting, unanswered: None });
         }
         if self.room_of(row) == Some(0) {
-            let cut = self.read_back(row, |lines| newest_sent_in(row, lines)).flatten();
-            let cut = cut.unwrap_or_else(super::decision_shadow::now_ms);
+            let cut = self.read_back(row, |lines| newest_sent_in(row, lines));
+            let cut = cut.unwrap_or_else(now_ms);
             let until_ms = cut.saturating_add(rest_ms());
             return Some(Resting { until_ms, cause: RestCause::TooLong, unanswered: None });
         }
@@ -447,7 +381,7 @@ impl JevDoor {
     /// The folder is the provider's own (`runtime::judgment_evidence_dir`),
     /// so a wait one provider named holds no seat asking another.
     fn asked_to_wait(&self, row: &JevUse) -> Option<i64> {
-        rest::held_until(&self.rest_file()?, row, super::decision_shadow::now_ms())
+        rest::held_until(&self.rest_file()?, row, now_ms())
     }
 
     /// The most items — notes, skills — one request of `row`'s seat may
@@ -464,8 +398,8 @@ impl JevDoor {
     /// read here, in place of the halving.
     #[must_use]
     pub fn room_of(&self, row: &JevUse) -> Option<usize> {
-        let now = super::decision_shadow::now_ms();
-        self.read_back(row, |lines| room_in(row, lines, now)).flatten()
+        let now = now_ms();
+        self.read_back(row, |lines| room_in(row, lines, now))
     }
 
     /// Whether one [`REST`] has passed since `row`'s seat last sent this
@@ -473,8 +407,8 @@ impl JevDoor {
     /// seat that cannot carry fewer items than its room holds asks again.
     #[must_use]
     pub fn rested(&self, row: &JevUse) -> bool {
-        let now = super::decision_shadow::now_ms();
-        let newest = self.read_back(row, |lines| newest_sent_in(row, lines)).flatten();
+        let now = now_ms();
+        let newest = self.read_back(row, |lines| newest_sent_in(row, lines));
         newest.is_none_or(|at| at.saturating_add(rest_ms()) <= now)
     }
 
@@ -482,27 +416,23 @@ impl JevDoor {
     /// ([`rest_in`]).
     #[must_use]
     pub fn rest_of(&self, row: &JevUse) -> Option<Rest> {
-        let now = super::decision_shadow::now_ms();
-        self.read_back(row, |lines| rest_in(row, lines, now)).flatten()
+        let now = now_ms();
+        self.read_back(row, |lines| rest_in(row, lines, now))
     }
 
     /// What `read` makes of `row`'s own ledger in this provider's folder,
     /// newest line first: read from the tail ([`LEDGER_TAIL_ROWS`]), and from
     /// the whole ledger only when that ran out before `read` settled — a
     /// seat that has rested for hours wrote a row each time it was asked
-    /// meanwhile. `None` for a door that stands in no project.
-    fn read_back<T>(
-        &self,
-        row: &JevUse,
-        read: impl Fn(&mut dyn Iterator<Item = &str>) -> Reading<T>,
-    ) -> Option<T> {
-        let ledger = self.ledger_path(row)?;
+    /// meanwhile.
+    fn read_back<T>(&self, row: &JevUse, read: impl Fn(&mut dyn Iterator<Item = &str>) -> Reading<T>) -> T {
+        let ledger = self.ledger_path(row);
         let tail = last_shadow_lines(&ledger, LEDGER_TAIL_ROWS);
         match read(&mut tail.iter().rev().map(String::as_str)) {
-            Reading::Settled(said) => Some(said),
+            Reading::Settled(said) => said,
             Reading::Short(_) => {
                 let whole = std::fs::read_to_string(&ledger).unwrap_or_default();
-                Some(read(&mut whole.lines().rev()).said())
+                read(&mut whole.lines().rev()).said()
             }
         }
     }
@@ -511,17 +441,11 @@ impl JevDoor {
     /// an `auto` its own ledger raised — which no rest touches. A door that
     /// reads no settings file (a test's) knows no word, and applies nothing.
     fn applies_now(&self, row: &JevUse) -> bool {
-        let (Some(_), Some(cwd), Some(ledger)) =
-            (&self.settings_file, self.workspace.as_deref(), self.ledger_path(row))
-        else {
-            return false;
-        };
-        let loader = runtime::ConfigLoader::default_for(Path::new(cwd));
-        super::settings::merged_settings_root_from(&loader).is_some_and(|root| {
-            let mode = row.mode_in(&root);
-            let raised = || super::jev_summary::raised_in(row, &ledger);
-            mode.applies_with(mode.automatic() && raised())
-        })
+        self.settings_file.is_some()
+            && self.merged_settings().is_some_and(|root| {
+                let mode = row.mode_in(&root);
+                mode.applies_with(mode.automatic() && super::jev_summary::raised_in(row, &self.ledger_path(row)))
+            })
     }
 }
 
@@ -799,7 +723,19 @@ fn most_common(causes: Vec<String>) -> String {
 /// reading for every seat that keeps a memo.
 #[must_use]
 pub fn model_key(model: &str) -> u64 {
-    super::probe_exec::task_fingerprint(model, "")
+    zerocode_core::jev::task_fingerprint(model, "")
+}
+
+/// How many answers a seat's in-process memo holds.
+const MEMO_CAP: usize = 256;
+
+/// Add `fresh` answers to a seat's memo: one that would outgrow [`MEMO_CAP`]
+/// starts over rather than grow.
+pub(super) fn remember_bounded<K: std::hash::Hash + Eq, V>(memo: &mut HashMap<K, V>, fresh: Vec<(K, V)>) {
+    if memo.len() + fresh.len() > MEMO_CAP {
+        memo.clear();
+    }
+    memo.extend(fresh);
 }
 
 /// A latency as the whole milliseconds a ledger column holds — one reading
@@ -842,7 +778,7 @@ impl ServerSaid {
     pub fn of(call: &SystemOneCall) -> Self {
         let until = |after: Duration| {
             let after = i64::try_from(after.as_millis()).map_or(rest::LONGEST_MS, |after| after.min(rest::LONGEST_MS));
-            super::decision_shadow::now_ms().saturating_add(after)
+            now_ms().saturating_add(after)
         };
         Self {
             decision_rubric: call.decision_rubric,
@@ -893,7 +829,7 @@ fn note_rest(file: Option<&Path>, call: &SystemOneCall) {
     let Some(file) = file else { return };
     let wait_ms = call.retry_after.map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
     // A rest that cannot be written leaves the seats asking as they did.
-    let _ = rest::note(file, super::decision_shadow::now_ms(), call.outcome.is_ok(), wait_ms);
+    let _ = rest::note(file, now_ms(), call.outcome.is_ok(), wait_ms);
 }
 
 /// A typed request as the body the door reads; `None` for one that does not
@@ -913,7 +849,7 @@ pub async fn send(client: &SystemOneClient, cleared: Cleared, deadline: Duration
     note_rest(rest_file.as_deref(), &call);
     if let (Some(review), Ok(response)) = (review, &call.outcome) {
         let response = serde_json::json!({"model":response.model,"answers":response.answers});
-        let at = super::decision_shadow::now_ms();
+        let at = now_ms();
         let _ = tokio::task::spawn_blocking(move || review.finish(&response, at)).await;
     }
     call
@@ -947,11 +883,8 @@ fn read_settings_root(path: &Path) -> Value {
 
 /// Today's count file under `home`, the day read on this machine's clock.
 fn todays_requests(home: &Path) -> PathBuf {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
     let offset_minutes = i32::try_from(core_types::date::local_utc_offset_secs() / 60).unwrap_or(0);
-    count::requests_path(home, &count::day_of(now_ms, offset_minutes))
+    count::requests_path(home, &count::day_of(now_ms(), offset_minutes))
 }
 
 #[cfg(test)]
@@ -1123,7 +1056,7 @@ mod tests {
                 senders.push((path.display().to_string(), text.contains("ServerSaid::of(")));
             }
         }
-        assert!(senders.len() >= 14, "the scan found the seats: {senders:?}");
+        assert!(senders.len() >= 7, "the scan found the seats: {senders:?}");
         let silent: Vec<&String> =
             senders.iter().filter(|(_, keeps)| !keeps).map(|(path, _)| path).collect();
         assert!(silent.is_empty(), "these seats drop what the server said: {silent:?}");
@@ -1133,7 +1066,7 @@ mod tests {
     /// ended `outcome`, `ago` before now.
     fn sent(seat: &JevUse, outcome: &str, ago: Duration) -> Value {
         let ago = i64::try_from(ago.as_millis()).expect("a short time");
-        serde_json::json!({"at": super::super::decision_shadow::now_ms() - ago,
+        serde_json::json!({"at": now_ms() - ago,
             "rubricVersion": seat.rubric_version, "outcome": outcome, "requests": 1})
     }
 
@@ -1234,7 +1167,7 @@ mod tests {
         let endpoint = jev_mock::Mock::serving(200, "{}".into());
         jev_mock::machine(&RECALL, "shadow", &endpoint.base_url, |cwd| {
             let minute = Duration::from_secs(60);
-            let now = super::super::decision_shadow::now_ms();
+            let now = now_ms();
             let rubric = RECALL.rubric_version;
             let answered = door::ANSWERED_OUTCOME;
             let mut rows = Vec::new();
@@ -1276,7 +1209,7 @@ mod tests {
             assert_eq!(door_says(cwd, &RECALL), None, "on");
             word_for(&RECALL, JevMode::Auto);
             assert_eq!(door_says(cwd, &RECALL), Some("resting"), "an auto nobody raised");
-            rows.push(serde_json::json!({"at": super::super::decision_shadow::now_ms(),
+            rows.push(serde_json::json!({"at": now_ms(),
                 "transition": zerocode_core::jev::promote::ROSE,
                 "rubricVersions": [RECALL.rubric_version]}));
             ledger_holding(cwd, &RECALL, &rows);
@@ -1294,7 +1227,7 @@ mod tests {
         use super::super::jev_mock;
         let endpoint = jev_mock::Mock::serving(200, "{}".into());
         jev_mock::machine(&RECALL, "shadow", &endpoint.base_url, |cwd| {
-            let now = super::super::decision_shadow::now_ms();
+            let now = now_ms();
             quiet_until(cwd, now + 60_000);
             assert_eq!(door_says(cwd, &RECALL), Some("resting"), "shadow");
             word_for(&RECALL, JevMode::On);
@@ -1319,7 +1252,7 @@ mod tests {
         let endpoint = jev_mock::Mock::serving(200, "{}".into());
         jev_mock::machine(&RECALL, "shadow", &endpoint.base_url, |cwd| {
             let minute = Duration::from_secs(60);
-            let passed = super::super::decision_shadow::now_ms() - 1;
+            let passed = now_ms() - 1;
             let limited = api::SystemOneFailure::RateLimited.ledger_token();
             let asked = |outcome: &str| {
                 let mut row = sent(&RECALL, outcome, minute);
@@ -1359,7 +1292,7 @@ mod tests {
             (RECALL.setting, "shadow"),
         ];
         jev_mock::machine_words(&words, &endpoint.base_url, |cwd| {
-            let now = super::super::decision_shadow::now_ms();
+            let now = now_ms();
             let limited = api::SystemOneFailure::RateLimited.ledger_token();
             holding(&command_guard_path(), &[sent(&COMMAND_GUARD, &limited, Duration::ZERO)]);
             for seat in [&COMMAND_GUARD, &TOOL_TEXT_GUARD, &RECALL] {
@@ -1386,7 +1319,7 @@ mod tests {
         use zerocode_core::jev::COMMAND_GUARD;
         let endpoint = jev_mock::Mock::serving(200, "{}".into());
         jev_mock::machine(&COMMAND_GUARD, "on", &endpoint.base_url, |cwd| {
-            let ahead = super::super::decision_shadow::now_ms() + 60_000;
+            let ahead = now_ms() + 60_000;
             let path = runtime::default_config_home().join(SETTINGS_FILE);
             let first = std::fs::read_to_string(&path).expect("settings");
             let another = judgment_provider::Provider {
@@ -1412,9 +1345,8 @@ mod tests {
     /// What a request answers of the provider is noted for every seat
     /// (t-200652): a refusal that names a wait writes the rest whole — not cut
     /// to the half hour a seat rests on its own — which holds a seat that
-    /// asks next, and the provider's next answer, to anything that asks, ends
-    /// it. A key check is not a seat and is not held: it is how a person asks
-    /// whether the provider answers.
+    /// asks next, and the provider's next answer, to anything that asked, ends
+    /// it: here a request the door let through before the refusal came back.
     #[test]
     fn a_wait_the_provider_named_is_kept_whole_and_the_next_answer_ends_it() {
         use super::super::jev_mock;
@@ -1427,54 +1359,22 @@ mod tests {
             let wall = Duration::from_secs(5);
 
             let refused = door.pass(&RECALL, true, body()).expect("the door lets it through");
+            let under_way = door.pass(&RECALL, true, body()).expect("and the one after it");
             let call = api::sync_bridge::run_blocking(send(&client, refused, wall));
             assert!(call.outcome.is_err(), "the first answer is the refusal");
             let file = door.rest_file().expect("a rest file");
-            let held = rest::held_until(&file, &RECALL, super::super::decision_shadow::now_ms())
+            let held = rest::held_until(&file, &RECALL, now_ms())
                 .expect("the wait is kept");
-            let kept = held - super::super::decision_shadow::now_ms();
+            let kept = held - now_ms();
             assert!((7_190_000..=7_200_000).contains(&kept), "two hours, not the half hour: {kept} ms");
             assert_eq!(door_says(cwd, &RECALL), Some("resting"), "a seat that asks next is held");
             assert_eq!(endpoint.requests().len(), 1, "and sends nothing");
 
-            let check = door.pass_key_check(true, &body()).expect("a key check is not held");
-            let answered = api::sync_bridge::run_blocking(send(&client, check, wall));
+            let answered = api::sync_bridge::run_blocking(send(&client, under_way, wall));
             assert!(answered.outcome.is_ok(), "{:?}", answered.outcome);
             assert_eq!(door_says(cwd, &RECALL), None, "the provider answered, so the rest is over");
             assert!(!file.exists());
         });
-    }
-
-    /// Both of zo's ledgers keep the door's counts under the door's own keys —
-    /// the keys a migration reads a row's age by — and zo's wire names a
-    /// missing key with the door's word.
-    /// A routing row, as `decision_shadow` writes one.
-    fn routing_row(outcome: &str, elapsed_ms: u64) -> super::super::decision_shadow::DecisionShadowRow {
-        super::super::decision_shadow::DecisionShadowRow {
-            at: 1,
-            attempt: None,
-            task: "0000000000000001".to_string(),
-            rubric_version: 1,
-            model: None,
-            outcome: outcome.to_string(),
-            elapsed_ms,
-            retries: 0,
-            cached: false,
-            input_tokens: None,
-            current_input_tokens: None,
-            current_elapsed_ms: None,
-            route_use: super::super::decision_shadow::DecisionRouteUse::RecordOnly,
-            requests: Some(0),
-            redacted_lines: Some(0),
-            probe: super::super::decision_shadow::ProbeCell::Failed("timeout".to_string()),
-            jev: None,
-            band: None,
-            confidence: None,
-            reading: None,
-            rule: None,
-            hangul_permille: None,
-            server_said: ServerSaid::default(),
-        }
     }
 
     /// A recall row, as `rerank_shadow` writes one.
@@ -1502,15 +1402,13 @@ mod tests {
         }
     }
 
+    /// A recall row keeps the door's counts under the door's own keys, and
+    /// zo's wire names a missing key with the door's word.
     #[test]
-    fn zos_ledgers_and_wire_speak_the_doors_words() {
-        let budget = Refused::Budget.token();
-        let routing = serde_json::to_value(routing_row(budget, 0)).expect("a routing row");
-        let recall = serde_json::to_value(recall_row(budget, 0)).expect("a recall row");
-        for row in [&routing, &recall] {
-            assert_eq!(row[door::REQUESTS_KEY], 0, "{row}");
-            assert_eq!(row[door::REDACTED_LINES_KEY], 0, "{row}");
-        }
+    fn zos_ledger_and_wire_speak_the_doors_words() {
+        let row = serde_json::to_value(recall_row(Refused::Budget.token(), 0)).expect("a recall row");
+        assert_eq!(row[door::REQUESTS_KEY], 0, "{row}");
+        assert_eq!(row[door::REDACTED_LINES_KEY], 0, "{row}");
         assert_eq!(api::SystemOneFailure::NoKey.token(), Refused::NoKey.token());
     }
 
@@ -1518,22 +1416,19 @@ mod tests {
     /// row said so in four columns: a row that has them reads as the rest of it.
     #[test]
     fn a_row_from_when_a_judgment_could_be_sent_twice_still_reads() {
-        fn read<R: Serialize + serde::de::DeserializeOwned>(row: &R) -> R {
-            let mut kept = serde_json::to_value(row).expect("a row");
-            for (column, value) in [
-                ("hedgeDelayMs", serde_json::json!(864)),
-                ("hedgeFired", serde_json::json!(true)),
-                ("hedgeWon", serde_json::json!(false)),
-                ("loserMs", serde_json::json!(4_259)),
-            ] {
-                kept[column] = value;
-            }
-            serde_json::from_value(kept).expect("a row that kept the four columns")
+        let row = recall_row(door::ANSWERED_OUTCOME, 864);
+        let mut kept = serde_json::to_value(&row).expect("a row");
+        for (column, value) in [
+            ("hedgeDelayMs", serde_json::json!(864)),
+            ("hedgeFired", serde_json::json!(true)),
+            ("hedgeWon", serde_json::json!(false)),
+            ("loserMs", serde_json::json!(4_259)),
+        ] {
+            kept[column] = value;
         }
-        let (routing, recall) =
-            (routing_row(door::ANSWERED_OUTCOME, 864), recall_row(door::ANSWERED_OUTCOME, 864));
-        assert_eq!(read(&routing), routing);
-        assert_eq!(read(&recall), recall);
+        let read: super::super::rerank_shadow::RerankShadowRow =
+            serde_json::from_value(kept).expect("a row that kept the four columns");
+        assert_eq!(read, row);
     }
 
     /// zo's client cannot read the core crate, so it spells the vendor's
@@ -1602,9 +1497,8 @@ mod tests {
         use runtime::skill_rank::SkillSuggestionSeat;
         use runtime::{ConversationMessage, ToolGuardSeat};
         use zerocode_core::jev::custom::Point;
-        use super::super::custom_decisions::{decide, tests as decisions};
+        use super::super::custom_decisions::{decide, note_turn_ended, tests as decisions};
         use super::super::jev_mock::machine_words;
-        use super::super::project_rules::note_project_rule_turn;
         use super::super::skill_search::SkillSuggestionJudge;
         use super::super::tool_guard::ToolGuardJudge;
 
@@ -1630,7 +1524,7 @@ mod tests {
             let guard = ToolGuardJudge::at(cwd);
             guard.command(decisions::command_ask(cwd, "clean", "rm -rf build"));
             run_blocking(guard.command_ran(decisions::finished("clean")));
-            note_project_rule_turn(cwd, "session", "turn-1", &[ConversationMessage::user_text(decisions::TASK)]);
+            note_turn_ended(cwd, "session", &[ConversationMessage::user_text(decisions::TASK)]);
             decide(cwd, Point::AgentAsks.key(), Some("the diff adds one test"), &[]).expect("a verdict");
             let rows = decisions::rows_in(cwd, Point::ALL.len());
             assert!(rows.len() == Point::ALL.len() && rows.iter().all(|row| row["requests"] == 1), "{rows:?}");
@@ -1687,6 +1581,6 @@ mod tests {
         let home = tempfile::tempdir().expect("home");
         let settings = zerocode_core::jev::door::JevSettings::from_root(&json!({}));
         let door = super::JevDoor::at(settings, Path::new("/work/zo"), home.path());
-        assert_eq!(door.ledger_path(&zerocode_core::jev::NOTIFY), Some(home.path().join(zerocode_core::jev::NOTIFY.ledger)));
+        assert_eq!(door.ledger_path(&zerocode_core::jev::NOTIFY), home.path().join(zerocode_core::jev::NOTIFY.ledger));
     }
 }

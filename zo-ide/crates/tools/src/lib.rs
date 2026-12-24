@@ -9,7 +9,6 @@
 //!   ├── aliases.rs          ── canonical_tool_name + TOOL_NAME_ALIASES
 //!   ├── registry.rs         ── ToolSpec + GlobalToolRegistry + mvp_tool_specs
 //!   ├── dispatch.rs         ── execute_tool + dispatch_tool_inner + helpers
-//!   ├── preflight.rs        ── workspace test branch divergence guard
 //!   └── error.rs            ── ToolError
 //! ```
 //!
@@ -33,29 +32,23 @@ mod computer_tally;
 mod computer_tools;
 mod artifact_tools;
 mod context;
+mod cron_tools;
 mod dispatch;
 pub mod capability;
 pub mod error;
-mod fanout;
 mod fast_model;
 mod file_tools;
 mod image_tools;
 mod file_write_lease;
-mod gateway;
-mod hunk_attribution;
 mod http_bridge;
-mod mcp_tools;
 mod misc_tools;
 mod model_home;
 mod model_json;
 mod plan_mode_v2;
-mod preflight;
 mod registry;
 mod repl_kernel;
 mod schema_scalars;
 mod task_tools;
-mod team_inbox_store;
-mod team_tools;
 mod tool_digest;
 pub mod wakeup_store;
 mod web_tools;
@@ -73,11 +66,8 @@ pub use aliases::canonical_tool_name;
 pub use bash_redirect::{dedicated_read_for, redirect_note, redirected_read, DedicatedRead};
 pub use computer_tools::COMPUTER_SHIM;
 pub use artifacts::{ARTIFACT_STORE_ENV, PROJECT_ARTIFACTS_DIR};
-pub use team_inbox_store::STORE_ENV as TEAM_INBOX_STORE_ENV;
 pub use artifacts::{
-    prune_artifact_files_in, prune_artifact_stores_under, read_artifact, store_artifact,
-    working_folder_artifact_store,
-    ArtifactKind, ArtifactRef,
+    prune_artifact_files_in, prune_artifact_stores_under, read_artifact, working_folder_artifact_store,
 };
 pub use context::{
     ForkSource, HelperModel, SubagentIdentity, ToolContext, TurnAgentPolicy, UserQuestionChannel,
@@ -87,21 +77,7 @@ pub use dispatch::{
     execute_tool,
 };
 pub use error::ToolError;
-pub use fanout::{
-    decompose_for_fanout_with_width, fanout_analysis, prelude_evidence,
-    run_fanout_spawn_with_timeout_and_hooks, FanoutSubtask, AUTO_FANOUT_AGENT_TIMEOUT,
-    fanout_width_for, AUTO_FANOUT_DECOMPOSE_TIMEOUT, MAX_FANOUT_SUBTASKS, MIN_FANOUT_SUBTASKS,
-};
-pub use gateway::{
-    summarize_invocations, AuditDenial, AuditSummary, RouteDecisionRecord, ToolErrorKind,
-    ToolFamily, ToolInvocation, ToolInvocationRequest, ToolInvocationResult, ToolPolicyCheck,
-    ToolPolicyDecision, ToolResultMetadata,
-};
 pub use runtime::live_output;
-pub use hunk_attribution::{
-    AttributionLine, AttributionLineKind, AttributionOrigin, AttributionStatus, AttributedHunk,
-    HunkAttributionLedger, ReviewHunkError, apply_reverse_patch,
-};
 pub use misc_tools::advisor_answers;
 pub use misc_tools::agent_store_dir;
 pub use misc_tools::stdin_is_terminal;
@@ -113,28 +89,13 @@ pub use misc_tools::{
     AGENT_TOOL_OUTCOME_ANSWERED,
 };
 pub use misc_tools::{
-    basis_points, check_system_one, check_system_one_for, decision_shadow_mode_from, decision_shadow_path,
-    evaluate_decision_labels, note_recall_read, note_route_followed, read_shadow_rows,
-    rerank_shadow_mode_from, rerank_shadow_path, route_unseated_by, summarize_decision_shadow,
-    task_fingerprint, AxisAgreement, AxisEvaluation, CheckFailure, DecisionShadowMode,
-    DecisionShadowRow, DecisionShadowSummary, Judged, JudgedAxis, LabelEvaluation, ProbeCell,
-    RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote, RouteLabelRow, SystemOneCheck, BASIS_POINTS,
-    DECISION_SHADOW_FILE, DECISION_SHADOW_SETTING, KEY_CHECK_TASK, OUTCOME_ANSWERED,
-    RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE,
-    RERANK_SHADOW_SETTING, ROUTE_STOOD,
+    note_recall_read, rerank_shadow_mode_from, rerank_shadow_path,
+    Judged, JudgedAxis, RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote,
+    RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE, RERANK_SHADOW_SETTING,
     merged_settings_root,
 };
 pub use misc_tools::{
-    note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered,
-};
-pub use misc_tools::{
-    file_pick_path, jev_file_pick_mode_from, note_file_pick_turn, FilePickJudge,
-    FilePickLabelRow, FilePickRow, FILE_PICK_FILE,
-    FILE_PICK_OUTCOME_ANSWERED,
-};
-pub use misc_tools::{
-    challenger_path, jev_challenger_mode_from, note_challenger_verdicts, read_learning_outcomes,
-    ChallengerRow, CHALLENGER_FILE, CHALLENGER_ROUTE_SOURCE, CHALLENGER_RUBRIC_VERSION,
+    note_turn_ended, pending_turn_end_lines, turn_end_lines_delivered, TurnEndLines, TURN_END_LINES_PREFIX,
 };
 pub use misc_tools::{
     command_guard_path, jev_command_guard_mode_from, jev_tool_text_guard_mode_from,
@@ -142,11 +103,6 @@ pub use misc_tools::{
     ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, COMMAND_GUARD_FILE,
     TOOL_GUARD_OUTCOME_ANSWERED,
     TOOL_TEXT_GUARD_FILE,
-};
-pub use misc_tools::{
-    compaction_relevance_path, jev_compaction_mode_from, note_compaction_reread, CompactionJudge,
-    CompactionLabelRow, CompactionRow, COMPACTION_JUDGMENT_DEADLINE, COMPACTION_OUTCOME_ANSWERED,
-    COMPACTION_RELEVANCE_FILE, JEV_COMPACTION_SETTING,
 };
 pub use misc_tools::{
     note_loaded_skill, note_search_answer, skill_search, skill_search_mode_from,
@@ -158,12 +114,7 @@ pub use misc_tools::{
     JUDGMENT_ROW_KIND, STEP_EFFORT_FILE, STEP_EFFORT_SETTING, STEP_JUDGMENT_DEADLINE,
 };
 pub use misc_tools::{
-    build_plan_shadow, cache_settings_for, cache_settings_from_root,
-    model_options_for, model_price_for, plan_cohort_for_turn, plan_priors_for, plan_shadow_path,
-    record_plan_shadow, switch_candidates, CACHE_ANCHOR_TTL_ENV,
-    PlanShadowActual, PlanShadowCandidate, PlanShadowInputs, PlanShadowRow,
-    choose_measured_plan, plan_pins_allow, read_plan_receipts, record_plan_receipt, PlanRunReceipt,
-    measure_plan_usage, PlanUsage,
+    cache_settings_for, cache_settings_from_root, CACHE_ANCHOR_TTL_ENV,
 };
 pub use misc_tools::{
     mark_session_process, registry_locator_for, store_root_for, AgentRegistry, RegistryRecord,
@@ -171,31 +122,23 @@ pub use misc_tools::{
 pub use misc_tools::{stranded_proposed_skills, ProposedSkill};
 pub use misc_tools::{live_pane_children, PaneChildChannel};
 pub use misc_tools::{
-    send_agent_message, send_agent_message_for_session, AgentSendOutcome,
+    send_agent_message_for_session, AgentSendOutcome,
 };
 pub use misc_tools::{
     agent_terminal_summary, background_agent_notification_header,
-    clear_background_completion_marks_for_session, drain_background_completions_for_session,
-    fold_background_completions_into_input, AGENT_NOTIFICATION_EMPTY_RESULT,
+    clear_background_completion_marks_for_session, AGENT_NOTIFICATION_EMPTY_RESULT,
 };
 pub use misc_tools::{
-    assess_turn_complexity_probed,
-    assess_turn_deterministic, assess_turn_orchestration, assess_turn_probed,
-    decide_host_prelude, turn_has_write_intent, HostPrelude,
-    AssessmentReaders, TurnOrchestrationHint, TurnProbeAssessment,
+    assess_turn, user_named_model,
 };
 pub use misc_tools::{
-    smart_deep_tier_models, smart_deep_tier_models_for, smart_setting_defaults,
-    smart_turn_routing_and_inventory_for, smart_turn_routing_for, DeepTierModelsSetting,
-    HostOrchestration, PlanShadowSettings,
-    SmartSettingDefaults, SmartTurnRouting,
+    smart_turn_routing_and_inventory_for, smart_turn_routing_for, SmartTurnRouting,
 };
 pub use misc_tools::ToolSearchOutput;
 pub use misc_tools::{
     agent_message_source_id,
     agent_worker_is_live, background_completion_matches_session, clear_background_agent,
-    background_agent_count, background_agent_ids_snapshot, execute_config, execute_enter_plan_mode,
-    execute_exit_plan_mode, forget_plan_mode_put_backs, is_background_agent,
+    background_agent_count, background_agent_ids_snapshot, execute_config, is_background_agent,
     runs_on_the_helper_model,
     mark_background_agent,
     background_task_completion, notify_background_task_completion,
@@ -203,8 +146,8 @@ pub use misc_tools::{
     register_agent_completion_channel,
     reap_orphaned_agents, stop_agent_for_session, wait_for_agent_completions, AgentCompletion,
     AgentStopOutcome, StopReason,
-    ConfigInput, ConfigOutput, ConfigValue, EnterPlanModeInput, ExitPlanModeInput, PlanModeOutput,
-    AGENT_MESSAGE_STATUS, AGENT_STALLED_STATUS, AGENT_STARVED_STATUS, provider_error_class_from_completion,
+    ConfigInput, ConfigOutput, ConfigValue,
+    AGENT_MESSAGE_STATUS, AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
     provider_error_class_metadata,
 };
 pub use misc_tools::push_notification::{
@@ -217,7 +160,6 @@ pub use registry::{
     GlobalToolRegistry, RuntimeToolDefinition, ToggleableTool, ToggleableToolSource,
     ToolManifestEntry, ToolOffer, ToolReach, ToolRegistry, ToolSource, ToolSpec, ADVISOR_HOOK,
 };
-pub use team_tools::{ensure_team_inbox_store, host_post_team_inbox_update};
 pub use workflow_tools::request_foreground_workflow_cancel;
 pub use workspace_checkpoint::{
     WorkspaceRestorePreview,
@@ -245,29 +187,11 @@ pub fn inspection_shell_for_subagent(subagent_type: &str) -> bool {
     misc_tools::inspection_shell_for_subagent(subagent_type)
 }
 
-/// Compact capability tag for the static toolset behind a subagent type.
-#[must_use]
-pub fn subagent_toolset_class(subagent_type: &str) -> &'static str {
-    let tools = misc_tools::allowed_tools_for_subagent(subagent_type);
-    let builtin = runtime::BuiltinSubagentProfile::all()
-        .iter()
-        .any(|profile| profile.key().eq_ignore_ascii_case(subagent_type));
-    if !builtin {
-        "custom"
-    } else if tools.contains("Config") || tools.contains("Sleep") {
-        "full"
-    } else if tools.contains("edit_file") || tools.contains("write_file") {
-        "edit"
-    } else {
-        "read-only"
-    }
-}
-
 // Crate-internal helpers — `*_tools.rs` siblings reach these through
 // `crate::xxx` so the re-export here is what keeps the existing call sites
 // working without a per-file path rewrite. `permission_mode_from_plugin`
-// and `normalize_shell_command` are only touched from `#[cfg(test)]`, so
-// silence the unused-import warning that fires on a non-test build.
+// is only touched from `#[cfg(test)]`, so silence the unused-import warning
+// that fires on a non-test build.
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use aliases::permission_mode_from_plugin;
 pub(crate) use dispatch::{
@@ -277,9 +201,6 @@ pub(crate) use dispatch::{
 pub(crate) use file_write_lease::{
     acquire as acquire_write_lease, release_all_for_owner as release_write_leases, LeaseOutcome,
 };
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use preflight::normalize_shell_command;
-pub(crate) use preflight::workspace_test_branch_preflight;
 pub(crate) use registry::SearchableToolSpec;
 pub(crate) use workspace_scope_guard::{workspace_guard_enabled, workspace_scope_guard};
 

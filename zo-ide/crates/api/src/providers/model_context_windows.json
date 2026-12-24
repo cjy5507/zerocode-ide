@@ -176,6 +176,40 @@
     {
       "provider": "anthropic",
       "ids": [
+        "claude-mythos-5-1"
+      ],
+      "context_window": 1000000,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "capabilities": [
+        "adaptive_thinking",
+        "thinking_always_on",
+        "thinking_block_binding",
+        "rejects_forced_tool_choice",
+        "per_message_effort"
+      ],
+      "source": "Anthropic's model page (platform.claude.com/docs/en/models/mythos-5-1/overview, read 2026-12-24): the same model as Claude Fable 5.1, with the same specifications, for organizations Anthropic has verified. No alias: zo offers it only where the account's own list names it, and a later Mythos release borrows from this row. No class: with one it would stand beside Fable in the automatic picks."
+    },
+    {
+      "provider": "anthropic",
+      "ids": [
+        "claude-mythos-preview"
+      ],
+      "capabilities": [
+        "thinking_always_on",
+        "thinking_block_binding",
+        "rejects_forced_tool_choice"
+      ],
+      "source": "The generation before Mythos 5, deprecated 2026-06-09. It has four effort levels and no xhigh, so it does not share the claude-mythos-5-1 row. Only these three facts were ever stated for it."
+    },
+    {
+      "provider": "anthropic",
+      "ids": [
         "claude-opus-5-5"
       ],
       "context_window": 1000000,
@@ -668,26 +702,6 @@
       "synthesizer": ["claude", "gemini", "deepseek"],
       "writing": ["claude", "gemini"],
       "design": ["claude", "gemini"]
-    },
-    "plan": {
-      "source": "Cold-start figures for the plan scorer (runtime::score_plan); the verified outcome record replaces each as evidence accumulates (CONFIDENT_DECISIVE_SAMPLES). MEASURED: judge_output_tokens = median code-reviewer output in the zerocode store, 26.6k (docs/design/zo-orchestration-accuracy-and-learning.md §8, 2026-09-10); classify_output_tokens/classify_ms = the probe's own caps (tools smart_router probe_exec.rs, 512 tokens / 8 s); medium work turn = zo medians of the r50 bench's seven tasks, out 7,551 tok / 9 requests / 114 s (zo-ide/docs/analysis/turn-axis-r50.md §6, 2026-09-10). ESTIMATES awaiting a measurement: pass percents by band; judge_duration_ms; objective_check_ms; lane_brief_tokens; handover_tokens; the trivial/small/large/unknown turns (scaled from medium). A published layer may override any figure; the first layer that fills it wins.",
-      "pass_percent_top": 90,
-      "pass_percent_second": 80,
-      "pass_percent_rest": 70,
-      "judge_output_tokens": 26600,
-      "judge_duration_ms": 180000,
-      "objective_check_ms": 60000,
-      "classify_output_tokens": 512,
-      "classify_ms": 8000,
-      "lane_brief_tokens": 3000,
-      "handover_tokens": 400,
-      "by_complexity": {
-        "trivial": { "output_tokens": 1500, "requests": 2, "duration_ms": 20000 },
-        "small": { "output_tokens": 3800, "requests": 5, "duration_ms": 55000 },
-        "medium": { "output_tokens": 7551, "requests": 9, "duration_ms": 114000 },
-        "large": { "output_tokens": 15000, "requests": 16, "duration_ms": 240000 },
-        "unknown": { "output_tokens": 7551, "requests": 9, "duration_ms": 114000 }
-      }
     }
   },
   "harness": {
@@ -705,7 +719,6 @@
   "facts": {
     "harness": "What a model is shown, per lineup (a model row's own `harness` overrides its lineup). edit_tool: codex-cli 0.167.0 ships apply_patch (apply_patch_tool_type freeform) on all twelve GPT rows of its bundled models.json and no string-replace edit tool; Claude Code 2.1.319 ships Edit to Claude. Anthropic and Google keep the default (edit). prompt_set (full | core), tool_set (full | core | headless_core) and finish_rule (off | on) default to full, full and off: core holds out the sections ZO_ABLATE_PROMPT=all holds out, or offers bash, read_file, write_file and the model's edit shape; headless_core offers that core set to a run nobody attends (a root session opened headless, with no --allowed-tools and no MCP server, plugin tool or skill of the person's) and the full set to every other session; on closes # Task work with the two-line finish rule. The deepseek lineup's tool_set is headless_core, measured 2026-11-16 on deepseek-flash at effort max: headless runs offered only bash, read_file, write_file and apply_patch, without the four sections that teach the other tools, passed 21 of 21 runs of the seven ranking tasks (three rounds; harness bench record a9-result.json), where the default harness passed 20 of 21 the night before; in 40 recorded sessions of the default harness, 2 of 654 tool calls went to the eight tools this holds back (TaskOutput and TaskStop, through CapabilityInvoke). Every other value is declared on no lineup. A value changes only with a measurement, written as <value>_source: measured.",
     "priors": "The router's cold-start tables: name tokens (small / frontier family / deep flagship), formerly literals in runtime::model_inventory, and the per-role specialty seed (route role key -> lineage families), formerly a literal table in runtime::model_router::policy; see the section's own `source`.",
-    "priors.plan": "The plan scorer's cold-start figures (pass rate per band, work-turn size per complexity, judge/check/classify/brief/handover costs); see that section's `source` for which are measured and which are estimates.",
     "effort_levels": "Codex models_cache.json supported_reasoning_levels (2026-09-05) for OpenAI; Anthropic effort docs (xhigh on Fable/Opus/Sonnet 5, Haiku low|medium|high|max); Gemini 3 thinkingLevel low|medium|high.",
     "speed_tiers": "Codex models_cache.json additional_speed_tiers.",
     "capabilities": "imagegen: ChatGPT backend image generation on the current GPT lineup; streaming_only: Codex Spark cannot serve non-stream requests; no_vision: Model does not accept image inputs (text/code only, e.g. Codex Spark); per_message_effort: an effort-only system message changes effort without re-writing the cached conversation (public beta mid-conversation-output-config-2026-07-01; Anthropic lists Fable 5.1, Mythos 5.1, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5 with thinking on, on the Claude API and Google Cloud; an unsupported model answers 400, which turns it off for the process).",

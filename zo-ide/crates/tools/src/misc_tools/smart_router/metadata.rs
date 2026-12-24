@@ -1,40 +1,14 @@
 use std::collections::BTreeSet;
 
-use runtime::{
-    RouteConfidence, RouteContextNeed, RouteDiversityNeed, RouteOutputNeed, RouteRole,
-    RouteShapeKind, RouteSignalSource, RouteTaskComplexity, RouteTaskKind, RouteTaskRisk,
-    RouteToolNeed, RouteVerificationNeed,
-};
-
-use super::evidence::contains_any;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct RouteSignal {
-    pub source: RouteSignalSource,
-    pub key: String,
-    pub value: String,
-    pub weight: i32,
-}
-
-impl RouteSignal {
-    fn new(source: RouteSignalSource, key: &str, value: impl Into<String>, weight: i32) -> Self {
-        Self { source, key: key.to_string(), value: value.into(), weight }
-    }
-}
+use runtime::{RouteContextNeed, RouteRole, RouteTaskComplexity, RouteTaskRisk, RouteToolNeed, RouteVerificationNeed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TaskRouteMetadata {
-    pub kind: RouteTaskKind,
-    pub fallback_role: RouteRole,
     pub risk: RouteTaskRisk,
     pub complexity: RouteTaskComplexity,
     pub context_need: RouteContextNeed,
     pub tool_need: RouteToolNeed,
-    pub output_need: RouteOutputNeed,
     pub verification_need: RouteVerificationNeed,
-    pub diversity_need: RouteDiversityNeed,
-    pub confidence: RouteConfidence,
-    pub signals: Vec<RouteSignal>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -42,127 +16,22 @@ pub(super) struct TaskMetadataInput<'a> {
     pub subagent_type: Option<&'a str>,
     pub description: &'a str,
     pub prompt: &'a str,
-    pub has_schema: bool,
-    pub workflow_member: bool,
 }
 
 impl<'a> TaskMetadataInput<'a> {
     pub(super) fn new(subagent_type: Option<&'a str>, description: &'a str, prompt: &'a str) -> Self {
-        Self { subagent_type, description, prompt, has_schema: false, workflow_member: false }
-    }
-
-    pub(super) fn with_schema(mut self, has_schema: bool) -> Self {
-        self.has_schema = has_schema;
-        self
-    }
-
-    pub(super) fn with_workflow_member(mut self, workflow_member: bool) -> Self {
-        self.workflow_member = workflow_member;
-        self
+        Self { subagent_type, description, prompt }
     }
 }
 
-pub(super) fn classify_task_metadata(input: &TaskMetadataInput<'_>, fallback_role: RouteRole) -> TaskRouteMetadata {
-    let mut signals = Vec::new();
-    let subagent = input.subagent_type.unwrap_or_default().to_ascii_lowercase();
-    let description = input.description.to_ascii_lowercase();
-    let prompt = input.prompt.to_ascii_lowercase();
+pub(super) fn classify_task_metadata(input: &TaskMetadataInput<'_>, role: RouteRole) -> TaskRouteMetadata {
     let haystack = metadata_haystack(input);
-
-    collect_base_signals(input, &subagent, &haystack, &mut signals);
-    push_keyword_signals(&mut signals, RouteSignalSource::DescriptionKeyword, &description);
-    push_keyword_signals(&mut signals, RouteSignalSource::PromptKeyword, &prompt);
-
-    let risk = risk_from_haystack(&haystack);
-    let complexity = complexity_from_haystack(&haystack, fallback_role);
-    let kind = score_task_kind(fallback_role, &signals);
-
     TaskRouteMetadata {
-        kind,
-        fallback_role,
-        risk,
-        complexity,
+        risk: risk_from_haystack(&haystack),
+        complexity: complexity_from_haystack(&haystack, role),
         context_need: context_need_from_haystack(&haystack),
         tool_need: tool_need_from_haystack(&haystack),
-        output_need: output_need_from_input(input, fallback_role, &haystack),
-        verification_need: verification_need_from_role(fallback_role, &haystack),
-        diversity_need: diversity_need_from_role(fallback_role, risk),
-        confidence: confidence_from_signals(complexity, &signals),
-        signals,
-    }
-}
-
-/// Fuse a routing-probe self-assessment over the deterministic verdict
-/// (`smart.autoClassifier: "probed"`). The bounded arithmetic lives in
-/// `runtime::fuse_probe_assessment` (±1 complexity band, risk only rises);
-/// this layer records the probe as a first-class [`RouteSignal`] so an
-/// agreeing probe legitimately raises route confidence, and recomputes the
-/// scored confidence over the fused complexity.
-pub(super) fn apply_probe_to_metadata(
-    metadata: &mut TaskRouteMetadata,
-    probe: runtime::ProbeAssessment,
-) -> bool {
-    if matches!(probe.confidence, RouteConfidence::Low) {
-        return false;
-    }
-    let fusion = runtime::fuse_probe_assessment(
-        metadata.complexity,
-        metadata.risk,
-        runtime::RouteTaskIntent::Other,
-        &probe,
-    );
-    metadata.signals.push(RouteSignal::new(
-        RouteSignalSource::SelfAssessment,
-        "probe",
-        format!(
-            "{:?}·{:?}·{:?}",
-            probe.complexity, probe.risk, probe.confidence
-        )
-        .to_ascii_lowercase(),
-        70,
-    ));
-    metadata.complexity = fusion.complexity;
-    metadata.risk = fusion.risk;
-    metadata.confidence = confidence_from_signals(metadata.complexity, &metadata.signals);
-    true
-}
-
-/// Apply the learned complexity calibration (one-band floor promotion for a
-/// failing (role, complexity) class) at the same altitude as probe fusion:
-/// the scored confidence is recomputed over the promoted complexity, so
-/// every downstream consumer sees a confidence that matches the final band.
-/// Returns whether a promotion happened (for the audit note).
-pub(super) fn apply_calibration_to_metadata(
-    metadata: &mut TaskRouteMetadata,
-    calibration: &runtime::ComplexityCalibration,
-    role_label: &str,
-) -> bool {
-    let calibrated = calibration.calibrated_complexity(role_label, metadata.complexity);
-    if calibrated == metadata.complexity {
-        return false;
-    }
-    metadata.complexity = calibrated;
-    metadata.confidence = confidence_from_signals(metadata.complexity, &metadata.signals);
-    true
-}
-
-fn collect_base_signals(
-    input: &TaskMetadataInput<'_>,
-    subagent: &str,
-    haystack: &str,
-    signals: &mut Vec<RouteSignal>,
-) {
-    if !subagent.is_empty() {
-        signals.push(RouteSignal::new(RouteSignalSource::SubagentType, "subagent_type", subagent.to_string(), 80));
-    }
-    if input.has_schema {
-        signals.push(RouteSignal::new(RouteSignalSource::ToolSchema, "schema", "structured-output", 60));
-    }
-    if input.workflow_member {
-        signals.push(RouteSignal::new(RouteSignalSource::WorkflowContext, "workflow_member", "true", 40));
-    }
-    if contains_any(haystack, &["user asked", "user requested", "explicitly asked"]) {
-        signals.push(RouteSignal::new(RouteSignalSource::UserDirective, "user_directive", "explicit", 50));
+        verification_need: verification_need_from_role(role, &haystack),
     }
 }
 
@@ -265,10 +134,7 @@ fn has_dependent_multi_target_scope(haystack: &str) -> bool {
     target_count >= 4 || (names_multiple_targets && dependent)
 }
 
-/// The implementation-verb table that promotes a task to `Medium`. Extracted
-/// so [`task_complexity_verb_matched`] can answer "did a VERB put this turn in
-/// the Medium band, or only its LENGTH?" without a second, drifting copy of
-/// the list.
+/// The implementation-verb table that promotes a task to `Medium`.
 fn haystack_has_complexity_verb(haystack: &str) -> bool {
     contains_any(
         haystack,
@@ -279,9 +145,32 @@ fn haystack_has_complexity_verb(haystack: &str) -> bool {
     )
 }
 
-/// The exact haystack [`classify_task_metadata`] classifies. Single definition
-/// so a sibling question about the same task ([`task_complexity_verb_matched`])
-/// is asked of the same text, in the same normalization.
+/// Words that say a task is several pieces of work side by side, matched as
+/// lowercase substrings. A `+` joins two words that must both stand in the
+/// text, in any order: 「분할해줘」 alone means "split this file", and only
+/// beside 동시/갈래 does it name lanes. English "split" stands alone.
+const LANE_WORDS: &[&str] = &[
+    // en
+    "parallel", "fanout", "fan-out", "split", "separate lanes", "worktrees",
+    // ko
+    "병렬", "팬아웃", "분할+동시", "분할+갈래",
+    // ja
+    "並列", "並行", "ファンアウト", "分割+同時",
+    // zh
+    "并行", "拆分+同时", "分割+同时",
+    // es: the stem covers paralelo/paralela/paralelamente.
+    "paralel",
+];
+
+fn names_lanes(haystack: &str) -> bool {
+    LANE_WORDS.iter().any(|words| words.split('+').all(|word| haystack.contains(word)))
+}
+
+pub(super) fn contains_any(text: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| text.contains(needle))
+}
+
+/// The exact haystack [`classify_task_metadata`] classifies.
 fn metadata_haystack(input: &TaskMetadataInput<'_>) -> String {
     format!(
         "{} {} {}",
@@ -289,20 +178,6 @@ fn metadata_haystack(input: &TaskMetadataInput<'_>) -> String {
         input.description.to_ascii_lowercase(),
         input.prompt.to_ascii_lowercase(),
     )
-}
-
-/// Whether an implementation VERB (not the long-brief length rule) is what put
-/// this task in the `Medium` complexity band.
-///
-/// `complexity_from_haystack` collapses two very different Mediums into one
-/// value: "fix the auth module" (a verb matched) and an 800+ character brief
-/// with no verb at all (length-only promotion — where a long design brief
-/// lands). The probe gate wants to tell them apart, and the complexity value
-/// alone cannot. Deliberately a sibling rather than a new return type:
-/// `complexity_from_haystack`'s signature has many consumers and none of them
-/// need this.
-pub(super) fn task_complexity_verb_matched(input: &TaskMetadataInput<'_>) -> bool {
-    haystack_has_complexity_verb(&metadata_haystack(input))
 }
 
 fn complexity_from_haystack(
@@ -324,7 +199,7 @@ fn complexity_from_haystack(
     ) || (matches!(fallback_role, RouteRole::Coding | RouteRole::Debugging)
         && has_dependent_multi_target_scope(haystack))
         || (!matches!(fallback_role, RouteRole::Coding | RouteRole::Debugging)
-        && (super::shape_words::text_carries_shape_words(RouteShapeKind::ParallelLanes, haystack)
+        && (names_lanes(haystack)
             || contains_any(haystack, &["integration", "통합"])))
     {
         RouteTaskComplexity::Large
@@ -397,18 +272,6 @@ fn tool_need_from_haystack(haystack: &str) -> RouteToolNeed {
     }
 }
 
-fn output_need_from_input(input: &TaskMetadataInput<'_>, fallback_role: RouteRole, haystack: &str) -> RouteOutputNeed {
-    if input.has_schema {
-        RouteOutputNeed::Structured
-    } else if matches!(fallback_role, RouteRole::Verifier) || contains_any(haystack, &["test evidence", "run tests"]) {
-        RouteOutputNeed::TestEvidence
-    } else if contains_any(haystack, &["patch", "fix", "implement", "edit", "modify", "구현", "수정", "고쳐", "변경", "패치"]) {
-        RouteOutputNeed::Patch
-    } else {
-        RouteOutputNeed::FreeText
-    }
-}
-
 fn verification_need_from_role(fallback_role: RouteRole, haystack: &str) -> RouteVerificationNeed {
     if haystack.trim().is_empty() {
         RouteVerificationNeed::Unknown
@@ -420,131 +283,5 @@ fn verification_need_from_role(fallback_role: RouteRole, haystack: &str) -> Rout
         RouteVerificationNeed::Focused
     } else {
         RouteVerificationNeed::None
-    }
-}
-
-fn diversity_need_from_role(fallback_role: RouteRole, risk: RouteTaskRisk) -> RouteDiversityNeed {
-    if matches!(risk, RouteTaskRisk::High | RouteTaskRisk::Critical) {
-        RouteDiversityNeed::Helpful
-    } else if matches!(fallback_role, RouteRole::Judge) {
-        RouteDiversityNeed::Required
-    } else if matches!(fallback_role, RouteRole::Verifier | RouteRole::Reviewer) {
-        RouteDiversityNeed::Helpful
-    } else {
-        RouteDiversityNeed::None
-    }
-}
-
-/// Scored confidence: the accumulated signal weight, not merely "any signal".
-/// This is what makes `RouteSignal::weight` load-bearing — more and stronger
-/// signals raise confidence. `Unknown` complexity (empty task text) stays `Low`.
-fn confidence_from_signals(complexity: RouteTaskComplexity, signals: &[RouteSignal]) -> RouteConfidence {
-    if matches!(complexity, RouteTaskComplexity::Unknown) {
-        return RouteConfidence::Low;
-    }
-    match signals.iter().map(|signal| signal.weight).sum::<i32>() {
-        weight if weight >= 100 => RouteConfidence::High,
-        weight if weight >= 40 => RouteConfidence::Medium,
-        _ => RouteConfidence::Low,
-    }
-}
-
-/// Scored task-kind classifier. Replaces the flat "kind = role" mapping with a
-/// weighted accumulation: the role-derived kind is a strong baseline, and the
-/// already-collected signals (subagent type, prompt/description keywords) add
-/// their own `weight` to the kind they imply. The highest-scoring kind wins,
-/// falling back to the role-derived kind on a tie. This reads `RouteSignal`
-/// weights (so they are no longer dead) and lets an explicit strong signal tip
-/// the kind, while preserving role-driven classification when signals agree.
-fn score_task_kind(fallback_role: RouteRole, signals: &[RouteSignal]) -> RouteTaskKind {
-    let role_kind = kind_from_role(fallback_role);
-    let mut scores: Vec<(RouteTaskKind, i32)> = vec![(role_kind, 60)];
-    let mut add = |kind: RouteTaskKind, weight: i32| {
-        if let Some(entry) = scores.iter_mut().find(|(existing, _)| *existing == kind) {
-            entry.1 += weight;
-        } else {
-            scores.push((kind, weight));
-        }
-    };
-    for signal in signals {
-        let kind = match signal.source {
-            // A subagent type implies a kind via the same role inference.
-            RouteSignalSource::SubagentType => Some(kind_from_role(super::infer::infer_route_role(Some(&signal.value), "", ""))),
-            _ if signal.key == "keyword" => kind_for_keyword(&signal.value),
-            _ => None,
-        };
-        if let Some(kind) = kind {
-            add(kind, signal.weight);
-        }
-    }
-    scores
-        .into_iter()
-        .max_by(|(a_kind, a), (b_kind, b)| {
-            // Higher score wins; on a tie prefer the role-derived kind.
-            a.cmp(b)
-                .then_with(|| (*a_kind == role_kind).cmp(&(*b_kind == role_kind)))
-        })
-        .map_or(role_kind, |(kind, _)| kind)
-}
-
-/// The task kind a classification keyword implies, or `None` for keywords that
-/// only inform risk/complexity (e.g. `security`, `contract`, `parallel`).
-fn kind_for_keyword(keyword: &str) -> Option<RouteTaskKind> {
-    match keyword {
-        "verify" => Some(RouteTaskKind::Verification),
-        "review" => Some(RouteTaskKind::Review),
-        "debug" => Some(RouteTaskKind::Debugging),
-        "research" => Some(RouteTaskKind::Research),
-        "implement" | "fix" => Some(RouteTaskKind::Coding),
-        "plan" => Some(RouteTaskKind::Analysis),
-        _ => None,
-    }
-}
-
-fn kind_from_role(role: RouteRole) -> RouteTaskKind {
-    match role {
-        RouteRole::Default => RouteTaskKind::Default,
-        RouteRole::Fast => RouteTaskKind::Fast,
-        RouteRole::Coding => RouteTaskKind::Coding,
-        RouteRole::Debugging => RouteTaskKind::Debugging,
-        RouteRole::Verifier => RouteTaskKind::Verification,
-        RouteRole::Reviewer => RouteTaskKind::Review,
-        RouteRole::Analysis => RouteTaskKind::Analysis,
-        RouteRole::Research => RouteTaskKind::Research,
-        RouteRole::Writing => RouteTaskKind::Writing,
-        RouteRole::Design => RouteTaskKind::Design,
-        RouteRole::Judge => RouteTaskKind::Judge,
-        RouteRole::Synthesizer => RouteTaskKind::Synthesis,
-    }
-}
-
-fn push_keyword_signals(signals: &mut Vec<RouteSignal>, source: RouteSignalSource, text: &str) {
-    for (keyword, canonical) in [
-        ("verify", "verify"),
-        ("검증", "verify"),
-        ("테스트", "verify"),
-        ("review", "review"),
-        ("리뷰", "review"),
-        ("검토", "review"),
-        ("debug", "debug"),
-        ("디버그", "debug"),
-        ("research", "research"),
-        ("조사", "research"),
-        ("implement", "implement"),
-        ("구현", "implement"),
-        ("fix", "fix"),
-        ("수정", "fix"),
-        ("고쳐", "fix"),
-        ("변경", "fix"),
-        ("패치", "fix"),
-        ("plan", "plan"),
-        ("계획", "plan"),
-        ("parallel", "parallel"),
-        ("contract", "contract"),
-        ("security", "security"),
-    ] {
-        if text.contains(keyword) {
-            signals.push(RouteSignal::new(source, "keyword", canonical, 20));
-        }
     }
 }

@@ -58,8 +58,8 @@ use crate::systemone::{SCHEMA, Wire, request_body};
 /// whose answer is a move on somebody's screen: a pane that rearranges itself
 /// long after it appeared is worse than one that never moved. Two seconds is
 /// 3.1× the slowest of 24 answers measured on this machine against jev-1.13.0
-/// (2026-09-18, `zo decision-shadow check --json`: min 490 ms, p50 559,
-/// p90 612, p95 633, max 649), so it costs nothing a measured answer would
+/// (2026-09-18, zo's key check of that day: min 490 ms, p50 559, p90 612,
+/// p95 633, max 649), so it costs nothing a measured answer would
 /// have arrived inside; past it the row says `timeout`, which names a slow
 /// service as plainly as a missing row would not.
 const WORKER_ROOM_DEADLINE: Duration =

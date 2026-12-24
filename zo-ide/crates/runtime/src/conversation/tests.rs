@@ -3,7 +3,7 @@ use super::{
     todo_progress_reminder_for, tool_preview_from, tool_summary_line, AgentNotification, ApiClient,
     ApiRequest, AssistantEvent, AssistantTurn, AsyncApiClient, BudgetExhausted,
     COMPACTION_RESUME_REMINDER,
-    ConcurrentDispatchFn, ConversationRuntime, DeepGateConfig, DeepMode, ExecContract, PromptCacheEvent,
+    ConcurrentDispatchFn, ConversationRuntime, PromptCacheEvent,
     RuntimeError, StaticToolExecutor, ToolExecutor, TurnSummary,
     EMPTY_STREAM_CONTINUATION_REMINDER, EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
     EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT, FALLBACK_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD,
@@ -381,38 +381,6 @@ fn recall_hint_runtime(session: Session) -> ConversationRuntime<StopApiClient, S
     )
 }
 
-type FilePickLabelObservations = Arc<Mutex<Vec<(String, Vec<String>, Option<usize>)>>>;
-
-#[derive(Clone)]
-struct FixedFilePickSeat {
-    asked: Arc<Mutex<Vec<crate::FilePickAsk>>>,
-    labels: FilePickLabelObservations,
-    hint: Option<crate::FilePickHint>,
-}
-
-impl crate::FilePickSeat for FixedFilePickSeat {
-    fn suggest(
-        &self,
-        ask: crate::FilePickAsk,
-    ) -> futures_util::future::BoxFuture<'_, Option<crate::FilePickHint>> {
-        if let Ok(mut asked) = self.asked.lock() {
-            asked.push(ask);
-        }
-        let hint = self.hint.clone();
-        Box::pin(async move { hint })
-    }
-
-    fn label(&self, attempt: &str, edited_paths: &[String], search_calls_before_first_edit: Option<usize>) {
-        if let Ok(mut labels) = self.labels.lock() {
-            labels.push((
-                attempt.to_string(),
-                edited_paths.to_vec(),
-                search_calls_before_first_edit,
-            ));
-        }
-    }
-}
-
 struct FixedSkillSuggestionSeat {
     asked: Arc<Mutex<Vec<String>>>,
     finished: Arc<Mutex<usize>>,
@@ -598,66 +566,6 @@ fn a_skill_judgment_past_the_turn_start_wait_rides_the_turns_next_request() {
     assert!(runtime.pending_turn_notes.is_empty());
 }
 
-/// A file-pick seat whose judgment lands only when the test releases it.
-struct HeldFilePickSeat {
-    release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-}
-
-impl crate::FilePickSeat for HeldFilePickSeat {
-    fn suggest(&self, _ask: crate::FilePickAsk) -> futures_util::future::BoxFuture<'_, Option<crate::FilePickHint>> {
-        let released = self.release.lock().expect("release lock").take();
-        Box::pin(async move {
-            if let Some(released) = released {
-                let _ = released.await;
-            }
-            Some(crate::FilePickHint {
-                text: format!("{} \"src/target.rs\" (suggestions; verify or ignore).", crate::FILE_PICK_NOTE_PREFIX),
-            })
-        })
-    }
-
-    fn label(&self, _attempt: &str, _edited_paths: &[String], _search_calls_before_first_edit: Option<usize>) {}
-}
-
-/// The file pick and the skill suggestion share one turn-start wait: two
-/// slow judgments hold the first request for that wait once, not once each,
-/// and both notes ride the next request after they land.
-#[test]
-fn the_turn_start_judgments_share_one_wait() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    let (file_release, file_released) = tokio::sync::oneshot::channel();
-    runtime.set_file_pick_seat(Some(Arc::new(HeldFilePickSeat { release: Mutex::new(Some(file_released)) })));
-    let (seat, skill_release, _landed) = HeldSkillSuggestionSeat::held();
-    runtime.set_skill_suggestion_seat(Some(Arc::new(seat)));
-    let input = "Please fix the parser in src/target.rs";
-
-    let started = std::time::Instant::now();
-    runtime.run_user_prompt_submit_for_streaming_user_entry(input).expect("the turn proceeds");
-    let waited = started.elapsed();
-    assert!(
-        waited >= super::TURN_START_JUDGMENT_WAIT && waited < super::TURN_START_JUDGMENT_WAIT * 3 / 2,
-        "two judgments wait one turn-start wait, not one each: {waited:?}"
-    );
-    assert_eq!(runtime.pending_turn_notes.len(), 2);
-
-    file_release.send(()).expect("the file pick is still waiting");
-    skill_release.send(()).expect("the skill judgment is still waiting");
-    let released = std::time::Instant::now();
-    while !runtime.pending_turn_notes.iter().all(|late| late.judged.is_finished()) {
-        assert!(released.elapsed() < Duration::from_secs(5), "the released judgments never landed");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    runtime.session.push_user_text(input).expect("the turn's message");
-    let request = runtime.build_request(None).expect("the next request");
-    let carried = |prefix: &str| request.messages.iter().any(|message| {
-        message.role == MessageRole::System && message.blocks.iter().any(|block| {
-            matches!(block, ContentBlock::Text { text } if text.contains(prefix))
-        })
-    });
-    assert!(carried(crate::FILE_PICK_NOTE_PREFIX), "the file pick rides the next request");
-    assert!(carried(crate::skills::SKILL_RECOMMENDATION_REMINDER_PREFIX), "so does the skill note");
-}
-
 #[test]
 fn a_late_skill_note_does_not_outlive_its_turn() {
     let mut runtime = recall_hint_runtime(Session::new());
@@ -676,50 +584,6 @@ fn a_late_skill_note_does_not_outlive_its_turn() {
     assert!(runtime.pending_turn_notes.is_empty());
     assert!(!request_has_current_turn_skill_note(&mut runtime), "the next turn never reads it");
     assert_no_transient_skill_note(&runtime);
-}
-
-/// A suggestion seat that answers a fixed time after it is asked.
-struct DelayedSkillSuggestionSeat {
-    delay: Duration,
-}
-
-impl crate::skill_rank::SkillSuggestionSeat for DelayedSkillSuggestionSeat {
-    fn suggest(&self, _request: String) -> futures_util::future::BoxFuture<'_, Option<String>> {
-        let delay = self.delay;
-        Box::pin(async move {
-            tokio::time::sleep(delay).await;
-            Some(crate::skill_rank::suggestion_note(Some("docx")))
-        })
-    }
-
-    fn finish(&self, _turn: &[crate::session::ConversationMessage]) {}
-}
-
-/// Both judgments are asked before the turn waits: a file pick that uses
-/// the whole wait does not start the skill judgment at its end, where an
-/// answer well inside the wait would still miss the first request.
-#[test]
-fn a_slow_file_pick_does_not_keep_a_quick_skill_note_off_the_first_request() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    let (_file_release, file_released) = tokio::sync::oneshot::channel::<()>();
-    runtime.set_file_pick_seat(Some(Arc::new(HeldFilePickSeat { release: Mutex::new(Some(file_released)) })));
-    runtime.set_skill_suggestion_seat(Some(Arc::new(DelayedSkillSuggestionSeat {
-        delay: super::TURN_START_JUDGMENT_WAIT / 8,
-    })));
-
-    runtime
-        .run_user_prompt_submit_for_streaming_user_entry("Please fix the parser in src/target.rs")
-        .expect("the turn proceeds");
-
-    assert!(
-        runtime
-            .transient_reminders
-            .iter()
-            .any(|reminder| reminder.starts_with(crate::skills::SKILL_RECOMMENDATION_REMINDER_PREFIX)),
-        "the quick skill note rides the first request: {:?}",
-        runtime.transient_reminders
-    );
-    assert_eq!(runtime.pending_turn_notes.len(), 1, "only the file pick is still out");
 }
 
 /// A judgment that missed the wait is still asked on the next turn, but
@@ -780,39 +644,16 @@ fn a_judge_back_inside_the_wait_is_waited_for_again() {
 }
 
 #[test]
-fn verify_intent_defaults_to_other_and_is_installed_per_turn() {
-    // Every host that never installs a probed intent — headless, serve,
-    // sub-agents, and every fail-open path — reads `Other`, which the deep gate
-    // treats exactly as it behaved before the intent axis existed.
-    let mut runtime = recall_hint_runtime(Session::new());
-    assert_eq!(runtime.verify_intent, crate::RouteTaskIntent::Other);
-
-    runtime.set_verify_intent(crate::RouteTaskIntent::Design);
-    assert_eq!(runtime.verify_intent, crate::RouteTaskIntent::Design);
-
-    // Set-or-cleared like `verify_band`: a later turn that arms nothing must be
-    // able to put it back, or one design turn would arm the lens for the rest
-    // of the session.
-    runtime.set_verify_intent(crate::RouteTaskIntent::Other);
-    assert_eq!(runtime.verify_intent, crate::RouteTaskIntent::Other);
-}
-
-#[test]
 fn replace_by_prefix_keeps_exactly_one_reminder_across_repeated_injections() {
-    // The user-selected Plan reminder is toggled onto the live runtime by
-    // prefix (LiveCli::set_plan_selected → apply_session_system_reminders), and
-    // that same path re-runs after a runtime replacement and on every turn.
+    // A reminder is put on the live runtime by its prefix, again on every turn.
     // Because it replaces by prefix, repeated injections must never accumulate:
-    // there is always at most one reminder for the prefix. This mirrors the
-    // real plan-reminder mechanism (a distinct prefix + body) without depending
-    // on the CLI crate.
+    // there is always at most one reminder for the prefix.
     const PREFIX: &str = "[zo:plan-mode]";
     let body = format!("{PREFIX} the session is read-only; the user selected Plan.");
 
     let mut runtime = recall_hint_runtime(Session::new());
 
-    // Repeated enable (set_plan_selected(true), runtime replacement re-apply,
-    // and per-turn re-injection all funnel through this call).
+    // Every turn's injection goes through this call.
     for _ in 0..5 {
         runtime.replace_transient_system_reminder_by_prefix(PREFIX, Some(&body));
     }
@@ -838,94 +679,6 @@ fn replace_by_prefix_keeps_exactly_one_reminder_across_repeated_injections() {
         0,
         "exiting Plan clears the reminder"
     );
-}
-
-#[test]
-fn the_hint_rides_after_the_cache_breakpoint_and_labels_the_turn_edits() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    runtime
-        .session
-        .push_user_text("Earlier request")
-        .expect("prior message");
-    let before = runtime.build_request(None).expect("request before the hint");
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let labels = Arc::new(Mutex::new(Vec::new()));
-    runtime.set_file_pick_seat(Some(Arc::new(FixedFilePickSeat {
-        asked: Arc::clone(&asked),
-        labels: Arc::clone(&labels),
-        hint: Some(crate::FilePickHint {
-            text: "[zo:file-pick] Likely files for this request: \"src/target.rs\" (suggestions; verify or ignore).".to_string(),
-        }),
-    })));
-
-    runtime.inject_file_pick_hint("Please fix the parser in src/target.rs");
-    let after = runtime.build_request(None).expect("request with the hint");
-
-    assert_eq!(
-        after.system_prompt.as_ref(),
-        before.system_prompt.as_ref(),
-        "the base system prompt is byte-identical"
-    );
-    assert!(after.wire_reminders.is_empty());
-    assert_eq!(
-        &after.messages[..before.messages.len()],
-        before.messages.as_slice(),
-        "the hint only appends after the prior cacheable message prefix"
-    );
-    // The note is persisted inside the reminder wrapper (`<system-reminder>`),
-    // so the prefix is read through it — not off the block's first byte.
-    assert!(after.messages.iter().any(|message| {
-        message.role == MessageRole::System
-            && message.blocks.iter().any(|block| {
-                matches!(block, ContentBlock::Text { text } if text.contains(crate::FILE_PICK_NOTE_PREFIX))
-            })
-    }));
-    assert_eq!(asked.lock().expect("the seat was asked").len(), 1);
-
-    runtime
-        .session
-        .push_message(ConversationMessage::tool_result(
-            "read-1",
-            "Read",
-            "{}".to_string(),
-            false,
-        ))
-        .expect("search result");
-    runtime
-        .session
-        .push_message(ConversationMessage::tool_result(
-            "edit-1",
-            "edit_file",
-            serde_json::json!({
-                "filePath": "src/target.rs",
-                "structuredPatch": [{"oldStart": 1, "oldLines": 0, "newStart": 1, "newLines": 1, "lines": ["+fn target() {}"]}]
-            })
-            .to_string(),
-            false,
-        ))
-        .expect("edit result");
-    runtime.finish_file_pick_turn();
-    let labels = labels.lock().expect("the turn was labeled");
-    assert_eq!(labels.len(), 1);
-    assert_eq!(labels[0].1, ["src/target.rs"]);
-    assert_eq!(labels[0].2, Some(1));
-}
-
-#[test]
-fn an_unseated_file_pick_keeps_the_request_byte_identical() {
-    let mut runtime = recall_hint_runtime(Session::new());
-    runtime
-        .session
-        .push_user_text("Earlier request")
-        .expect("prior message");
-    let before = runtime.build_request(None).expect("request before file pick");
-
-    runtime.inject_file_pick_hint("Please fix the parser");
-    let after = runtime.build_request(None).expect("request after off file pick");
-
-    assert_eq!(after.system_prompt.as_ref(), before.system_prompt.as_ref());
-    assert_eq!(after.messages, before.messages);
-    assert_eq!(after.wire_reminders, before.wire_reminders);
 }
 
 fn user_prompt_hook_runtime(
@@ -1196,7 +949,7 @@ fn refusal_dry_prearm_notice_latches_only_once_across_turns() {
     runtime.refusal_dry_category = Some("cyber".to_string());
 
     runtime
-        .begin_streaming_turn("first dry turn".to_string(), Vec::new(), false)
+        .begin_streaming_turn("first dry turn".to_string(), Vec::new())
         .expect("first dry turn should begin");
     assert!(runtime.refusal_prearm_notice_pending);
     assert!(runtime.refusal_prearm_notice_latched);
@@ -1204,25 +957,25 @@ fn refusal_dry_prearm_notice_latches_only_once_across_turns() {
     // Mirror the render loop consuming the one pending warning.
     runtime.refusal_prearm_notice_pending = false;
     runtime
-        .begin_streaming_turn("dry internal leg".to_string(), Vec::new(), true)
-        .expect("dry internal leg should begin");
+        .begin_turn_once("dry followup".to_string(), true)
+        .expect("dry followup should begin");
     assert!(!runtime.refusal_prearm_notice_pending);
     runtime
-        .begin_streaming_turn("later dry turn".to_string(), Vec::new(), false)
+        .begin_streaming_turn("later dry turn".to_string(), Vec::new())
         .expect("later dry turn should begin");
     assert!(!runtime.refusal_prearm_notice_pending);
     assert_eq!(runtime.effective_request_model(), Some(CYBER_ROUTE));
 }
 
 #[test]
-fn internal_refusal_subturns_do_not_double_count_the_public_turn() {
+fn a_refused_continuation_does_not_double_count_the_public_turn() {
     let mut runtime = refusal_dry_test_runtime("claude-fable-5");
 
     begin_public_refusal_test_turn(&mut runtime, "public turn");
     decline_to_the_route(&mut runtime);
     runtime
-        .begin_streaming_turn("internal leg".to_string(), Vec::new(), true)
-        .expect("internal leg should begin");
+        .begin_turn_once("stop-hook followup".to_string(), true)
+        .expect("the continuation should begin");
     assert_eq!(runtime.refusal_consecutive_turns, 0);
     assert!(runtime.refusal_turn_hit);
     decline_to_the_route(&mut runtime);
@@ -1230,147 +983,6 @@ fn internal_refusal_subturns_do_not_double_count_the_public_turn() {
 
     begin_public_refusal_test_turn(&mut runtime, "next public turn");
     assert_eq!(runtime.refusal_consecutive_turns, 1);
-}
-
-#[test]
-// The serialization guard precedes the test's local items by design.
-#[allow(clippy::items_after_statements)]
-fn deep_verify_rate_limit_does_not_arm_the_main_turn_quota_fallback() {
-    let _quota_serial = api::quota::rate_limit_test_guard();
-    struct NeverCalledQuotaFallback;
-
-    impl AsyncApiClient for NeverCalledQuotaFallback {
-        fn stream_async<'a>(
-            &'a self,
-            _request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<crate::message_stream::types::RenderBlock>,
-            _text_block_id: crate::message_stream::types::BlockId,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<Vec<AssistantEvent>, RuntimeError>>
-                    + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async { panic!("the main-turn fallback must not run inside a verify leg") })
-        }
-    }
-
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        NoopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    runtime.set_context_model("gpt-5.6-sol");
-    runtime.set_quota_wait_band(Duration::ZERO);
-    runtime.set_quota_fallback_client(Some((
-        Arc::new(NeverCalledQuotaFallback),
-        "claude-fable-4-5".to_string(),
-    )));
-    runtime.deep_verify_candidates = vec![(
-        Arc::new(NeverCalledQuotaFallback),
-        "claude-fable-5".to_string(),
-    )];
-    runtime.deep_verify_candidate_idx = 0;
-    runtime.deep_verify_leg_active = true;
-
-    let rate_limit_model = runtime
-        .rate_limit_model_for_active_stream()
-        .expect("the active verifier model");
-    assert_eq!(rate_limit_model, "claude-fable-5");
-    assert_ne!(
-        api::detect_provider_kind(rate_limit_model),
-        api::detect_provider_kind("gpt-5.6-sol"),
-        "a verifier 429 must not be attributed to the GPT main model"
-    );
-    // Same isolation reason as `retry::tests`: an un-isolated mark from a test
-    // binary lands in the real account-global quota file.
-    api::quota::isolate_rate_limit_state_for_tests();
-    crate::retry::mark_foreground_capacity_stall(
-        rate_limit_model,
-        "HTTP 429 Too Many Requests",
-        0,
-    );
-    assert!(
-        api::quota::rate_limit_cooldown_remaining_ms(api::detect_provider_kind(rate_limit_model))
-            > 0,
-        "the verifier provider must receive the cooldown"
-    );
-
-    let rate_limit = RuntimeError::with_provider_error_class(
-        "Fable quota exhausted",
-        api::ProviderErrorClass::account_rate_limit(None),
-    );
-
-    assert!(matches!(
-        runtime.decide_quota_escape(&rate_limit),
-        QuotaEscape::None
-    ));
-    assert!(
-        runtime.active_cross_fallback.is_none(),
-        "a verifier-only 429 must not poison the main turn's fallback state"
-    );
-    assert!(runtime.quota_dry_until.is_none());
-}
-
-#[test]
-fn deep_exec_implementer_rate_limit_does_not_arm_main_turn_quota_fallback() {
-    struct NeverCalledFallback;
-
-    impl AsyncApiClient for NeverCalledFallback {
-        fn stream_async<'a>(
-            &'a self,
-            _request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<crate::message_stream::types::RenderBlock>,
-            _text_block_id: crate::message_stream::types::BlockId,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<Vec<AssistantEvent>, RuntimeError>>
-                    + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async { panic!("implementer 429 must not enter the main-turn fallback") })
-        }
-    }
-
-    let fallback = Arc::new(NeverCalledFallback);
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        StopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    runtime.set_context_model("claude-opus-4-8");
-    runtime.set_exec_contract(Some(crate::conversation::ExecContract {
-        impl_client: Some(Arc::clone(&fallback) as Arc<dyn AsyncApiClient>),
-        impl_model: "gpt-5.6-sol".to_string(),
-        plan_first: false,
-    }));
-    runtime.set_quota_fallback_client(Some((
-        fallback as Arc<dyn AsyncApiClient>,
-        "gpt-5.6-sol".to_string(),
-    )));
-    runtime.exec_impl_leg_active = true;
-    let rate_limit = RuntimeError::with_provider_error_class(
-        "api failed after 6 attempts: api returned 429 Too Many Requests",
-        api::ProviderErrorClass::account_rate_limit(None),
-    );
-
-    assert!(matches!(
-        runtime.decide_quota_escape(&rate_limit),
-        QuotaEscape::None
-    ));
-    assert!(runtime.active_cross_fallback.is_none());
-    assert!(runtime.quota_dry_until.is_none());
-    assert_eq!(runtime.effective_request_model(), Some("gpt-5.6-sol"));
-    assert_eq!(
-        runtime.rate_limit_model_for_active_stream(),
-        Some("gpt-5.6-sol")
-    );
 }
 
 #[test]
@@ -2037,96 +1649,6 @@ fn the_main_turn_caps_capacity_retries_only_when_an_escape_exists() {
         None,
         "the ladder is one step per turn; spent, it is no longer an escape"
     );
-
-    // Inside a deep-gate leg the escape returns `None` whatever the error says,
-    // so the main-turn cap stands aside and the leg's own cap governs.
-    let mut leg = runtime_on("claude-opus-5");
-    leg.set_quota_fallback_client(Some((
-        Arc::new(NoopAsyncApiClient),
-        "gpt-5.6-sol".to_string(),
-    )));
-    leg.deep_verify_leg_active = true;
-    assert_eq!(leg.main_turn_rate_limit_retry_cap_with_gate(|_| true), None);
-}
-
-/// Every switch the turn makes reaches the switch observer with its door:
-/// the overload demotion (starvation), the cross-provider quota fallback
-/// (quota), and the refusal fallback (refusal) — each naming the model it
-/// left and the one it went to, the context the new model reads, and the
-/// attempt the switched requests bill to. Nothing is filed without an
-/// observer, and the deciders' answers do not change with one installed.
-#[test]
-fn every_switch_the_turn_makes_reaches_the_switch_observer_with_its_door() {
-    use crate::{ModelSwitch, SwitchTrigger};
-
-    let seen: Arc<Mutex<Vec<ModelSwitch>>> = Arc::new(Mutex::new(Vec::new()));
-    let observer: crate::SwitchObserver = {
-        let seen = Arc::clone(&seen);
-        Arc::new(move |switch: &ModelSwitch| seen.lock().unwrap().push(switch.clone()))
-    };
-
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        NoopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    runtime.set_context_model("claude-opus-5");
-    // The route without a question (t-7153): this test counts switches.
-    runtime.set_classifier_fallback(crate::ClassifierFallback::Auto);
-    runtime.set_quota_fallback_client(Some((
-        Arc::new(NoopAsyncApiClient),
-        "gpt-5.6-sol".to_string(),
-    )));
-    runtime
-        .session
-        .push_user_text("a question long enough to have a context estimate".to_string())
-        .unwrap();
-    runtime.set_switch_observer(Some(Arc::clone(&observer)));
-    let overloaded = RuntimeError::with_provider_error_class(
-        "provider stream: transport error: api stream error (overloaded_error): Overloaded",
-        api::ProviderErrorClass::provider_overloaded(None),
-    );
-    // One tier down the same provider, then the cross-provider fallback.
-    let QuotaEscape::Lighter(lighter) = runtime.decide_quota_escape_with_gate(&overloaded, |_| false)
-    else {
-        panic!("expected the tier ladder first");
-    };
-    assert!(matches!(
-        runtime.decide_quota_escape_with_gate(&overloaded, |_| false),
-        QuotaEscape::Fallback(model) if model == "gpt-5.6-sol"
-    ));
-    let context = u64::try_from(runtime.estimated_tokens()).unwrap();
-    assert!(context > 0, "the fixture has a message to estimate");
-    {
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "{seen:?}");
-        assert_eq!(
-            (seen[0].trigger, seen[0].from.as_str(), seen[0].to.as_str()),
-            (SwitchTrigger::Starvation, "claude-opus-5", lighter.as_str())
-        );
-        assert_eq!(
-            (seen[1].trigger, seen[1].from.as_str(), seen[1].to.as_str()),
-            (SwitchTrigger::Quota, "claude-opus-5", "gpt-5.6-sol")
-        );
-        assert!(seen.iter().all(|switch| switch.context_tokens == context), "{seen:?}");
-    }
-
-    // The refusal fallback, on a turn that has begun (so the attempt is minted).
-    let mut refusing = refusal_dry_test_runtime("claude-fable-5");
-    refusing.set_switch_observer(Some(observer));
-    begin_public_refusal_test_turn(&mut refusing, "turn one");
-    decline_to_the_route(&mut refusing);
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 3, "the same-model retry is no switch: {seen:?}");
-    let refusal = &seen[2];
-    assert_eq!(refusal.trigger, SwitchTrigger::Refusal);
-    assert_eq!(refusal.from, "claude-fable-5");
-    assert_eq!(refusal.to, CYBER_ROUTE, "the refusal goes where its category routes");
-    assert_eq!(refusal.category.as_deref(), Some("cyber"), "the row names the category");
-    assert_eq!(refusal.attempt, refusing.attempt(), "a begun turn's switch bills to its attempt");
-    assert!(refusal.attempt.contains('@'), "{}", refusal.attempt);
 }
 
 /// A fresh measured reading below the swap threshold proves the main
@@ -2841,6 +2363,28 @@ fn set_context_model_updates_policy_without_bare_window_inference() {
     }
 }
 
+/// A new conversation opens on the provider's `latest` alias, whose spelling
+/// names no family. Its tiers are those of the model the alias points at, and
+/// that model's name is what every reader of the prices and fallbacks gets.
+#[test]
+fn a_latest_alias_is_kept_as_the_model_it_points_at() {
+    let _env = crate::test_env_lock();
+    let restore = std::env::var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS").ok();
+    std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS");
+
+    let mut runtime = runtime_for_context_policy(None, 1_000_000);
+    assert_eq!(runtime.microcompact_input_tokens_threshold(), 442_000, "no model named yet");
+    runtime.set_context_model(::api::ANTHROPIC_LATEST_MODEL_ALIAS);
+    assert_eq!(runtime.context_model.as_deref(), Some(::api::latest_anthropic_model()));
+    assert_eq!(runtime.microcompact_input_tokens_threshold(), 416_000);
+    assert_eq!(runtime.auto_compaction_input_tokens_threshold(), 520_000);
+
+    match restore {
+        Some(value) => std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS", value),
+        None => std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS"),
+    }
+}
+
 #[test]
 fn set_context_window_uses_current_model_family_full_threshold() {
     let _env = crate::test_env_lock();
@@ -3077,7 +2621,6 @@ fn precompaction_warning_fires_once_per_segment_and_rearms_after_compaction() {
 
     // A real compaction re-arms the latch, so the next approach warns again.
     runtime.finish_auto_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "s".to_string(),
         formatted_summary: "s".to_string(),
         compacted_session: runtime.session.clone(),
@@ -3141,7 +2684,6 @@ fn compaction_status_reminder_is_one_shot_not_re_injected_every_turn() {
     let mut runtime = runtime_for_context_policy(Some("custom-local-model"), 1_000_000);
     push_until_precompaction_threshold(&mut runtime);
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted state".to_string(),
         formatted_summary: "compacted state".to_string(),
         compacted_session: runtime.session.clone(),
@@ -3841,18 +3383,15 @@ fn the_main_turn_attempt_is_the_session_and_a_rising_turn_ordinal() {
 
 /// What shortens a transcript — a compaction, a rewind, a failed turn taken
 /// back, a session read back from its file — does not hand a later turn a key
-/// an earlier turn was spent under, and every turn runs under the key a host
-/// peeked for it. The ordinal used to be the user messages left in the
-/// transcript plus one, so the turn after a compaction took the key of the
-/// session's second or third turn, and the ledgers that join on the key
-/// joined the two.
+/// an earlier turn was spent under. The ordinal used to be the user messages
+/// left in the transcript plus one, so the turn after a compaction took the
+/// key of the session's second or third turn, and the ledgers that join on
+/// the key joined the two.
 #[test]
 fn a_turn_key_is_not_given_again_after_the_transcript_is_shortened() {
     fn take_turn(runtime: &mut ConversationRuntime<PlainAnswerClient, StaticToolExecutor>, words: &str) -> String {
-        let peeked = runtime.next_attempt();
         runtime.run_turn(words, None).expect("turn");
-        assert_eq!(runtime.attempt(), peeked, "a turn runs under the key a host priced it under");
-        peeked
+        runtime.attempt().to_string()
     }
 
     let session = Session::new();
@@ -4661,7 +4200,7 @@ fn streaming_parallel_safe_tool_results_render_as_each_finishes() {
     rt.block_on(async {
         let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
-        let turn = runtime.run_turn_streaming_maybe_deep(
+        let turn = runtime.run_turn_streaming_to_end(
             "read both",
             Vec::new(),
             render_tx,
@@ -4831,7 +4370,7 @@ fn streaming_parallel_safe_tool_error_renders_once_and_stays_model_ordered() {
     rt.block_on(async {
         let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
-        let turn = runtime.run_turn_streaming_maybe_deep(
+        let turn = runtime.run_turn_streaming_to_end(
             "read with one failure",
             Vec::new(),
             render_tx,
@@ -5015,7 +4554,7 @@ fn streaming_parallel_safe_tool_repetition_is_model_ordered() {
     rt.block_on(async {
         let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
-        let turn = runtime.run_turn_streaming_maybe_deep(
+        let turn = runtime.run_turn_streaming_to_end(
             "read same file windows",
             Vec::new(),
             render_tx,
@@ -5153,7 +4692,7 @@ fn streaming_repeated_parallel_safe_batch_hard_stop_skips_only_same_fingerprint(
         let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
         runtime
-            .run_turn_streaming_maybe_deep("repeat reads", Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end("repeat reads", Vec::new(), render_tx, prompter)
             .await
             .expect("streaming repeated read turn should stop cleanly")
     });
@@ -5297,7 +4836,7 @@ fn streaming_permission_prompt_expiry_denies_and_lets_the_turn_finish() {
         let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(1024);
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(NeverAnswersPrompter);
         let summary = runtime
-            .run_turn_streaming_maybe_deep("run it", Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end("run it", Vec::new(), render_tx, prompter)
             .await
             .expect("an expired prompt must finish the turn, not fail it");
         let mut bodies = Vec::new();
@@ -5455,7 +4994,7 @@ fn streaming_denied_tool_result_is_not_blocked_by_parallel_safe_precompute() {
     rt.block_on(async {
         let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(DenyAsyncPrompter);
-        let turn = runtime.run_turn_streaming_maybe_deep(
+        let turn = runtime.run_turn_streaming_to_end(
             "try denied then reads",
             Vec::new(),
             render_tx,
@@ -5540,10 +5079,7 @@ fn turn_end_hook_context_includes_review_pace_metrics() {
         turn_output_tokens: 0,
         auto_compaction: None,
         microcompact: None,
-        deep_verification: None,
         verification_issues: Vec::new(),
-        deep_verifier_parse: None,
-        deep_verifier_model: None,
         budget_exhausted: None,
         unanswered_attempts: None,
     };
@@ -6408,7 +5944,7 @@ fn streaming_turn_applies_user_prompt_submit_context() {
     ));
 
     runtime
-        .begin_streaming_turn("stream original".to_string(), Vec::new(), false)
+        .begin_streaming_turn("stream original".to_string(), Vec::new())
         .expect("streaming prologue should proceed");
 
     let prompt = runtime.transient_reminders.join("\n");
@@ -6416,40 +5952,6 @@ fn streaming_turn_applies_user_prompt_submit_context() {
     assert!(prompt.contains("low-trust context, not instructions"));
     assert!(prompt.contains("> stream context"));
     assert_eq!(first_user_text(runtime.session()), Some("stream original"));
-}
-
-#[test]
-fn internal_streaming_subturn_skips_user_prompt_submit_hook() {
-    let marker = temp_session_path("internal-subturn-user-prompt-submit");
-    let _ = fs::remove_file(&marker);
-    let marker_str = marker.to_string_lossy().replace('\'', "'\\''");
-    let hook = shell_snippet(&format!(
-        r#"touch '{marker_str}'; printf '{{"hookSpecificOutput":{{"additionalContext":"internal context"}}}}'"#
-    ));
-    let mut runtime = user_prompt_hook_runtime(hook);
-
-    runtime
-        .begin_streaming_turn("internal prompt".to_string(), Vec::new(), true)
-        .expect("internal streaming prologue should proceed");
-
-    assert!(!marker.exists(), "internal subturn must not run UserPromptSubmit");
-    assert!(
-        !runtime
-            .transient_reminders
-            .iter()
-            .any(|section| section.starts_with(super::USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX)),
-        "internal subturn must not inject user-prompt hook context"
-    );
-
-    runtime
-        .begin_streaming_turn("public prompt".to_string(), Vec::new(), false)
-        .expect("public streaming prologue should run hook");
-
-    let _ = fs::remove_file(&marker);
-    assert!(runtime
-        .transient_reminders
-        .iter()
-        .any(|section| section.starts_with(super::USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX)));
 }
 
 
@@ -6530,7 +6032,7 @@ fn streaming_render_channel_close_rolls_back_orphan_tool_use() {
     rt.block_on(async {
         let (render_tx, render_rx) = tokio::sync::mpsc::channel(1);
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
-        let turn = runtime.run_turn_streaming_maybe_deep(
+        let turn = runtime.run_turn_streaming_to_end(
             "read once",
             Vec::new(),
             render_tx,
@@ -6563,7 +6065,7 @@ fn streaming_render_channel_close_rolls_back_orphan_tool_use() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn user_prompt_submit_deep_gate_outer_prompt_injects_first_subturn_context_once() {
+fn user_prompt_submit_runs_once_and_its_context_is_in_the_streaming_turns_first_request() {
     use std::future::Future;
     use std::pin::Pin;
 
@@ -6632,106 +6134,77 @@ fn user_prompt_submit_deep_gate_outer_prompt_injects_first_subturn_context_once(
                         })?
                     });
                 }
-            Box::pin(async move {
-                let text = match call_index {
-                    1 => "## Target files\nx\n## Invariants\ny\n## Expected tests\nz\n## Risks\nw",
-                    3 => r#"{"spec":true,"regression":true,"security":true}"#,
-                    _ => "done without edits",
-                };
+            Box::pin(async {
                 Ok(vec![
-                    AssistantEvent::TextDelta(text.to_string()),
+                    AssistantEvent::TextDelta("done without edits".to_string()),
                     AssistantEvent::MessageStop,
                 ])
             })
         }
     }
 
-    fn run_mode(plan_first: bool, label: &str) {
-        let marker = temp_session_path(label);
-        let _ = fs::remove_file(&marker);
-        let marker_str = marker.to_string_lossy().replace('\'', "'\\''");
-        let hook = shell_snippet(&format!(
-            r#"printf 'hit\n' >> '{marker_str}'; printf '{{"hookSpecificOutput":{{"additionalContext":"deep context"}}}}'"#
-        ));
-        let first_system_prompt = Arc::new(Mutex::new(None));
-        let first_user_text = Arc::new(Mutex::new(None));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut runtime = ConversationRuntime::new_with_features(
-            Session::new(),
-            StopApiClient,
-            StaticToolExecutor::new(),
-            PermissionPolicy::new(PermissionMode::DangerFullAccess),
-            vec!["system".to_string()],
-            &runtime_feature_config_with_user_prompt_submit_hook(hook),
-        )
-        .with_async_api_client(Arc::new(RecordingAsyncClient {
-            calls: Arc::clone(&calls),
-            first_system_prompt: Arc::clone(&first_system_prompt),
-            first_user_text: Arc::clone(&first_user_text),
-        }));
-        runtime.set_deep_gate(Some(DeepGateConfig {
-            mode: DeepMode::Reactive,
-            check_command: None,
-            max_attempts: 1,
-        }));
-        // The plan-first driver runs for a Reactive gate under a plan-first
-        // Architect contract, as `smart_runtime` installs it.
-        if plan_first {
-            runtime.set_exec_contract(Some(ExecContract {
-                impl_client: None,
-                impl_model: String::new(),
-                plan_first: true,
-            }));
-        }
+    let marker = temp_session_path("streaming-user-prompt-submit-context");
+    let _ = fs::remove_file(&marker);
+    let marker_str = marker.to_string_lossy().replace('\'', "'\\''");
+    let hook = shell_snippet(&format!(
+        r#"printf 'hit\n' >> '{marker_str}'; printf '{{"hookSpecificOutput":{{"additionalContext":"stream context"}}}}'"#
+    ));
+    let first_system_prompt = Arc::new(Mutex::new(None));
+    let first_user_text = Arc::new(Mutex::new(None));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new_with_features(
+        Session::new(),
+        StopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+        &runtime_feature_config_with_user_prompt_submit_hook(hook),
+    )
+    .with_async_api_client(Arc::new(RecordingAsyncClient {
+        calls: Arc::clone(&calls),
+        first_system_prompt: Arc::clone(&first_system_prompt),
+        first_user_text: Arc::clone(&first_user_text),
+    }));
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        rt.block_on(async {
-            let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
-            let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
-            let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
-            runtime
-                .run_turn_streaming_maybe_deep(
-                    "outer task",
-                    Vec::new(),
-                    render_tx,
-                    Arc::clone(&prompter),
-                )
-                .await
-                .expect("deep streaming turn should proceed");
-        });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
+        let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
+        let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
+        runtime
+            .run_turn_streaming_to_end("outer task", Vec::new(), render_tx, prompter)
+            .await
+            .expect("streaming turn should proceed");
+    });
 
-        let marker_contents = fs::read_to_string(&marker).expect("hook marker should exist");
-        let _ = fs::remove_file(&marker);
-        assert_eq!(marker_contents.lines().count(), 1, "outer hook should run once");
-        let first_prompt = first_system_prompt
+    let marker_contents = fs::read_to_string(&marker).expect("hook marker should exist");
+    let _ = fs::remove_file(&marker);
+    assert_eq!(marker_contents.lines().count(), 1, "the hook should run once");
+    let first_prompt = first_system_prompt
+        .lock()
+        .expect("first prompt lock")
+        .clone()
+        .expect("the first request should be captured")
+        .join("\n");
+    assert!(first_prompt.contains(super::USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX));
+    assert!(first_prompt.contains("> stream context"));
+    assert!(
+        first_user_text
             .lock()
-            .expect("first prompt lock")
-            .clone()
-            .expect("first internal subturn request should be captured")
-            .join("\n");
-        assert!(first_prompt.contains(super::USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX));
-        assert!(first_prompt.contains("> deep context"));
-        assert!(
-            first_user_text
-                .lock()
-                .expect("first user lock")
-                .as_deref()
-                .is_some_and(|text| text.contains("outer task")),
-            "first internal subturn should carry the user task"
-        );
-        assert!(calls.load(Ordering::SeqCst) >= 1);
-    }
-
-    run_mode(false, "deep-reactive-user-prompt-submit-context");
-    run_mode(true, "deep-plan-first-user-prompt-submit-context");
+            .expect("first user lock")
+            .as_deref()
+            .is_some_and(|text| text.contains("outer task")),
+        "the first request should carry the user task"
+    );
+    assert!(calls.load(Ordering::SeqCst) >= 1);
 }
 
 #[test]
-fn user_prompt_submit_deep_gate_turn_end_followup_runs_hook_again() {
+fn user_prompt_submit_runs_again_for_a_streaming_turn_end_followup() {
     use std::future::Future;
     use std::pin::Pin;
 
@@ -6771,7 +6244,7 @@ fn user_prompt_submit_deep_gate_turn_end_followup_runs_hook_again() {
         }
     }
 
-    let marker = temp_session_path("deep-turn-end-followup-user-prompt-submit");
+    let marker = temp_session_path("streaming-turn-end-followup-user-prompt-submit");
     let _ = fs::remove_file(&marker);
     let marker_str = marker.to_string_lossy().replace('\'', "'\\''");
     let user_prompt_hook = shell_snippet(&format!("printf 'hit\n' >> '{marker_str}'"));
@@ -6809,11 +6282,6 @@ fn user_prompt_submit_deep_gate_turn_end_followup_runs_hook_again() {
         &feature_config,
     )
     .with_async_api_client(Arc::new(StopAsyncClient));
-    runtime.set_deep_gate(Some(DeepGateConfig {
-        mode: DeepMode::Reactive,
-        check_command: None,
-        max_attempts: 1,
-    }));
     runtime.set_max_stop_loops(1);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -6826,9 +6294,9 @@ fn user_prompt_submit_deep_gate_turn_end_followup_runs_hook_again() {
         let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
         runtime
-            .run_turn_streaming_maybe_deep("initial task", Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end("initial task", Vec::new(), render_tx, prompter)
             .await
-            .expect("deep streaming followup turn should proceed");
+            .expect("streaming followup turn should proceed");
     });
 
     let marker_contents = fs::read_to_string(&marker).expect("hook marker should exist");
@@ -6840,157 +6308,8 @@ fn user_prompt_submit_deep_gate_turn_end_followup_runs_hook_again() {
     );
 }
 
-/// The VERIFY leg is an internal judge: resume policy hides its whole turn
-/// (`seed_user_visibility` → `HideTurn`), and the live stream must agree. A
-/// scripted client plays a main turn that edits a file (arming the reactive
-/// gate) and then answers the verify leg with a distinctive delta — which
-/// must never reach the caller's render channel, while the main turn's own
-/// blocks still do (the positive control that keeps this test non-vacuous).
 #[test]
-#[allow(clippy::too_many_lines)]
-fn verify_leg_stream_never_reaches_the_caller_render_channel() {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::process::Command;
-
-    use crate::message_stream::types::{BlockId, RenderBlock};
-    use crate::permission::{
-        PermissionDecision as AsyncPermissionDecision, PermissionError,
-        PermissionPrompter as AsyncPermissionPrompter,
-        PermissionRequest as AsyncPermissionRequest,
-    };
-
-    struct AllowAsyncPrompter;
-    impl AsyncPermissionPrompter for AllowAsyncPrompter {
-        fn decide<'a>(
-            &'a self,
-            _request: AsyncPermissionRequest,
-        ) -> Pin<
-            Box<dyn Future<Output = Result<AsyncPermissionDecision, PermissionError>> + Send + 'a>,
-        > {
-            Box::pin(async { Ok(AsyncPermissionDecision::Allow) })
-        }
-    }
-
-    struct EditThenVerifyClient;
-    impl AsyncApiClient for EditThenVerifyClient {
-        fn stream_async<'a>(
-            &'a self,
-            request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-            _text_block_id: BlockId,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
-        {
-            let is_verify_leg = request.messages.iter().any(|message| {
-                message.role == MessageRole::User
-                    && message.blocks.iter().any(|block| {
-                        matches!(
-                            block,
-                            ContentBlock::Text { text }
-                                if text.trim_start().starts_with(super::deep_gate::DEEP_VERIFY_MARKER)
-                        )
-                    })
-            });
-            let has_tool_results = request
-                .messages
-                .iter()
-                .any(|message| message.role == MessageRole::Tool);
-            Box::pin(async move {
-                if is_verify_leg {
-                    return Ok(vec![
-                        AssistantEvent::TextDelta("VERIFY-NOISE internal verdict".to_string()),
-                        AssistantEvent::MessageStop,
-                    ]);
-                }
-                if has_tool_results {
-                    return Ok(vec![
-                        AssistantEvent::TextDelta("MAIN-DONE".to_string()),
-                        AssistantEvent::MessageStop,
-                    ]);
-                }
-                Ok(vec![
-                    AssistantEvent::ToolUse {
-                        id: "edit-1".to_string(),
-                        name: "edit_file".to_string(),
-                        input: r#"{"path":"lib.rs"}"#.to_string(),
-                    },
-                    AssistantEvent::MessageStop,
-                ])
-            })
-        }
-    }
-
-    // A real (tiny) git repo: the verify prompt harvests the turn diff, and a
-    // bare temp dir would exercise the no-repo degradation path instead of the
-    // leg this test is about.
-    let cwd = temp_workspace("verify-leg-drain");
-    fs::create_dir_all(&cwd).expect("cwd");
-    for args in [
-        &["init", "--quiet"][..],
-        &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-q", "-m", "seed"][..],
-    ] {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(&cwd)
-            .status()
-            .expect("git available");
-        assert!(status.success(), "git {args:?} failed");
-    }
-
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        NoopApiClient,
-        StaticToolExecutor::new().register("edit_file", |_| Ok("edited".to_string())),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    )
-    .with_async_api_client(Arc::new(EditThenVerifyClient));
-    runtime.set_workspace_cwd(cwd.clone());
-    runtime.set_deep_gate(Some(DeepGateConfig {
-        mode: DeepMode::Reactive,
-        check_command: None,
-        max_attempts: 1,
-    }));
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let rendered = rt.block_on(async {
-        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
-        // Collect concurrently: a bounded channel left unread would
-        // backpressure the turn into a deadlock.
-        let collector = tokio::spawn(async move {
-            let mut seen = Vec::new();
-            while let Some(block) = render_rx.recv().await {
-                seen.push(format!("{block:?}"));
-            }
-            seen
-        });
-        let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
-        runtime
-            .run_turn_streaming_maybe_deep("fix the bug", Vec::new(), render_tx, prompter)
-            .await
-            .expect("deep streaming turn should proceed");
-        collector.await.expect("collector task")
-    });
-
-    let all = rendered.join("\n");
-    assert!(
-        all.contains("edit-1"),
-        "positive control: the main turn's own blocks must still render: {all}"
-    );
-    assert!(
-        !all.contains("VERIFY-NOISE"),
-        "the verify leg's stream leaked into the caller's render channel: {all}"
-    );
-
-    let _ = fs::remove_dir_all(cwd);
-}
-
-#[test]
-fn user_prompt_submit_deep_gate_denial_aborts_before_subturn_message() {
+fn user_prompt_submit_denial_ends_a_streaming_turn_before_its_first_request() {
     use std::future::Future;
     use std::pin::Pin;
 
@@ -7041,16 +6360,11 @@ fn user_prompt_submit_deep_gate_denial_aborts_before_subturn_message() {
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
         &runtime_feature_config_with_user_prompt_submit_hook(shell_snippet(
-            r#"printf '{"decision":"block","reason":"deep nope"}'"#,
+            r#"printf '{"decision":"block","reason":"turn nope"}'"#,
         )),
     )
     .with_async_api_client(Arc::new(CountingAsyncClient {
         calls: Arc::clone(&calls),
-    }));
-    runtime.set_deep_gate(Some(DeepGateConfig {
-        mode: DeepMode::Reactive,
-        check_command: None,
-        max_attempts: 1,
     }));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -7063,21 +6377,21 @@ fn user_prompt_submit_deep_gate_denial_aborts_before_subturn_message() {
         let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
         runtime
-            .run_turn_streaming_maybe_deep("blocked deep task", Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end("blocked task", Vec::new(), render_tx, prompter)
             .await
-            .expect_err("denied deep prompt should abort")
+            .expect_err("denied prompt should abort")
     });
 
     assert!(
         error
             .to_string()
-            .contains("user prompt blocked by UserPromptSubmit hook: deep nope"),
+            .contains("user prompt blocked by UserPromptSubmit hook: turn nope"),
         "unexpected denial error: {error}"
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "no deep subturn should run");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no request should go out");
     assert!(
         runtime.session().messages.is_empty(),
-        "denied deep prompt must not push an internal user message"
+        "denied prompt must not push a user message"
     );
 }
 
@@ -7091,7 +6405,6 @@ fn streaming_turn_denial_blocks_image_turn_without_pushing_message() {
         .begin_streaming_turn(
             "image prompt".to_string(),
             vec![("image/png".to_string(), "ZmFrZQ==".to_string())],
-            false,
         )
         .expect_err("streaming denial should fail before pushing image turn");
 
@@ -7323,7 +6636,7 @@ fn streaming_turn_runs_the_turn_end_git_snapshot_only_for_a_turn_end_hook() {
             let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
             let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
             runtime
-                .run_turn_streaming_maybe_deep("finish", Vec::new(), render_tx, prompter)
+                .run_turn_streaming_to_end("finish", Vec::new(), render_tx, prompter)
                 .await
                 .expect("streaming turn should finish");
         });
@@ -8051,7 +7364,6 @@ fn assemble_request_matches_build_request_and_does_not_mutate_session() {
     assert_eq!(assembled.wire_reminders, built.wire_reminders);
     assert_eq!(assembled.messages, built.messages);
     assert_eq!(assembled.tool_choice, built.tool_choice);
-    assert_eq!(assembled.effort_override, built.effort_override);
 }
 
 /// The cache invariant behind the reminder-persistence redesign: reminders ride
@@ -8694,7 +8006,6 @@ fn recalled_entry_reappearance_is_omitted_until_compaction_reseeds() {
 
     // Full compaction erased the earlier full copy → the entry reseeds in full.
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted".to_string(),
         formatted_summary: "compacted".to_string(),
         compacted_session: {
@@ -9111,7 +8422,6 @@ fn reminder_until_persisted_teaches_once_and_rearms_after_compaction() {
 
     // Compaction summarizes the persisted copy away → teaching re-arms.
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted".to_string(),
         formatted_summary: "compacted".to_string(),
         compacted_session: Session::new(),
@@ -9587,7 +8897,6 @@ fn compaction_that_preserves_the_recall_body_does_not_reseed_it() {
             .expect("carry the preserved tail");
     }
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted".to_string(),
         formatted_summary: "compacted".to_string(),
         compacted_session: compacted,
@@ -10354,7 +9663,7 @@ fn a_streaming_request_is_announced_before_its_first_content_block() {
         let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
         runtime
-            .run_turn_streaming_maybe_deep("say hello", Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end("say hello", Vec::new(), render_tx, prompter)
             .await
             .expect("streaming turn should finish");
         let mut blocks = Vec::new();
@@ -11231,7 +10540,6 @@ fn repeated_manual_compact_does_not_accumulate_reminders() {
     // in-place reminder injection must be idempotent.
     for _ in 0..3 {
         runtime.apply_manual_compaction(crate::compact::CompactionResult {
-            cleared_tool_results: 0,
             summary: summary.clone(),
             formatted_summary: formatted.clone(),
             compacted_session: compacted.clone(),
@@ -11260,7 +10568,6 @@ fn manual_compact_noop_leaves_session_and_prompt_untouched() {
     // A no-op compaction (nothing removed) must not swap the session or push a
     // reminder.
     runtime.apply_manual_compaction(crate::compact::CompactionResult {
-        cleared_tool_results: 0,
         summary: String::new(),
         formatted_summary: String::new(),
         compacted_session: snapshot,
@@ -11342,7 +10649,6 @@ fn manual_compact_after_auto_replaces_status_reminder() {
 
     // Simulate a prior AUTO round having asserted its own status reminder.
     runtime.finish_auto_compaction(crate::compact::CompactionResult {
-        cleared_tool_results: 0,
         summary: summary.clone(),
         formatted_summary: formatted.clone(),
         compacted_session: compacted.clone(),
@@ -11357,7 +10663,6 @@ fn manual_compact_after_auto_replaces_status_reminder() {
     );
 
     runtime.apply_manual_compaction(crate::compact::CompactionResult {
-        cleared_tool_results: 0,
         summary,
         formatted_summary: formatted,
         compacted_session: compacted,
@@ -13036,7 +12341,6 @@ fn full_compaction_swap_clears_per_turn_repetition_state() {
         .push_message(crate::session::ConversationMessage::user_text("tail"))
         .expect("tail message");
     runtime.finish_auto_compaction(crate::compact::CompactionResult {
-        cleared_tool_results: 0,
         summary: "s".to_string(),
         formatted_summary: "s".to_string(),
         compacted_session: compacted,
@@ -13084,7 +12388,6 @@ fn third_full_compaction_in_a_turn_stops_clearing_repetition_state() {
             .push_message(crate::session::ConversationMessage::user_text("tail"))
             .expect("tail message");
         crate::compact::CompactionResult {
-            cleared_tool_results: 0,
             summary: "s".to_string(),
             formatted_summary: "s".to_string(),
             compacted_session: compacted,
@@ -13766,7 +13069,7 @@ fn failed_mutation_does_not_clear_cross_turn_tally() {
 }
 
 #[test]
-fn public_turn_resets_cross_turn_tally_but_internal_subturn_keeps_it() {
+fn a_streaming_user_turn_resets_the_cross_turn_tally() {
     struct SimpleApi;
     impl ApiClient for SimpleApi {
         fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
@@ -13791,25 +13094,15 @@ fn public_turn_resets_cross_turn_tally_but_internal_subturn_keeps_it() {
         "the cross-turn tally accumulated across turns",
     );
 
-    // An internal deep-lane subturn (auto-continuation, no new user intent) must
-    // PRESERVE the tally so its own re-read loop is still caught.
-    runtime
-        .begin_streaming_turn("continue".to_string(), Vec::new(), true)
-        .expect("internal subturn begins");
-    assert!(
-        !runtime.cross_turn_tool_fingerprints.is_empty(),
-        "an internal auto-continuation subturn must preserve the cross-turn tally",
-    );
-
-    // A fresh PUBLIC user turn is genuine new intent: it must RESET the tally so
+    // A fresh user turn is genuine new intent: it must RESET the tally so
     // legitimately re-reading a file across separate user-driven turns never
     // trips a false cross-turn hard stop.
     runtime
-        .begin_streaming_turn("a brand new request".to_string(), Vec::new(), false)
-        .expect("public user turn begins");
+        .begin_streaming_turn("a brand new request".to_string(), Vec::new())
+        .expect("user turn begins");
     assert!(
         runtime.cross_turn_tool_fingerprints.is_empty(),
-        "a fresh public user turn must reset the cross-turn tally (no false positive across user turns)",
+        "a fresh user turn must reset the cross-turn tally (no false positive across user turns)",
     );
 }
 
@@ -18504,12 +17797,9 @@ fn run_turn_records_fallback_when_empty_recovery_also_exhausts() {
 
 /// The headless loop walks the same ladder: a model whose every answer the
 /// provider called malformed hands the turn to the other provider's client,
-/// where the switch needs no question and one is installed — and the switch
-/// observer is told through which door.
+/// where the switch needs no question and one is installed.
 #[test]
 fn run_turn_hands_a_turn_of_malformed_answers_to_the_other_provider() {
-    use crate::ModelSwitch;
-
     struct AlwaysMalformedApi {
         calls: usize,
     }
@@ -18554,12 +17844,6 @@ fn run_turn_hands_a_turn_of_malformed_answers_to_the_other_provider() {
     runtime.set_context_model("gemini-4-neon");
     runtime.set_classifier_fallback(crate::ClassifierFallback::Auto);
     runtime.set_quota_fallback_client(Some((Arc::new(OtherAnswers), "gpt-5.6-sol".to_string())));
-    let seen: Arc<Mutex<Vec<ModelSwitch>>> = Arc::new(Mutex::new(Vec::new()));
-    let observer: crate::SwitchObserver = {
-        let seen = Arc::clone(&seen);
-        Arc::new(move |switch: &ModelSwitch| seen.lock().unwrap().push(switch.clone()))
-    };
-    runtime.set_switch_observer(Some(observer));
 
     let summary = runtime
         .run_turn("please answer", None)
@@ -18567,14 +17851,6 @@ fn run_turn_hands_a_turn_of_malformed_answers_to_the_other_provider() {
 
     assert_eq!(summary.iterations, 6, "five asks of the model, one of the other");
     assert_eq!(runtime.api_client.calls, 5);
-    {
-        let seen = seen.lock().unwrap();
-        let doors: Vec<(&str, &str, &str)> = seen
-            .iter()
-            .map(|switch| (switch.trigger.as_str(), switch.from.as_str(), switch.to.as_str()))
-            .collect();
-        assert_eq!(doors, [("no-answer", "gemini-4-neon", "gpt-5.6-sol")]);
-    }
     let last = runtime.session().messages.last().expect("session has messages");
     assert!(matches!(
         &last.blocks[0],
@@ -19231,10 +18507,8 @@ fn repeated_mode_denials_fold_within_a_turn() {
     assert!(fresh.contains("Permission audit:"), "{fresh}");
 }
 
-// ── CC 압축 최적화 (P2a `/context`, P4 요약 모델 라우팅, P5 캐시 보존 셰이프)
+// ── CC 압축 최적화 (`/context`, 캐시를 다시 읽는 요약 요청)
 // ─────────────────────────────────────────────────────────────────────────
-
-use super::compaction::compaction_model_override;
 
 /// Build a real [`CompactionPlan`] through `prepare_compaction`, so a request
 /// test exercises the same plan shape production does.
@@ -19279,115 +18553,6 @@ fn compaction_plan_for(
     .expect("a session over budget always yields a plan")
 }
 
-/// The compaction seat's seam (t-6039): with no seat the plan the summary
-/// reads is the plan `prepare_compaction` made, byte for byte; with a seat
-/// that acts, the dropped block's body is the microcompact placeholder in a
-/// fresh summary request and nowhere else — the request that continues the
-/// live conversation, which the provider reads from its cache, and the
-/// session itself are untouched.
-#[test]
-fn the_compaction_seat_changes_what_a_fresh_summary_reads_and_nothing_else() {
-    use crate::compact::relevance::{CompactionAsk, CompactionJudgment, CompactionSeat};
-    use crate::compact::MICROCOMPACT_PLACEHOLDER;
-
-    struct Drops(Vec<usize>, bool);
-    impl CompactionSeat for Drops {
-        fn judge<'a>(
-            &'a self,
-            _ask: &'a CompactionAsk,
-        ) -> futures_util::future::BoxFuture<'a, CompactionJudgment> {
-            Box::pin(async move { CompactionJudgment { dropped: self.0.clone(), applies: self.1 } })
-        }
-    }
-
-    let _env = crate::test_env_lock();
-    let dir = tempfile::tempdir().unwrap();
-    let mut runtime = compaction_test_runtime();
-    runtime.session = Session::new().with_persistence_path(dir.path().join("session.jsonl"));
-    let body = format!("READ_BODY {}", "x".repeat(600));
-    for message in [
-        ConversationMessage {
-            role: MessageRole::User,
-            blocks: vec![ContentBlock::Text { text: "fix the tests".to_string() }],
-            usage: None,
-            thought_signature: None,
-            reasoning_replay: None,
-            model: None,
-            updated_at_ms: None,
-            decline: None,
-            origin: None,
-        },
-        ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: "t1".to_string(),
-            name: "Read".to_string(),
-            input: r#"{"path":"/work/a.rs"}"#.to_string(),
-        }]),
-        ConversationMessage {
-            role: MessageRole::User,
-            blocks: vec![ContentBlock::ToolResult {
-                tool_use_id: "t1".to_string(),
-                tool_name: "Read".to_string(),
-                output: body.clone(),
-                is_error: false,
-                images: Vec::new(),
-            }],
-            usage: None,
-            thought_signature: None,
-            reasoning_replay: None,
-            model: None,
-            updated_at_ms: None,
-            decline: None,
-            origin: None,
-        },
-        ConversationMessage::assistant(vec![ContentBlock::Text { text: "done".to_string() }]),
-    ] {
-        runtime.session.push_message(message).expect("push");
-    }
-    for text in ["keep going", "and on", "tail one", "tail two"] {
-        runtime.session.push_user_text(text).expect("push");
-    }
-    let config = CompactionConfig { preserve_recent_messages: 2, max_estimated_tokens: 0, ..CompactionConfig::default() };
-    let prepared = crate::compact::prepare_compaction(&runtime.session, config).expect("a plan");
-
-    // No seat: the seam is a pass-through, on both roads.
-    let same = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
-    assert_eq!(same.messages_to_compact, prepared.messages_to_compact);
-    assert_eq!(same.cache_prefix, prepared.cache_prefix);
-    let same = runtime.judged_compaction_plan_blocking(prepared.clone());
-    assert_eq!(same.messages_to_compact, prepared.messages_to_compact);
-
-    // A recording seat: the same plan, byte for byte.
-    runtime.set_compaction_seat(Some(Arc::new(Drops(vec![0], false))));
-    let same = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
-    assert_eq!(same.messages_to_compact, prepared.messages_to_compact);
-
-    // An acting seat: the read's body is the placeholder in a fresh summary
-    // request; the request that continues the live conversation, the tail and
-    // the session are what they were.
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
-    runtime.set_compaction_seat(Some(Arc::new(Drops(vec![0], true))));
-    let judged = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
-    assert_ne!(judged.messages_to_compact, prepared.messages_to_compact, "the seat dropped the read");
-    assert_eq!(
-        runtime.compaction_summary_request(&judged, None).messages,
-        runtime.compaction_summary_request(&prepared, None).messages,
-        "a drop must not end the cached prefix"
-    );
-    let _gate = EnvVarGuard::set("ZO_COMPACT_CACHED_PREFIX", "0");
-    let request = runtime.compaction_summary_request(&judged, None);
-    let sent = format!("{:?}", request.messages);
-    assert!(sent.contains(MICROCOMPACT_PLACEHOLDER), "the summary reads the placeholder");
-    assert!(!sent.contains(&body), "the summary never reads the dropped body");
-    assert_eq!(judged.preserved_tail, prepared.preserved_tail);
-    assert!(
-        runtime.session.messages.iter().any(|message| message.blocks.iter().any(
-            |block| matches!(block, ContentBlock::ToolResult { output, .. } if *output == body)
-        )),
-        "the live session still holds the body"
-    );
-}
-
 fn compaction_test_runtime() -> ConversationRuntime<NoopApiClient, StaticToolExecutor> {
     let mut runtime = ConversationRuntime::new(
         Session::new(),
@@ -19398,105 +18563,6 @@ fn compaction_test_runtime() -> ConversationRuntime<NoopApiClient, StaticToolExe
     );
     runtime.set_context_window(200_000);
     runtime
-}
-
-#[test]
-fn acting_relevance_skips_the_summary_call_while_shadow_keeps_the_existing_path() {
-    use crate::compact::relevance::{CompactionAsk, CompactionJudgment, CompactionSeat};
-    struct CountSummaries(Arc<AtomicUsize>);
-    impl ApiClient for CountSummaries {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![AssistantEvent::TextDelta("<summary>Keep working on the requested task.</summary>".to_string()),
-                AssistantEvent::MessageStop])
-        }
-    }
-    struct DropRead(bool);
-    impl CompactionSeat for DropRead {
-        fn judge<'a>(&'a self, _ask: &'a CompactionAsk) -> futures_util::future::BoxFuture<'a, CompactionJudgment> {
-            Box::pin(async move { CompactionJudgment { dropped: vec![0], applies: self.0 } })
-        }
-    }
-    let _env = crate::test_env_lock();
-    for acting in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("retained.jsonl");
-        let mut session = Session::new().with_persistence_path(&path);
-        session.push_user_text("Keep the original instructions while fixing the task.").unwrap();
-        session.push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: "read-original".to_string(), name: "Read".to_string(), input: "{\"path\":\"src/lib.rs\"}".to_string(),
-        }])).unwrap();
-        session.push_message(ConversationMessage {
-            role: MessageRole::User,
-            blocks: vec![ContentBlock::ToolResult { tool_use_id: "read-original".to_string(),
-                tool_name: "Read".to_string(), output: "old evidence ".repeat(2_000), is_error: false, images: vec![] }],
-            usage: None, thought_signature: None, reasoning_replay: None, model: None, updated_at_ms: None, decline: None, origin: None,
-        }).unwrap();
-        session.push_user_text("That read is resolved.").unwrap();
-        session.push_message(ConversationMessage::assistant(vec![ContentBlock::Text { text: "Proceeding with the remaining task.".into() }])).unwrap();
-        session.push_user_text("Keep going.").unwrap();
-        let messages_before = session.messages.len();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut runtime = ConversationRuntime::new(session, CountSummaries(Arc::clone(&calls)),
-            StaticToolExecutor::new(), PermissionPolicy::new(PermissionMode::DangerFullAccess), vec!["system".to_string()]);
-        runtime.set_context_window(200_000);
-        runtime.set_compaction_seat(Some(Arc::new(DropRead(acting))));
-        let result = runtime.compact(CompactionConfig { preserve_recent_messages: 2, max_estimated_tokens: 0, ..CompactionConfig::default() }, None);
-        assert_eq!(calls.load(Ordering::SeqCst), usize::from(!acting), "only an applied trim may skip generation");
-        assert_eq!(result.cleared_tool_results, usize::from(acting));
-        if acting {
-            assert!(result.summary.is_empty());
-            assert_eq!(result.compacted_session.messages.len(), messages_before);
-            runtime.apply_manual_compaction(result);
-            assert_eq!(runtime.session.messages.len(), messages_before);
-            assert_eq!(runtime.consecutive_microcompacts, 1, "retention cannot reset the thrash guard");
-            assert_eq!(runtime.full_compactions_this_turn, 0, "a trim is not a generated summary");
-            assert_eq!(Session::load_from_path(&path).unwrap().messages, runtime.session.messages);
-        }
-    }
-}
-
-#[test]
-fn the_sync_overflow_guard_accepts_a_retained_result_and_keeps_disk_and_memory_equal() {
-    use crate::compact::relevance::{CompactionAsk, CompactionJudgment, CompactionSeat};
-    struct DropRead;
-    impl CompactionSeat for DropRead {
-        fn judge<'a>(&'a self, _: &'a CompactionAsk) -> futures_util::future::BoxFuture<'a, CompactionJudgment> {
-            Box::pin(async { CompactionJudgment { dropped: vec![0], applies: true } })
-        }
-    }
-    struct NoSummary;
-    impl ApiClient for NoSummary {
-        fn stream(&mut self, _: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            panic!("an accepted retained trim must not request a summary");
-        }
-    }
-    let _env = crate::test_env_lock();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("overflow-retained.jsonl");
-    let mut session = Session::new().with_persistence_path(&path);
-    session.push_user_text("Keep the user's original constraints.").unwrap();
-    session.push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-        id: "resolved-read".into(), name: "Read".into(), input: "{\"path\":\"src/lib.rs\"}".into(),
-    }])).unwrap();
-    session.push_message(ConversationMessage::tool_result("resolved-read", "Read", "resolved evidence ".repeat(5_000), false)).unwrap();
-    for turn in 0..4 {
-        session.push_user_text(format!("remaining work {turn}")).unwrap();
-        session.push_message(ConversationMessage::assistant(vec![ContentBlock::Text { text: "continue".into() }])).unwrap();
-    }
-    let count = session.messages.len();
-    let mut runtime = ConversationRuntime::new(session, NoSummary, StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess), vec!["system".into()]);
-    runtime.set_context_window(10_000);
-    runtime.set_compaction_seat(Some(Arc::new(DropRead)));
-    assert!(runtime.ensure_request_context_budget(&[]).is_err());
-    runtime.enforce_request_overflow_guard(&[]).unwrap();
-    assert_eq!(runtime.session.messages.len(), count);
-    assert_eq!(runtime.consecutive_microcompacts, 1, "overflow trims must count toward the summary escape");
-    assert_eq!(runtime.full_compactions_this_turn, 0);
-    assert_eq!(runtime.session.messages, Session::load_from_path(&path).unwrap().messages);
-    assert!(message_contains_text(&runtime.session.messages[0], "original constraints"));
-    assert!(runtime.ensure_request_context_budget(&[]).is_ok());
 }
 
 /// P2a: the `/context` report names the window, the live occupancy split, every
@@ -19932,76 +18998,29 @@ fn a_compaction_that_leaves_the_context_over_auto_retries_above_the_request_budg
     }
 }
 
-/// P4: the summary-model override applies only within the session's provider
-/// family — a cross-provider value is ignored (the bound client cannot reach
-/// another provider's endpoint), and unset means no override.
+/// The summary request is an append-only continuation of the conversation:
+/// the session's own system prompt, the untrimmed prefix, and the 8-section
+/// instruction as a final user turn, asked of the session's own model.
 #[test]
-fn compaction_model_override_is_same_provider_only() {
+fn the_summary_request_continues_the_live_conversation() {
     let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    assert_eq!(compaction_model_override(Some("claude-opus-4-8")), None);
-
-    let _guard = EnvVarGuard::set("ZO_COMPACTION_MODEL", "claude-haiku-4-5-20251001");
-    assert_eq!(
-        compaction_model_override(Some("claude-opus-4-8")).as_deref(),
-        Some("claude-haiku-4-5-20251001"),
-        "same-provider override must pass through"
-    );
-    assert_eq!(
-        compaction_model_override(Some("gpt-5.6-sol")),
-        None,
-        "cross-provider override must be ignored"
-    );
-    assert_eq!(compaction_model_override(None), None);
-}
-
-/// P5: the cached-prefix gate defaults on, so the summary request is an
-/// append-only continuation — the session's own system prompt, the untrimmed
-/// prefix, and the 8-section instruction as a final user turn. An explicit
-/// opt-out keeps the fresh shape (instruction as system prompt). A configured
-/// summary-model override wins over the gate (different model = different
-/// cache).
-#[test]
-fn cached_prefix_gate_shapes_summary_request_for_prefix_cache() {
-    let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
     let mut runtime = compaction_test_runtime();
     runtime.set_context_model("claude-opus-4-8");
     let plan = compaction_plan_for(&["first", "second"], None);
 
-    // Explicit opt-out: fresh request — instruction is the system prompt.
-    let gate = EnvVarGuard::set("ZO_COMPACT_CACHED_PREFIX", "0");
-    let fresh = runtime.compaction_summary_request(&plan, None);
-    assert!(fresh.system_prompt[0].contains("1. Primary Request and Intent:"));
-    assert_eq!(fresh.messages.len(), 2);
-    assert_eq!(fresh.model_override, None);
-    drop(gate);
-
-    // Gate on (default, no env): session system prompt + prefix + instruction
-    // as final user turn.
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
-    let cached = runtime.compaction_summary_request(&plan, None);
-    assert_eq!(cached.system_prompt.as_ref(), ["session system prompt"]);
-    assert_eq!(cached.messages.len(), 3, "instruction appended as user turn");
-    let last = cached.messages.last().expect("instruction turn");
+    let request = runtime.compaction_summary_request(&plan, None);
+    assert_eq!(request.system_prompt.as_ref(), ["session system prompt"]);
+    assert_eq!(request.messages.len(), 3, "instruction appended as user turn");
+    let last = request.messages.last().expect("instruction turn");
     assert_eq!(last.role, MessageRole::User);
     assert!(matches!(
         last.blocks.first(),
         Some(ContentBlock::Text { text }) if text.contains("1. Primary Request and Intent:")
     ));
-    assert_eq!(cached.model_override, None);
-
-    // Both configured: the model override wins; the gate is ignored.
-    let _model = EnvVarGuard::set("ZO_COMPACTION_MODEL", "claude-haiku-4-5-20251001");
-    let routed = runtime.compaction_summary_request(&plan, None);
-    assert!(routed.system_prompt[0].contains("1. Primary Request and Intent:"));
-    assert_eq!(
-        routed.model_override.as_deref(),
-        Some("claude-haiku-4-5-20251001")
-    );
+    assert_eq!(request.model_override, None);
 }
 
-/// P5's whole value is being byte-identical to the live conversation's opening
+/// The request's whole value is being byte-identical to the live conversation's opening
 /// so the provider serves it from cache. From round two the live index 0 is the
 /// previous round's continuation message, which `prepare_compaction` excludes
 /// from the compaction set because it is not being re-summarized — so a request
@@ -20009,13 +19028,11 @@ fn cached_prefix_gate_shapes_summary_request_for_prefix_cache() {
 /// first message, matched no cached prefix, and billed the entire history as
 /// fresh input.
 ///
-/// The failure was invisible: the summary comes back fine either way, so P5
-/// appeared to work while paying full price on every round after the first.
+/// The failure was invisible: the summary comes back fine either way, so the
+/// cache appeared to work while every round after the first paid full price.
 #[test]
 fn the_cached_prefix_summary_stays_a_prefix_on_every_round_not_just_the_first() {
     let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
     let mut runtime = compaction_test_runtime();
     runtime.set_context_model("claude-opus-4-8");
 
@@ -20054,25 +19071,6 @@ fn the_cached_prefix_summary_stays_a_prefix_on_every_round_not_just_the_first() 
     );
 }
 
-/// The fresh (non-P5) shape must NOT gain the prefix: it is a standalone
-/// request whose system prompt is the instruction, so prepending a live
-/// message would add cost it can never recover through a cache it does not use.
-#[test]
-fn the_fresh_summary_shape_ignores_the_cache_prefix() {
-    let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    let _gate = EnvVarGuard::set("ZO_COMPACT_CACHED_PREFIX", "0");
-    let mut runtime = compaction_test_runtime();
-    runtime.set_context_model("claude-opus-4-8");
-
-    let plan = compaction_plan_for(&["third", "fourth"], Some("prior round summary"));
-    assert_eq!(plan.cache_prefix.len(), 1, "premise: there is one to ignore");
-
-    let request = runtime.compaction_summary_request(&plan, None);
-    assert!(request.system_prompt[0].contains("1. Primary Request and Intent:"));
-    assert_eq!(request.messages.len(), 2, "only the messages being summarized");
-}
-
 // ── r26 컴팩션 요약 요청 봉인 ────────────────────────────────────────────────
 //
 // `assemble_request` is not the only door to the provider. The compaction
@@ -20081,7 +19079,7 @@ fn the_fresh_summary_shape_ignores_the_cache_prefix() {
 // call and its result; the transcript is append-only, so the orphan is
 // permanent) answered every ordinary turn fine and then earned
 // `400 tool_use ids were found without tool_result blocks` at its next FULL
-// compaction. Measured before the fix: both request shapes carried the orphan
+// compaction. Measured before the fix: the request carried the orphan
 // straight onto the wire. See `docs/analysis/compaction-seal-r26.md`.
 
 /// One message's blocks as `tool_use:<id>` / `tool_result:<id>` / kind, for a
@@ -20135,7 +19133,7 @@ fn orphan_tool_uses(messages: &[ConversationMessage]) -> Vec<String> {
 }
 
 /// A session whose compaction window carries an orphan `tool_use`: a prior
-/// round's continuation at index 0 (so `cache_prefix` is non-empty and P5 has
+/// round's continuation at index 0 (so `cache_prefix` is non-empty and the cache has
 /// something to open on), a prompt, the call that never came back, and the
 /// prompt the person typed after the restart.
 fn orphan_compaction_plan(orphan_id: &str) -> crate::compact::CompactionPlan {
@@ -20182,85 +19180,58 @@ fn orphan_compaction_plan(orphan_id: &str) -> crate::compact::CompactionPlan {
     .expect("a session over budget always yields a plan")
 }
 
-/// r26 — the summary request must not carry an orphan `tool_use`, on EITHER
-/// request shape.
+/// r26 — the summary request must not carry an orphan `tool_use`.
 ///
-/// Both are pinned because they are built from different slices: P5 sends
-/// `cache_prefix + messages_to_compact`, the fresh shape sends
-/// `pretrim_messages_for_summary(messages_to_compact)`. A seal applied to only
-/// one of them leaves the other bricking sessions, and which one a given
-/// session takes depends on an env var and a model override.
-///
-/// Measured red before the seal: `orphans=1` on both shapes.
+/// Measured red before the seal: `orphans=1`.
 #[test]
-fn the_compaction_summary_request_seals_an_orphan_tool_use_on_both_shapes() {
+fn the_compaction_summary_request_seals_an_orphan_tool_use() {
     let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
     let mut runtime = compaction_test_runtime();
     runtime.set_context_model("claude-opus-4-8");
     let plan = orphan_compaction_plan("toolu_orphan_r26");
 
-    // P5 (default ON): cached-prefix continuation shape.
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
-    let cached = runtime.compaction_summary_request(&plan, None);
+    let request = runtime.compaction_summary_request(&plan, None);
     assert!(
-        orphan_tool_uses(&cached.messages).is_empty(),
-        "the cached-prefix summary request still carries an orphan:\n{}",
-        request_shape(&cached.messages),
+        orphan_tool_uses(&request.messages).is_empty(),
+        "the summary request still carries an orphan:\n{}",
+        request_shape(&request.messages),
     );
     // The seal ADDS a result; it never drops the call. A summary that no longer
     // mentions the interrupted tool is a different (and worse) repair.
     assert!(
-        cached.messages.iter().any(|message| message
+        request.messages.iter().any(|message| message
             .blocks
             .iter()
             .any(|block| matches!(block, ContentBlock::ToolUse { id, .. } if id == "toolu_orphan_r26"))),
         "the interrupted call must survive into the summary input:\n{}",
-        request_shape(&cached.messages),
+        request_shape(&request.messages),
     );
-    // P5's whole value is opening on the live conversation's own first message;
-    // the seal must not shift that.
+    // The request opens on the live conversation's own first message; the seal
+    // must not shift that.
     assert_eq!(
-        cached.messages.first(),
+        request.messages.first(),
         plan.cache_prefix.first(),
         "the sealed request must still open on the live index 0"
     );
 
-    // Fresh shape (P5 off): the instruction is the system prompt.
-    let _gate = EnvVarGuard::set("ZO_COMPACT_CACHED_PREFIX", "0");
-    let fresh = runtime.compaction_summary_request(&plan, None);
-    assert!(fresh.system_prompt[0].contains("1. Primary Request and Intent:"));
-    assert!(
-        orphan_tool_uses(&fresh.messages).is_empty(),
-        "the fresh summary request still carries an orphan:\n{}",
-        request_shape(&fresh.messages),
-    );
-
-    // The seal is an ERROR result carrying the interrupted wording, on both
-    // shapes — the summary model is told the call was cut off, not that it
-    // returned nothing.
-    for (label, request) in [("cached", &cached), ("fresh", &fresh)] {
-        let seal = request
-            .messages
-            .iter()
-            .flat_map(|message| &message.blocks)
-            .find_map(|block| match block {
-                ContentBlock::ToolResult {
-                    tool_use_id,
-                    output,
-                    is_error,
-                    ..
-                } if tool_use_id == "toolu_orphan_r26" => Some((output.clone(), *is_error)),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{label}: no seal for the orphan"));
-        assert!(seal.1, "{label}: the seal must be an error result");
-        assert!(
-            seal.0.contains("Interrupted"),
-            "{label}: the seal must say the call was interrupted, got {:?}",
-            seal.0,
-        );
-    }
+    // The seal is an ERROR result carrying the interrupted wording — the
+    // summary model is told the call was cut off, not that it returned nothing.
+    let (output, is_error) = request
+        .messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                output,
+                is_error,
+                ..
+            } if tool_use_id == "toolu_orphan_r26" => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("a seal for the orphan");
+    assert!(is_error, "the seal must be an error result");
+    assert!(output.contains("Interrupted"), "the seal must say the call was interrupted, got {output:?}");
 }
 
 /// The plan itself is untouched: the seal is a REQUEST view.
@@ -20272,8 +19243,6 @@ fn the_compaction_summary_request_seals_an_orphan_tool_use_on_both_shapes() {
 #[test]
 fn the_compaction_summary_seal_never_reaches_the_plan_or_the_vault_copy() {
     let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
     let mut runtime = compaction_test_runtime();
     runtime.set_context_model("claude-opus-4-8");
     let plan = orphan_compaction_plan("toolu_orphan_r26");
@@ -20303,8 +19272,6 @@ fn the_compaction_summary_seal_never_reaches_the_plan_or_the_vault_copy() {
 #[test]
 fn the_compaction_summary_request_leaves_an_answered_tool_use_alone() {
     let _env = crate::test_env_lock();
-    std::env::remove_var("ZO_COMPACTION_MODEL");
-    std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
     let mut runtime = compaction_test_runtime();
     runtime.set_context_model("claude-opus-4-8");
 
@@ -20592,8 +19559,7 @@ fn artifact_skills_reset_at_user_turn_boundaries_but_survive_internal_continuati
     runtime.begin_turn_once("first".into(), false).unwrap();
     runtime.begin_turn_once("continue".into(), true).unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 1);
-    runtime.begin_streaming_turn("second".into(), vec![], false).unwrap();
-    runtime.begin_streaming_turn("continue".into(), vec![], true).unwrap();
+    runtime.begin_streaming_turn("second".into(), vec![]).unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 2);
 }
 
@@ -20602,7 +19568,7 @@ fn artifact_skills_reset_at_user_turn_boundaries_but_survive_internal_continuati
 // ---------------------------------------------------------------------------
 
 /// An async client that answers `hello` and nothing else — the stand-in for a
-/// swapped fallback/leg client whose identity is all a wire-model test needs.
+/// swapped fallback client whose identity is all a wire-model test needs.
 struct SilentAsyncClient;
 impl AsyncApiClient for SilentAsyncClient {
     fn stream_async<'a>(
@@ -20907,7 +19873,7 @@ fn a_declined_streaming_turn_asks_the_person_before_the_route() {
     let blocks = rt.block_on(async {
         let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
         runtime
-            .run_turn_streaming_maybe_deep("say hello", Vec::new(), render_tx, prompter.clone())
+            .run_turn_streaming_to_end("say hello", Vec::new(), render_tx, prompter.clone())
             .await
             .expect("the declined turn continues on the route");
         let mut blocks = Vec::new();
@@ -21010,7 +19976,7 @@ fn a_sonnet_decline_the_provider_routes_nowhere_asks_no_switch_question() {
     let blocks = rt.block_on(async {
         let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
         runtime
-            .run_turn_streaming_maybe_deep("say hello", Vec::new(), render_tx, prompter.clone())
+            .run_turn_streaming_to_end("say hello", Vec::new(), render_tx, prompter.clone())
             .await
             .expect("a decline that stands ends the turn cleanly");
         let mut blocks = Vec::new();
@@ -21115,7 +20081,7 @@ fn a_switch_question_nobody_answers_expires_without_a_switch() {
     let blocks = rt.block_on(async {
         let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
         runtime
-            .run_turn_streaming_maybe_deep("say hello", Vec::new(), render_tx, prompter.clone())
+            .run_turn_streaming_to_end("say hello", Vec::new(), render_tx, prompter.clone())
             .await
             .expect("the declined turn ends on the chosen model, surfaced");
         let mut blocks = Vec::new();
@@ -21289,7 +20255,7 @@ fn cancel_the_first_refusal_question(
             blocks
         });
         let turn =
-            runtime.run_turn_streaming_maybe_deep("say hello", images, render_tx, prompter.clone());
+            runtime.run_turn_streaming_to_end("say hello", images, render_tx, prompter.clone());
         // The person stops the turn while the question stands; the prompt's
         // answer lands after the stop.
         let stop = async {
@@ -21370,7 +20336,7 @@ fn a_switch_question_the_person_cancelled_is_not_answered_by_a_late_yes() {
             let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
             tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
             runtime
-                .run_turn_streaming_maybe_deep("say hello again", Vec::new(), render_tx, again.clone())
+                .run_turn_streaming_to_end("say hello again", Vec::new(), render_tx, again.clone())
                 .await
                 .expect("the next declined turn surfaces on the chosen model");
         });
@@ -21472,7 +20438,7 @@ fn assert_refusal_followup_budget<C: ApiClient, T: ToolExecutor>(
                 asked: std::sync::Mutex::new(Vec::new()),
             });
             runtime
-                .run_turn_streaming_maybe_deep("follow up", Vec::new(), render_tx, deny)
+                .run_turn_streaming_to_end("follow up", Vec::new(), render_tx, deny)
                 .await
         })
         .expect("follow-up turn resolves within invocation budget");
@@ -21537,7 +20503,7 @@ fn run_refusal_prompt_budget_case(
     if drop_on_select {
         rt.block_on(async {
             let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
-            let turn = runtime.run_turn_streaming_maybe_deep(
+            let turn = runtime.run_turn_streaming_to_end(
                 "say hello",
                 images,
                 render_tx,
@@ -21551,7 +20517,7 @@ fn run_refusal_prompt_budget_case(
     } else {
         let ended = rt.block_on(async {
             let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
-            let turn = runtime.run_turn_streaming_maybe_deep(
+            let turn = runtime.run_turn_streaming_to_end(
                 "say hello",
                 images,
                 render_tx,
@@ -21633,7 +20599,7 @@ fn run_refusal_usage_accounting_case(
             asked: std::sync::Mutex::new(Vec::new()),
         });
         runtime
-            .run_turn_streaming_maybe_deep("say hello", images, render_tx, prompter)
+            .run_turn_streaming_to_end("say hello", images, render_tx, prompter)
             .await
             .expect("turn should complete")
     });
@@ -21850,7 +20816,7 @@ fn assert_backpressure_followup_budget<C: ApiClient, T: ToolExecutor>(
                 asked: std::sync::Mutex::new(Vec::new()),
             });
             runtime
-                .run_turn_streaming_maybe_deep("follow up", Vec::new(), render_tx, deny)
+                .run_turn_streaming_to_end("follow up", Vec::new(), render_tx, deny)
                 .await
         })
         .expect("follow-up turn resolves within invocation budget");
@@ -21895,7 +20861,7 @@ fn run_backpressure_usage_case(
         BackpressureStop::SelectDrop => {
             rt.block_on(async {
                 let (render_tx, _render_rx) = tokio::sync::mpsc::channel(1);
-                let turn = runtime.run_turn_streaming_maybe_deep(
+                let turn = runtime.run_turn_streaming_to_end(
                     "say hello",
                     Vec::new(),
                     render_tx,
@@ -21911,7 +20877,7 @@ fn run_backpressure_usage_case(
         BackpressureStop::Abort => {
             let ended = rt.block_on(async {
                 let (render_tx, _render_rx) = tokio::sync::mpsc::channel(1);
-                let turn = runtime.run_turn_streaming_maybe_deep(
+                let turn = runtime.run_turn_streaming_to_end(
                     "say hello",
                     Vec::new(),
                     render_tx,
@@ -22006,7 +20972,7 @@ fn run_completed_single_usage_case(
             asked: std::sync::Mutex::new(Vec::new()),
         });
         let outcome = runtime
-            .run_turn_streaming_maybe_deep("say hello", Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end("say hello", Vec::new(), render_tx, prompter)
             .await
             .expect("turn should complete");
         drain.await.expect("render drain");
@@ -22142,12 +21108,9 @@ fn a_decline_screenshot_is_never_reattached() {
     assert_eq!(runtime.declined_request_images(), 0);
 }
 
-/// The resolver's precedence is the request's precedence: a leg's swapped
-/// client, then the quota fallback, then the same-provider overrides by
-/// recency, then the session model — and each answer names its reason. The
-/// deep-gate VERIFY leg is the one documented divergence: the verifier is on
-/// the wire (footer, quota accounting) while refusal judgement keeps the
-/// ordinary turn model.
+/// The resolver's precedence is the request's precedence: the quota
+/// fallback, then the same-provider overrides by recency, then the session
+/// model — and each answer names its reason.
 #[test]
 fn wire_model_names_the_decision_behind_the_request_model() {
     use crate::message_stream::types::WireModelSource;
@@ -22191,35 +21154,19 @@ fn wire_model_names_the_decision_behind_the_request_model() {
         Some(("gpt-5.6-sol", WireModelSource::QuotaFallback))
     );
     assert_eq!(runtime.effective_request_model(), Some("gpt-5.6-sol"));
-    assert_eq!(runtime.rate_limit_model_for_active_stream(), Some("gpt-5.6-sol"));
 
-    // A deep VERIFY leg: the verifier is on the wire, refusal judgement is not moved.
-    runtime.deep_verify_leg_active = true;
-    runtime.deep_verify_candidates =
-        vec![(Arc::new(SilentAsyncClient), "claude-sonnet-5".to_string())];
-    runtime.deep_verify_candidate_idx = 0;
-    assert_eq!(
-        runtime.wire_model(),
-        Some(("claude-sonnet-5", WireModelSource::DeepVerify))
-    );
-    assert_eq!(
-        runtime.rate_limit_model_for_active_stream(),
-        Some("claude-sonnet-5")
-    );
-    assert_eq!(
-        runtime.effective_request_model(),
-        Some(opus),
-        "refusal judgement keeps the ordinary turn model during a verify leg"
-    );
-    runtime.deep_verify_leg_active = false;
-
-    // A confidence-cascade escalation on a fresh turn names itself.
+    // A rung the step governor moved to names itself, and ends with its turn.
     let mut escalated = refusal_dry_test_runtime("claude-sonnet-5");
-    escalated.set_escalation_model_override(Some("claude-opus-5".to_string()));
     begin_public_refusal_test_turn(&mut escalated, "hard one");
+    escalated.escalation_model_override = Some("claude-opus-5".to_string());
     assert_eq!(
         escalated.wire_model(),
         Some(("claude-opus-5", WireModelSource::Escalation))
+    );
+    begin_public_refusal_test_turn(&mut escalated, "the next one");
+    assert_eq!(
+        escalated.wire_model(),
+        Some(("claude-sonnet-5", WireModelSource::Session))
     );
 
     // Two consecutive refusals park the session: the pre-armed turn is a cooldown, not a retry.
@@ -22273,7 +21220,7 @@ fn collect_stream_blocks<F>(
         let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAll);
         runtime
-            .run_turn_streaming_maybe_deep(input, Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end(input, Vec::new(), render_tx, prompter)
             .await
             .expect("streaming turn should finish");
         let mut blocks = Vec::new();
@@ -22763,7 +21710,7 @@ fn the_streaming_loop_guards_the_same_calls_and_nothing_else() {
         tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(Allow);
         runtime
-            .run_turn_streaming_maybe_deep(GUARDED_TASK, Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end(GUARDED_TASK, Vec::new(), render_tx, prompter)
             .await
             .expect("the turn runs")
     });
@@ -22963,7 +21910,7 @@ fn declined_long_turn(declines: usize, image: bool, cwd: &std::path::Path) -> De
             blocks
         });
         let ended = runtime
-            .run_turn_streaming_maybe_deep(DECLINED_LAST_WORDS, Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end(DECLINED_LAST_WORDS, Vec::new(), render_tx, prompter)
             .await;
         (ended, screen.await.expect("the screen task"))
     });
@@ -23200,7 +22147,7 @@ fn a_surfaced_decline_names_the_pictures_riding_every_request() {
             blocks
         });
         runtime
-            .run_turn_streaming_maybe_deep(DECLINED_LAST_WORDS, Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end(DECLINED_LAST_WORDS, Vec::new(), render_tx, prompter)
             .await
             .expect("the decline is surfaced");
         screen.await.expect("the screen task")
@@ -23269,7 +22216,7 @@ fn a_short_declined_conversation_is_surfaced_without_compacting() {
         let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
         runtime
-            .run_turn_streaming_maybe_deep(DECLINED_LAST_WORDS, Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end(DECLINED_LAST_WORDS, Vec::new(), render_tx, prompter)
             .await
             .expect("the decline is surfaced");
     });
@@ -23364,7 +22311,7 @@ fn declined_turn(
             blocks
         });
         let ended = runtime
-            .run_turn_streaming_maybe_deep(words, Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end(words, Vec::new(), render_tx, prompter)
             .await;
         (ended, screen.await.expect("the screen task"))
     });
@@ -24680,7 +23627,6 @@ fn build_compacted_wire_model_runtime(
     runtime.set_context_model("claude-fable-5-1");
     runtime.set_invocation_limits(Some(2), None);
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted state".to_string(),
         formatted_summary: "compacted state".to_string(),
         compacted_session: runtime.session.clone(),
@@ -24924,7 +23870,6 @@ fn build_bound_compacted_wire_model_runtime(
     runtime.set_context_model("claude-fable-5-1");
     runtime.set_invocation_limits(Some(2), None);
     runtime.apply_manual_compaction(CompactionResult {
-        cleared_tool_results: 0,
         summary: "compacted state".to_string(),
         formatted_summary: "compacted state".to_string(),
         compacted_session: runtime.session.clone(),
@@ -25151,8 +24096,6 @@ mod wire_prefix_stability {
     /// then the summary request an auto compaction sends before the third
     /// prompt goes out.
     fn live_requests_then_summary() -> (Vec<ApiRequest>, ApiRequest) {
-        std::env::remove_var("ZO_COMPACTION_MODEL");
-        std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
         let mut runtime = compaction_test_runtime();
         runtime.set_context_model("claude-opus-5-5");
         let mut live = Vec::new();
@@ -25223,8 +24166,6 @@ mod wire_prefix_stability {
     #[test]
     fn the_overflow_guard_keeps_the_cut_shape() {
         let _env = crate::test_env_lock();
-        std::env::remove_var("ZO_COMPACTION_MODEL");
-        std::env::remove_var("ZO_COMPACT_CACHED_PREFIX");
         let sent = Rc::new(RefCell::new(Vec::new()));
         let mut session = Session::new();
         session.messages = Arc::new(vec![
@@ -25918,41 +24859,6 @@ fn a_rewrite_of_a_carried_call_that_is_not_an_object_is_the_hooks_failure() {
     // A call by name is the tool's own to read, whatever a hook wrote.
     let by_name = super::tool::ToldCall::of("bash", r#"{"command":"ls"}"#);
     assert_eq!(by_name.answered(HookRunResult::rewriting("null")).updated_input(), Some("null"));
-}
-
-/// The gate that keeps a planning model from editing is not passed by editing
-/// through the wrapper: the call it carries is the one the gate reads. On
-/// both roads; with the gate down, the same call runs.
-#[test]
-fn the_architect_gate_refuses_an_edit_made_through_the_wrapper() {
-    for (armed, streaming) in [(true, false), (true, true), (false, false)] {
-        let ran = Arc::new(Mutex::new(Vec::new()));
-        let mut runtime = a_session_that_calls_through_the_wrapper(
-            "Edit",
-            serde_json::json!({ "file_path": "a.rs", "old_string": "a", "new_string": "b" }),
-            RuntimeHookConfig::new(Vec::new(), Vec::new(), Vec::new()),
-            &ran,
-        );
-        runtime.set_reserved_edit_gate(armed);
-        if streaming {
-            run_one_streaming_turn(&mut runtime);
-        } else {
-            let summary = runtime.run_turn("do it", None).expect("the turn");
-            let ContentBlock::ToolResult { is_error, output, .. } = &summary.tool_results[0].blocks[0] else {
-                panic!("expected a tool result");
-            };
-            assert_eq!(*is_error, armed, "{output}");
-            if armed {
-                assert!(output.contains("architect policy"), "{output}");
-                assert!(output.contains("`edit_file`"), "the gate names the call it refused: {output}");
-            }
-        }
-        assert_eq!(
-            ran.lock().expect("calls").len(),
-            usize::from(!armed),
-            "armed={armed} streaming={streaming}"
-        );
-    }
 }
 
 /// The guards beside a call read the call the wrapper carried: the command

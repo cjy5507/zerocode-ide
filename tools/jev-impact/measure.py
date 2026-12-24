@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Measure opt-in Rust workflow replays using an already-built tools test binary.
+"""Measure the opt-in Rust skill-workflow replay using an already-built tools test binary.
 
 Build from zo-ide with `cargo test -p tools --lib --no-run --message-format=json`.
 Pass its JSON output with --build-log. Results belong outside version control.
-No model API is contacted: both fixtures use isolated settings and loopback replies.
+No model API is contacted: the fixture uses isolated settings and loopback replies.
 """
 
 import argparse
@@ -55,24 +55,16 @@ def executable(build_log):
 def cells():
     for size, needed, phase in itertools.product(
             ("below", "near", "above"), (0, 25, 100), ("cold", "warm")):
-        yield {"kind": "skills", "size": size, "neededPercent": needed, "phase": phase}
-    for scenario, phase in itertools.product(
-            ("normal", "focus", "no_store", "headroom", "image", "payback"), ("cold", "warm")):
-        yield {"kind": "retention", "scenario": scenario, "phase": phase}
+        yield {"size": size, "neededPercent": needed, "phase": phase}
 
 
 def run_cell(binary, cell, output):
     env = os.environ.copy()
-    for key in ("ZO_TRACE_ROOT", "ZO_DISABLE_RAW_VAULT", "ZO_COMPACTION_MODEL", "ZO_TEAM_INBOX_STORE"):
+    for key in ("ZO_TRACE_ROOT", "ZO_DISABLE_RAW_VAULT"):
         env.pop(key, None)
     env.update(JEV_IMPACT_MODE=cell["mode"], JEV_IMPACT_PHASE=cell["phase"], ZO_DISABLE_KEYCHAIN="1")
-    env["ZO_COMPACT_CACHED_PREFIX"] = "1"
-    if cell["kind"] == "skills":
-        env.update(JEV_IMPACT_SIZE=cell["size"], JEV_IMPACT_NEEDED_PERCENT=str(cell["neededPercent"]))
-        test = "misc_tools::smart_router::skills_impact::measure_skill_workflow_impact"
-    else:
-        env["JEV_IMPACT_SCENARIO"] = cell["scenario"]
-        test = "misc_tools::smart_router::retention_impact::measure_retention_workflow_impact"
+    env.update(JEV_IMPACT_SIZE=cell["size"], JEV_IMPACT_NEEDED_PERCENT=str(cell["neededPercent"]))
+    test = "misc_tools::smart_router::skills_impact::measure_skill_workflow_impact"
     command = [str(binary), "--exact", test, "--ignored", "--nocapture", "--test-threads=1"]
     # A fresh process per sample makes the peak RSS attribution explicit.
     if sys.platform == "darwin":
@@ -93,22 +85,7 @@ def run_cell(binary, cell, output):
            if sys.platform == "darwin" else re.search(r"JEV_RSS_KIB=(\d+)", result.stderr))
     if rss is None:
         raise ValueError("time did not report peak RSS")
-    measurement = json.loads(matches[0])
-    if cell["kind"] == "retention":
-        rounds = measurement["rounds"]
-        measurement["totals"] = {
-            key: sum(row[key] for row in rounds)
-            for key in ("boundaryHostMicros", "workflowHostMicros", "recoveryHostMicros", "recallCalls", "recallBytes", "summaryRequests")}
-        measurement["totals"].update(
-            retainedRounds=sum(row["retained"] for row in rounds),
-            recoveredToolFacts=sum(row["toolFactRecovered"] for row in rounds),
-            resumeFailures=sum(not row["coldResumeEqual"] for row in rounds),
-            pairFailures=sum(not row["toolPairsValid"] for row in rounds),
-            liveFacts={key: sum(row["factsLive"][key] for row in rounds)
-                       for key in rounds[0]["factsLive"]},
-            fallbackReasons={reason: sum((row["eligibility"] or {}).get("reason") == reason for row in rounds)
-                             for reason in ("focus", "streak", "no_persistence", "headroom", "images", "payback", "no_applied_drop", "retained")})
-    return {"cell": cell, "measurement": measurement,
+    return {"cell": cell, "measurement": json.loads(matches[0]),
             "processMicros": elapsed, "peakRssBytes": int(rss[1]) * (1 if sys.platform == "darwin" else 1024)}
 
 
@@ -147,21 +124,17 @@ def compare(groups):
         paired = {mode: index[json.dumps(dict(cell, mode=mode), sort_keys=True)]
                   for mode in ("off", "shadow", "on")}
         metrics = ("measurement.sessionPromptBytes", "measurement.jevRequestBytes", "peakRssBytes",
-                   "measurement.foregroundMicros", "measurement.scriptedFrontierRequests") if cell["kind"] == "skills" else (
-                       "measurement.jevRequestBytes", "measurement.summaryRequests", "peakRssBytes",
-                       "measurement.totals.workflowHostMicros", "measurement.totals.recallCalls",
-                       "measurement.summaryRequestBytes", "measurement.probeRequestBytes")
+                   "measurement.foregroundMicros", "measurement.scriptedFrontierRequests")
         comparison = {"cell": {k: v for k, v in cell.items() if k != "mode"},
                       "medians": {metric: {mode: paired[mode]["metrics"][metric]["median"]
                                            for mode in paired} for metric in metrics}}
-        if cell["kind"] == "skills":
-            # This treats both request classes as equal bytes only for a visible
-            # volume comparison. Different tokenizers/prices make it no bill.
-            comparison["combinedRequestByteProxy"] = {
-                mode: sum(paired[mode]["metrics"][metric]["median"] for metric in (
-                    "measurement.sessionPromptBytes", "measurement.jevRequestBytes")) for mode in paired}
-            comparison["onBelowOffForRequestByteProxy"] = (
-                comparison["combinedRequestByteProxy"]["on"] < comparison["combinedRequestByteProxy"]["off"])
+        # This treats both request classes as equal bytes only for a visible
+        # volume comparison. Different tokenizers/prices make it no bill.
+        comparison["combinedRequestByteProxy"] = {
+            mode: sum(paired[mode]["metrics"][metric]["median"] for metric in (
+                "measurement.sessionPromptBytes", "measurement.jevRequestBytes")) for mode in paired}
+        comparison["onBelowOffForRequestByteProxy"] = (
+            comparison["combinedRequestByteProxy"]["on"] < comparison["combinedRequestByteProxy"]["off"])
         comparisons.append(comparison)
     return comparisons
 
@@ -186,7 +159,6 @@ def main():
                 "rss": "whole fresh process peak, including fixture setup and warmup when warm",
                 "coldWarm": "fresh process versus a complete warmup session in that process",
                 "skillsPolicy": "twelve distinct turn inputs; a scripted oracle chooses the tool road and need. Prompt/history bytes are a normalized proxy, not a captured provider request",
-                "retentionPolicy": "actual ConversationRuntime requests lowered through convert_messages, with fixed faithful model replies",
                 "isolation": "temporary config, workspace, journal and loopback server per process"}
     # Persist the decision rule before the first sample.
     (args.output / "plan.json").write_text(json.dumps(metadata, indent=2) + "\n")

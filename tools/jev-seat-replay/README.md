@@ -3,7 +3,7 @@
 좌석 판정을 바꾸는 과업의 전/후 표만 만든다. 채점·판정은 하나도 하지 않는다 — 숫자는 시험할 zo 바이너리의
 `zo jev summary --json` 이 사본을 읽고 낸 것이라, 같은 사본 위의 두 바이너리는 바뀐 것만큼만 다르다. 라벨 규칙을
 새로 매겨 보는 일은 `tools/label-audit`(배포되는 라벨 함수로 원장을 다시 채점), 한 좌석의 문답 재생은
-`tools/{notify,summon,routing,command-guard}-replay` 몫이다.
+`tools/{notify,summon,command-guard}-replay` 몫이다.
 
 **Jev 요청 0건, 사람의 원장 쓰기 0건.** 사본은 읽기 전용이고, zo는 `ZO_CONFIG_HOME`·`ZO_HOME`·`HOME` 을 사람의
 홈 밖으로 돌린 채 돈다.

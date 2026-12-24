@@ -23,8 +23,8 @@
 //! mapping is unknowable to the harness (a `cargo test -p runtime` covers
 //! files no argument names), and a harness that guessed it would produce
 //! confident nonsense — the failure mode the whole attestation discipline
-//! exists to prevent. So the observation lists the edit delta and leaves the
-//! judgement to the model: "this ran green, and these files changed since".
+//! exists to prevent. So a check counts until any later edit, whatever it
+//! touched.
 //!
 //! ## Recorded in real time, not at turn end
 //!
@@ -32,10 +32,10 @@
 //! ([`VerifiedStateLedger::record_event`]), not when the turn completes. That
 //! is not a performance choice — it is what makes the ledger safe to QUOTE
 //! mid-turn. A ledger that settled at turn end could not know about the edit
-//! the turn had just made, so anything reading it mid-turn (the deep gate's
-//! VERIFY leg, which opens right after EXEC) would be told "nothing edited
-//! since" about a tree EXEC had just changed. Recording at the seam makes that
-//! lie unrepresentable rather than merely unlikely.
+//! the turn had just made, so anything reading it before then (the turn's own
+//! completion receipt) would be told "nothing edited since" about a tree the
+//! turn had just changed. Recording at the seam makes that lie unrepresentable
+//! rather than merely unlikely.
 //!
 //! [`VerifiedStateLedger::note_turn_boundary`] is all that is left at turn end,
 //! and it only advances the turn counter — no facts arrive there.
@@ -45,8 +45,7 @@
 //! A bench stage is a fresh process resuming a session, and headless rebuilds
 //! the runtime every turn. An in-memory ledger would therefore be empty at
 //! exactly the moment it is worth reading — the start of stage N+1. It
-//! write-throughs to `<session>.verified-state.json` and reloads on rebind,
-//! the same shape as [`crate::file_read_registry::FileReadRegistry`].
+//! write-throughs to `<session>.verified-state.json` and reloads on rebind.
 //!
 //! Write-through happens per recorded event, so a session killed mid-turn
 //! resumes knowing the greens that turn had already earned. The cost is one
@@ -65,9 +64,8 @@ use std::fs;
 use std::path::PathBuf;
 
 /// One ordered fact the conversation layer hands to the ledger. The classifier
-/// that decides what qualifies lives next to the existing `exec_green_checks`
-/// vocabulary (`conversation::verified_state`), so both consumers of "is this a
-/// check?" stay on one definition.
+/// that decides what qualifies lives in `conversation::verified_state`, on the
+/// turn loop's one definition of "is this a check?".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifiedStateEvent {
     /// A check-shaped bash command that exited 0 in the foreground. Already
@@ -273,33 +271,6 @@ impl VerifiedStateLedger {
         }
     }
 
-    /// The commands that ran green with NOTHING recorded as edited since, newest
-    /// last, at most `max`.
-    ///
-    /// This is the ONLY slice of the ledger fit to hand a verifier. A VERIFY
-    /// leg is handed harness-owned IO facts to CITE, so a line it cannot
-    /// verify is a line it can only be misled by. Anything with an edit after
-    /// it is therefore withheld rather than qualified.
-    ///
-    /// Because the seam records this turn's edits in real time, an attempt that
-    /// edited anything invalidates every earlier check by construction — which is
-    /// exactly the guarantee that makes this safe to quote mid-turn.
-    #[must_use]
-    pub fn fresh_green_checks(&self, max: usize) -> Vec<&str> {
-        let newest_edit = self.state.edits.last().map_or(0, |edit| edit.seq);
-        let mut fresh: Vec<&str> = self
-            .state
-            .checks
-            .iter()
-            .filter(|check| check.seq > newest_edit)
-            .map(|check| check.command.as_str())
-            .collect();
-        if fresh.len() > max {
-            fresh.drain(..fresh.len() - max);
-        }
-        fresh
-    }
-
     /// The turn in flight: events recorded since the last closed boundary
     /// carry this number.
     fn open_turn(&self) -> u64 {
@@ -422,28 +393,28 @@ mod tests {
     /// An edit that PRECEDES the check does not invalidate it — the check saw
     /// that edit's tree. This is the ordering the event slice encodes.
     #[test]
-    fn an_edit_before_the_check_leaves_it_fresh() {
+    fn an_edit_before_the_check_leaves_it_standing() {
         let mut ledger = VerifiedStateLedger::new();
-        record_turn(&mut ledger, &[edit("/repo/a.rs"), green("cargo test")]);
-        assert_eq!(ledger.fresh_green_checks(8), vec!["cargo test"]);
+        ledger.record_event(&edit("/repo/a.rs"));
+        ledger.record_event(&green("cargo test"));
+        assert_eq!(ledger.receipt_checks_this_turn(), vec!["cargo test"]);
         // The now-unanswerable edit stays only while its turn is open — the
         // turn-end receipt asks about it — and the next event after the turn
         // closes prunes it rather than carrying it forever.
-        assert_eq!(ledger.state.edits.len(), 1);
         ledger.note_turn_boundary();
+        assert_eq!(ledger.state.edits.len(), 1);
         record_turn(&mut ledger, &[green("cargo test")]);
         assert!(ledger.state.edits.is_empty());
     }
 
-    /// Re-running an invalidated check restores it to fresh, and drops the edit
-    /// that can no longer invalidate anything.
+    /// Re-running an invalidated check drops the edit that can no longer
+    /// invalidate anything.
     #[test]
-    fn rerunning_a_check_restores_freshness_and_prunes_the_stale_edit() {
+    fn rerunning_a_check_prunes_the_stale_edit() {
         let mut ledger = VerifiedStateLedger::new();
         record_turn(&mut ledger, &[green("cargo test"), edit("/repo/a.rs")]);
-        assert!(ledger.fresh_green_checks(8).is_empty());
+        assert_eq!(ledger.state.edits.len(), 1);
         record_turn(&mut ledger, &[green("cargo test")]);
-        assert_eq!(ledger.fresh_green_checks(8), vec!["cargo test"]);
         assert_eq!(ledger.green_check_commands(), vec!["cargo test"]);
         assert!(ledger.state.edits.is_empty());
     }
@@ -479,7 +450,7 @@ mod tests {
         let mut resumed = VerifiedStateLedger::new();
         resumed.rebind_sidecar(Some(sidecar.clone()));
         assert_eq!(resumed.green_check_commands(), vec!["cargo test -p runtime"]);
-        assert!(resumed.fresh_green_checks(8).is_empty(), "the edit after it is restored too");
+        assert_eq!(resumed.state.edits.len(), 1, "the edit after it is restored too");
         assert_eq!(resumed.recorded_turns(), 1);
 
         // A later stage keeps counting from where the previous one stopped.
@@ -543,44 +514,5 @@ mod tests {
         assert_eq!(stored.len(), STORED_MAX_CHECKS);
         assert_eq!(stored[0], "cargo test case4");
         assert_eq!(stored[STORED_MAX_CHECKS - 1], "cargo test case15");
-    }
-
-    /// The VERIFY-leg slice reports only checks with nothing edited since, and
-    /// an edit recorded WITHOUT a turn boundary (i.e. mid-turn, the way the seam
-    /// records) invalidates them immediately. This is the property the leg join
-    /// was blocked on: mid-turn truth, not turn-end truth.
-    #[test]
-    fn fresh_green_checks_exclude_anything_edited_since_even_mid_turn() {
-        let mut ledger = VerifiedStateLedger::new();
-        record_turn(&mut ledger, &[green("cargo test"), green("cargo clippy")]);
-        assert_eq!(
-            ledger.fresh_green_checks(8),
-            vec!["cargo test", "cargo clippy"]
-        );
-
-        // No boundary here: a turn is in flight and it just edited a file.
-        ledger.record_event(&edit("/repo/a.rs"));
-        assert!(
-            ledger.fresh_green_checks(8).is_empty(),
-            "an edit invalidates every earlier check the moment it lands"
-        );
-
-        // Re-running one restores exactly that one.
-        ledger.record_event(&green("cargo test"));
-        assert_eq!(ledger.fresh_green_checks(8), vec!["cargo test"]);
-    }
-
-    /// The leg cap keeps the NEWEST fresh commands, like every other cap here.
-    #[test]
-    fn fresh_green_checks_cap_keeps_the_newest() {
-        let mut ledger = VerifiedStateLedger::new();
-        for index in 0..5 {
-            record_turn(&mut ledger, &[green(&format!("cargo test case{index}"))]);
-        }
-        assert_eq!(
-            ledger.fresh_green_checks(2),
-            vec!["cargo test case3", "cargo test case4"]
-        );
-        assert!(ledger.fresh_green_checks(0).is_empty());
     }
 }

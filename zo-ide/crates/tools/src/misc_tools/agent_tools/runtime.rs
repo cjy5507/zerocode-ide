@@ -1,9 +1,8 @@
 use std::collections::BTreeSet;
 
 use runtime::{
-    lsp_client::LspRegistry, permission_enforcer::PermissionEnforcer, ConversationRuntime,
-    PermissionMode, PermissionPolicy, RuntimeFeatureConfig, Session, ToolError as RuntimeToolError,
-    ToolExecutor,
+    permission_enforcer::PermissionEnforcer, ConversationRuntime, PermissionMode, PermissionPolicy,
+    RuntimeFeatureConfig, Session, ToolError as RuntimeToolError, ToolExecutor,
 };
 use serde_json::json;
 
@@ -12,7 +11,6 @@ use super::custom::CustomAgent;
 use super::manifest::{record_current_tool, record_tool_finished};
 use super::provider_client::ProviderRuntimeClient;
 use super::{agent_permission_policy, allowed_tools_for_subagent, AgentJob, DEFAULT_AGENT_MODEL};
-use crate::context::Probe;
 
 pub(crate) struct SubagentToolExecutor {
     allowed_tools: BTreeSet<String>,
@@ -149,22 +147,6 @@ impl SubagentToolExecutor {
         self
     }
 
-    /// Share the parent session's LSP registry into this executor's context, so
-    /// the edit/write diagnostics enrichment surfaces diagnostics to the
-    /// sub-agent. Mirrors [`Self::with_cwd`]; see [`ToolContext::with_lsp`].
-    pub(crate) fn with_lsp(mut self, lsp: LspRegistry) -> Self {
-        self.context = self.context.with_lsp(lsp);
-        self
-    }
-
-    /// Revert every instrumentation probe this agent staged via `InstrumentLog`
-    /// (see [`ToolContext::revert_probes`]). Called at run completion - on both
-    /// the success and error paths - so debug markers never survive into the
-    /// working tree. Returns the number of probes reverted.
-    pub(crate) fn revert_probes(&self) -> usize {
-        self.context.revert_probes()
-    }
-
     /// Release every write lease this agent holds (track 4-2), so its edited
     /// paths free up for the next sequential agent without waiting out the TTL.
     /// A no-op unless the context carries a lease owner (guard opt-in enabled);
@@ -181,13 +163,6 @@ impl SubagentToolExecutor {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         crate::release_write_leases(owner, &cwd);
-    }
-
-    /// Clone of this executor's probe-sink `Arc`, for building a
-    /// `ProbeRevertGuard` that reverts instrumentation even on a panic unwind
-    /// (the `catch_unwind` path where an explicit `revert_probes()` is skipped).
-    pub(crate) fn probe_sink_handle(&self) -> std::sync::Arc<std::sync::Mutex<Vec<Probe>>> {
-        self.context.probe_sink.clone()
     }
 }
 
@@ -350,13 +325,6 @@ fn build_subagent_tool_executor(
     if let Some(cwd) = job.cwd.clone() {
         tool_executor = tool_executor.with_worktree_confinement(cwd);
     }
-    // Share the parent session's LSP servers so the existing edit/write
-    // diagnostics enrichment surfaces diagnostics to e.g. a debugger sub-agent -
-    // but only for a non-isolated agent (see `inherited_lsp` for why isolation
-    // must skip it).
-    if let Some(lsp) = inherited_lsp(job.cwd.as_deref(), job.lsp.clone()) {
-        tool_executor = tool_executor.with_lsp(lsp);
-    }
     tool_executor
 }
 
@@ -388,9 +356,6 @@ pub(super) fn build_agent_runtime(
             job.api_concurrency,
             job.route_fallback_models.clone(),
             Some(job.cancel_signal.clone()),
-            // The router's own call (`AgentJob::route_tax`: the split of a
-            // request) is the session asking, and is asked on its login.
-            job.route_tax.is_some(),
         )?
         .with_mcp_tools(
             mcp_tools
@@ -564,27 +529,6 @@ fn agent_session(job: &AgentJob) -> Result<Session, String> {
         });
     }
     Ok(Session::new().with_secure_persistence_path(path.clone()))
-}
-
-/// The LSP registry a sub-agent should inherit from its parent: shared only
-/// when the agent runs in the parent cwd (`cwd` is `None`).
-///
-/// A worktree-isolated agent (`cwd` is `Some`) gets `None`: LSP file URIs are
-/// formed against the process cwd (`LspStdioTransport::path_to_uri` /
-/// `uri_to_path` use `std::env::current_dir`), while isolation scopes a sub-agent
-/// only via `ctx.cwd` and never calls `set_current_dir`. So the parent's servers,
-/// rooted in the parent tree, would sync/read the wrong tree for an isolated
-/// agent. Keying on `cwd` (not on the isolation request) is also right for the
-/// workflow worktree fallback, which degrades to `cwd: None` and then genuinely
-/// runs in the parent tree.
-pub(super) fn inherited_lsp(
-    cwd: Option<&std::path::Path>,
-    parent_lsp: Option<LspRegistry>,
-) -> Option<LspRegistry> {
-    if cwd.is_some() {
-        return None;
-    }
-    parent_lsp
 }
 
 /// Tool allowlist for a resolved harness. A file-based custom agent uses its
@@ -775,17 +719,10 @@ mod tests {
             error.to_string().to_lowercase().contains("permission"),
             "unexpected error: {error}"
         );
-        let invocations = executor.context.tool_invocations();
-        assert_eq!(invocations.len(), 1);
-        assert_eq!(invocations[0].request.tool_name, "ToolSearch");
-        assert!(matches!(
-            invocations[0].policy_decision,
-            crate::ToolPolicyDecision::Denied { .. }
-        ));
     }
 
     #[test]
-    fn subagent_mcp_passthrough_uses_shared_audit_and_truncation_path() {
+    fn subagent_mcp_passthrough_is_cut_and_kept_like_any_tool_result() {
         let passthrough = McpPassthrough::for_tests(
             vec![RuntimeToolDefinition {
                 name: "mcp__ctx7__query".to_string(),
@@ -796,7 +733,7 @@ mod tests {
             std::sync::Arc::new(|_name, _input| Ok("mcp-line detail detail detail
 ".repeat(2_000))),
         );
-        let mut allowed = BTreeSet::new();
+        let mut allowed = allowed_tools_for_subagent("Explore");
         allowed.insert("mcp__ctx7__query".to_string());
         let mut executor = crate::tests::subagent_executor_outside_cwd_windows(allowed).with_mcp_passthrough(Some(passthrough));
         // The full result is kept as an artifact: in a folder of this test's
@@ -821,21 +758,11 @@ mod tests {
 ".repeat(2_000).len(),
             "model-facing MCP passthrough output should be bounded"
         );
-
-        let invocations = executor.context.tool_invocations();
-        assert_eq!(invocations.len(), 1);
-        assert_eq!(invocations[0].request.tool_name, "mcp__ctx7__query");
-        assert!(matches!(
-            invocations[0].result,
-            crate::ToolInvocationResult::Succeeded { .. }
-        ));
-        let crate::ToolInvocationResult::Succeeded { metadata } = &invocations[0].result else {
-            panic!("expected successful MCP passthrough invocation");
-        };
-        assert!(
-            metadata.artifact.is_some(),
-            "oversized MCP passthrough output should preserve the full result as an artifact"
-        );
+        // The notice names a call, and the role has the tool for it.
+        let (_, id) = output.split_once(r#"retrieve_tool_output {"sha256": ""#).expect("the notice names the call");
+        let middle = json!({"sha256": &id[..64], "offset": 1_000, "limit": 1}).to_string();
+        let line = executor.execute("retrieve_tool_output", &middle).expect("the role has the tool");
+        assert!(line.ends_with("lines 1000-1000 of 2000\nmcp-line detail detail detail"), "{line}");
     }
 
     #[test]
@@ -893,7 +820,6 @@ mod tests {
 
     fn manifest_with_parent_session(parent_session_id: Option<&str>) -> AgentOutput {
         AgentOutput {
-            route_probe_confidence: None,
             agent_id: "agent-1".to_string(),
             parent_session_id: parent_session_id.map(str::to_string),
             tool_call_id: None,
@@ -921,7 +847,6 @@ mod tests {
             completed_at: None,
             completion_published_at: None,
             lane_events: Vec::new(),
-            current_blocker: None,
             error: None,
             token_history: Vec::new(),
             current_tool: None,
@@ -946,12 +871,9 @@ mod tests {
             permission_rules: None,
             permission_mode: None,
             cwd: None,
-            lsp: None,
             schema: None,
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             parent_attempt: None,
             time_budget: None,
             thinking_budget_tokens: None,
@@ -1006,39 +928,12 @@ mod tests {
         );
     }
 
+    /// The inspection roles inspect directly and refuse mutations. git reaches
+    /// their shell only under full access: no git verb is on the read-only list
+    /// (t-132606), so a read-only session refuses it like any command it cannot
+    /// prove, and the role lists its folder instead.
     #[test]
-    fn inspection_tool_search_script_drops_three_hunts_to_zero() {
-        // Scripted release-readiness probe: if the advertised shell is absent,
-        // repeat the three real incident searches; otherwise inspect directly.
-        let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git").args(["init", "-q"]).current_dir(dir.path()).status().unwrap();
-        let mut counts = Vec::new();
-        for before in [true, false] {
-            let mut job = job_with_parent_session(None);
-            job.manifest.subagent_type = Some("Explore".to_string());
-            job.allowed_tools = allowed_tools_for_subagent("Explore");
-            if before { job.allowed_tools.remove("bash"); }
-            job.cwd = Some(dir.path().to_path_buf());
-            let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
-            let mut executor = build_subagent_tool_executor(&job, job.allowed_tools.clone(), &policy);
-            if job.allowed_tools.contains("bash") {
-                executor.execute("bash", r#"{"command":"git remote -v"}"#).unwrap();
-            } else {
-                for query in ["read-only shell command execution git status", "CapabilityInvoke invoke deferred REPL", "select:CapabilityInvoke"] {
-                    executor.execute("ToolSearch", &json!({"query":query}).to_string()).unwrap();
-                }
-            }
-            counts.push(executor.context.tool_invocations().iter().filter(|call| call.request.tool_name == "ToolSearch").count());
-        }
-        assert_eq!(counts, [3, 0]);
-    }
-
-    /// The inspection roles inspect directly, with no tool search, and refuse
-    /// mutations. git reaches their shell only under full access: no git verb
-    /// is on the read-only list (t-132606), so a read-only session refuses it
-    /// like any command it cannot prove, and the role lists its folder instead.
-    #[test]
-    fn inspection_roles_run_git_without_tool_search_and_refuse_mutations() {
+    fn inspection_roles_run_git_and_refuse_mutations() {
         let dir = tempfile::tempdir().unwrap();
         assert!(std::process::Command::new("git").args(["init", "-q"])
             .current_dir(dir.path()).status().unwrap().success());
@@ -1058,8 +953,6 @@ mod tests {
             } else {
                 git.unwrap_or_else(|error| panic!("{role} must inspect directly: {error}"));
             }
-            assert_eq!(executor.context.tool_invocations().iter()
-                .filter(|call| call.request.tool_name == "ToolSearch").count(), 0);
             for command in ["git branch sneaky", "git remote add bad https://example.com", "git fetch", "find . -delete", "cat x > y", "curl https://example.com", "git diff --output=leak", "git log --ext-diff", "git -c core.pager=sh log"] {
                 assert!(executor.execute("bash", &json!({"command": command}).to_string()).is_err(), "{role}: {command}");
             }
@@ -1238,19 +1131,17 @@ mod tests {
 
         let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
         let job = job_with_parent_session(Some("session"));
-        let mut plan = build_subagent_tool_executor(
-            &job,
-            super::allowed_tools_for_subagent("Plan"),
-            &permission_policy,
-        );
-        let ok = plan
+        // No built-in role holds the tool; a person's own definition may name it.
+        let own_list: BTreeSet<String> = ["send_to_user".to_string()].into_iter().collect();
+        let mut own = build_subagent_tool_executor(&job, own_list, &permission_policy);
+        let ok = own
             .execute("send_to_user", r#"{"message":"canonical works"}"#)
-            .expect("Plan sub-agent must accept canonical send_to_user");
+            .expect("a sub-agent whose list names send_to_user must accept it");
         let parsed: serde_json::Value = serde_json::from_str(&ok).expect("valid json output");
         assert_eq!(parsed["message"], "canonical works");
 
         for alias in ["SendUserMessage", "Brief"] {
-            let error = plan
+            let error = own
                 .execute(alias, r#"{"message":"blocked"}"#)
                 .expect_err("sub-agent with send_to_user only must reject legacy aliases");
             let msg = error.to_string();

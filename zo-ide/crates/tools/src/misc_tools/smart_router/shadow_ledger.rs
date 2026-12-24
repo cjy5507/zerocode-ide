@@ -1,14 +1,15 @@
 //! The append-only JSONL discipline every smart-router shadow ledger keeps.
 //!
 //! A shadow ledger is evidence a later phase reads before a shadow may decide
-//! anything: the plan scorer's (`plan_shadow.rs`) and the typed routing
-//! judgment's (`decision_shadow.rs`). Both write one row per line with one
-//! `O_APPEND` write and stay bounded the same way, so that discipline lives
-//! here once instead of once per ledger.
+//! anything: the recall judgment's (`rerank_shadow.rs`), the step governor's
+//! (`step_effort.rs`) and their siblings'. Each writes one row per line with
+//! one `O_APPEND` write and stays bounded the same way, so that discipline
+//! lives here once instead of once per ledger.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -18,6 +19,19 @@ use serde::Serialize;
 /// core's bound ([`zerocode_core::jev::journal::LEDGER_MAX_BYTES`]), the one
 /// the window keeps on the rows it writes beside zo's.
 pub const SHADOW_LEDGER_MAX_BYTES: u64 = zerocode_core::jev::journal::LEDGER_MAX_BYTES;
+
+/// This machine's clock as a row keeps it (`at`), in Unix milliseconds.
+pub(super) fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// [`unix_millis`] as the judges and the rests count it: signed, so that a
+/// window is a subtraction.
+pub(super) fn now_ms() -> i64 {
+    i64::try_from(unix_millis()).unwrap_or(i64::MAX)
+}
 
 /// Where a project's shadow ledgers live — the directory a reader that holds
 /// several of them keeps, so a ledger's name is the only thing it has to know.
@@ -92,22 +106,9 @@ pub fn append_shadow_row<T: Serialize>(path: &Path, row: &T, max_bytes: u64) -> 
 /// reader to the rest.
 #[must_use]
 pub fn read_shadow_rows<T: DeserializeOwned>(path: &Path) -> Vec<T> {
-    try_read_shadow_rows(path).unwrap_or_default()
-}
-
-/// [`read_shadow_rows`] for a reader that must tell a ledger it could not
-/// read from one that holds nothing: a missing ledger is still no rows, and
-/// a line that does not parse is still skipped, but a ledger that is there
-/// and could not be read to its end is the error it met.
-///
-/// # Errors
-/// The ledger exists and could not be read whole.
-pub fn try_read_shadow_rows<T: DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
-    }
+    fs::read_to_string(path)
+        .map(|text| text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
+        .unwrap_or_default()
 }
 
 /// The least of a ledger's end that is read for its last rows. A row is
@@ -119,11 +120,11 @@ const LAST_ROW_WINDOW_BYTES: u64 = 64 * 1024;
 
 /// Bytes a tail of several rows allows for each of them.
 ///
-/// Measured on this machine 2026-09-18: the routing ledger's rows run to
-/// 700 B (p90 685) and the recall ledger's — which name a dozen notes and
-/// their readings — to 2,186 B (p90 1,775). 2.5 KiB holds the longest of
-/// either with room, so a window of this times the rows asked for holds them
-/// all and the reader never has to guess whether it saw the last of them.
+/// Measured on this machine 2026-09-18: the recall ledger's rows — which name
+/// a dozen notes and their readings — run to 2,186 B (p90 1,775). 2.5 KiB
+/// holds the longest with room, so a window of this times the rows asked for
+/// holds them all and the reader never has to guess whether it saw the last of
+/// them.
 pub(super) const TAIL_ROW_BYTES: u64 = 2_560;
 
 /// A ledger's last `rows` rows, oldest first, read from its end rather than
@@ -163,42 +164,27 @@ pub fn last_shadow_lines(path: &Path, rows: usize) -> Vec<String> {
 }
 
 /// Judge `seat` on the ledger it has just written, and write down a rise or a
-/// fall — the routing seat's cadence (`decision_shadow::judge_ledger`), read
-/// through the table's own judge for a seat whose agreement is the `agreed`
-/// marks its own rows carry rather than a probe beside a judgment: the step
-/// governor's and the recall seat's. One judge, because two seats that each
-/// spelled the cadence would be two cadences.
+/// fall, through the table's own judge: a seat's agreement is the `agreed`
+/// marks its own rows carry. One judge, because two seats that each spelled
+/// the cadence would be two cadences.
 #[must_use]
 pub fn judge_seat_ledger(
     seat: &zerocode_core::jev::JevUse,
     ledger: &Path,
     now_ms: i64,
 ) -> Option<zerocode_core::jev::promote::Verdict> {
-    let rows: Vec<serde_json::Value> = read_shadow_rows(ledger);
-    judge_seat_rows(seat, ledger, &rows, now_ms)
-}
-
-/// [`judge_seat_ledger`] on `ledger`'s rows as the seat's own readers read
-/// them — the challenger arm's leave out every label the record does not
-/// bind (t-6263) — writing the rise or fall to `ledger` itself.
-#[must_use]
-pub fn judge_seat_rows(
-    seat: &zerocode_core::jev::JevUse,
-    ledger: &Path,
-    rows: &[serde_json::Value],
-    now_ms: i64,
-) -> Option<zerocode_core::jev::promote::Verdict> {
     use zerocode_core::jev::promote;
+    let rows: Vec<serde_json::Value> = read_shadow_rows(ledger);
     // The series is read once for both questions (t-6877): whether a
     // judgment is due, and what it says.
-    let version = promote::on_the_newest_version(seat, rows);
-    if !promote::judgment_due_on(seat, &version, rows) {
+    let version = promote::on_the_newest_version(seat, &rows);
+    if !promote::judgment_due_on(seat, &version, &rows) {
         return None;
     }
     // The act line the seat's labels drew, kept beside this ledger (t-9468):
     // a seat acting from one is judged on the answers it lets act.
     let line = zerocode_core::jev::threshold::line_beside(seat, ledger);
-    let judged = promote::judge_seat_at(seat, &version, rows, line)?;
+    let judged = promote::judge_seat_at(seat, &version, &rows, line)?;
     if let Some(row) = promote::transition_row(seat, now_ms, judged.verdict, &judged.window) {
         let _ = append_shadow_row(ledger, &row, SHADOW_LEDGER_MAX_BYTES);
     }
@@ -217,8 +203,8 @@ mod tests {
     #[test]
     fn an_unarmed_process_writes_nothing_under_the_persons_own_home() {
         let home = std::path::Path::new("/home/dev/.zo");
-        let theirs = home.join("projects/app-1/state/smart-router/decision-shadow.jsonl");
-        let mine = std::path::Path::new("/tmp/scratch-1/smart-router/decision-shadow.jsonl");
+        let theirs = home.join("projects/app-1/state/smart-router/rerank-shadow.jsonl");
+        let mine = std::path::Path::new("/tmp/scratch-1/smart-router/rerank-shadow.jsonl");
 
         assert!(!may_write(false, Some(home), &theirs), "unarmed, the person's home");
         assert!(may_write(true, Some(home), &theirs), "a host armed it");
@@ -354,95 +340,4 @@ mod tests {
         assert_eq!(text.lines().count(), ROUNDS, "rows went with a rewrite");
     }
 
-    /// The challenger arm's share of the one judge (t-6263, t-6877): the arm
-    /// hands [`judge_seat_rows`] its ledger's rows as its readers read them,
-    /// and that road reads one rubric's series as every seat's judge does. On
-    /// the day the comparison's words move on, a thick series asked under the
-    /// words before — a full window, answered, and every mark the arm needs
-    /// to rise — does not judge a thin window of today's words: twenty
-    /// requests of them are no window, so nothing is judged and no rise is
-    /// written. The same series judged under the words it was asked in
-    /// rises, so the hold is today's thin window, not a series that could
-    /// never rise.
-    #[test]
-    fn the_challengers_thick_series_of_the_words_before_does_not_judge_a_thin_window_of_todays() {
-        use serde_json::{json, Value};
-        use zerocode_core::jev::challenger::ATTEMPT;
-        use zerocode_core::jev::door::ANSWERED_OUTCOME;
-        use zerocode_core::jev::promote::{marks_that_can_clear, window_wanted_for, Verdict};
-        use zerocode_core::jev::summary::{
-            AGREED, AT, BASELINE_AGREED, ELAPSED_MS, JUDGED_EVERY_ROWS, LABEL, MODEL, OUTCOME, REQUESTS,
-            RUBRIC_VERSION, TRANSITION,
-        };
-        use zerocode_core::jev::{JevUse, CHALLENGER, DEFAULT_MODEL};
-
-        use super::super::challenger::CHALLENGER_RUBRIC_VERSION;
-
-        // The arm on the day its words move to the next version.
-        let today = JevUse { rubric_version: CHALLENGER.rubric_version + 1, ..CHALLENGER };
-        let wanted = window_wanted_for(&CHALLENGER).expect("the challenger rises");
-        let marks = marks_that_can_clear(&CHALLENGER).expect("a width").max(zerocode_core::jev::provenance::PROMOTION_BAR.min_pairs);
-        let misses = CHALLENGER.negatives_wanted.expect("negatives");
-        let thin = JUDGED_EVERY_ROWS;
-        assert!(thin < wanted, "a judgment's worth of requests is short of a window");
-        // Every mark names a comparison of its own, and the series ends on a
-        // judgment's boundary.
-        let asked = wanted + marks.saturating_sub(wanted).div_ceil(thin) * thin;
-        // An answered comparison of `attempt`, stamped with the words it
-        // was asked in as the arm stamps every row it files: the words
-        // before under its question's number today.
-        let comparison = |at: usize, attempt: String, rubric: u32| {
-            json!({
-                AT.canonical: at, OUTCOME.canonical: ANSWERED_OUTCOME, ELAPSED_MS.canonical: 400, REQUESTS.canonical: 1,
-                MODEL.canonical: DEFAULT_MODEL, ATTEMPT.canonical: attempt, RUBRIC_VERSION.canonical: rubric,
-            })
-        };
-        let mut before: Vec<Value> =
-            (0..asked).map(|n| comparison(n, format!("before-{n}"), CHALLENGER_RUBRIC_VERSION)).collect();
-        // Each receipt's label: the challenger's word vindicated where the
-        // incumbent's was not, but on the three it must hold inside.
-        // Each receipt is an executed source, priced the same on both sides
-        // (t-26584): the rise is read on quality and on its pairs alone.
-        before.extend((0..marks).map(|n| {
-            json!({
-                AT.canonical: asked + n, LABEL.canonical: format!("before-{n}"),
-                AGREED.canonical: n >= misses, BASELINE_AGREED.canonical: n < misses,
-                "labelSource": "executed", "inputTokens": 100, "currentInputTokens": 100,
-                "elapsedMs": 100, "currentElapsedMs": 100,
-            })
-        }));
-        let dir = tempfile::tempdir().expect("a scratch folder");
-        let ledger_of = |name: &str, rows: &[Value]| {
-            let ledger = dir.path().join(name);
-            for row in rows {
-                append_shadow_row(&ledger, row, SHADOW_LEDGER_MAX_BYTES).expect("a row");
-            }
-            ledger
-        };
-        let transitions = |ledger: &Path| {
-            read_shadow_rows::<Value>(ledger).into_iter().filter(|row| TRANSITION.read(row).is_some()).count()
-        };
-
-        // Under the words it was asked in, the thick series rises.
-        let under_its_words = ledger_of("its-words.jsonl", &before);
-        let rows: Vec<Value> = read_shadow_rows(&under_its_words);
-        assert_eq!(
-            judge_seat_rows(&CHALLENGER, &under_its_words, &rows, 99_999),
-            Some(Verdict::Rise),
-            "the series rises on its own words"
-        );
-        assert_eq!(transitions(&under_its_words), 1, "the rise is written");
-
-        // Today, the same series and a thin window of the new words.
-        let mut rows = before;
-        rows.extend((0..thin).map(|n| comparison(10_000 + n, format!("today-{n}"), today.rubric_version)));
-        let under_todays = ledger_of("todays-words.jsonl", &rows);
-        let rows: Vec<Value> = read_shadow_rows(&under_todays);
-        assert_eq!(
-            judge_seat_rows(&today, &under_todays, &rows, 99_999),
-            None,
-            "{thin} requests of today's words are not a window of {wanted}: nothing is judged"
-        );
-        assert_eq!(transitions(&under_todays), 0, "no rise is written on the evidence of the words before");
-    }
 }

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::{
     from_value, maybe_enforce_permission_check, to_pretty_json, workspace_guard_enabled,
-    workspace_scope_guard, workspace_test_branch_preflight, ToolContext, ToolError, ToolSpec,
+    workspace_scope_guard, ToolContext, ToolError, ToolSpec,
 };
 use runtime::{
     permission_enforcer::PermissionEnforcer, resolve_sandbox_status, BashCommandInput,
@@ -236,7 +236,10 @@ pub(crate) fn dispatch_result(
                 let session_id = ctx.session_id();
                 let bridge = super::misc_tools::dispatch::DispatchKernelBridge { ctx, enforcer };
                 from_value::<ReplInput>(input)
-                    .and_then(|inp| run_repl(inp, cwd, session_id.as_deref(), Some(&bridge)))
+                    .and_then(|inp| {
+                        ctx.mark_workspace_checkpoint_incomplete();
+                        run_repl(inp, cwd, session_id.as_deref(), Some(&bridge))
+                    })
                     .map(ToolExecutionResult::from)
             }),
         ),
@@ -308,7 +311,6 @@ fn run_bash_as_dedicated_read(
             workspace_root,
             cwd,
             &ctx.file_reads,
-            Some(&ctx.codegraph),
         )?,
         crate::bash_redirect::DedicatedRead::Grep { .. } => crate::file_tools::run_grep_search(
             &from_value(&input)?,
@@ -383,9 +385,6 @@ pub(crate) fn run_bash_output(
     let had_explicit_cwd = input.cwd.is_some();
     if input.cwd.is_none() {
         input.cwd = cwd.map(Path::to_path_buf);
-    }
-    if let Some(output) = workspace_test_branch_preflight(&input.command) {
-        return Ok(output);
     }
     // Shared-working-tree scope guard (track 4-1): when opt-in via
     // `ZO_WORKSPACE_GUARD`, block broad mutating commands (`cargo fmt`,
@@ -674,9 +673,6 @@ fn execute_powershell(
         ));
     }
     let _ = &input.description;
-    if let Some(output) = workspace_test_branch_preflight(&input.command) {
-        return Ok(output);
-    }
     let shell = detect_powershell_shell()?;
     execute_shell_command(
         shell,
@@ -1097,8 +1093,9 @@ mod tests {
         assert!(!tag.contains(':'), "a Windows file name cannot hold `:`: {tag}");
     }
 
-    #[test]
-    fn shell_write_intent_marks_a_file_checkpoint_incomplete() {
+    /// Whether the checkpoint of a turn that recorded one file is incomplete
+    /// after `work`.
+    fn checkpoint_is_incomplete_after(work: impl FnOnce(&ToolContext)) -> bool {
         let path = std::env::temp_dir().join(format!(
             "zo-shell-checkpoint-{}-{}",
             std::process::id(),
@@ -1113,14 +1110,30 @@ mod tests {
         std::fs::write(&path, b"created").expect("write fixture");
         context.record_workspace_checkpoint_write(&path);
 
-        mark_shell_checkpoint_if_write_intent(&context, "printf changed > file.txt");
+        work(&context);
 
         let checkpoint = context
             .finish_workspace_checkpoint()
             .expect("finish checkpoint")
             .expect("checkpoint");
-        assert!(checkpoint.incomplete);
         let _ = std::fs::remove_file(path);
+        checkpoint.incomplete
+    }
+
+    #[test]
+    fn shell_write_intent_marks_a_file_checkpoint_incomplete() {
+        assert!(checkpoint_is_incomplete_after(|context| {
+            mark_shell_checkpoint_if_write_intent(context, "printf changed > file.txt");
+        }));
+    }
+
+    #[test]
+    fn a_repl_call_marks_a_file_checkpoint_incomplete() {
+        assert!(checkpoint_is_incomplete_after(|context| {
+            // Refused for its language, so the test starts no program.
+            let input = json!({ "language": "ruby", "code": "puts 1" });
+            let _ = dispatch(context, None, "REPL", &input).expect("REPL is a known tool");
+        }));
     }
 
     #[test]

@@ -566,31 +566,6 @@ impl HookReporter {
         );
     }
 
-    pub fn autonomy_goal(&self, event: &str, session_id: &str, status: &str) {
-        self.post(
-            event,
-            serde_json::json!({"session_id": session_id, "status": status}),
-        );
-    }
-
-    pub fn loop_iteration(
-        &self,
-        session_id: &str,
-        loop_id: &str,
-        noop: bool,
-        status: &str,
-    ) {
-        self.post(
-            "LoopIteration",
-            serde_json::json!({
-                "session_id": session_id,
-                "loop_id": loop_id,
-                "outcome": if noop { "noop" } else { "acted" },
-                "status": status,
-            }),
-        );
-    }
-
     /// Tools whose call brackets a sub-agent's life.
     ///
     /// The board draws a helper row per `SubagentStart` and holds the parent's

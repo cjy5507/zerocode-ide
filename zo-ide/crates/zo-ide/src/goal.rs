@@ -1215,8 +1215,6 @@ pub fn record_gate_verdict(
     .with_signal("verdict")
     .with_decision(runtime::DecisionKind::Verify)
     .with_verdict_basis(runtime::VerdictBasis::Objective)
-    // The shape the turn ran under, as the host deposited it when it decided.
-    .with_shape_label(api::plan_shape_for_attempt(attempt).unwrap_or_default())
     .with_attempt_key(attempt);
     let _ = runtime::record_route_outcome(cwd, &record);
 }
@@ -1504,10 +1502,7 @@ mod tests {
             turn_output_tokens: 0,
             auto_compaction: None,
             microcompact: None,
-            deep_verification: None,
             verification_issues: Vec::new(),
-            deep_verifier_parse: None,
-            deep_verifier_model: None,
             budget_exhausted: None,
             unanswered_attempts: None,
         }

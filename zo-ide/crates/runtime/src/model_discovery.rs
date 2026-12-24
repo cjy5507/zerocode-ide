@@ -387,9 +387,6 @@ pub struct DiscoveredModel {
     pub provider: String,
     pub id: String,
     pub display_name: String,
-    /// `frontier` | `balanced` | `fast` when the source states a lineup position.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -433,18 +430,6 @@ pub struct DiscoveredModel {
     /// [`UNLISTED_GRACE_SECS`] of never coming back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlisted_since: Option<u64>,
-}
-
-impl DiscoveredModel {
-    /// The top of the declared effort scale, when the source declared one.
-    #[must_use]
-    pub fn effort_ceiling(&self) -> Option<String> {
-        self.effort_levels
-            .iter()
-            .filter_map(|level| api::parse_effort_level(level))
-            .max_by_key(|level| api::effort_rank(*level))
-            .map(|level| level.key().to_string())
-    }
 }
 
 /// What one source answered on the last refresh.
@@ -2191,20 +2176,6 @@ pub fn codex_cache_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> 
         {
             continue;
         }
-        let description = model
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let class = if description.contains("frontier") {
-            Some("frontier")
-        } else if description.contains("balanced") {
-            Some("balanced")
-        } else if description.contains("fast") || description.contains("affordable") {
-            Some("fast")
-        } else {
-            None
-        };
         let percent = model
             .get("effective_context_window_percent")
             .and_then(Value::as_u64)
@@ -2254,7 +2225,6 @@ pub fn codex_cache_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> 
                 .filter(|name| !name.is_empty())
                 .unwrap_or(slug)
                 .to_string(),
-            class: class.map(str::to_string),
             context_window,
             max_output_tokens: model.get("max_output_tokens").and_then(Value::as_u64),
             effort_levels,
@@ -2363,7 +2333,6 @@ pub fn anthropic_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
                     || api::display_name_from_id(api::ProviderKind::Anthropic, id),
                     |name| name.strip_prefix(ANTHROPIC_DISPLAY_PREFIX).unwrap_or(name).to_string(),
                 ),
-            class: None,
             context_window: tokens(model, "max_input_tokens"),
             max_output_tokens: tokens(model, "max_tokens"),
             effort_levels: anthropic_effort_levels(model),
@@ -2526,7 +2495,6 @@ pub fn google_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
                 .filter(|name| !name.is_empty())
                 .unwrap_or(&id)
                 .to_string(),
-            class: None,
             context_window: model.get("inputTokenLimit").and_then(Value::as_u64),
             max_output_tokens: model.get("outputTokenLimit").and_then(Value::as_u64),
             effort_levels: Vec::new(),
@@ -2818,7 +2786,6 @@ fn registry_row(id: String, display_name: String, entry: &Value, wire: Value, so
         provider: "google".to_string(),
         id,
         display_name,
-        class: None,
         context_window: entry.get("maxTokens").and_then(Value::as_u64),
         max_output_tokens: entry.get("maxOutputTokens").and_then(Value::as_u64),
         effort_levels,
@@ -3161,17 +3128,22 @@ pub fn overlay(catalog: &DiscoveredCatalog, policy: UpdatePolicy) -> Overlay {
 /// to `model`. The head alone can be a generation behind: `opus` names
 /// `claude-opus-5`, and the API takes `claude-opus-5-6` as it takes
 /// `claude-opus-5-5` (thinking stays on and is bound to the turns before it).
-fn nearest_described(model: &DiscoveredModel, head: &str) -> String {
-    let family = family_key(&model.provider, &model.id);
-    let between = rank(head)..=rank(&model.id);
+/// No alias names Mythos, which zo describes and does not offer: there every
+/// row of the family with a release number counts. The lineup word of a GPT id
+/// is no family.
+fn nearest_described(model: &DiscoveredModel, family: &str, head: Option<&str>) -> Option<String> {
+    if head.is_none() && api::is_openai_lineup_word(family) {
+        return None;
+    }
+    let between = head.map_or(1, rank)..=rank(&model.id);
     shipped_rows()
         .iter()
         .filter(|row| row.provider == model.provider)
         .flat_map(|row| &row.ids)
-        .filter(|id| between.contains(&rank(id)) && family_key(&model.provider, id) == family)
+        .filter(|id| between.contains(&rank(id)) && family_key(&model.provider, id).as_deref() == Some(family))
         .max_by_key(|id| rank(id))
         .cloned()
-        .unwrap_or_else(|| head.to_string())
+        .or_else(|| head.map(str::to_string))
 }
 
 /// A release no shipped alias names, as its row and its own name.
@@ -3191,10 +3163,9 @@ fn push_release(
     // `thinking_block_binding` once `claude-opus-5` declared a capability).
     let own_row = api::shipped_catalog_describes(&model.id).then(|| model.id.clone());
     let head = own_row.or_else(|| {
-        provider
-            .zip(family.as_ref())
-            .and_then(|(provider, family)| shipped.heads.get(&(provider, family.clone())))
-            .map(|head| nearest_described(model, head))
+        let family = family.as_deref()?;
+        let head = provider.and_then(|provider| shipped.heads.get(&(provider, family.to_string())));
+        nearest_described(model, family, head.map(String::as_str))
     });
     let prior = head
         .clone()
@@ -3433,10 +3404,6 @@ fn discovered_row(
         (Some(discovered), _) => Some(discovered),
         (None, head) => head,
     };
-    let class = model
-        .class
-        .clone()
-        .or_else(|| head.and_then(api::declared_model_class).map(|class| class_key(class).to_string()));
     let effort_levels = if model.effort_levels.is_empty() {
         prior
             .and_then(api::declared_effort_levels)
@@ -3461,8 +3428,8 @@ fn discovered_row(
     if let Some(max_output) = model.max_output_tokens {
         row.insert("max_output_tokens".to_string(), json!(max_output));
     }
-    if let Some(class) = class {
-        row.insert("class".to_string(), json!(class));
+    if let Some(class) = head.and_then(api::declared_model_class) {
+        row.insert("class".to_string(), json!(class_key(class)));
     }
     if let Some(wire) = &model.wire {
         insert_registry_wire(&mut row, wire);
@@ -3675,30 +3642,11 @@ fn mint_new_family_aliases(
     }
 }
 
-/// `{"<id>": "<ceiling>"}` for the discovered ids that declare one, in the
-/// shape `api::MODEL_EFFORT_CEILINGS_ENV` reads. Shipped ids are left to the
-/// shipped rules.
-#[must_use]
-pub fn effort_ceilings_json(catalog: &DiscoveredCatalog, policy: UpdatePolicy) -> Option<String> {
-    if policy == UpdatePolicy::Pinned {
-        return None;
-    }
-    let mut ceilings = Map::new();
-    for model in listed_models(catalog) {
-        if let Some(ceiling) = model.effort_ceiling() {
-            ceilings.insert(model.id.clone(), json!(ceiling));
-        }
-    }
-    (!ceilings.is_empty())
-        .then(|| serde_json::to_string(&Value::Object(ceilings)).ok())
-        .flatten()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         anthropic_rows, antigravity_rows, codex_cache_rows, drop_api_key_duplicates,
-        effort_ceilings_json, family_key, google_rows, new_models, overlay, DiscoveredCatalog,
+        family_key, google_rows, new_models, overlay, DiscoveredCatalog,
         DiscoveredModel, UpdatePolicy,
     };
     use serde_json::{json, Value};
@@ -3795,6 +3743,26 @@ mod tests {
 
     fn overlay_value(catalog: &DiscoveredCatalog, policy: UpdatePolicy) -> Value {
         serde_json::from_str(&overlay(catalog, policy).json.expect("an overlay")).unwrap()
+    }
+
+    /// No alias names Mythos, but the model catalog has its row: a later
+    /// release borrows from that row and not from the provider's default,
+    /// which binds no thinking block and takes a forced tool choice. The row
+    /// has no class, so the release has none either. `gpt-6` names a lineup
+    /// and no family, so it borrows nothing from `gpt-5.5`.
+    #[test]
+    fn a_release_of_a_family_no_alias_names_borrows_from_the_familys_row() {
+        let _env = crate::test_env_lock();
+        let catalog = catalog(vec![model("anthropic", "claude-mythos-5-2", 20_261_109), model("openai", "gpt-6", 0)]);
+        let value = overlay_value(&catalog, UpdatePolicy::Auto);
+        let rows = value["models"].as_array().unwrap();
+        let of = |id: &str| rows.iter().find(|row| row["ids"][0] == id).expect("the release's row");
+        let mythos = of("claude-mythos-5-2");
+        for capability in ["thinking_block_binding", "rejects_forced_tool_choice", "per_message_effort"] {
+            assert!(mythos["capabilities"].as_array().unwrap().contains(&json!(capability)), "{capability}: {mythos}");
+        }
+        assert_eq!(mythos["context_window"], 1_000_000);
+        assert!(mythos["class"].is_null() && of("gpt-6")["class"].is_null(), "{rows:?}");
     }
 
     /// `claude-opus-5-5` is newer than the `opus` head every shipped alias
@@ -3993,7 +3961,6 @@ mod tests {
         let result = overlay(&catalog, UpdatePolicy::Pinned);
         assert!(result.json.is_none());
         assert!(result.new_models.is_empty());
-        assert!(effort_ceilings_json(&catalog, UpdatePolicy::Pinned).is_none());
     }
 
     #[test]
@@ -4024,24 +3991,23 @@ mod tests {
     fn a_newer_gpt_inherits_the_family_cap_and_its_declared_ceiling() {
         let document = json!({
             "models": [
-                {"slug": "gpt-5.7-sol", "display_name": "GPT-5.7-Sol", "description": "Latest frontier agentic coding model.", "priority": 1, "visibility": "list", "context_window": 400_000, "effective_context_window_percent": 95, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "ultra"}], "additional_speed_tiers": ["fast"]},
+                {"slug": "gpt-5.7-sol", "display_name": "GPT-5.7-Sol", "description": "Fast, go-to model for everyday work.", "priority": 1, "visibility": "list", "context_window": 400_000, "effective_context_window_percent": 95, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "ultra"}], "additional_speed_tiers": ["fast"]},
                 {"slug": "gpt-5.7-hidden", "visibility": "hide", "priority": 9}
             ]
         });
         let rows = codex_cache_rows(&document, "codex-cache");
         assert_eq!(rows.len(), 1, "hidden rows stay hidden");
-        assert_eq!(rows[0].class.as_deref(), Some("frontier"));
-        assert_eq!(rows[0].effort_ceiling().as_deref(), Some("ultra"));
+        assert_eq!(rows[0].effort_levels, ["low", "ultra"]);
         assert_eq!(rows[0].speed_tiers, vec!["fast".to_string()]);
         assert_eq!(rows[0].context_window, Some(380_000));
         let catalog = catalog(rows);
         let value = overlay_value(&catalog, UpdatePolicy::Auto);
         let row = &value["models"].as_array().unwrap()[0];
         assert_eq!(row["context_window"], 258_000, "the GPT family cap holds");
+        assert_eq!(row["class"], "frontier", "its family's class, not a word of its description");
         assert!(value["aliases"].as_array().unwrap().iter().any(|row| row["alias"] == "sol" && row["canonical"] == "gpt-5.7-sol"));
         assert!(value["aliases"].as_array().unwrap().iter().any(|row| row["alias"] == "openai-latest" && row["canonical"] == "gpt-5.7-sol"));
-        let ceilings: Value = serde_json::from_str(&effort_ceilings_json(&catalog, UpdatePolicy::Auto).unwrap()).unwrap();
-        assert_eq!(ceilings["gpt-5.7-sol"], "ultra");
+        assert_eq!(row["effort_levels"], json!(["low", "ultra"]));
     }
 
     #[test]
@@ -4156,10 +4122,6 @@ mod tests {
             .find(|row| row["alias"] == "openai-latest")
             .expect("pointer row");
         assert_eq!(pointer["orchestration_rank"], 1, "the pointer keeps its duty");
-        assert_eq!(
-            effort_ceilings_json(&catalog, UpdatePolicy::Auto).as_deref(),
-            Some(r#"{"gpt-6-astra":"ultra"}"#)
-        );
 
         // Under `notify` the same moves are offered, not applied.
         let withheld = overlay(&catalog, UpdatePolicy::Notify);
@@ -6602,8 +6564,6 @@ mod tests {
         let labelled = model_row(&value, "gemini-midnight-sky").unwrap();
         assert_eq!(labelled["display_name"], "Gemini Midnight Sky");
         assert_eq!(labelled["wire"], json!({"xhigh":"gemini-night-agent"}));
-        let ceilings: Value = serde_json::from_str(&effort_ceilings_json(&catalog, UpdatePolicy::Auto).unwrap()).unwrap();
-        assert_eq!(ceilings["gemini-aurora"], "xhigh");
     }
 
     #[test]

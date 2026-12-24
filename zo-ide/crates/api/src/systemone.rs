@@ -10,7 +10,7 @@
 //! (`docs/design/jev-decision-shadow-20260917.md` §1, §2.3).
 //!
 //! This module is the wire and nothing else: which questions to ask and what
-//! an answer means belong to `runtime::decision`. What it owns is the
+//! an answer means belong to the judgment that asks. What it owns is the
 //! transport's honesty — one closed table of failure tokens, retries only
 //! where the contract says a retry can help (429 and 529), and a deadline that
 //! bounds the whole call, backoff included. Without a key it does not touch the
@@ -37,9 +37,9 @@ pub const SYSTEMONE_PATH: &str = "/v1/systemone";
 pub const SYSTEMONE_MODEL: &str = "jev-latest";
 /// Where the SDKs read the key from, and so where this client reads it.
 pub const SYSTEMONE_API_KEY_ENV: &str = "TYPESAFE_API_KEY";
-/// Test/diagnostic override for the origin (`http://host:port`), for the same
-/// reason the routing probe has `ZO_PROBE_BASE_URL`: only a test that crosses a
-/// real socket catches a wire-shaped failure. The key is still required.
+/// Test/diagnostic override for the origin (`http://host:port`): only a test
+/// that crosses a real socket catches a wire-shaped failure. The key is still
+/// required.
 pub const SYSTEMONE_BASE_URL_ENV: &str = "ZO_SYSTEMONE_BASE_URL";
 /// The first backoff after a 429 or 529; each later one doubles.
 pub const SYSTEMONE_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
@@ -285,36 +285,16 @@ pub enum SystemOneCriteria {
     /// Level descriptions, the low end of the scale first. A level's number is
     /// its place here, counted from zero.
     Ordered(Vec<String>),
-    /// Option name → what it covers, what belongs to another option, and
-    /// examples: a choice whose options are easily confused, each described
-    /// by the same three keys so the model compares them directly
-    /// (docs.typesafe.ai, how-to-build: "define contrastive Choice criteria").
-    Contrastive(BTreeMap<String, SystemOneContrast>),
-}
-
-/// One option of a [`SystemOneCriteria::Contrastive`] choice.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SystemOneContrast {
-    pub what: String,
-    pub not_for: String,
-    pub examples: Vec<String>,
 }
 
 impl SystemOneCriteria {
     /// The option names a choice offers, in name order — none for a score.
-    /// One reading for both kinds of choice, so a reader of the answer never
-    /// matches on how the options were described.
     pub fn options(&self) -> impl Iterator<Item = &str> + '_ {
-        let (named, contrastive) = match self {
-            Self::Named(options) => (Some(options), None),
-            Self::Contrastive(options) => (None, Some(options)),
-            Self::Ordered(_) => (None, None),
+        let named = match self {
+            Self::Named(options) => Some(options),
+            Self::Ordered(_) => None,
         };
-        named
-            .into_iter()
-            .flat_map(BTreeMap::keys)
-            .chain(contrastive.into_iter().flat_map(BTreeMap::keys))
-            .map(String::as_str)
+        named.into_iter().flat_map(BTreeMap::keys).map(String::as_str)
     }
 
     /// A score's levels, the low end first — `None` for a choice.
@@ -322,7 +302,7 @@ impl SystemOneCriteria {
     pub fn levels(&self) -> Option<&[String]> {
         match self {
             Self::Ordered(levels) => Some(levels),
-            Self::Named(_) | Self::Contrastive(_) => None,
+            Self::Named(_) => None,
         }
     }
 }
@@ -372,34 +352,6 @@ impl SystemOneQuestion {
                 (NOUL_YES.to_string(), Some(yes.to_string())),
                 (NOUL_NO.to_string(), Some(no.to_string())),
             ])),
-        }
-    }
-
-    /// A choice question whose options are described by contrast: each is
-    /// `(name, what it covers, what it is not for, examples)`.
-    #[must_use]
-    pub fn contrastive_choice<'a>(
-        instructions: &str,
-        options: impl IntoIterator<Item = (&'a str, &'a str, &'a str, &'a [&'a str])>,
-    ) -> Self {
-        Self {
-            kind: SystemOneQuestionKind::Choice,
-            instructions: instructions.to_string(),
-            criteria: SystemOneCriteria::Contrastive(
-                options
-                    .into_iter()
-                    .map(|(name, what, not_for, examples)| {
-                        (
-                            name.to_string(),
-                            SystemOneContrast {
-                                what: what.to_string(),
-                                not_for: not_for.to_string(),
-                                examples: examples.iter().map(|example| (*example).to_string()).collect(),
-                            },
-                        )
-                    })
-                    .collect(),
-            ),
         }
     }
 
@@ -605,31 +557,23 @@ impl SystemOneConfig {
     /// The third rung is why a zo outside the window answers at all. This key
     /// is a SERVICE key: its name is the vendor's, no prefix of ours marks it,
     /// and no launch hands it over — so before that road every judgment a
-    /// terminal zo made was `no_key`. `zo decision-shadow check` walks this
-    /// ladder once and prints which rung answered.
+    /// terminal zo made was `no_key`.
     ///
     /// # Errors
     /// [`SystemOneFailure::NoKey`] when no rung has one.
     pub fn from_env() -> Result<Self, SystemOneFailure> {
-        Self::from_env_for(None)
-    }
-
-    pub fn from_env_for(expected: Option<&str>) -> Result<Self, SystemOneFailure> {
         let settings_path = core_types::paths::default_config_home().join("settings.json");
         let provider = Provider::read(&settings_path).map_err(|_| SystemOneFailure::Configuration)?;
-        Self::from_provider(provider, expected, Some(&settings_path))
+        Self::from_provider(provider, Some(&settings_path))
     }
 
     #[cfg(test)]
     fn from_root(root: &serde_json::Value) -> Result<Self, SystemOneFailure> {
         let provider = Provider::from_root(root).map_err(|_| SystemOneFailure::Configuration)?;
-        Self::from_provider(provider, None, None)
+        Self::from_provider(provider, None)
     }
 
-    fn from_provider(mut provider: Provider, expected: Option<&str>, settings_path: Option<&std::path::Path>) -> Result<Self, SystemOneFailure> {
-        if expected.is_some_and(|identity| identity != provider.identity()) {
-            return Err(SystemOneFailure::Configuration);
-        }
+    fn from_provider(mut provider: Provider, settings_path: Option<&std::path::Path>) -> Result<Self, SystemOneFailure> {
         let credential = if provider.requires_auth {
             let credential = if provider.connection.is_some() {
                 crate::connection_keys::judgment_credential(settings_path.ok_or(SystemOneFailure::Configuration)?, &provider)
@@ -1055,12 +999,6 @@ mod tests {
         assert_eq!(SystemOneConfig::from_root(&root), Err(SystemOneFailure::Configuration));
     }
 
-    #[test]
-    fn a_provider_mismatch_is_refused_before_any_credentials_are_read() {
-        assert_eq!(SystemOneConfig::from_provider(Provider::jev(SYSTEMONE_MODEL), Some("another-provider"), None),
-            Err(SystemOneFailure::Configuration));
-    }
-
     /// A deadline far past any scripted delay, for the cases that are not
     /// about time.
     const UNHURRIED: Duration = Duration::from_secs(10);
@@ -1285,46 +1223,6 @@ mod tests {
             body["questions"]["relevance"]["criteria"],
             serde_json::json!(["nothing to do with it", "same background only", "answers it"]),
             "a level's number is its place in the array, so the order IS the question"
-        );
-    }
-
-    /// A contrastive choice writes each option as an object — what it covers,
-    /// what belongs to another option, examples — under the same three keys
-    /// on every option, the shape the vendor's guide gives for options that
-    /// are easily confused (how-to-build, "define contrastive Choice
-    /// criteria"). Its answer is an ordinary choice answer.
-    #[test]
-    fn a_contrastive_choice_writes_what_each_option_covers_is_not_for_and_shows() {
-        let questions = BTreeMap::from([(
-            "intent".to_string(),
-            SystemOneQuestion::contrastive_choice(
-                "What does `task` mainly ask the agent to produce or do?",
-                [
-                    ("debugging", "Finding and fixing a failure.", "A new feature.", &["Fix the flaky test"][..]),
-                    ("other", "Anything else.", "Anything the others describe.", &["Thanks"][..]),
-                ],
-            ),
-        )]);
-
-        let body = serde_json::to_value(SystemOneRequest {
-            state: "a task",
-            model: SYSTEMONE_MODEL,
-            questions: &questions,
-        })
-        .expect("a serialisable request");
-
-        assert_eq!(body["questions"]["intent"]["type"], "choice");
-        assert_eq!(
-            body["questions"]["intent"]["criteria"],
-            serde_json::json!({
-                "debugging": {"what": "Finding and fixing a failure.", "not_for": "A new feature.", "examples": ["Fix the flaky test"]},
-                "other": {"what": "Anything else.", "not_for": "Anything the others describe.", "examples": ["Thanks"]},
-            })
-        );
-        assert_eq!(
-            questions["intent"].criteria.options().collect::<Vec<_>>(),
-            vec!["debugging", "other"],
-            "a contrastive choice offers its option names like any choice"
         );
     }
 

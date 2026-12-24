@@ -13,7 +13,7 @@ use super::super::{ToolSpec, mvp_tool_specs};
 use super::completion::{notify_agent_starvation, starvation_notice};
 use super::manifest::epoch_seconds_now_u64;
 use super::manifest::{
-    append_agent_output_tail, record_agent_phase, record_agent_provider_event,
+    append_agent_output_tail, record_agent_phase,
     record_agent_reasoning_activity, record_agent_retry_cause, record_agent_runtime_model,
     record_agent_stream_notice, record_agent_stream_open, record_agent_task_activity,
     record_provider_request_finished, retain_output_tail_window, trim_agent_output_tail_suffix,
@@ -199,10 +199,9 @@ impl ProviderRequestGuard {
     fn open(
         manifest_path: Option<std::path::PathBuf>,
         effective_effort: Option<&str>,
-        thinking_budget_tokens: Option<u32>,
     ) -> Self {
         if let Some(path) = manifest_path.as_deref() {
-            record_agent_stream_open(path, effective_effort, thinking_budget_tokens);
+            record_agent_stream_open(path, effective_effort);
         }
         Self { manifest_path }
     }
@@ -323,15 +322,11 @@ impl ProviderRuntimeClient {
         api_concurrency: Option<usize>,
         rate_limit_fallback_models: Vec<String>,
         cancel_signal: Option<runtime::HookAbortSignal>,
-        the_sessions_own_call: bool,
     ) -> Result<Self, String> {
         let (selection, model) = agent_model_route(model);
         let fail_fast_on_rate_limit = !rate_limit_fallback_models.is_empty();
-        let client = if the_sessions_own_call {
-            build_provider_client_for_the_sessions_own_call(&selection, fail_fast_on_rate_limit)
-        } else {
-            build_provider_client_for_agent_with_rate_limit_failover(&selection, fail_fast_on_rate_limit)
-        }?;
+        let client =
+            build_provider_client_for_agent_with_rate_limit_failover(&selection, fail_fast_on_rate_limit)?;
         Ok(Self {
             handle: shared_agent_runtime().handle().clone(),
             client,
@@ -845,21 +840,6 @@ const fn route_effort_floor(effort: api::EffortLevel) -> u32 {
     }
 }
 
-/// Combine the deep-gate's numeric escalation floor with the numeric floor a
-/// route-recommended named effort implies ([`route_effort_floor`]),
-/// taking the max of whichever are present. `(None, None)` ⇒ `None`, so a
-/// `route_effort`-free agent (the byte-identical default) sees exactly the
-/// deep-gate floor it always has.
-fn combined_effort_floor(deep_gate_floor: Option<u32>, route_effort: Option<api::EffortLevel>) -> Option<u32> {
-    let route_floor = route_effort.map(route_effort_floor);
-    match (deep_gate_floor.filter(|&floor| floor > 0), route_floor) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
 /// Merge a route-recommended named effort with a budget-derived level by
 /// RANK — never by re-deriving the level from the merged budget number
 /// (`api::effort_level_for_budget` structurally cannot produce `Ultra`, so
@@ -931,32 +911,6 @@ pub(super) fn on_the_sessions_login(built: Held, session_model: &str) -> Held {
         {
             Held { auth_route: session.auth_route, ..built }
         }
-        _ => built,
-    }
-}
-
-/// The client for `model` where the session itself is the one asking: the
-/// router's own call — the split of a request into lanes — which is no
-/// helper's work. It goes on the login the session is on at that provider,
-/// as its fold and its probe do
-/// ([`build_provider_client_for_the_sessions_fast_model`]). Built by the
-/// model's own row alone, a session pinned to its API key had the person's
-/// words split on whichever login the machine holds for that provider: the
-/// same provider, another account.
-fn build_provider_client_for_the_sessions_own_call(
-    model: &str,
-    fail_fast_on_rate_limit: bool,
-) -> Result<ProviderClient, String> {
-    build_as(model, &on_the_login_the_session_is_on(built_by(model)), fail_fast_on_rate_limit)
-}
-
-/// `built` on the login the session is on at the provider `built` sends to
-/// ([`runtime::model_home::held_login_at`]), where `built` pins none of its
-/// own. The router's own call is handed the model it runs on and not the
-/// session's, so the session is found by where its clients send.
-pub(super) fn on_the_login_the_session_is_on(built: Held) -> Held {
-    match runtime::model_home::held_login_at(&built.home) {
-        Some(auth_route) if built.auth_route == AuthRoute::Auto => Held { auth_route, ..built },
         _ => built,
     }
 }
@@ -1113,7 +1067,7 @@ impl ProviderRuntimeClient {
             .map(|level| api::effective_effort_for_model(level, &self.model));
         let effort_budget = api::effort_budget_with_floor(
             self.thinking_budget_tokens.filter(|&budget| budget > 0),
-            combined_effort_floor(request.effort_override, route_effort),
+            route_effort.map(route_effort_floor),
         );
         // Reminders ride the newest user message (see runtime_bridge) so the
         // system blocks and cached history stay byte-identical across turns.
@@ -1170,11 +1124,8 @@ impl ProviderRuntimeClient {
                 .clone()
                 .or_else(|| (!self.allowed_tools.is_empty()).then_some(ToolChoice::Auto)),
             stream: true,
-            // `effort_override` is a floor (deep-gate escalation); inert for
-            // sub-agents (the foreground deep-gate never sets it on their
-            // requests), but applied uniformly so the budget→effort derivation
-            // is identical across every client. Computed once and reused for
-            // both `thinking` and `effort` (mirrors the other two client sites).
+            // Computed once and reused for both `thinking` and `effort` (mirrors
+            // the other two client sites).
             thinking: effort_budget.map(ThinkingConfig::enabled),
             output_config: None,
             // Derive provider-neutral effort from the budget so adaptive
@@ -1291,7 +1242,7 @@ impl ProviderRuntimeClient {
                         starvation_warned = true;
                         self.send_starvation_notice(format!(
                             "rate-limit starved for {} (retry {rl_hits} on {}){} — still \
-                             waiting for quota; consider `/smart status` or fewer parallel agents",
+                             waiting for quota; consider fewer parallel agents",
                             format_wait_brief(rl_waited_ms),
                             self.model,
                             oauth_window_suffix(),
@@ -1341,7 +1292,6 @@ impl ProviderRuntimeClient {
                 let _provider_request = ProviderRequestGuard::open(
                     manifest_path.clone(),
                     effective_effort_label.as_deref(),
-                    self.thinking_budget_tokens,
                 );
                 let mut request_usage = super::usage::RequestUsageGuard::open(
                     manifest_path.as_deref(),
@@ -1439,7 +1389,6 @@ impl ProviderRuntimeClient {
                 // arrives complete on `content_block_start` via `push_output_block`.)
                 let mut pending_thinking: BTreeMap<u32, (String, Option<String>)> = BTreeMap::new();
                 let mut saw_stop = false;
-                let mut saw_provider_event = false;
                 let mut saw_task_action = false;
                 let mut last_reasoning_flush: Option<std::time::Instant> = None;
                 // (error, capacity_scope, retry_after, retryable). The scope is
@@ -1485,12 +1434,6 @@ impl ProviderRuntimeClient {
                     if self.is_cancelled() {
                         return Err(RuntimeError::new("agent cancelled"));
                     }
-                    if !saw_provider_event {
-                        if let Some(path) = manifest_path.as_deref() {
-                            record_agent_provider_event(path);
-                        }
-                        saw_provider_event = true;
-                    }
                     match event {
                         ApiStreamEvent::MessageStart(start) => {
                             if start.message.stop_reason.is_some() {
@@ -1512,13 +1455,6 @@ impl ProviderRuntimeClient {
                                 events.push(AssistantEvent::ProviderState(
                                     ProviderStateBlob::gemini_thought_signature(signature.clone()),
                                 ));
-                            }
-                            // ChatGPT/Codex reasoning-replay payload, mirroring the
-                            // main conversation parser — a sub-agent's own
-                            // `function_call`s need their preceding reasoning
-                            // items replayed just like the foreground turn does.
-                            if let Some(replay) = &start.message.reasoning_replay {
-                                events.push(AssistantEvent::ReasoningReplay(replay.clone()));
                             }
                             for block in start.message.content {
                                 push_output_block(block, 0, &mut events, &mut pending_tools, true);
@@ -2023,19 +1959,15 @@ use runtime::response_to_events;
 /// pins the OpenAI-compatible `prompt_cache_key`; Anthropic caching is
 /// prefix-based and has no key, so that call is a no-op there — which is why
 /// an Anthropic sub-agent used to write no `requests.jsonl` at all and its
-/// attempt could not be priced from disk. The cache attached here RECORDS
-/// only ([`api::PromptCacheConfig::recording_only`]): it never answers a
-/// request from a stored completion, so the bytes on the wire are exactly
-/// what they were.
+/// attempt could not be priced from disk. The cache attached here only
+/// records: the bytes on the wire are exactly what they were.
 ///
 /// Called from both places a client is bound to an agent — first binding and
 /// the mid-run model swap — so a swap cannot silently drop the recorder.
 fn pin_agent_cache(client: ProviderClient, agent_id: &str) -> ProviderClient {
     client
         .with_cache_scope(agent_id)
-        .with_prompt_cache(api::PromptCache::with_config(
-            api::PromptCacheConfig::recording_only(agent_id),
-        ))
+        .with_prompt_cache(api::PromptCache::new(agent_id))
 }
 
 fn push_prompt_cache_record(client: &ProviderClient, events: &mut Vec<AssistantEvent>) {
@@ -2089,11 +2021,11 @@ mod tests {
         MAX_TRANSIENT_FAILURES, QUOTA_SNAPSHOT_FRESH, ROUTE_EFFORT_MIN_BUDGET_TOKENS,
         STARVATION_GIVE_UP_BOTTOM_429S, TAIL_FLUSH_INTERVAL, TAIL_FLUSH_PENDING_CHARS,
         TOKEN_HISTORY_CAP, TailFlusher, TransientRecoveryStage, agent_model_route,
-        agent_system_blocks, combined_effort_floor, format_wait_brief, merge_route_effort,
+        agent_system_blocks, format_wait_brief, merge_route_effort,
         next_cross_provider_fallback_candidate, next_rate_limit_fallback_candidate,
         rate_limit_phase_label, record_output_sample_into, record_transient_failure,
-        response_to_events, should_skip_non_stream_fallback, should_try_pre_slot_fallback,
-        starved_past_bottom_tier, window_suffix_for,
+        response_to_events, route_effort_floor, should_skip_non_stream_fallback,
+        should_try_pre_slot_fallback, starved_past_bottom_tier, window_suffix_for,
     };
     use super::super::manifest::OUTPUT_TAIL_CAP;
     use runtime::RuntimeError;
@@ -2339,7 +2271,6 @@ mod tests {
                 "C69472 a question",
             )]),
             tool_choice: None,
-            effort_override: None,
             effort_step: None,
             effort_ceiling: None,
             model_override: None,
@@ -2856,29 +2787,7 @@ mod tests {
     // Phase 2a: route_effort byte-identical-when-None + rank-based merge.
 
     #[test]
-    fn combined_effort_floor_is_byte_identical_without_a_route_effort() {
-        assert_eq!(combined_effort_floor(None, None), None);
-        assert_eq!(combined_effort_floor(Some(12_000), None), Some(12_000));
-        // A zero deep-gate floor is inert, exactly like `effort_budget_with_floor`.
-        assert_eq!(combined_effort_floor(Some(0), None), None);
-    }
-
-    #[test]
-    fn combined_effort_floor_raises_to_the_route_effort_preset_when_higher() {
-        assert_eq!(
-            combined_effort_floor(None, Some(api::EffortLevel::Ultra)),
-            Some(ROUTE_EFFORT_MIN_BUDGET_TOKENS)
-        );
-        // The deep-gate floor still wins when it is already higher than the
-        // route-effort preset.
-        assert_eq!(
-            combined_effort_floor(Some(ROUTE_EFFORT_MIN_BUDGET_TOKENS + 5_000), Some(api::EffortLevel::Ultra)),
-            Some(ROUTE_EFFORT_MIN_BUDGET_TOKENS + 5_000)
-        );
-    }
-
-    #[test]
-    fn combined_effort_floor_preserves_each_named_tier_without_inflating_low_tiers() {
+    fn route_effort_floor_preserves_each_named_tier_without_inflating_low_tiers() {
         for level in [
             api::EffortLevel::Low,
             api::EffortLevel::Medium,
@@ -2886,7 +2795,7 @@ mod tests {
             api::EffortLevel::Xhigh,
             api::EffortLevel::Max,
         ] {
-            let floor = combined_effort_floor(None, Some(level)).expect("tier floor");
+            let floor = route_effort_floor(level);
             assert_eq!(floor, level.preset_budget_tokens());
             assert_eq!(
                 api::effort_level_for_budget(floor),
@@ -2899,11 +2808,8 @@ mod tests {
                 "merging a tier with its own budget floor must not inflate {level:?}"
             );
         }
-        assert_eq!(
-            combined_effort_floor(Some(16_000), Some(api::EffortLevel::Low)),
-            Some(16_000),
-            "a higher deep-gate floor still raises a lower named tier"
-        );
+        // No budget reads back as `Ultra`.
+        assert_eq!(route_effort_floor(api::EffortLevel::Ultra), ROUTE_EFFORT_MIN_BUDGET_TOKENS);
     }
 
     #[test]
@@ -2935,7 +2841,7 @@ mod tests {
         assert_eq!(
             merge_route_effort(Some(api::EffortLevel::Low), Some(api::EffortLevel::Xhigh)),
             Some(api::EffortLevel::Xhigh),
-            "a deep-gate floor must still raise a lower named tier, mirroring runtime_bridge"
+            "a budget floor must still raise a lower named tier, mirroring runtime_bridge"
         );
     }
 
@@ -2974,7 +2880,6 @@ mod tests {
             None,
             Vec::new(),
             None,
-            false,
         )
         .expect("a client on the person's provider");
         assert_eq!(client.request_max_tokens(None), 2048);

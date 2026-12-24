@@ -37,7 +37,7 @@ pub(crate) const CAP_REACHED: &str =
 
 /// The one line the advisor's request carries beyond the caller's own, as the
 /// person's message after the caller's calls are answered.
-const ASK: &str = "You are now the advisor: a stronger model reading another agent's whole \
+const ASK: &str = "You are now the advisor, reading another agent's whole \
 conversation, which asked you for advice with this call. Answer that agent in a few short, \
 concrete paragraphs (no full-file rewrites): (1) whether its approach holds and what hidden \
 state machines, conflicting flags, or regressions it missed; (2) the smallest non-breaking \
@@ -559,11 +559,10 @@ mod tests {
     /// person's own endpoint with one model. `beta-top` is the newest, so it
     /// leads the connected top tier.
     fn inventory(main: &str) -> runtime::ModelInventory {
-        use runtime::model_router::{ModelSource, TiersProvenance};
+        use runtime::model_router::TiersProvenance;
         use runtime::{ModelDescriptor, ModelInventory, ModelTier};
         let model = |id: &str, provider: &str, tiers: [ModelTier; 2], rank: u32| {
             ModelDescriptor::new(id, provider, "family")
-                .source(if id == main { ModelSource::CurrentMainModel } else { ModelSource::EnabledBuiltinProvider })
                 .tiers(tiers)
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .release_rank(rank)

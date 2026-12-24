@@ -23,8 +23,8 @@ def rust_const(path: Path, name: str) -> str:
 class ConstantsMatchTheirSource(unittest.TestCase):
     def test_the_caps_are_the_use_tables(self):
         jev = REPO / "crates" / "zerocode-core" / "src" / "jev.rs"
-        self.assertEqual(rust_const(jev, "TOOL_TEXT_GUARD_TEXT_CHAR_CAP"), "ROUTING_TASK_CHAR_CAP")
-        self.assertEqual(rust_const(jev, "ROUTING_TASK_CHAR_CAP").replace("_", ""), str(seed.TEXT_CHAR_CAP))
+        self.assertEqual(rust_const(jev, "TOOL_TEXT_GUARD_TEXT_CHAR_CAP"), "TASK_CHAR_CAP")
+        self.assertEqual(rust_const(jev, "TASK_CHAR_CAP").replace("_", ""), str(seed.TEXT_CHAR_CAP))
         self.assertEqual(rust_const(jev, "COMMAND_GUARD_COMMAND_CHAR_CAP"), "RECALL_REQUEST_CHAR_CAP")
         self.assertEqual(rust_const(jev, "RECALL_REQUEST_CHAR_CAP").replace("_", ""), str(seed.COMMAND_CHAR_CAP))
 

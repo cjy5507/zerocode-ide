@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use api::{SystemOneClient, SystemOneConfig, SystemOneFailure};
 use futures_util::future::{BoxFuture, FutureExt, Shared};
-use runtime::CommandAsk;
+use runtime::{CommandAsk, ContentBlock, ConversationMessage, MessageRole};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zerocode_core::jev::custom::quiet::{self, Quiet};
@@ -38,7 +38,9 @@ use zerocode_core::jev::custom::{self, deadline_at, standing, store, AskWhen, De
 use zerocode_core::jev::door::{self, Refused};
 use zerocode_core::jev::custom::Input;
 use zerocode_core::jev::tool_guard::asks_about;
-use zerocode_core::jev::{count, JevMode, CUSTOM_DECISIONS};
+use zerocode_core::jev::{
+    count, Cap, JevMode, CUSTOM_DECISIONS, CUSTOM_EVIDENCE_BYTE_CAP, CUSTOM_FINAL_TEXT_CHAR_CAP, TASK_CHAR_CAP,
+};
 use zerocode_core::AgentKind;
 
 use super::agent_tool;
@@ -173,7 +175,7 @@ struct Moment {
 impl Moment {
     /// Now, on this machine's clock.
     fn now() -> Self {
-        Self::at(super::decision_shadow::now_ms())
+        Self::at(super::shadow_ledger::now_ms())
     }
 
     /// `ms`, in Unix milliseconds, on this machine's clock.
@@ -544,17 +546,90 @@ pub(super) async fn at_turn_start(cwd: PathBuf, task: String) -> Vec<String> {
 
 /* ---- a turn's end ------------------------------------------------------------- */
 
-/// What a turn's end lends the decisions asking there: the turn as the
-/// project-rules check reads it.
-pub(super) struct TurnEnd {
-    pub(super) task: String,
-    pub(super) final_text: String,
-    pub(super) evidence: String,
-    pub(super) edited_paths: Vec<String>,
+/// What the lines a turn's end hands open with, their key and `]` after it:
+/// how a host finds them in the transcript and clears them. The words name a
+/// check that is gone; saved sessions hold them, so they stay as they are.
+pub const TURN_END_LINES_PREFIX: &str = "[zo:project-rules:";
+
+/// The most characters a turn's end hands the next turn, the opening counted.
+const TURN_END_LINES_CHAR_CAP: usize = 1_200;
+
+/// Bytes of one tool's output a turn's end reads.
+const TOOL_OUTPUT_BYTE_CAP: usize = 2_048;
+
+/// With less room than this left for evidence, no more of it is read.
+const EVIDENCE_ROOM_FLOOR: usize = 128;
+
+/// What a turn's end lends the decisions asking there ([`turn_ended`]).
+struct TurnEnd {
+    task: String,
+    final_text: String,
+    evidence: String,
+    edited_paths: Vec<String>,
 }
 
-/// Lines a turn's end offered the next turn, under the key their advice goes
-/// out with: the turn that ended at `at`.
+/// The text of `message`, a line for each of its blocks, within `cap`
+/// characters.
+fn words_of(message: &ConversationMessage, cap: usize) -> String {
+    let mut words = String::new();
+    let mut left = cap;
+    for block in &message.blocks {
+        let ContentBlock::Text { text } = block else {
+            continue;
+        };
+        if left == 0 {
+            break;
+        }
+        let (text, _) = door::clear_text(text, Cap::Chars(left));
+        left = left.saturating_sub(text.chars().count() + 1);
+        if !words.is_empty() {
+            words.push('\n');
+        }
+        words.push_str(&text);
+    }
+    words
+}
+
+/// The turn `messages` holds, as its decisions read it: the person's request,
+/// the agent's last answer, what its tools returned — the newest within
+/// [`CUSTOM_EVIDENCE_BYTE_CAP`], an edit as its diff — and the files it edited.
+fn turn_ended(messages: &[ConversationMessage]) -> TurnEnd {
+    let task = messages.iter().find(|message| message.role == MessageRole::User);
+    let answer = messages.iter().rfind(|message| message.role == MessageRole::Assistant);
+    let mut parts = Vec::new();
+    let mut left = CUSTOM_EVIDENCE_BYTE_CAP;
+    for block in messages.iter().rev().flat_map(|message| message.blocks.iter().rev()) {
+        let ContentBlock::ToolResult { tool_name, output, .. } = block else {
+            continue;
+        };
+        if left < EVIDENCE_ROOM_FLOOR {
+            break;
+        }
+        // A giant patch is not parsed merely to throw most of it away, and
+        // what is left out is said, so it is not read as nothing done.
+        let body = if output.len() > left {
+            "[tool output omitted: exceeds the evidence budget]".to_string()
+        } else {
+            runtime::written_patch(tool_name, output).map_or_else(
+                || door::clear_text(output, Cap::Bytes(TOOL_OUTPUT_BYTE_CAP)).0,
+                |(path, hunks)| format!("{path}\n{}", runtime::unified_diff(&hunks)),
+            )
+        };
+        let part = door::clear_text(&format!("{tool_name}: {body}"), Cap::Bytes(left)).0;
+        left = left.saturating_sub(part.len() + 1);
+        parts.push(part);
+    }
+    parts.reverse();
+    TurnEnd {
+        task: task.map(|message| words_of(message, TASK_CHAR_CAP)).unwrap_or_default(),
+        final_text: answer.map(|message| words_of(message, CUSTOM_FINAL_TEXT_CHAR_CAP)).unwrap_or_default(),
+        evidence: parts.join("\n"),
+        edited_paths: runtime::edited_file_paths(messages),
+    }
+}
+
+/// Lines a turn's end offered the next turn, under the key they go out with:
+/// the turn that ended at `at`.
 #[derive(Debug, Clone)]
 struct Offered {
     at: u64,
@@ -569,21 +644,26 @@ fn offers() -> &'static Mutex<Offers> {
     OFFERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// A turn of `recipient`'s in `workspace` has ended: ask the decisions that
-/// ask at a turn's end on a worker, and offer the lines the acting ones hand
-/// to the next turn ([`pending_lines`]). `turn` is read only when a decision
-/// asks.
-pub(super) fn at_turn_end(workspace: &Path, recipient: &str, turn: impl FnOnce() -> TurnEnd) {
+/// A turn of `recipient`'s in `workspace` has ended, `messages` its own: put
+/// it to the decisions that ask at a turn's end. Nothing waits for them.
+pub fn note_turn_ended(workspace: &Path, recipient: &str, messages: &[ConversationMessage]) {
+    at_turn_end(workspace, recipient, || turn_ended(messages));
+}
+
+/// Ask the decisions that ask at a turn's end on a worker, and offer the lines
+/// the acting ones hand to the next turn ([`pending_turn_end_lines`]). `turn`
+/// is read only when a decision asks.
+fn at_turn_end(workspace: &Path, recipient: &str, turn: impl FnOnce() -> TurnEnd) {
     let Some(held) = asking_at(workspace, Point::TurnEnd, Moment::now()) else {
         return;
     };
     let TurnEnd { task, final_text, evidence, edited_paths } = turn();
-    let lent = custom::lent_at_turn_end(task, final_text, evidence, edited_paths);
+    let lent = custom::lent_at_turn_end(workspace, task, final_text, evidence, &edited_paths);
     let Some(held) = held.leaving_out(&lent) else {
         return;
     };
     let (cwd, recipient) = (workspace.to_path_buf(), recipient.to_string());
-    let at = super::decision_shadow::unix_millis();
+    let at = super::shadow_ledger::unix_millis();
     detach(async move {
         let handed = ask_all(cwd.clone(), held, lent).await;
         offer(cwd, recipient, at, handed);
@@ -610,11 +690,21 @@ fn offer(workspace: PathBuf, recipient: String, at: u64, handed: Vec<Handed>) {
     offered.insert(named, Offered { at, key, handed });
 }
 
-/// The lines a turn's end offered `recipient`'s next turn in `workspace`, with
-/// the key their advice goes out under: those whose decision still stands on
-/// at the version that answered, while the switch is on and the door lets
-/// `workspace` act.
-pub(super) fn pending_lines(workspace: &Path, recipient: &str) -> Option<(String, Vec<String>)> {
+/// What a turn's end hands the next turn, as that turn reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnEndLines {
+    /// The name they go by, in their opening and in [`turn_end_lines_delivered`].
+    pub key: String,
+    /// [`TURN_END_LINES_PREFIX`] and the key, what the lines are
+    /// ([`custom::introduced_within`]), and as many whole lines as fit.
+    pub text: String,
+}
+
+/// The lines a turn's end offered `recipient`'s next turn in `workspace`:
+/// those whose decision still stands on at the version that answered, while
+/// the switch is on and the door lets `workspace` act.
+#[must_use]
+pub fn pending_turn_end_lines(workspace: &Path, recipient: &str) -> Option<TurnEndLines> {
     let offered = offers().lock().ok()?.get(&(workspace.to_path_buf(), recipient.to_string()))?.clone();
     if switch_in(workspace) != JevMode::On || !jev_gate::workspace_permitted_now(workspace) {
         return None;
@@ -628,21 +718,22 @@ pub(super) fn pending_lines(workspace: &Path, recipient: &str) -> Option<(String
         })
         .map(|one| one.line)
         .collect();
-    (!lines.is_empty()).then_some((offered.key, lines))
+    let head = format!("{TURN_END_LINES_PREFIX}{}]\n", offered.key);
+    let room = TURN_END_LINES_CHAR_CAP.saturating_sub(head.chars().count());
+    let (lines, _) = custom::introduced_within(&lines, room);
+    Some(TurnEndLines { key: offered.key, text: head + &lines? })
 }
 
-/// Whether `key` names the lines offered `recipient` in `workspace` — taken
-/// when it does, so they are handed once.
-pub(super) fn delivered(workspace: &Path, recipient: &str, key: &str) -> bool {
+/// The lines under `key` reached `recipient`'s next turn in `workspace`: they
+/// are handed once.
+pub fn turn_end_lines_delivered(workspace: &Path, recipient: &str, key: &str) {
     let Ok(mut offered) = offers().lock() else {
-        return false;
+        return;
     };
     let named = (workspace.to_path_buf(), recipient.to_string());
-    let ours = offered.get(&named).is_some_and(|one| one.key == key);
-    if ours {
+    if offered.get(&named).is_some_and(|one| one.key == key) {
         offered.remove(&named);
     }
-    ours
 }
 
 /* ---- before a shell command --------------------------------------------------- */

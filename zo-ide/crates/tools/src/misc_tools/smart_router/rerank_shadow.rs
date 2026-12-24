@@ -11,15 +11,13 @@
 //! all belong to `runtime::memory::rerank`. This file owns only what running it
 //! needs: the seat beside recall ([`RerankShadow`]), the
 //! setting that says which road a recall takes, the call, the memo, and the
-//! ledger row — the same shape as the routing shadow next door
-//! (`decision_shadow.rs`), so a reader of one can read the other.
+//! ledger row.
 //!
 //! Putting a recall's notes to the judgment sends the vault's own summaries off
-//! the machine. That is a different thing to consent to than the routing
-//! shadow's task text, so it has its own switch, `smart.rerankShadow`, and is
-//! off unless a person writes one of its other words. Each request then goes
-//! through the Jev door (`jev_gate`), as the routing shadow's do: consent,
-//! budget, withheld lines and caps.
+//! the machine, so it has its own switch, `smart.rerankShadow`, and is off
+//! unless a person writes one of its other words. Each request then goes
+//! through the Jev door (`jev_gate`), as every seat's does: consent, budget,
+//! withheld lines and caps.
 //!
 //! # Nothing gets worse for asking
 //!
@@ -36,14 +34,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use api::{
     SystemOneCall, SystemOneClient, SystemOneConfig, SystemOneFailure, SystemOneRequest,
     SYSTEMONE_MODEL,
 };
 use zerocode_core::jev::door::Refused;
-use zerocode_core::jev::RECALL;
+use zerocode_core::jev::{task_fingerprint, RECALL};
 use runtime::memory::recall::{RecallDemand, RecallDemandSource, MAX_RECALLED_ENTRIES};
 use runtime::memory::rerank::{
     apply_order, compare, rerank_candidates, rerank_questions, rerank_state, validate_rerank,
@@ -53,12 +51,12 @@ use core_types::{ContentBlock, ConversationMessage, MessageRole};
 use runtime::{MemoryHit, RecallSeat};
 use serde::{Deserialize, Serialize};
 
-use super::jev_gate::{self, JevDoor};
-use super::probe_exec::{remember_bounded, task_fingerprint, PROBE_TIMEOUT};
+use super::jev_gate::{self, remember_bounded, JevDoor};
 use super::settings::rerank_shadow_mode_from;
 use super::turn_reads::read_path;
 use super::shadow_ledger::{
-    append_shadow_row, judge_seat_ledger, shadow_ledger_path, SHADOW_LEDGER_MAX_BYTES, TAIL_ROW_BYTES,
+    append_shadow_row, judge_seat_ledger, now_ms, shadow_ledger_path, unix_millis, SHADOW_LEDGER_MAX_BYTES,
+    TAIL_ROW_BYTES,
 };
 use crate::misc_tools::agent_tools::shared_agent_runtime;
 
@@ -78,10 +76,8 @@ pub const RERANK_OUTCOME_ANSWERED: &str = zerocode_core::jev::door::ANSWERED_OUT
 /// order for that. Kept apart from a failure because the judgment did its part.
 pub const RERANK_OUTCOME_UNORDERABLE: &str = "unorderable";
 
-/// The judgment's deadline on the record-only road. The same as the probe's: a
-/// recall's notes are a smaller state than a task's text, and nothing waits on
-/// this either way.
-pub const RERANK_SHADOW_DEADLINE: Duration = PROBE_TIMEOUT;
+/// The judgment's deadline on the record-only road: nothing waits on it.
+pub const RERANK_SHADOW_DEADLINE: Duration = Duration::from_secs(8);
 
 /// The wall on the apply road, where a turn IS waiting: the recall seat's own
 /// (`zerocode_core::jev::RECALL_APPLY_DEADLINE_MS`), the one the judge times
@@ -219,9 +215,7 @@ impl Judged {
 }
 
 impl RerankShadowRow {
-    /// What this row's call cost, as the client counted it — the same account
-    /// the routing row keeps (`decision_shadow::DecisionShadowRow::spent`),
-    /// so a reader of one ledger can read the other.
+    /// What this row's call cost, as the client counted it.
     fn spent(&mut self, call: &SystemOneCall, withheld: u32) {
         self.elapsed_ms = jev_gate::millis(call.elapsed);
         self.retries = call.retries;
@@ -253,12 +247,6 @@ impl RerankShadowRow {
             server_said: jev_gate::ServerSaid::default(),
         }
     }
-}
-
-fn unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// A reading's judgment as this process remembers it. The key carries the
@@ -440,14 +428,8 @@ pub(super) fn judge_ledger(ledger: &Path, now_ms: i64) -> Option<zerocode_core::
     judge_seat_ledger(&RECALL, ledger, now_ms)
 }
 
-/// The clock the judge's transition rows carry.
-fn now_ms() -> i64 {
-    i64::try_from(unix_millis()).unwrap_or(i64::MAX)
-}
-
 /// The judge, off the turn: it reads the whole ledger — 4.5 ms on this
-/// machine's 1,005-row, 1.4 MB recall ledger (measured 2026-09-22,
-/// `measure_what_a_label_and_a_judge_cost_on_this_machines_ledgers`) — and
+/// machine's 1,005-row, 1.4 MB recall ledger (measured 2026-09-22) — and
 /// the road that asks for it is either holding the turn's recall thread or
 /// ending the turn, neither of which should pay a file parse for a verdict
 /// the NEXT recall reads. The record-only road judges inline, because it is
@@ -743,7 +725,7 @@ fn reading_slot(cwd: &Path, attempt: &str) -> ReadingSlot {
 
 /// Stage what the turn is about to read: the section names the first
 /// [`MAX_RECALLED_ENTRIES`] of what the seat handed back and no more
-/// (`turn_support::recall_and_reminder_sections`), so a note past them, or
+/// (`runtime::memory::recall::render_recalled_memory_section`), so a note past them, or
 /// one the apply road left out, was shown to nobody. Staged and not shown:
 /// the request carrying it has not left yet (`heard`).
 fn note_shown(slot: &ReadingSlot, key: (u64, u64), read: &[MemoryHit]) {
@@ -3490,7 +3472,7 @@ mod tests {
             not_compared: None,
             baseline_agreed: None,
             shown_at: Some(900 + at),
-            vault: Some(super::super::probe_exec::task_fingerprint("", &vault.to_string_lossy())),
+            vault: Some(task_fingerprint("", &vault.to_string_lossy())),
             unfinished: false,
             shown: vec![note("wiki/seed", 0, true), note("wiki/z-hub", 1, false)],
         }

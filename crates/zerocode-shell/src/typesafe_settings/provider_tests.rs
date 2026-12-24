@@ -100,23 +100,6 @@ fn refusing_a_provider_leaves_the_settings_bytes_unchanged() {
 }
 
 #[test]
-fn an_old_companion_cannot_report_a_cloud_answer_as_a_local_connection() {
-    let provider = local();
-    let mut check = TypeSafeCheck {
-        answered: true,
-        model: Some("jev-old".to_string()),
-        failure: None,
-        elapsed_ms: 12,
-    };
-    assert_eq!(
-        checked_provider(&provider, check.clone()),
-        Err("provider_client_outdated".to_string())
-    );
-    check.model = Some(format!("{}:actual-model", provider.identity()));
-    assert_eq!(checked_provider(&provider, check.clone()), Ok(check));
-}
-
-#[test]
 fn unreadable_provider_settings_never_select_the_default_cloud_service() {
     let home = tempfile::tempdir().expect("home");
     let path = home.path().join("settings.json");
@@ -128,19 +111,6 @@ fn unreadable_provider_settings_never_select_the_default_cloud_service() {
         std::fs::write(&path, contents).expect("settings");
         assert!(Provider::read(&path).is_err(), "{contents}");
     }
-}
-
-#[test]
-fn a_custom_provider_check_requires_a_companion_that_understands_the_provider() {
-    let provider = local();
-    let args = key_check_args(&provider);
-    assert_eq!(args[..3], ZO_KEY_CHECK_ARGS);
-    assert_eq!(args[3], ZO_CHECK_PROVIDER_FLAG);
-    assert_eq!(args[4], provider.identity());
-    assert_eq!(
-        key_check_args(&Provider::jev(DEFAULT_MODEL)),
-        ZO_KEY_CHECK_ARGS
-    );
 }
 
 fn candidate(base: String) -> Provider {

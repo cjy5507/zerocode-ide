@@ -14,7 +14,14 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use zerocode_core::jev::promote::{Verdict, judge_seat, judge_seat_in};
-use zerocode_core::jev::{CHALLENGER, JevUse, PLACEMENT, RECALL};
+use zerocode_core::jev::{CurrentSide, JevUse, PLACEMENT, RECALL};
+
+/// Recall's row, were the side it replaces a model's answer: the cost line
+/// reads such a seat (t-26584, decision 1a).
+static MODEL_SIDE: JevUse = JevUse {
+    current_side: CurrentSide::Model,
+    ..RECALL
+};
 
 /// How one scenario's labels are written.
 #[derive(Clone, Copy)]
@@ -204,11 +211,9 @@ fn scenarios() -> Vec<Scenario> {
             },
             should_rise: false,
         },
-        // The cost line reads a seat whose current side is a model (t-26584,
-        // decision 1a): the challenger's is the incumbent's design.
         Scenario {
             name: "model-side seat, executed labels, cost +1.5%",
-            seat: &CHALLENGER,
+            seat: &MODEL_SIDE,
             shape: Shape {
                 cost_scale_permille: 1_015,
                 ..executed

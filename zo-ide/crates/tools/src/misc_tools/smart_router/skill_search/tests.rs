@@ -233,6 +233,21 @@ fn a_loaded_skill_with_no_following_tool_or_body_quote_is_an_unused_proxy() {
         ContentBlock::ToolUse { id: "read-2".into(), name: "read_file".into(), input: "{}".into() },
     ])];
     assert_eq!(skill_used_after_load(&ranged, "docx"), Some(true));
+    // So does a `skill_load`, which names several, in any spelling, and
+    // stands inside the wrapper; loading more is no use of the first.
+    let wrapped = |id: &str, names: Value| ContentBlock::ToolUse {
+        id: id.into(),
+        name: "CapabilityInvoke".into(),
+        input: json!({"name":"skill_load", "input":{"names":names}}).to_string(),
+    };
+    let several = wrapped("load-4", json!(["pdf", "DocX"]));
+    let more = [ConversationMessage::assistant(vec![several.clone(), wrapped("load-5", json!(["pptx"]))])];
+    assert_eq!(skill_used_after_load(&more, "docx"), Some(false));
+    let worked = [ConversationMessage::assistant(vec![
+        several,
+        ContentBlock::ToolUse { id: "read-3".into(), name: "read_file".into(), input: "{}".into() },
+    ])];
+    assert_eq!(skill_used_after_load(&worked, "docx"), Some(true));
 
     let request = SkillRequestName { task: 1, catalog: 2, at: 3 };
     let label = label_turn(PendingSuggestion {
@@ -424,7 +439,7 @@ fn skill_search_request_cost() {
         |_| std::env::current_dir().expect("cwd"),
         PathBuf::from,
     );
-    let skills = runtime::discover_skills(&cwd);
+    let skills = runtime::discover_all_skills(&cwd);
     assert!(!skills.is_empty(), "no skills discovered");
 
     let held = runtime::skill_rank::skill_candidates(&skills);
@@ -1033,7 +1048,7 @@ fn skill_search_cuts_both_rankings_at_the_requested_width() {
     let named = vec!["docx".to_string(), "pdf".to_string()];
     let baseline = vec!["pdf".to_string(), "docx".to_string()];
     note_search_answer(cwd.path(), &named, &baseline, 1, request);
-    let (named, baseline, request) = last_answer().lock().expect("answer book").remove(cwd.path()).expect("answer");
+    let (named, baseline, request) = last_answer().lock().expect("answer book").remove(&book_key(cwd.path())).expect("answer");
     let label = label_row("docx", &named, Some(&baseline), request);
     assert_eq!((label.agreed, label.baseline_agreed), (true, Some(false)), "the load below lexical k is a baseline miss");
 }
@@ -1049,6 +1064,64 @@ fn a_skill_load_labels_its_explicit_search_even_while_a_suggestion_waits() {
     note_loaded_skill(&cwd, "docx");
     assert!(skill_search_path(&cwd).is_file(), "the pending suggestion swallowed the search label");
     finish_turn_suggestion(&cwd, &[]);
+}
+
+/// Two skills whose words no real one shares, in a global root — found from
+/// any folder — and the context a turn beside them runs its tools in, built
+/// raw because the guard holds `env_lock`.
+fn turn_beside_two_skills() -> (tempfile::TempDir, crate::tests::EnvGuard, PathBuf, crate::ToolContext) {
+    let root = tempfile::tempdir().expect("a temp root");
+    let env = crate::tests::EnvGuard::set("ZO_CONFIG_HOME", root.path().to_str().expect("UTF-8 temp root"));
+    let cwd = root.path().canonicalize().expect("a canonical root");
+    for (name, topic) in [("zq-docx", "zqword"), ("zq-pdf", "zqprint")] {
+        let skill = cwd.join("skills").join(name);
+        std::fs::create_dir_all(&skill).expect("a skill folder");
+        std::fs::write(skill.join("SKILL.md"), format!("---\nname: {name}\ndescription: {topic} files\n---\n# {name}\n"))
+            .expect("a skill");
+    }
+    let ctx = crate::ToolContext::new().with_cwd(&cwd);
+    (root, env, cwd, ctx)
+}
+
+/// The tools themselves tell the seat what a turn loaded. `Skill` did not,
+/// and it makes nearly every load: a turn that loaded what was suggested was
+/// written down as one that loaded nothing.
+#[test]
+fn a_skill_a_turn_loads_with_any_of_its_tools_is_the_turns_first_load() {
+    let (_root, _env, cwd, ctx) = turn_beside_two_skills();
+    let first_load = |ctx: &crate::ToolContext, tool: &str, input: Value| {
+        start_pending_suggestion(&cwd, false).expect("turn");
+        crate::execute_tool(ctx, tool, &input).expect("a load");
+        turn_pending().lock().expect("pending lock").remove(&cwd).expect("the open turn").loaded
+    };
+    assert_eq!(first_load(&ctx, "Skill", json!({"skill":"/ZQ-DOCX#L1-L2"})).as_deref(), Some("zq-docx"),
+        "the catalog's name, however the call spelled it");
+    assert_eq!(first_load(&ctx, "skill_load", json!({"names":["zq pdf", "zq-docx"]})).as_deref(), Some("zq-pdf"));
+    assert_eq!(first_load(&ctx, "skill_search", json!({"task":"zqword"})).as_deref(), Some("zq-docx"));
+    let helper = ctx.clone().with_subagent_identity("a-1", "helper");
+    assert_eq!(first_load(&helper, "Skill", json!({"skill":"zq-docx"})), None, "a helper loads for its own work");
+    assert_eq!(first_load(&helper, "skill_load", json!({"names":["zq-docx"]})), None);
+}
+
+/// A search is graded by the skill the turn loads after it. Graded on the one
+/// it hands back itself, it was right every time.
+#[test]
+fn a_search_does_not_write_its_own_mark() {
+    let (_root, _env, cwd, ctx) = turn_beside_two_skills();
+    // The search's own request is a row of the same file.
+    let marks = || {
+        let rows = super::super::jev_summary::read_rows(&skill_search_path(&cwd));
+        rows.into_iter().filter(summary::grades_a_request).collect::<Vec<_>>()
+    };
+    let answer = ["zq-docx".to_string()];
+    note_search_answer(&cwd, &answer, &answer, 1, SkillRequestName { task: 1, catalog: 2, at: 3 });
+    crate::execute_tool(&ctx, "skill_search", &json!({"task":"zqword"})).expect("a search");
+    assert!(marks().is_empty(), "the skill the search handed back is its own answer");
+    crate::execute_tool(&ctx, "Skill", &json!({"skill":"zq-pdf"})).expect("the load that follows");
+    let written = marks();
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0]["loaded"], json!("zq-pdf"));
+    assert_eq!(summary::AGREED.read(&written[0]), Some(&json!(false)));
 }
 
 /// A narrow request that never got a reply — the wire timed out or the

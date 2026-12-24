@@ -12,8 +12,7 @@ use zerocode_core::jev::{AGENT_TOOL_ASK_OPTIONS, SMART_SETTINGS_KEY};
 use super::*;
 use crate::systemone::tests::Endpoint;
 
-/// The pane every case asks for: a Claude pane of the person's own — not a
-/// summoned worker — in launch `LAUNCH`.
+/// The launch of the pane every case asks for: a Claude pane.
 const LAUNCH: &str = "launch-1";
 
 fn pane(project: &Path) -> Pane {
@@ -22,8 +21,6 @@ fn pane(project: &Path) -> Pane {
         agent: AgentKind::Claude,
         session: Some("session-1".to_string()),
         worktree: project.to_path_buf(),
-        worker: false,
-        prompt_key: None,
         launch: LAUNCH.to_string(),
     }
 }
@@ -255,7 +252,6 @@ fn brief_ask(project: &Path, launch: &str) -> zerocode_hookd::TurnBriefAsk {
         session_id: Some("session-1".to_string()),
         supports_receipts: true,
         worktree: project.to_string_lossy().into_owned(),
-        prompt: "Continue.".to_string(),
         wall: Duration::from_millis(100),
     }
 }
@@ -427,11 +423,11 @@ fn shadow_writes_its_row_and_offers_nothing() {
     assert!(brief(guards, &home, &standing, LAUNCH).is_none());
 }
 
-/// A decision that is on, as sure as its act-from line, in the person's own
-/// pane: its row says its line was handed, and the pane's next turn's brief
-/// says it once — not again, and not to another launch of the pane.
+/// A decision that is on, as sure as its act-from line: its row says its line
+/// was handed, and the pane's next turn's brief says it once — not again, and
+/// not to another launch of the pane.
 #[test]
-fn on_and_sure_hands_its_line_to_the_persons_own_pane_once() {
+fn on_and_sure_hands_its_line_to_the_pane_once() {
     let endpoint = replying(|_| a_noul(0.9));
     let project = tempfile::tempdir().expect("a project");
     let decision = yes_no("Visible", Point::BeforeCommand);
@@ -455,7 +451,6 @@ fn on_and_sure_hands_its_line_to_the_persons_own_pane_once() {
         (1, &json!(true)),
         "{rows:?}"
     );
-    assert!(!pane(&home.root).worker);
     assert!(
         brief(guards, &home, &standing, "launch-2").is_none(),
         "another launch of the pane takes nothing"

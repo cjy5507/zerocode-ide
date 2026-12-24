@@ -1198,6 +1198,33 @@ fn the_zo_transient_turn_errors_are_words_zo_still_writes() {
         errors.contains("\"api failed after {attempts} attempts: {last_error}\""),
         "zo no longer ends its retries with `api failed after N attempts: …`"
     );
+    // And the three it says about an Antigravity account that is refused, as
+    // the core reads them (`turn_was_refused`).
+    let ledger = core_source("orchestration.rs");
+    let said = zo_source("api/src/providers/antigravity.rs");
+    for word in [
+        "TOS_VIOLATION",
+        "requires sign-in",
+        "Check the selected account and model",
+    ] {
+        assert!(
+            said.contains(word) && ledger.contains(&format!("\"{word}\",")),
+            "zo and the ledger no longer share `{word}`"
+        );
+    }
+    // And the two it says about a login that is gone or was never there.
+    for (word, sentence) in [
+        ("auth error", "\"auth error: {message}\""),
+        ("credentials", "\"missing {provider} credentials"),
+    ] {
+        assert!(
+            errors.contains(sentence) && ledger.contains(&format!("\"{word}\",")),
+            "zo and the ledger no longer share `{word}`"
+        );
+    }
+    // A pane that holds an older key is no refusal: a new worker holds the
+    // new one, so zo's sentence for it carries none of the ledger's words.
+    assert!(errors.contains("Restart zo with the saved connection's key."));
 }
 
 /// t-69010: 「다시 띄우기」 is a person's press like the wall's two — one

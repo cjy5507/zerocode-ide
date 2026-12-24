@@ -500,9 +500,8 @@ fn a_road_names_its_endpoint_without_what_may_hold_a_key() {
     assert!(!road("https://k:K-SECRET@gateway.example.com/v1?key=K-SECRET").contains("K-SECRET"));
 }
 
-/// However many calls a session holds — past the 256 this process keeps per
-/// road — each call's marked reasoning goes back from its message, the first
-/// call's too.
+/// However many calls a session holds, each call's marked reasoning goes back
+/// from its message, the first call's too.
 #[test]
 fn every_call_s_reasoning_goes_back_however_long_the_session() {
     let _env = with_subscription_row();

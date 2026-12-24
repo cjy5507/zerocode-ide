@@ -251,36 +251,6 @@ pub enum Resolved {
     Symbol(Symbol),
 }
 
-/// What changing one definition reaches, counted before the change — the
-/// callers and the tests as one answer (`CodeGraph::impact`).
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Impact {
-    /// The workspace-relative file holding the definition.
-    pub file: PathBuf,
-    /// The name's definitions in that file, in source order — a method two
-    /// types there define is two.
-    pub definitions: Vec<Symbol>,
-    /// Occurrences meant for them (`CodeGraph::references_to`).
-    pub references: usize,
-    /// The files those occurrences sit in, the most first; the defining file
-    /// too when it uses its own definition.
-    pub files: Vec<LinkedFile>,
-}
-
-impl Impact {
-    /// Files other than the defining one that reference the definition.
-    #[must_use]
-    pub fn callers(&self) -> usize {
-        self.files.iter().filter(|linked| linked.file != self.file).count()
-    }
-
-    /// Referencing files that read as tests.
-    #[must_use]
-    pub fn tests(&self) -> usize {
-        self.files.iter().filter(|linked| linked.test).count()
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct IndexStatus {
     pub indexed_files: usize,

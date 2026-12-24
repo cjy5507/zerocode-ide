@@ -17,8 +17,7 @@ use std::path::{Path, PathBuf};
 ///
 /// A lock whose owner died holding it is taken back (`reclaim_from_a_dead_owner`):
 /// a killed process never runs its drop, and before this every later writer
-/// of that file waited out its poll and gave up, for good (t-6263 — the
-/// challenger arm's day book and ledger take this lock too).
+/// of that file waited out its poll and gave up, for good (t-6263).
 #[derive(Debug)]
 #[must_use = "the settings lock must remain held through the read and write"]
 pub struct SettingsFileLock(PathBuf);

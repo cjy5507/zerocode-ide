@@ -39,9 +39,9 @@ pub const STORE_MCP: &str = "mcp.json";
 /// The environment variable the window sets in its terminals so that zo also
 /// reads the store's skills. zo reads only its own roots by default — a
 /// prompt that grows with whatever another product installed is not one
-/// anybody can reason about (`skill_sources::PROVIDER_SKILLS_ENV`) — and the
-/// store is borrowed only while zo runs inside the window, which is the
-/// person's own rule: 「zerocode ide를 사용하는 이상」.
+/// anybody can reason about — and the store is borrowed only while zo runs
+/// inside the window, which is the person's own rule: 「zerocode ide를
+/// 사용하는 이상」.
 pub const ZO_COMMON_SKILLS_ENV: &str = "ZO_COMMON_SKILLS";
 
 /// Where the store keeps its skills.

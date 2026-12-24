@@ -118,9 +118,6 @@ async fn next_frame_of(client: &mut Client, wanted: &str) -> Value {
 #[tokio::test]
 async fn the_harness_client_drives_a_pane_permission_and_a_stop() {
     let channel = Arc::new(open(None).await);
-    channel.set_history(&[zo_ide::session::plain_session::ReplayItem::User(
-        "첫 물음".to_string(),
-    )]);
 
     // 1. `zerocode-lane` 의 정체 확인이 쓰는 그 메서드.
     let mut client = connect(&channel, None).await;
@@ -131,9 +128,8 @@ async fn the_harness_client_drives_a_pane_permission_and_a_stop() {
         "정체 확인이 세션을 찾지 못하면 창은 이 패인을 세션 서버로 인정하지 않는다"
     );
 
-    // 2. 구독 — 하네스는 하이드레이션에서 세션 이름을 읽는다.
-    let name = client.session_name(SESSION).await.expect("subscribe");
-    assert_eq!(name.as_deref(), Some("첫 물음"));
+    // 2. 구독.
+    client.subscribe(SESSION, true).await.expect("subscribe");
 
     // 3. 턴이 시작되고 권한 프롬프트가 뜬다.
     let turn = channel.begin_turn();
@@ -308,7 +304,7 @@ async fn the_pane_answering_first_retires_the_prompt() {
 async fn a_person_only_prompt_says_so_on_the_frame_the_window_reads() {
     let channel = Arc::new(open(None).await);
     let mut client = connect(&channel, None).await;
-    client.session_name(SESSION).await.expect("subscribe");
+    client.subscribe(SESSION, true).await.expect("subscribe");
 
     let (ordinary, _parked, _runtime_side) = parked_permission(0);
     let ordinary_id = channel.publish(&ordinary).expect("prompt id");
@@ -338,7 +334,7 @@ async fn a_person_only_prompt_says_so_on_the_frame_the_window_reads() {
 async fn a_question_zo_puts_to_the_person_crosses_the_channel_as_a_question() {
     let channel = Arc::new(open(None).await);
     let mut client = connect(&channel, None).await;
-    client.session_name(SESSION).await.expect("subscribe");
+    client.subscribe(SESSION, true).await.expect("subscribe");
 
     // A tool prompt, first: no key of the three.
     let (block, _parked, _runtime_side) = parked_permission(0);
@@ -646,7 +642,7 @@ async fn a_push_notification_reaches_the_subscribed_window_as_a_notify_frame() {
     );
 
     let mut client = connect(&channel, None).await;
-    let _ = client.session_name(SESSION).await.expect("subscribe");
+    client.subscribe(SESSION, true).await.expect("subscribe");
     assert!(channel.has_subscribers(), "the subscribed window is a reader");
 
     let block = RenderBlock::Notification {

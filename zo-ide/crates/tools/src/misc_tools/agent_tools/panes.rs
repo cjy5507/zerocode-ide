@@ -77,9 +77,6 @@ fn cut_pane_for(tmux: &Tmux, job: AgentJob, first_turn: Option<u32>) -> Result<(
         let _ = std::fs::remove_file(directory.join(runtime::subagent_panes::RESULT_FINAL_FILE));
         let _ = std::fs::remove_file(directory.join(CHANNEL_FILE));
     }
-    // A bound verifier's watch over what it reads, opened before its pane
-    // exists (t-6263).
-    let source_watch = super::spawn::watch_judged_source(&job);
     let mut brief = brief_for(&job);
     brief.first_turn = first_turn;
     brief.write(&directory).map_err(|error| {
@@ -120,7 +117,7 @@ fn cut_pane_for(tmux: &Tmux, job: AgentJob, first_turn: Option<u32>) -> Result<(
     let tmux = tmux.clone();
     std::thread::Builder::new()
         .name(thread_name)
-        .spawn(move || watch_pane(&job, &tmux, &directory, &pane, turn, source_watch))
+        .spawn(move || watch_pane(&job, &tmux, &directory, &pane, turn))
         .map(|_| ())
         .map_err(|error| ToolError::Execution(error.to_string()))
 }
@@ -144,8 +141,6 @@ fn resume_pane_job_with(tmux: &Tmux, job: AgentJob) -> Result<(), ToolError> {
     let limits = Limits::load();
     let channel_file = directory.join(CHANNEL_FILE);
     if channel_file.is_file() {
-        // Opened before the next turn is sent, as a new pane's is before it is cut.
-        let source_watch = super::spawn::watch_judged_source(&job);
         let outcome = steer_over_channel(&channel_file, &job.prompt, limits.channel_timeout);
         record_receipt(&job.manifest, &outcome);
         if outcome.delivered() {
@@ -158,7 +153,7 @@ fn resume_pane_job_with(tmux: &Tmux, job: AgentJob) -> Result<(), ToolError> {
             let tmux = tmux.clone();
             return std::thread::Builder::new()
                 .name(thread_name)
-                .spawn(move || watch_pane(&job, &tmux, &directory, &pane, turn, source_watch))
+                .spawn(move || watch_pane(&job, &tmux, &directory, &pane, turn))
                 .map(|_| ())
                 .map_err(|error| ToolError::Execution(error.to_string()));
         }
@@ -390,9 +385,7 @@ fn siblings_started_before(stores: &[PathBuf], parent_session_id: Option<&str>, 
         .count()
 }
 
-/// Sit with one pane until it answers turn `turn`, then publish what it said
-/// — and, for a watched verifier, the source it read over the turn
-/// (`source_watch`, closed the moment the answer is in).
+/// Sit with one pane until it answers turn `turn`, then publish what it said.
 ///
 /// While waiting, the child's channel file is copied onto the manifest the
 /// moment it appears, so a `SendMessage` mid-turn can reach the child and a
@@ -404,7 +397,6 @@ fn watch_pane(
     directory: &std::path::Path,
     pane: &str,
     turn: u32,
-    source_watch: Option<crate::misc_tools::smart_router::ChallengerSourceWatch>,
 ) {
     let _registration = super::spawn::pane_worker_registration(job);
     let limits = Limits::load();
@@ -428,7 +420,6 @@ fn watch_pane(
         );
     };
     let outcome = wait_for_turn_result(tmux, directory, pane, turn, budget, &cancelled, &close);
-    let seen_source = source_watch.and_then(crate::misc_tools::smart_router::ChallengerSourceWatch::seen);
     // An answered pane is released once its answer is published — after, so
     // the parent's collection never waits on the door (`close_grace`). A
     // lane's answer is the last thing asked of it; a teammate's next word, if
@@ -490,7 +481,7 @@ fn watch_pane(
                 hook_error.as_deref(),
             ),
         );
-    super::spawn::publish_pane_completion(job, completion, seen_source);
+    super::spawn::publish_pane_completion(job, completion);
     if let Some(reason) = release {
         close_pane_child(directory, &limits, reason);
     }
@@ -540,7 +531,7 @@ fn finished(job: &AgentJob, result: &TeammateResult) -> AgentCompletion {
 /// Write the terminal manifest and build the completion, in that order.
 ///
 /// The manifest first because it is what every READER of the store believes —
-/// the HUD's live rows, the orphan reaper, a later `GetAgentCompletion`. A
+/// the HUD's live rows, the orphan reaper, a later `ListAgents`. A
 /// completion published against a manifest still saying `running` is the
 /// signature of an agent that "finished" and stayed on screen forever.
 fn settled(
@@ -789,7 +780,6 @@ mod tests {
             an_agent("first"),
             |job| spawn_pane_job_with(&tmux, job),
             None,
-            None,
         )
         .expect("spawn");
         let directory = isolated.store.join(&manifest.agent_id);
@@ -869,13 +859,11 @@ mod tests {
             lane,
             |job| spawn_pane_job_with(&tmux, job),
             None,
-            None,
         )
         .expect("spawn the lane");
         let teammate = execute_agent_with_spawn_and_parent_model(
             an_agent("stay with me"),
             |job| spawn_pane_job_with(&tmux, job),
-            None,
             None,
         )
         .expect("spawn the teammate");
@@ -975,7 +963,7 @@ mod tests {
     /// the harness by digest — from the instant the executor is handed the
     /// job, while `harness.json` and `<id>.resume.json` are not there yet.
     /// They land once the executor has returned, and the stored harness is
-    /// the digest the manifest carries. On the axis-A lane (t-2877) the two
+    /// the one the manifest's digest names, without the parent's MCP route. On the axis-A lane (t-2877) the two
     /// files used to be written at +32 ms, ahead of the child's first
     /// request at +71 ms; they serve a later resume, not the child's start.
     #[test]
@@ -1001,7 +989,6 @@ mod tests {
                 ));
                 Ok(())
             },
-            None,
             None,
         )
         .expect("spawn");
@@ -1078,7 +1065,6 @@ mod tests {
                     Ok(())
                 },
                 None,
-                None,
             )
             .expect("spawn");
             let job = captured.expect("a job");
@@ -1143,7 +1129,6 @@ mod tests {
             an_agent("first"),
             |job| spawn_pane_job_with(&tmux, job),
             None,
-            None,
         )
         .expect("spawn");
         let directory = isolated.store.join(&manifest.agent_id);
@@ -1167,7 +1152,6 @@ mod tests {
             Some(std::sync::Arc::clone(&registry)),
             &settled,
             "second question",
-            None,
             None,
             None,
             None,
@@ -1209,7 +1193,6 @@ mod tests {
             Some(std::sync::Arc::clone(&registry)),
             &settled,
             "third question",
-            None,
             None,
             None,
             None,
@@ -1256,7 +1239,6 @@ mod tests {
         let manifest = execute_agent_with_spawn_and_parent_model(
             an_agent("first"),
             |job| spawn_pane_job_with(&tmux, job),
-            None,
             None,
         )
         .expect("spawn");
@@ -1310,7 +1292,6 @@ mod tests {
 
     fn an_agent(prompt: &str) -> AgentInput {
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             description: "read the graph".to_string(),
@@ -1325,8 +1306,6 @@ mod tests {
             background: Some(false),
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             api_concurrency: None,
             parent_permission_mode: None,
             parent_session_id: Some("session-pane-test".to_string()),
@@ -1363,7 +1342,6 @@ mod tests {
         let manifest = execute_agent_with_spawn_and_parent_model(
             an_agent("map the edges"),
             |job| spawn_pane_job_with(&tmux, job),
-            None,
             None,
         )
         .expect("spawn");
@@ -1415,14 +1393,12 @@ mod tests {
             an_agent("first"),
             |job| spawn_pane_job_with(&tmux, job),
             None,
-            None,
         )
         .expect("first spawn");
         // The first is still running with a pane, so the second is its sibling.
         let second = execute_agent_with_spawn_and_parent_model(
             an_agent("second"),
             |job| spawn_pane_job_with(&tmux, job),
-            None,
             None,
         )
         .expect("second spawn");
@@ -1459,7 +1435,6 @@ mod tests {
                 captured = Some(job);
                 Ok(())
             },
-            None,
             None,
         )
         .expect("spawn");
@@ -1519,7 +1494,6 @@ mod tests {
                 spawn_pane_job_with(&tmux, job)
             },
             None,
-            None,
         )
         .expect("spawn");
         let job = captured.expect("a job");
@@ -1577,7 +1551,6 @@ mod tests {
                 Ok(())
             },
             None,
-            None,
         )
         .expect("first spawn");
         let held = captured.expect("a job");
@@ -1586,7 +1559,6 @@ mod tests {
         let second = execute_agent_with_spawn_and_parent_model(
             an_agent("second"),
             |job| spawn_pane_job_with(&tmux, job),
-            None,
             None,
         )
         .expect("second spawn");
@@ -1620,7 +1592,6 @@ mod tests {
         let error = execute_agent_with_spawn_and_parent_model(
             an_agent("map the edges"),
             |job| spawn_pane_job_with(&refusing, job),
-            None,
             None,
         )
         .expect_err("a refused split was accepted");
@@ -1708,7 +1679,6 @@ mod tests {
             input,
             |job| spawn_pane_job_with(&tmux, job),
             Some("claude-fable-5-1"),
-            None,
         )
         .expect("spawn a fork pane");
         assert_eq!(manifest.subagent_type.as_deref(), Some("fork"));

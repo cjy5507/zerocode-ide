@@ -79,7 +79,7 @@ pub fn sent(path: &Path) -> u64 {
 
 /// Count one request in `path` and answer its place in the day — the count
 /// including it. The first request of a day clears the files of earlier days
-/// ([`forget_earlier_days`]).
+/// (`forget_earlier_days`).
 ///
 /// # Errors
 /// A day file that cannot be created or written.
@@ -183,7 +183,7 @@ pub fn sent_in_the_hour(path: &Path) -> io::Result<u64> {
 /// Count one request in `path`, an hour file, and answer its place in the
 /// hour. The first request a file counts clears the hour files of earlier
 /// hours, whatever their key — never its own hour's nor a later one's, for
-/// the reason the day's count keeps today's ([`forget_earlier_days`]).
+/// the reason the day's count keeps today's (`forget_earlier_days`).
 ///
 /// # Errors
 /// An hour file that cannot be created or written.
@@ -278,7 +278,7 @@ pub fn left_out_over(config_home: &Path, id: &str, day: &str, days: usize) -> Ve
 
 /// Remove every day file of the decision `id`'s left-out moments — what a
 /// deleted decision leaves behind, since nothing counts it again to clear
-/// them (t-107869). Best effort, as [`forget_earlier_days`].
+/// them (t-107869). Best effort, as `forget_earlier_days`.
 pub fn forget_left_out(config_home: &Path, id: &str) {
     let prefix = format!("{LEFT_OUT_PREFIX}{id}-");
     let Ok(entries) = fs::read_dir(config_home.join(REQUESTS_DIR)) else {
@@ -303,8 +303,7 @@ pub fn day_before(day: &str) -> Option<String> {
 
 /// The day a day file names — the `YYYY-MM-DD` between `prefix` and
 /// `suffix` — or `None` for any other name.
-#[must_use]
-pub fn day_named(path: &Path, prefix: &str, suffix: &str) -> Option<String> {
+fn day_named(path: &Path, prefix: &str, suffix: &str) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let day = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
     day_before(day).map(|_| day.to_string())
@@ -315,21 +314,17 @@ pub fn day_named(path: &Path, prefix: &str, suffix: &str) -> Option<String> {
 ///
 /// Never `today`'s file and never a later day's. A program that took its day
 /// before midnight and writes after it — a request cleared at 23:59:59 and
-/// counted at 00:00:01, a reservation read on one side of midnight and
-/// written on the other — writes into a day that has already ended, and its
-/// first write there must not wipe the day that has begun: that wipe took
-/// the new day's reservations and count with it, and the next reader saw a
-/// share nobody had spent (t-6263). A name whose day does not read as a date
-/// is kept: what this cannot place, it cannot call earlier. `keep` is the
-/// file's own rule for a past day it may still need (the challenger arm's
-/// book, while a reservation charged before midnight is still out); the
-/// count keeps none.
+/// counted at 00:00:01 — writes into a day that has already ended, and its
+/// first write there must not wipe the count of the day that has begun
+/// (t-6263). A name whose day does not read as a date is kept: what this
+/// cannot place, it cannot call earlier. `keep` is the file's own rule for a
+/// past day it still needs (a decision's left-out week); the day's count
+/// keeps none.
 ///
 /// Best effort: a file another program is still writing in comes back with
-/// its next line. Shared by every per-day file in the door's folder (this
-/// count, the challenger arm's spend book), so the rule for what a past day
-/// leaves behind is written once.
-pub fn forget_earlier_days(
+/// its next line. Shared by every per-day file in the door's folder, so the
+/// rule for what a past day leaves behind is written once.
+fn forget_earlier_days(
     today: &Path,
     prefix: &str,
     suffix: &str,
@@ -387,8 +382,10 @@ fn hour_named(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LEFT_OUT_DAYS, count_left_out, forget_left_out, left_out_over, left_out_path, lock_hours,
+        LEFT_OUT_DAYS, count_left_out, count_one, day_before, forget_left_out, left_out_over,
+        left_out_path, lock_hours, requests_path,
     };
+    use std::fs;
 
     /// A process launch on another thread that forks before it execs holds a
     /// copy of the hour lock until the exec; the duplicate here is that copy,
@@ -407,6 +404,31 @@ mod tests {
             next.is_ok(),
             "a lock its holder let go is still held by a copy: {next:?}"
         );
+    }
+
+    /// A program that took its day before midnight and writes its first
+    /// request after it clears nothing of the day that has begun.
+    #[test]
+    fn a_late_write_into_an_ended_day_never_forgets_the_day_that_began() {
+        let home = tempfile::tempdir().unwrap();
+        let day = |day: &str| requests_path(home.path(), day);
+        let (ended, today) = (day("2026-09-24"), day("2026-09-25"));
+        let odd = day("latest");
+        assert_eq!(count_one(&today).unwrap(), 1);
+        fs::write(&odd, "").unwrap();
+        assert_eq!(count_one(&ended).unwrap(), 1);
+        assert_eq!(count_one(&today).unwrap(), 2, "today keeps its count");
+        assert_eq!(count_one(&day("2026-09-26")).unwrap(), 1);
+        assert!(!ended.exists() && !today.exists(), "both days are over");
+        assert!(odd.exists(), "a name that is no day is not its to forget");
+        for (day, before) in [
+            ("2026-03-01", Some("2026-02-28")),
+            ("2028-03-01", Some("2028-02-29")),
+            ("2026-01-01", Some("2025-12-31")),
+            ("not a day", None),
+        ] {
+            assert_eq!(day_before(day).as_deref(), before);
+        }
     }
 
     #[test]

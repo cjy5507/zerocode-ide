@@ -4,8 +4,7 @@
 //! One reader, because the numbers have three audiences and they must agree:
 //! the person who runs the command, the auto judge that promotes a seat on
 //! them (§4), and the settings screen, which asks zo rather than counting for
-//! itself (the window↔zo exec boundary). `tools/decision_shadow_summary.py`
-//! read one seat of the seven and is replaced by this.
+//! itself (the window↔zo exec boundary).
 //!
 //! A seat's ledger is found by its name and not by a road written here: the
 //! seats zo owns append under the project's state directory, the seats the
@@ -202,10 +201,9 @@ impl SeatReport {
 /// The deadline the seat's apply stage falls back on, read from that stage
 /// rather than written here.
 ///
-/// A seat has one exactly when it has somewhere to act: today that is the
-/// routing judgment, whose 1.5 s the router already spells. A contract holds
-/// the two together, so a seat that gains a rise line without an apply stage
-/// to time it cannot slip through.
+/// A seat has one exactly when it has somewhere to act. A contract holds the
+/// two together, so a seat that gains a rise line without an apply stage to
+/// time it cannot slip through.
 #[must_use]
 pub fn deadline_ms_for(seat: &JevUse) -> Option<u64> {
     seat.apply_deadline_ms
@@ -226,12 +224,7 @@ pub fn ledger_roots(cwd: &Path) -> [PathBuf; 2] {
 /// refuse the other nine hundred.
 #[must_use]
 pub fn read_rows(path: &Path) -> Vec<Value> {
-    let rows = zerocode_core::jev::journal::read(path).unwrap_or_default();
-    if path.file_name().is_some_and(|name| name == zerocode_core::jev::PROJECT_RULES.ledger) {
-        zerocode_core::jev::project_rules::observed_rows(rows)
-    } else {
-        rows
-    }
+    zerocode_core::jev::journal::read(path).unwrap_or_default()
 }
 
 /// Whether `seat`'s ledger says it has been raised to acting: its last
@@ -486,7 +479,7 @@ fn custom_reports(
 /// stands in one.
 #[must_use]
 pub fn with_rests(mut seats: Vec<SeatReport>, cwd: &Path) -> Vec<SeatReport> {
-    let door = super::jev_gate::JevDoor::reading(cwd);
+    let door = super::jev_gate::JevDoor::open(cwd);
     for seat in &mut seats {
         let asked = JEV_USES.iter().find(|one| one.id == seat.id).filter(|_| seat.mode.asks());
         seat.resting = asked.and_then(|one| door.resting_now(one));
@@ -650,16 +643,9 @@ fn one_with(
         .flatten();
     let asked_toward_judgment = version.asked();
     // The judge's own reading of the same rows, not a second Evidence built
-    // here from the week: routing reads its agreement off the probe beside
-    // the judgment, every other rising seat off the `agreed` marks its own
-    // writer left (the window's orchestration seats).
-    let judged = if !seat.promotes {
-        None
-    } else if seat.id == zerocode_core::jev::ROUTING.id {
-        super::decision_shadow::judge_rows_at(&rows, line)
-    } else {
-        promote::judge_seat_in(seat, &rows, line)
-    };
+    // here from the week: a rising seat's agreement is the `agreed` marks its
+    // own writer left.
+    let judged = if seat.promotes { promote::judge_seat_in(seat, &rows, line) } else { None };
     let clears_rise_floor = seat.answer_floor_permille.and_then(|floor| {
         judged.as_ref()?.window.answered_lower_bound().map(|bound| clears(bound, floor))
     });
@@ -749,8 +735,8 @@ pub fn start_of_day_ms(now_ms: i64, offset_s: i64) -> i64 {
 /// for.
 ///
 /// The System One rate table is read and not the chat one: a judgment call
-/// bills input only and is never a candidate the plan scorer could rank, and
-/// the two are kept apart on purpose (`api::systemone_rate`). Asked of the
+/// bills input only and is never a chat model a route could pick, and the two
+/// are kept apart on purpose (`api::systemone_rate`). Asked of the
 /// chat table this answered `None` for every seat and the card drew no cost at
 /// all, against a price that has been written down since the launch post.
 ///

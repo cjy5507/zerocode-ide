@@ -150,9 +150,9 @@ pub fn latest_rate_limit_snapshot() -> Option<(RateLimitSnapshot, Duration)> {
 /// Test support for crates that depend on `api`. The throttle state below is
 /// process-global and `crate::quota_shared`'s file is account-global, so a
 /// quota-sensitive unit test otherwise observes whatever a sibling test — or an
-/// unrelated `zo` running on the same account — happened to record. That is not
-/// hypothetical: it is what made the deep-gate ranked-verifier walk skip its
-/// first candidate and fail on a clean checkout.
+/// unrelated `zo` running on the same account — happened to record. That has
+/// happened: a walk over ranked models skipped its first one and failed on a
+/// clean checkout.
 ///
 /// Deliberately **not** `#[cfg(test)]`. That attribute is false in this crate
 /// whenever `api` is compiled as a dependency of another crate's test binary,
@@ -195,9 +195,6 @@ pub fn isolate_rate_limit_state_for_tests() {
     }
     for seen in &OWN_RATE_LIMIT_SEEN {
         seen.store(false, Ordering::SeqCst);
-    }
-    for exhausted in &PROVIDER_QUOTA_EXHAUSTED_UNTIL_MS {
-        exhausted.store(0, Ordering::SeqCst);
     }
 }
 
@@ -276,28 +273,6 @@ static OWN_RATE_LIMIT_SEEN: [AtomicBool; PROVIDER_SLOTS] =
 /// discouraged.
 static OVERLOAD_PAUSE_UNTIL_MS: [AtomicU64; PROVIDER_SLOTS] =
     [const { AtomicU64::new(0) }; PROVIDER_SLOTS];
-
-/// Per-provider monotonic deadline (ms) until which the provider's quota is
-/// *known* exhausted, taken from a 429's own `Retry-After` without the
-/// [`RATE_LIMIT_COOLDOWN_MAX_MS`] clamp. `0` = nothing known.
-///
-/// Separate from the cool-down above because the two answer different
-/// questions. The cool-down bounds how long a *caller may be parked*, and its
-/// two-minute ceiling is deliberate: a hostile hint must never stall a user
-/// turn. But a provider that reports "resets in 3 hours" is still exhausted at
-/// minute three, and a decision that merely *chooses between providers* — the
-/// cross-model VERIFY pre-flight — is strictly better off knowing that.
-/// Skipping costs nothing there, while attempting guarantees another 429.
-///
-/// Nothing ever waits on this value, so an inflated hint can only cause a skip,
-/// never a stall. That is what makes dropping the clamp safe here.
-static PROVIDER_QUOTA_EXHAUSTED_UNTIL_MS: [AtomicU64; PROVIDER_SLOTS] =
-    [const { AtomicU64::new(0) }; PROVIDER_SLOTS];
-
-/// Ceiling on [`PROVIDER_QUOTA_EXHAUSTED_UNTIL_MS`]: generous enough for the
-/// hour- and day-scale windows subscription plans actually use, bounded so a
-/// garbage hint cannot mute a provider for the whole process lifetime.
-const PROVIDER_QUOTA_EXHAUSTED_MAX_MS: u64 = 6 * 60 * 60 * 1_000;
 
 /// Initial cool-down window applied on the first 429 of a burst.
 const RATE_LIMIT_COOLDOWN_INITIAL_MS: u64 = 15_000;
@@ -499,16 +474,11 @@ pub fn mark_capacity_stall_from(
     attempt: u32,
 ) {
     match scope {
-        CapacityScope::Account => {
-            mark_cooldown(
-                kind,
-                cooldown_wait_ms(retry_after, attempt),
-                CapacityScope::Account,
-            );
-            // Only an account 429 can report how long ITS window stays shut, so
-            // only it may mute the provider for provider-choice decisions.
-            mark_provider_quota_exhausted(kind, retry_after);
-        }
+        CapacityScope::Account => mark_cooldown(
+            kind,
+            cooldown_wait_ms(retry_after, attempt),
+            CapacityScope::Account,
+        ),
         CapacityScope::Provider => mark_cooldown(
             kind,
             // A server hint still wins when present; the ladder never applies.
@@ -519,36 +489,6 @@ pub fn mark_capacity_stall_from(
             CapacityScope::Provider,
         ),
     }
-}
-
-/// Record the unclamped horizon a 429 reported, for provider-choice decisions
-/// only. No-op when the error carried no usable hint: an absent `Retry-After`
-/// says nothing about the window's length, and guessing one from the retry
-/// ladder would mute a provider over a transient burst.
-fn mark_provider_quota_exhausted(kind: ProviderKind, retry_after: Option<Duration>) {
-    let Some(hint_ms) = retry_after
-        .and_then(|hint| u64::try_from(hint.as_millis()).ok())
-        .filter(|&ms| ms > 0)
-    else {
-        return;
-    };
-    let until =
-        now_monotonic_millis().saturating_add(hint_ms.min(PROVIDER_QUOTA_EXHAUSTED_MAX_MS));
-    // Ratchet forward only, mirroring the cool-down: a stale shorter hint must
-    // not shorten a window a later 429 already reported as longer.
-    PROVIDER_QUOTA_EXHAUSTED_UNTIL_MS[provider_slot(kind)].fetch_max(until, Ordering::Relaxed);
-}
-
-/// Remaining window during which `kind`'s quota is known exhausted, `0` when
-/// nothing is known or the window has passed.
-///
-/// For choosing *between* providers, never for waiting — see
-/// `PROVIDER_QUOTA_EXHAUSTED_UNTIL_MS`.
-#[must_use]
-pub fn provider_quota_exhausted_remaining_ms(kind: ProviderKind) -> u64 {
-    PROVIDER_QUOTA_EXHAUSTED_UNTIL_MS[provider_slot(kind)]
-        .load(Ordering::Relaxed)
-        .saturating_sub(now_monotonic_millis())
 }
 
 /// Pure core of [`mark_rate_limit_cooldown_from`]: a present, positive

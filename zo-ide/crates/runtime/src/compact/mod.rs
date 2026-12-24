@@ -5,8 +5,6 @@ use serde::Deserialize;
 use crate::file_ops::StructuredPatchHunk;
 use crate::session::{AnchorSummary, ContentBlock, ConversationMessage, MessageRole, Session};
 
-pub mod relevance;
-
 const COMPACT_CONTINUATION_PREAMBLE: &str = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n";
 const COMPACT_RECENT_MESSAGES_NOTE: &str = "Recent messages are preserved verbatim.";
 const COMPACT_DIRECT_RESUME_INSTRUCTION: &str = "Continue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary, do not recap what was happening, and do not preface with continuation text.";
@@ -97,8 +95,6 @@ pub enum SummaryShape {
 /// Result of compacting a session into a summary plus preserved tail messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionResult {
-    /// Tool results cleared while retaining original messages, without a generated summary.
-    pub cleared_tool_results: usize,
     pub summary: String,
     pub formatted_summary: String,
     pub compacted_session: Session,
@@ -133,17 +129,6 @@ pub struct CompactionPlan {
     /// Original session metadata and shared message Arc. The atomic replacement
     /// needs the original view for rollback; cloning the Arc copies no bodies.
     session_shell: Session,
-    /// Actual, durably sealed relevance clears; shadow suggestions never set this.
-    relevance_dropped: usize,
-}
-
-impl CompactionPlan {
-    /// [`Self::messages_to_compact`] as the conversation holds them: a
-    /// relevance drop clears the plan's copy alone.
-    pub(crate) fn live_messages(&self) -> &[ConversationMessage] {
-        let from = self.cache_prefix.len();
-        &self.session_shell.messages[from..from + self.messages_to_compact.len()]
-    }
 }
 
 /// Trait for generating a summary of messages being compacted.
@@ -239,59 +224,6 @@ pub fn preserved_tail_len_for_budget(
     count
         .min(cap)
         .max(CompactionConfig::default().preserve_recent_messages)
-}
-
-/// Per-tool-result cap (chars) on the copy of the transcript sent to the
-/// summarizer. The 8-section summary needs the structural facts a result
-/// carries, not a 40k-char build log verbatim; oversized bodies keep head and
-/// tail (`elide_middle`) so identifiers at either end survive.
-const SUMMARY_INPUT_TOOL_RESULT_MAX_CHARS: usize = 6_000;
-
-/// P3: pre-trim the SUMMARY REQUEST copy of the messages (never the session):
-/// oversized tool-result bodies are middle-elided and image blocks are
-/// replaced with a placeholder — both pure input-cost reduction for the
-/// summary round-trip. Everything else passes through byte-identical.
-#[must_use]
-pub fn pretrim_messages_for_summary(messages: &[ConversationMessage]) -> Vec<ConversationMessage> {
-    messages
-        .iter()
-        .map(|message| {
-            let mut message = message.clone();
-            let needs_trim = message.blocks.iter().any(|block| match block {
-                ContentBlock::ToolResult { output, .. } => {
-                    output.chars().count() > SUMMARY_INPUT_TOOL_RESULT_MAX_CHARS
-                }
-                ContentBlock::Image { .. } => true,
-                _ => false,
-            });
-            if !needs_trim {
-                return message;
-            }
-            message.blocks = message
-                .blocks
-                .iter()
-                .map(|block| match block {
-                    ContentBlock::ToolResult { output, .. }
-                        if output.chars().count() > SUMMARY_INPUT_TOOL_RESULT_MAX_CHARS =>
-                    {
-                        let mut trimmed = block.clone();
-                        if let ContentBlock::ToolResult { output, .. } = &mut trimmed {
-                            *output = core_types::text::elide_middle(
-                                output,
-                                SUMMARY_INPUT_TOOL_RESULT_MAX_CHARS,
-                            );
-                        }
-                        trimmed
-                    }
-                    ContentBlock::Image { .. } => ContentBlock::Text {
-                        text: "[image omitted from summary input]".to_string(),
-                    },
-                    other => other.clone(),
-                })
-                .collect();
-            message
-        })
-        .collect()
 }
 
 /// Returns `true` when the session exceeds the configured compaction budget.
@@ -454,7 +386,6 @@ pub fn prepare_compaction(session: &Session, config: CompactionConfig) -> Option
         summary_shape: config.summary_shape,
         existing_anchor,
         session_shell,
-        relevance_dropped: 0,
     })
 }
 
@@ -491,7 +422,6 @@ pub fn apply_compaction(plan: CompactionPlan, raw_summary: &str) -> CompactionRe
         summary_shape: _,
         existing_anchor,
         session_shell,
-        relevance_dropped: _,
     } = plan;
     let compacted_prefix_len = cache_prefix.len();
     drop(cache_prefix);
@@ -588,93 +518,11 @@ pub fn apply_compaction(plan: CompactionPlan, raw_summary: &str) -> CompactionRe
     let applied = !std::sync::Arc::ptr_eq(&before_publish, &compacted_session.messages);
 
     CompactionResult {
-        cleared_tool_results: 0,
         summary: if applied { summary } else { String::new() },
         formatted_summary: if applied { formatted_summary } else { String::new() },
         compacted_session,
         removed_message_count: if applied { removed_message_count } else { 0 },
     }
-}
-
-/// Whether applying the already-judged plan can retain original prose and skip
-/// the summarizer. The same cache payback rule as microcompaction applies, and
-/// enough room must remain below the caller's existing context threshold.
-#[cfg(test)]
-pub(super) fn can_retain_originals(plan: &CompactionPlan, history_budget: usize, payback_requests: u64) -> bool {
-    retention_assessment(plan, history_budget, payback_requests).eligible
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RetentionAssessment {
-    pub eligible: bool,
-    pub reason: &'static str,
-    pub quote: Option<MicrocompactQuote>,
-}
-
-impl RetentionAssessment {
-    pub(crate) const fn withheld(reason: &'static str) -> Self {
-        Self { eligible: false, reason, quote: None }
-    }
-}
-
-// The ordinary compactor can operate without a vault. Optional relevance
-// filtering must leave the only copy available to the summarizer.
-fn unavailable_vault(session: &Session) -> Option<&'static str> {
-    if session.persistence_path().is_none() { return Some("no_persistence"); }
-    std::env::var_os("ZO_DISABLE_RAW_VAULT").is_some().then_some("vault_disabled")
-}
-
-pub(crate) fn retention_assessment(plan: &CompactionPlan, history_budget: usize, payback_requests: u64) -> RetentionAssessment {
-    if let Some(reason) = unavailable_vault(&plan.session_shell) { return RetentionAssessment::withheld(reason); }
-    if plan.relevance_dropped == 0 { return RetentionAssessment::withheld("no_applied_drop"); }
-    if history_budget == 0 { return RetentionAssessment::withheld("headroom"); }
-    let original = &plan.session_shell.messages;
-    let kept = plan.cache_prefix.iter().chain(&plan.messages_to_compact).chain(&plan.preserved_tail);
-    let after = kept.clone().map(estimate_message_tokens).sum::<usize>();
-    if kept.count() != original.len() { return RetentionAssessment::withheld("message_shape"); }
-    if after >= history_budget { return RetentionAssessment::withheld("headroom"); }
-    let from = plan.cache_prefix.len();
-    // Text-only judgments cannot establish that the pixels in a result are
-    // dispensable. Keep the established summary fallback for those plans.
-    if original[from..].iter().zip(&plan.messages_to_compact).any(|(old, next)| {
-        old.blocks.iter().zip(&next.blocks).any(|(before, after)| before != after
-            && matches!(before, ContentBlock::ToolResult { images, .. } if !images.is_empty()))
-    }) { return RetentionAssessment::withheld("images"); }
-    let quote = retained_cache_quote(plan, after);
-    let eligible = quote.clearable_tokens > 0 && quote.pays_back_within(payback_requests);
-    RetentionAssessment { eligible, reason: if eligible { "retained" } else { "payback" }, quote: Some(quote) }
-}
-
-/// The same payback estimate used by the retained-original decision. Kept
-/// separate so diagnostics can report its inputs without inventing a second rule.
-fn retained_cache_quote(plan: &CompactionPlan, after: usize) -> MicrocompactQuote {
-    let original = &plan.session_shell.messages;
-    let from = plan.cache_prefix.len();
-    let before = estimate_session_tokens(&plan.session_shell);
-    let frontier = original[from..].iter().zip(&plan.messages_to_compact)
-        .position(|(old, next)| old != next).map(|index| from + index);
-    MicrocompactQuote {
-        clearable_tokens: u64::try_from(before.saturating_sub(after)).unwrap_or(u64::MAX),
-        rebilled_tokens: frontier.map_or(0, |index| original[index..].iter().map(estimated_message_tokens).sum()),
-        frontier,
-        resent_tokens: resent_tokens(original, frontier, &[]),
-        orphaned_thinking_tokens: orphaned_thinking_tokens(original, frontier, &[]),
-    }
-}
-
-/// Publish already-sealed relevance clears while keeping every remaining block
-/// and all message indices intact. No model writes replacement prose.
-pub(super) fn retain_originals(plan: CompactionPlan) -> Result<CompactionResult, crate::session::SessionError> {
-    let CompactionPlan { cache_prefix, messages_to_compact, preserved_tail, session_shell,
-        relevance_dropped, .. } = plan;
-    let mut session = session_shell;
-    let messages = cache_prefix.into_iter().chain(messages_to_compact).chain(preserved_tail).collect();
-    session.replace_context_atomic(std::sync::Arc::new(messages))?;
-    Ok(CompactionResult {
-        cleared_tool_results: relevance_dropped,
-        summary: String::new(), formatted_summary: String::new(),
-        compacted_session: session, removed_message_count: 0,
-    })
 }
 
 /// A tool result's raw `(output, images)`, BORROWED from the source that holds
@@ -1042,17 +890,6 @@ fn restore_microcompacted_bodies(
     let _ = swap_placeholders_from(messages, &originals);
 }
 
-/// Every tool result in `messages` that microcompact blanked, put back from
-/// `session`'s vault and persisted snapshot where they still hold its body —
-/// addressed by `tool_use_id`, so no body lands on a result it was not — for
-/// a reader that must see a result as it stood before the clear: a replay
-/// asking what a live seat saw at the moment it was asked (t-6203), when the
-/// clear came later. Images stay as they are, since their only address is
-/// positional.
-pub fn heal_cleared_tool_results(messages: &mut [ConversationMessage], session: &Session) {
-    restore_microcompacted_bodies(messages, session, &[]);
-}
-
 /// This is the primary entry point for compaction with a custom summarizer.
 #[must_use]
 pub fn compact_session_with<S: CompactionSummarizer>(
@@ -1062,7 +899,6 @@ pub fn compact_session_with<S: CompactionSummarizer>(
 ) -> CompactionResult {
     let Some(plan) = prepare_compaction(session, config) else {
         return CompactionResult {
-            cleared_tool_results: 0,
             summary: String::new(),
             formatted_summary: String::new(),
             compacted_session: session.clone(),
@@ -2384,13 +2220,11 @@ fn seal_microcompact_originals(session: &Session, plan: &MicrocompactPlan) -> bo
 
 /// Seal the pre-clear ORIGINAL of `messages[index]` for every `index` in
 /// `indices` (sorted, distinct) into `session`'s vault, at `base_seq + index`
-/// on the vault's seq axis — the one seal both trims pay before they blank a
-/// body: microcompact over the live transcript (`base_seq` its
-/// `first_message_index`), and the relevance drop over a compaction plan's
-/// evicted set (`base_seq` that index plus the plan's cache prefix, the axis
-/// `apply_compaction` heals on). A message already holding an earlier
-/// round's placeholder is healed from the vault first, so a later seal cannot
-/// bury a pristine record under a partially-cleared one (dedup is last-wins).
+/// on the vault's seq axis — what microcompact pays before it blanks a body
+/// of the live transcript (`base_seq` its `first_message_index`). A message
+/// already holding an earlier round's placeholder is healed from the vault
+/// first, so a later seal cannot bury a pristine record under a
+/// partially-cleared one (dedup is last-wins).
 ///
 /// Answers whether the caller may now destroy those bodies — `false` only
 /// when the vault append FAILED; an empty selection wrote nothing and
@@ -2513,8 +2347,7 @@ impl MicrocompactQuote {
     /// invalidation, so it is always worth running.
     ///
     /// Counts both sides in tokens, as if writing and reading a cached token
-    /// cost the same: the rule for a model the price table does not price,
-    /// and for the retained-original compaction.
+    /// cost the same: the rule for a model the price table does not price.
     #[must_use]
     pub fn pays_back_within(self, payback_requests: u64) -> bool {
         self.clearable_tokens

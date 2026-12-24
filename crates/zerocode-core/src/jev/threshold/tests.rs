@@ -2,7 +2,7 @@ use serde_json::json;
 
 use super::*;
 use crate::jev::promote::Line;
-use crate::jev::{NOTIFY, PLACEMENT, RECALL, ROUTING, STALL, SUMMON};
+use crate::jev::{BRANCHING, NOTIFY, PLACEMENT, RECALL, STALL, SUMMON};
 
 /// Graded answers laid out cell by cell: `(confidence, marks, agreed,
 /// baseline agreed)` — every mark with a baseline mark beside it.
@@ -284,7 +284,7 @@ fn the_table_is_read_only_for_the_words_asked_now_and_a_stage_that_reads_a_line(
             row(SUMMON.id, SUMMON.rubric_version, json!(800)),
             row(SUMMON.id, SUMMON.rubric_version, json!(850)),
             row(RECALL.id, RECALL.rubric_version, json!(500)),
-            row(ROUTING.id, ROUTING.rubric_version, json!(1_001)),
+            row(BRANCHING.id, BRANCHING.rubric_version, json!(1_001)),
             json!("not a row"),
         ])
         .to_string(),
@@ -300,7 +300,7 @@ fn the_table_is_read_only_for_the_words_asked_now_and_a_stage_that_reads_a_line(
     const { assert!(!RECALL.reads_act_line) };
     assert_eq!(table.line_of(&RECALL), None, "a stage that reads no line");
     assert_eq!(
-        table.line_of(&ROUTING),
+        table.line_of(&BRANCHING),
         None,
         "a line that is not a per-thousand"
     );

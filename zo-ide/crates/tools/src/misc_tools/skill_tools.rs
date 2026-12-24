@@ -77,11 +77,15 @@ pub(crate) enum SkillReviewAction {
 #[derive(Debug, Serialize)]
 pub(crate) struct SkillOutput {
     pub(crate) skill: String,
+    /// The catalog's own name of the skill, however the call spelled it. The
+    /// answer does not carry it.
+    #[serde(skip)]
+    pub(crate) name: String,
     pub(crate) path: String,
     pub(crate) args: Option<String>,
     pub(crate) description: Option<String>,
     /// Which trusted source the skill was loaded from (`project-zo`,
-    /// `global-zo`, `claude-user`/`claude-plugin`, `codex-user`/`codex-plugin`).
+    /// `global-zo` or `common`).
     /// Additive — the input schema and every prior output field are unchanged.
     pub(crate) origin: String,
     pub(crate) prompt: String,
@@ -175,7 +179,7 @@ pub(crate) struct SkillReviewOutput {
 // --- Execution ---
 
 pub(crate) fn execute_skill(input: SkillInput) -> Result<SkillOutput, ToolError> {
-    // A `current_dir` failure still resolves global Zo and provider skills,
+    // A `current_dir` failure still resolves global Zo and common skills,
     // which do not depend on the working directory.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     execute_skill_at(input, &cwd)
@@ -203,7 +207,7 @@ pub(crate) fn execute_skill_at(input: SkillInput, cwd: &Path) -> Result<SkillOut
     // `offset` and `limit`, the call v1.1.166's note named, ask a range the
     // same code reads.
     let range = range.or_else(|| offset_range(input.offset, input.limit));
-    let description = parse_skill_description(&found.body);
+    let description = runtime::skill_description(&found.body);
     let prompt = match range {
         Some(range) => range_text(&found.body, name, range)?,
         None => found.body,
@@ -211,6 +215,7 @@ pub(crate) fn execute_skill_at(input: SkillInput, cwd: &Path) -> Result<SkillOut
     Ok(SkillOutput {
         prompt,
         skill: input.skill,
+        name: found.name,
         path: found.path,
         args: input.args,
         description,
@@ -218,9 +223,10 @@ pub(crate) fn execute_skill_at(input: SkillInput, cwd: &Path) -> Result<SkillOut
     })
 }
 
-/// A skill found by its name: its `SKILL.md`, where it was found and the
-/// trusted source that holds it.
+/// A skill found by its name: that name as the catalog spells it, its
+/// `SKILL.md`, where it was found and the trusted source that holds it.
 struct FoundSkill {
+    name: String,
     path: String,
     origin: String,
     body: String,
@@ -238,6 +244,7 @@ fn find_skill(skill: &str, cwd: &Path) -> Result<FoundSkill, ToolError> {
             if crate::artifact_tools::DESIGN_SKILLS.contains(&name) {
                 if let Some(bundled) = zerocode_core::skill_install::bundled_skill(name) {
                     return Ok(FoundSkill {
+                        name: bundled.name.into(),
                         path: format!("bundled/{}/SKILL.md", bundled.name),
                         origin: "bundled".into(),
                         body: bundled.content.to_string(),
@@ -254,7 +261,7 @@ fn find_skill(skill: &str, cwd: &Path) -> Result<FoundSkill, ToolError> {
             "skill `{skill}` is proposed and must be approved before use"
         )));
     }
-    Ok(FoundSkill { path: resolved.path.display().to_string(), origin: resolved.origin, body })
+    Ok(FoundSkill { name: resolved.name, path: resolved.path.display().to_string(), origin: resolved.origin, body })
 }
 
 /// The range `offset` and `limit` ask, `None` when neither is given.
@@ -362,8 +369,9 @@ const SKILL_ENVELOPE_ROOM: usize = 4_000;
 /// whole.
 ///
 /// The ranking is the seat's (`crate::misc_tools::skill_search`) and the
-/// loading is [`execute_skill`]'s, so a skill reached this way is refused,
-/// read and labelled exactly as one reached by name.
+/// loading is [`execute_skill`]'s, so a skill reached this way is refused
+/// and read exactly as one reached by name. The seat is graded by the skill
+/// the turn loads next, never by one the search hands back itself.
 ///
 /// # Errors
 /// A cap the caller asked for that is not one this search offers.
@@ -389,12 +397,12 @@ pub(crate) fn execute_skill_search_for_session(
             )))
         }
     };
-    let installed = runtime::discover_skills(cwd);
+    let installed = runtime::discover_all_skills(cwd);
     let searched = super::smart_router::skill_search_for_session(cwd, task, &installed, session);
     // What the turn does next is this seat's only evidence, so the names the
-    // JUDGMENT gave are remembered before any skill is loaded — not the ones
-    // the turn was handed, which under a recording mode are the word match's
-    // and say nothing about the seat.
+    // JUDGMENT gave are remembered — not the ones the turn was handed, which
+    // under a recording mode are the word match's and say nothing about the
+    // seat.
     if let (Some(judged), Some(request)) = (searched.judged_names.as_deref(), searched.judged_request) {
         crate::misc_tools::note_search_answer(cwd, judged, &searched.baseline_names, wanted, request);
     }
@@ -515,7 +523,7 @@ pub(crate) fn execute_skill_load(
     if input.names.is_empty() {
         return Err(ToolError::InvalidInput("names must not be empty".into()));
     }
-    let installed = runtime::discover_skills(cwd);
+    let installed = runtime::discover_all_skills(cwd);
     let names: Vec<String> = installed.iter().map(|skill| skill.name.clone()).collect();
     let mut skills = Vec::new();
     let mut unknown = Vec::new();
@@ -540,7 +548,7 @@ pub(crate) fn execute_skill_load(
 }
 
 /// One skill, read and refused exactly as the `Skill` tool reads and refuses
-/// it, with this seat's `agreed` mark written down.
+/// it.
 fn load_named_skill(name: &str, cwd: &Path) -> Result<LoadedSkill, ToolError> {
     let output = execute_skill_at(
         SkillInput {
@@ -551,7 +559,6 @@ fn load_named_skill(name: &str, cwd: &Path) -> Result<LoadedSkill, ToolError> {
         },
         cwd,
     )?;
-    crate::misc_tools::note_loaded_skill(cwd, name);
     Ok(LoadedSkill {
         skill: output.skill,
         path: output.path,
@@ -711,9 +718,10 @@ pub(crate) fn execute_skill_review(
     }
 }
 
-/// A resolved skill: its `SKILL.md` path plus the origin label of the trusted
-/// source it came from.
+/// A resolved skill: its name in the catalog, its `SKILL.md` path and the
+/// origin label of the trusted source it came from.
 struct ResolvedSkill {
+    name: String,
     path: PathBuf,
     origin: String,
 }
@@ -725,11 +733,11 @@ fn resolve_skill_path(skill: &str, cwd: &Path) -> Result<ResolvedSkill, ToolErro
     }
 
     // The catalog is the single source of trusted roots shared with the prompt
-    // index and the per-turn router: project Zo → global Zo → enabled Claude →
-    // enabled Codex, with provider roots canonicalized and containment-checked.
+    // index and the per-turn router: project Zo → global Zo → the common store.
     let catalog = runtime::SkillCatalog::discover(cwd);
     match catalog.resolve(requested) {
         Some(candidate) => Ok(ResolvedSkill {
+            name: candidate.dir_name.clone(),
             path: candidate.skill_md.clone(),
             origin: candidate.source.origin_label().to_string(),
         }),
@@ -978,18 +986,6 @@ fn yaml_scalar(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn parse_skill_description(contents: &str) -> Option<String> {
-    for line in contents.lines() {
-        if let Some(value) = line.strip_prefix("description:") {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
 fn is_proposed_skill(contents: &str) -> bool {
     parse_skill_frontmatter_field(contents, "state")
         .as_deref()
@@ -1068,7 +1064,8 @@ mod tests {
     // ---- the two tools that replace the prompt's index (t-5629) ------------
 
     use super::{
-        execute_skill_load, execute_skill_search, SkillLoadInput, SkillSearchInput, ToolError,
+        execute_skill_load, execute_skill_search, load_named_skill, SkillLoadInput,
+        SkillSearchInput, ToolError,
     };
 
     /// A project whose `.zo/skills` holds `skills`, each with a body long
@@ -1106,6 +1103,16 @@ mod tests {
             .expect("write skill");
         }
         (root.clone(), cwd)
+    }
+
+    /// A description its file folds over lines is its words, not the mark
+    /// that opens the fold.
+    #[test]
+    fn a_folded_description_comes_back_as_its_words() {
+        let (root, cwd) = project_with_skills(&[("zqfold", ">-\n  Runs zqfold\n  over zqrecords")]);
+        let loaded = load_named_skill("zqfold", &cwd).expect("a load");
+        assert_eq!(loaded.description.as_deref(), Some("Runs zqfold over zqrecords"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// (c) The search hands back the top skills WHOLE and names the rest —
@@ -1159,6 +1166,27 @@ mod tests {
         assert_eq!(output.ranked_by, zerocode_core::jev::ROUTE_USE_FALLBACK);
         assert!(output.skills[0].confidence.is_none(), "a word count is not a confidence");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A skill the prompt's index has no room for (it lists 32) is found by the
+    /// search and by the load.
+    #[test]
+    fn a_skill_past_the_prompt_index_is_found_and_loaded() {
+        let fill: Vec<String> = (0..40).map(|n| format!("zqfill{n:02}")).collect();
+        let mut planted: Vec<(&str, &str)> = fill.iter().map(|name| (name.as_str(), "Bakes bread")).collect();
+        planted.push(("zqlast", "Runs the zqneedle pipeline"));
+        let (root, cwd) = project_with_skills(&planted);
+        let found = execute_skill_search(
+            &SkillSearchInput { task: "zqneedle pipeline".to_string(), max_skills: Some(1) },
+            &cwd,
+        )
+        .expect("a search");
+        let loaded = execute_skill_load(&SkillLoadInput { names: vec!["zqlast".to_string()] }, &cwd)
+            .expect("a load");
+        let _ = std::fs::remove_dir_all(root);
+        for skills in [&found.skills, &loaded.skills] {
+            assert_eq!(skills.first().map(|skill| skill.skill.as_str()), Some("zqlast"));
+        }
     }
 
     /// A cap the search does not offer is refused rather than clamped: a

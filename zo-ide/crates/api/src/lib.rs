@@ -39,9 +39,9 @@ pub use managed_account::{ManagedAccountUpdate, ManagedProvider};
 pub use model_price::{CivilDate, ModelPrice, SystemOneRate, model_price, systemone_rate};
 pub use error::{ApiError, CapacityScope, ProviderErrorClass, context_overflow_ceiling_tokens};
 pub use prompt_cache::{
-    attempt_for_session, conversation_marker_ttl, conversation_markers, note_plan_shape,
-    plan_shape_for_attempt, warm_prefixes_for_session, WarmPrefix,
-    doctor_cache_summary, note_attempt, note_context_trim, note_context_trim_declined, prompt_cache_roots, read_break_ledger, ContextTrimQuote,
+    attempt_for_session, conversation_marker_ttl, conversation_markers,
+    warm_prefixes_for_session, WarmPrefix,
+    doctor_cache_summary, note_attempt, note_context_trim, note_context_trim_declined, read_break_ledger, ContextTrimQuote,
     read_request_ledger, read_sweep_marker, CacheBreakEvent,
     break_row_axis, summarize_cache_ledger, CacheBreakLedgerRow, CacheLedgerSummary,
     DivergedWireMessage, MarkerRecord, NoAxisBreakCause, PromptCache, PromptCacheConfig,
@@ -103,15 +103,14 @@ pub use providers::openai_oauth::{
 pub use providers::{
     note_provider_reload, provider_reload_generation,
     ANTHROPIC_FABLE_MODEL_ALIAS, ANTHROPIC_LATEST_MODEL_ALIAS,
-    ANTHROPIC_OPUS_MODEL_ALIAS, GOOGLE_LATEST_MODEL_ALIAS, OPENAI_FAST_MODEL_ALIAS,
+    ANTHROPIC_OPUS_MODEL_ALIAS, GOOGLE_LATEST_MODEL_ALIAS,
     OPENAI_LATEST_MODEL_ALIAS, XAI_LATEST_MODEL_ALIAS,
     BandDifficulty,
-    CUSTOM_PROVIDERS_ENV, EXPERIMENTAL_PROVIDERS_ENV, MODEL_CLASSES_ENV,
+    CUSTOM_PROVIDERS_ENV, EXPERIMENTAL_PROVIDERS_ENV,
     MODEL_CONTEXT_WINDOWS_ENV, MODEL_EFFORT_CEILINGS_ENV, ULTRA_BAND_ENV,
     CustomProviderUsability, EditToolForm, FinishRule, HarnessProfile, HarnessValueSource, KeySource, ModelClass, PromptSet, ToolSet,
-    NON_CLAUDE_ADAPTERS_ENV,
-    PlanPriorsTable, ProviderCatalogEntry, ProviderKind, ProviderMetadata, RouterPriors,
-    WireRoute, WorkTurnPrior,
+    ProviderCatalogEntry, ProviderKind, ProviderMetadata, RouterPriors,
+    WireRoute,
     CLAUDE_CODE_IDENTITY_LINE,
     accepted_efforts, apply_non_anthropic_identity, band_difficulty_for_messages, band_difficulty_for_request, builtin_model_catalog_json, builtin_provider_catalog, catalog_family_id,
     context_window_for_model, custom_provider_catalog, custom_provider_for_model, custom_providers_unreadable, own_fast_model_ref, metadata_for_model, custom_provider_usability_catalog, custom_provider_usable_catalog, declared_model_class, detect_provider_kind, format_provider_model_ref,
@@ -124,7 +123,7 @@ pub use providers::{
     highest_accepted_effort_on, is_openai_lineup_word, is_openai_model,
     known_effort_ceiling, latest_anthropic_family_model, latest_anthropic_model,
     latest_family_model, latest_model_for_provider, model_accepts_effort, model_display_name,
-    model_family, model_has_capability, parse_effort_level, plan_priors, router_priors,
+    model_family, model_has_capability, parse_effort_level, router_priors,
     shipped_router_priors,
     maker_for_provider, max_request_bytes_for_model, max_supported_effort, max_tokens_for_model,
     model_supports_vision, model_supports_xhigh,
@@ -147,7 +146,7 @@ pub use providers::{
 pub use sse::{SseParser, parse_frame};
 pub use judgment_provider::CUSTOM_KEY_ENV_PREFIX as JUDGMENT_KEY_ENV_PREFIX;
 pub use systemone::{
-    SystemOneCall, SystemOneChoiceAnswer, SystemOneClient, SystemOneConfig, SystemOneContrast,
+    SystemOneCall, SystemOneChoiceAnswer, SystemOneClient, SystemOneConfig,
     SystemOneCriteria, SystemOneFailure, SystemOneQuestion, SystemOneQuestionKind, SystemOneRequest,
     SystemOneResponse, SystemOneScoreAnswer, SystemOneUsage,
     SYSTEMONE_API_KEY_ENV, SYSTEMONE_BASE_URL, SYSTEMONE_BASE_URL_ENV, SYSTEMONE_CUT_REFUSAL,

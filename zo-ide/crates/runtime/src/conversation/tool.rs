@@ -104,8 +104,8 @@ impl<C, T: ToolExecutor> ConversationRuntime<C, T> {
     }
 }
 
-/// A call as everything beside the executor is told of it — a hook, the
-/// architect gate, a refusal's words, the banner: the call a wrapper carries
+/// A call as everything beside the executor is told of it — a hook,
+/// a refusal's words, the banner: the call a wrapper carries
 /// when the model called through it, under the name and fields a direct call
 /// of that tool is stored by, and any other call as it stands.
 ///
@@ -308,7 +308,6 @@ pub(super) fn is_concurrency_safe(tool_name: &str) -> bool {
         tool_name,
         "WebFetch"
             | "WebSearch"
-            | "TaskGet"
             | "TaskList"
             | "TaskOutput"
             | "ToolSearch"
@@ -316,10 +315,6 @@ pub(super) fn is_concurrency_safe(tool_name: &str) -> bool {
             // `ReadMcpResourceTool` can stage out-of-band images through the
             // shared pending-image sink, so it must stay on the ordered path
             // where image drains are attributed to the just-finished tool.
-            | "LSP"
-            // GetAgentCompletion 은 read-only polling — 같은 turn 에 여러 개
-            // 호출되면 병렬 spawn_blocking 으로 worker 절약.
-            | "GetAgentCompletion"
     )
 }
 

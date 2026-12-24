@@ -75,10 +75,11 @@ With a team grant and `zerocode-orc` on `PATH`, zo's `Agent`, members of
 Claude Code or Codex coordinator. Set `agent` to an exact catalog id and
 carry any requested `model` and `effort` unchanged. The tools validate the
 catalog and the launch receipt; a refusal is returned without a provider
-substitution. The **code-reviewer** role defaults to `worktree: false` and
-sends `--shared` for the team leader's checkout. Give it the commit or path
-to read. Other roles default to `worktree: true`. Set `worktree: true` when
-the reviewer will build or change Git state.
+substitution. A read-only role (**code-reviewer**, explore, plan, research,
+verifier) defaults to `worktree: false` and sends `--shared` for the team
+leader's checkout, as every role does outside a git repository; any other
+defaults to `worktree: true`. Give a reviewer the commit or path to read, and
+set `worktree: true` when it will build or change Git state.
 
 The tool reuses the pane's current run, including when this pane is a
 worker, and creates a run on first summon only when none is bound. The
@@ -100,29 +101,41 @@ Outside this window, zo retains its native helpers.
 
 
 **When the person did not name a model or an effort, leave `--model` and
-`--effort` out — the ledger asks Jev.** An omitted dial is not the CLI's
-default: `worker-start` puts the work's title and the head of its spec to
-Jev's difficulty question (`low`, `mid`, `high`), waits up to two seconds, and
-launches on that difficulty's row of the person's table
-(`smart.summonProfiles`, the settings card's 난이도별 워커 모델·사고 깊이 — rows for
-Claude and Codex; another agent's omitted model is its own CLI default, and
-its effort follows the difficulty where its CLI takes one). With Jev switched
-on the question is carried out from the first summons; when it does not answer
-in time or refuses, or a person set it to `shadow` or `off`, an omitted model
-launches on the middle row. A dial you do pin always wins, and one pinned
-alone keeps the answer for the other (`--model` without `--effort` takes the
-answer's effort). Pin a dial only when the person named it, or when a quota
-handover names it (`--on-quota-wall <agent:model:effort>` carries exactly what
-it says).
+`--effort` out.** An omitted model is not the CLI's default: `worker-start`
+asks Jev how hard the work is from its title and the head of its spec (`low`,
+`mid`, `high`), waits up to two seconds, and launches on that difficulty's
+row; with no answer (late, refused, only recorded, or switched off) that is
+the `high` row. The row is the person's own where they wrote one
+(`smart.summonProfiles`, the settings card's 난이도별 워커 모델·사고 깊이), else a
+model from the agent's list today, where an easier row runs a cheaper model
+when there is one. In the place of a row of the list another model of that
+list may run: the agent's own default, the one the model question picks, or a
+newer one on trial (one summons in four, at `low` and `mid`).
+`dials.modelFrom` says which; with `modelFrom: cli-default` none was named, and
+`dials.cliDefault`, when set, says why. A model of the person's own connections
+runs only where they wrote it, or where you name it. An omitted effort is the
+CLI's default, unless the person's row or the model question sets one.
 
-Pinning out of habit costs more than the dial: every answer is written down
-with whether it was carried out (`~/.zo/jev/summon-difficulty.jsonl`,
-`applied`), and what became of the work — whether its first attempt landed,
-what it cost in tokens and time — is the only evidence that keeps the
-question acting or takes it back. A pinned summons grades nothing. Read what
-a summons came to from the reply's `model` and `effort` and from
-`worker-show`; the settings card and the Jev tab say whether the question is
-acting or still recording.
+On a row of the list, a model its provider refuses now gives way to the next
+harder row's, never to one the person wrote; where none is left it still runs.
+The reply names the refused ones in `refusedModels`, whichever model runs, and
+so does the agent's row of `agent-list`, by the name each was launched under: a
+model you name yourself runs even when it is refused, so look there first. Only
+zo and Codex say why a turn failed, so no other agent's model is ever there.
+
+A dial you name always wins, and a model named alone leaves the effort to its
+CLI's default. Name one only when the person did — a ban counts: pin a model
+the person allows — or when a quota handover names it
+(`--on-quota-wall <agent:model:effort>` carries exactly what it says).
+
+Naming a model out of habit costs more than the dial. What became of the work
+— whether its first attempt passed, what it cost in tokens and time — is the
+only evidence that keeps the question acting or takes it back, and a summons
+that named its model grades no answer. Read what a summons came to from the
+reply's `model`, `effort` and `dials`, and from `worker-show`; the settings
+card, the Jev tab and `summonJudgment.applies` in `agent-list` say whether the
+question is acting or still recording. `summonJudgment.unjudged` says why a
+summons goes without its answer: unless it is switched off, the next asks again.
 
 Still say the classification out loud, in one line each, where the person
 reads the round's plan — which agent, which slice, and how hard you judge it.

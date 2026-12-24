@@ -1186,12 +1186,6 @@ impl AnthropicClient {
         self.ensure_authenticated_for_request()?;
         let request = request.for_stream_mode(false);
 
-        if let Some(prompt_cache) = &self.prompt_cache {
-            if let Some(response) = prompt_cache.lookup_completion(&request) {
-                return Ok(response);
-            }
-        }
-
         let response = self.send_with_retry(&request).await?;
         let request_id = request_id_from_headers(response.headers());
         let mut response = response
@@ -1203,7 +1197,7 @@ impl AnthropicClient {
         }
 
         if let Some(prompt_cache) = &self.prompt_cache {
-            let record = prompt_cache.record_response(&request, &response);
+            let record = prompt_cache.record_usage(&request, &response.usage);
             self.store_last_prompt_cache_record(record);
         }
         if let Some(session_tracer) = &self.session_tracer {

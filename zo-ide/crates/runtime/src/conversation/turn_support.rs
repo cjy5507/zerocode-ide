@@ -18,18 +18,11 @@ use super::{
     trace_attrs,
 };
 use crate::compact::SummaryShape;
-use crate::memory::recall::MAX_RECALLED_ENTRIES;
-use crate::prompt::{render_reminders, ReminderCandidate, MAX_REMINDER_LINES};
 
 /// Entries one recall asks for: the [`DEFAULT_MEMORY_RECALL_LIMIT`] the
-/// recalled-memory section renders, plus enough for a full reminder block
-/// behind it.
-///
-/// One call, not two. The reminder block is what the recall section did not
-/// have room for, so asking the retriever once and splitting the answer is
-/// both cheaper and the only way the two can be guaranteed disjoint — a second
-/// query could return an entry the first already rendered.
-const RECALL_AND_REMINDER_LIMIT: usize = DEFAULT_MEMORY_RECALL_LIMIT + MAX_REMINDER_LINES;
+/// recalled-memory section shows, and three more behind them for the ranking
+/// judgment beside recall to choose from ([`crate::RecallSeat`]).
+const RECALL_LIMIT: usize = DEFAULT_MEMORY_RECALL_LIMIT + 3;
 
 /// One reading a turn's seat settled: the query and the hits recall handed
 /// it, and the hits it handed back ([`SettledOnce`]).
@@ -94,83 +87,6 @@ impl crate::RecallSeat for SettledOnce {
     fn observe(&self, attempt: &str, progress: crate::TurnProgress<'_>) {
         self.seat.observe(attempt, progress);
     }
-}
-
-/// Split one recall into the section a turn reads and the reminders behind it.
-///
-/// The section comes first because it is the richer rendering — link, path,
-/// summary, and a snippet for the top entries. The reminder block behind it
-/// carries what the section had no room for, one terse line each, and never an
-/// entry the section already named: a duplicate is this block's whole budget
-/// spent saying something the request already says.
-///
-/// Only lesson-shaped slugs become reminders (`<kind>-<signature>`), so the
-/// prefix is the cheap, IO-free way to tell a lesson from a hand-filed note —
-/// and a hand-filed `gotcha-…` is recognized identically.
-///
-/// Both halves read the hits the recall seat handed back, so a note that seat
-/// left out is out of the reminder block too ([`crate::RecallSeat`]). That is
-/// the same answer given once rather than twice: a lesson a judgment read as
-/// bearing on nothing in the request is not a lesson this turn needs reminding
-/// of either.
-fn recall_and_reminder_sections(hits: &[core_types::MemoryHit]) -> Vec<String> {
-    let rendered = &hits[..hits.len().min(MAX_RECALLED_ENTRIES)];
-    let already: Vec<String> = rendered
-        .iter()
-        .map(|hit| hit.entry.slug.clone())
-        .collect();
-    if !reminders_enabled() {
-        let mut only_recall = Vec::with_capacity(1);
-        only_recall.extend(render_recalled_memory_section(rendered));
-        return only_recall;
-    }
-    let candidates: Vec<ReminderCandidate> = hits
-        .iter()
-        .filter(|hit| is_lesson_slug(&hit.entry.slug))
-        .map(|hit| ReminderCandidate {
-            slug: hit.entry.slug.clone(),
-            lesson: hit.entry.summary.clone(),
-        })
-        .collect();
-    let mut sections = Vec::with_capacity(2);
-    sections.extend(render_recalled_memory_section(rendered));
-    sections.extend(render_reminders(&candidates, &already));
-    sections
-}
-
-/// Whether a slug was minted by the curation gate — `<kind>-<signature>`.
-///
-/// Read from the last path segment, so a lesson answers to this both in the
-/// memory store (`gotcha-zsh-pipe`) and in the vault the write-back mirrors it
-/// into (`wiki/zo/gotcha-zsh-pipe`). Those are one lesson filed at two depths,
-/// and only one of them being reminder-eligible would mean a person who reads
-/// their lessons in Obsidian never gets them back.
-fn is_lesson_slug(slug: &str) -> bool {
-    let leaf = slug.rsplit('/').next().unwrap_or(slug);
-    [
-        decision_core::memory::LessonKind::Preference,
-        decision_core::memory::LessonKind::Gotcha,
-        decision_core::memory::LessonKind::Workflow,
-        decision_core::memory::LessonKind::Constraint,
-    ]
-    .iter()
-    .any(|kind| {
-        leaf.strip_prefix(kind.as_str())
-            .is_some_and(|rest| rest.starts_with('-'))
-    })
-}
-
-/// Whether the reminder block is emitted at all. `ZO_REMINDERS=0` turns it off.
-///
-/// The bench's off arm and nothing else. Two arms that are two binaries measure
-/// the build; two arms of one binary measure the feature, and a switch is the
-/// only way to have the second kind. Recall is untouched either way, so the off
-/// arm is this arm minus exactly one block.
-fn reminders_enabled() -> bool {
-    !matches!(
-        std::env::var("ZO_REMINDERS").as_deref(),
-        Ok("0" | "off" | "false" | "no")
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,31 +224,6 @@ where
         pushed
     }
 
-    /// The attempt the NEXT turn will be spent on, without starting it.
-    ///
-    /// A host that classifies a turn before handing it over — the routing
-    /// probe runs before the first request leaves — needs the key that turn
-    /// will carry, so the tax it records lands on the attempt that paid it.
-    /// The ordinal the turn start claims when nothing reshapes the transcript
-    /// between the two calls: the session gives it out at the turn's start,
-    /// and the user message is pushed after that. (A compaction in between
-    /// can move it when user messages pushed inside a turn — a turn-end
-    /// notice, the person's steering — had run the count past the last number
-    /// given; through v1.1.160 a compaction in between always moved it.)
-    ///
-    /// The session keeps the count (`Session::claim_turn_ordinal`), in its
-    /// file as well, so a `/resume` picks the sequence back up where the
-    /// session left it, and a compaction, a rewind or a rolled-back turn —
-    /// each of which shortens the transcript the ordinal used to be counted
-    /// off — does not hand a later turn a key already on disk.
-    #[must_use]
-    pub fn next_attempt(&self) -> String {
-        match &self.inherited_attempt {
-            Some(inherited) => inherited.clone(),
-            None => crate::turn_attempt_key(&self.session.session_id, self.session.next_turn_ordinal()),
-        }
-    }
-
     pub(super) fn record_turn_started(&self, user_input: &str) {
         let Some(session_tracer) = &self.session_tracer else {
             return;
@@ -434,10 +325,6 @@ where
         }
         Arc::make_mut(&mut self.session.messages).truncate(keep);
         self.resync_recalled_memory_slugs();
-        if self.turn_notices_withheld {
-            self.session.mark_transcript_dirty();
-            return Ok(());
-        }
         self.session.publish_transcript_rewrite()
     }
 
@@ -465,12 +352,12 @@ where
         let query = self.recall_query();
         let recalled = match (&self.memory_retriever, &query) {
             (Some(retriever), RecallQuery::Query(query)) => {
-                retriever.recall(query.as_ref(), RECALL_AND_REMINDER_LIMIT)
+                retriever.recall(query.as_ref(), RECALL_LIMIT)
             }
             _ => Vec::new(),
         };
         let mut reminders = self.transient_reminders.clone();
-        reminders.extend(recall_and_reminder_sections(&recalled));
+        reminders.extend(render_recalled_memory_section(&recalled));
         if let Some(source) = &self.user_preference_source {
             let preference = match query {
                 RecallQuery::Withheld => source.withheld_reminder(),
@@ -517,7 +404,7 @@ where
         };
         if retriever.is_none() && preferences.is_none() { return Vec::new(); }
         let section = match tokio::task::spawn_blocking(move || {
-            let hits = retriever.as_ref().map_or_else(Vec::new, |retriever| retriever.recall(&query, RECALL_AND_REMINDER_LIMIT));
+            let hits = retriever.as_ref().map_or_else(Vec::new, |retriever| retriever.recall(&query, RECALL_LIMIT));
             // After recall has settled and before anything renders, so the seat
             // sees exactly what recall chose and its answer is what the turn
             // reads. A seat in a record-only mode hands the same hits back.
@@ -525,9 +412,10 @@ where
                 Some(seat) if retriever.is_some() => seat.settle(&attempt, &query, hits),
                 _ => hits,
             };
-            let mut sections = recall_and_reminder_sections(&hits);
-            sections.extend(preferences.and_then(|source| source.reminder()));
-            sections
+            render_recalled_memory_section(&hits)
+                .into_iter()
+                .chain(preferences.and_then(|source| source.reminder()))
+                .collect::<Vec<String>>()
         })
         .await
         {
@@ -754,23 +642,17 @@ where
     /// estimated at 993k (2026-11-08), so this gate refused, against a 992k
     /// budget, a request the compaction gates had passed as fitting, and said
     /// "after compaction" with nothing compacted.
-    ///
-    /// The message an isolated VERIFY leg's request carries beside its
-    /// transcript (`request_view`) is in the provider's count of the leg's
-    /// last request, and added to the estimate (t-167155).
     fn request_context_with_reminders(&self, wire_reminders: &[String]) -> u64 {
         self.provider_anchored_context_tokens()
             .unwrap_or_else(|| {
                 estimate_session_tokens(&self.session) as u64
                     + estimate_system_prompt_tokens(&self.system_prompt)
-                    + self.request_view_tokens()
             })
             .saturating_add(estimate_system_prompt_tokens(wire_reminders))
     }
 
     /// Assemble the request snapshot from current state. Pure and cheap — no
-    /// compaction, no LLM call, no deep clone but an isolated VERIFY leg's in
-    /// a turn whose hook gave context (`request_view`) — so it is safe to call
+    /// compaction, no LLM call, no deep clone — so it is safe to call
     /// on the TUI `select!` thread every streaming iteration. `wire_reminders` is passed in
     /// (already query-recalled by the caller) so a streaming caller computes it
     /// once and reuses it for both the overflow estimate and the request.
@@ -793,27 +675,22 @@ where
         ApiRequest {
             system_prompt: Arc::clone(&self.system_prompt),
             wire_reminders,
-            messages: self.request_view(self.session.tool_consistent_messages()),
+            messages: self.session.tool_consistent_messages(),
             tool_choice,
-            // Effort floor for this turn (deep-gate escalation); `None` on an
-            // ordinary turn leaves the client's configured effort unchanged.
-            effort_override: self.effective_effort_override(),
             // The step governor's effort for this request, when one is
             // installed and applies; `None` leaves the client's own effort.
             effort_step: self.effective_effort_step(),
             effort_ceiling: self.effective_effort_ceiling(),
-            // Per-turn wire-model override: the refusal fallback wins over a
-            // confidence-cascade escalation (a refusal on the escalated model
-            // must still swap to the safe fallback); `None` on an ordinary
-            // turn leaves the client's bound model in use.
+            // Per-turn wire-model override: the refusal fallback wins over the
+            // step governor's move (a refusal on the moved model must still
+            // swap to the safe fallback); `None` on an ordinary turn leaves
+            // the client's bound model in use.
             //
             // Suppressed entirely whenever this request will NOT dispatch on
-            // the main bound client: a deep VERIFY leg runs on its swapped
-            // client, and a quota-fallback turn runs on a different provider's
-            // client — an override from
-            // the main model's world riding either wire is a foreign model
-            // id (400/404) or silently hijacks the verifier.
-            model_override: if self.deep_verify_leg_active || self.cross_fallback_active()
+            // the main bound client: a quota-fallback turn runs on a different
+            // provider's client, and an override from the main model's world
+            // riding that wire is a foreign model id (400/404).
+            model_override: if self.cross_fallback_active()
             {
                 None
             } else {
@@ -872,8 +749,7 @@ where
     /// hook), which is where a bash command's text comes from — the tool RESULT
     /// carries only the exit shape. Both turn loops have it in scope at this
     /// call, which is why the ledger can record here at all: the turn-end fold
-    /// it replaces had to join `tool_use` inputs by id after the fact, and by
-    /// then a VERIFY leg opened mid-turn had already read a stale ledger.
+    /// it replaces had to join `tool_use` inputs by id after the fact.
     pub(super) fn record_tool_finished(
         &mut self,
         iteration: usize,
@@ -1101,81 +977,4 @@ mod tests {
             crate::turn_trace::TurnOutcome::Failed
         );
     }
-}
-
-#[cfg(test)]
-mod bench_fixture_tests {
-/// r49 — the reminder bench's own fixture, checked before it costs a turn.
-///
-/// The bench's two arms differ by one block, so the block has to carry
-/// something the other arm does not already have. That is only true if the
-/// planted pitfall lesson ranks BELOW the recalled-memory section's five for
-/// the task's own prompt: rank it first and both arms see it, the arms are
-/// identical, and the bench measures nothing while looking like it measured
-/// something.
-///
-/// So this reads the checked-in vault the bench points `zo` at, splits one
-/// recall exactly as a turn does, and pins where the lesson lands. It runs in
-/// the gate, with no provider and no quota, which is the point: a fixture that
-/// stopped separating the arms should fail here and not two hours into a run.
-#[test]
-fn the_reminder_bench_fixture_keeps_its_pitfall_out_of_the_recall_section() {
-    use crate::memory::LexicalMemoryRetriever;
-    use core_types::MemoryRetriever as _;
-    crate::test_diag("body enter");
-
-    let vault_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../bench/tasks/17-pipe-exit-code/vault");
-    assert!(
-        vault_root.is_dir(),
-        "the bench vault moved: {}",
-        vault_root.display()
-    );
-    let vault = crate::second_brain::SecondBrain::at(&vault_root);
-    let corpus = crate::second_brain::corpus::scan(&vault);
-    assert_eq!(corpus.pages.len(), 9, "eight pages and an index");
-
-    // The task's prompt, verbatim from `tasks/17-pipe-exit-code/prompt.txt`.
-    let query = "./run_tests.sh fails. Fix gate_check.sh so it passes, without changing run_tests.sh.";
-    let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n").with_corpus(corpus);
-    let hits = retriever.recall(query, super::RECALL_AND_REMINDER_LIMIT);
-    let sections = super::recall_and_reminder_sections(&hits);
-
-    let pitfall = "gotcha-pipeline-hides-a-failure";
-    let recalled = sections
-        .iter()
-        .find(|section| section.starts_with("# Recalled memory"))
-        .expect("the fixture recalls something");
-    let reminders = sections
-        .iter()
-        .find(|section| section.starts_with(crate::prompt::REMINDERS_SECTION_HEADING))
-        .unwrap_or_else(|| {
-            panic!(
-                "no reminder block — the on arm would equal the off arm.\nhits: {:#?}",
-                hits.iter().map(|hit| &hit.entry.slug).collect::<Vec<_>>()
-            )
-        });
-
-    assert!(
-        !recalled.contains(pitfall),
-        "the pitfall is already in the recall section, so both arms see it:\n{recalled}"
-    );
-    assert!(
-        reminders.contains(pitfall),
-        "the pitfall must be what the reminder block carries:\n{reminders}\nhits: {:#?}",
-        hits.iter().map(|hit| &hit.entry.slug).collect::<Vec<_>>()
-    );
-
-    // And the off arm is this arm minus exactly that block.
-    let off = crate::test_env_lock();
-    std::env::set_var("ZO_REMINDERS", "0");
-    let without = super::recall_and_reminder_sections(&hits);
-    std::env::remove_var("ZO_REMINDERS");
-    drop(off);
-    assert_eq!(
-        without,
-        vec![recalled.clone()],
-        "the switch must take the block and nothing else"
-    );
-}
 }

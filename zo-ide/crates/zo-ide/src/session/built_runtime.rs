@@ -5,7 +5,7 @@ use plugins::PluginRegistry;
 use runtime::ConversationRuntime;
 use tools::GlobalToolRegistry;
 
-use super::{RuntimeLspState, RuntimeMcpState};
+use super::RuntimeMcpState;
 
 pub(crate) struct RuntimePluginState {
     pub(crate) feature_config: runtime::RuntimeFeatureConfig,
@@ -18,17 +18,11 @@ pub(crate) struct RuntimePluginState {
     /// working directory is known, because that is where its setting and its
     /// ledger live.
     pub(crate) recall_seat: Option<Arc<dyn runtime::RecallSeat>>,
-    /// Seated beside full compaction and asked which tool results the
-    /// summary still needs. Built here for the reason the recall seat is.
-    pub(crate) compaction_seat: Option<Arc<dyn runtime::CompactionSeat>>,
     /// Seated beside the tools: handed every shell command before it runs and
     /// every text a tool hands back before the model reads it (t-6348).
     pub(crate) tool_guard_seat: Option<Arc<dyn runtime::ToolGuardSeat>>,
-    /// Seated at the public turn boundary to rank files for code requests.
-    pub(crate) file_pick_seat: Option<Arc<dyn runtime::FilePickSeat>>,
     pub(crate) skill_suggestion_seat: Option<Arc<dyn runtime::skill_rank::SkillSuggestionSeat>>,
     pub(crate) mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
-    pub(crate) lsp_state: Option<Arc<Mutex<RuntimeLspState>>>,
 }
 
 pub(crate) struct BuiltRuntime {
@@ -38,8 +32,6 @@ pub(crate) struct BuiltRuntime {
     pub(crate) plugins_active: bool,
     pub(crate) mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
     pub(crate) mcp_active: bool,
-    pub(crate) lsp_state: Option<Arc<Mutex<RuntimeLspState>>>,
-    pub(crate) lsp_active: bool,
 }
 
 impl BuiltRuntime {
@@ -47,7 +39,6 @@ impl BuiltRuntime {
         runtime: ConversationRuntime<crate::AnthropicRuntimeClient, crate::CliToolExecutor>,
         plugin_registry: PluginRegistry,
         mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
-        lsp_state: Option<Arc<Mutex<RuntimeLspState>>>,
     ) -> Self {
         Self {
             runtime: Some(runtime),
@@ -55,8 +46,6 @@ impl BuiltRuntime {
             plugins_active: true,
             mcp_state,
             mcp_active: true,
-            lsp_state,
-            lsp_active: true,
         }
     }
 
@@ -105,19 +94,6 @@ impl BuiltRuntime {
         }
         Ok(())
     }
-
-    pub(crate) fn shutdown_lsp(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.lsp_active {
-            if let Some(lsp_state) = &self.lsp_state {
-                lsp_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .shutdown()?;
-            }
-            self.lsp_active = false;
-        }
-        Ok(())
-    }
 }
 
 impl Deref for BuiltRuntime {
@@ -140,7 +116,6 @@ impl DerefMut for BuiltRuntime {
 
 impl Drop for BuiltRuntime {
     fn drop(&mut self) {
-        let _ = self.shutdown_lsp();
         let _ = self.shutdown_mcp();
         let _ = self.shutdown_plugins();
     }

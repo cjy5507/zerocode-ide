@@ -322,11 +322,9 @@ fn the_last_rows_are_handed_out_as_they_are_and_counted_the_same() {
 
 #[test]
 fn a_control_row_is_not_a_request_and_is_counted_nowhere_but_by_name() {
-    // The routing seat runs the probe it skipped once more for a sampled
-    // active turn and writes the result as a control row. It answered
-    // nothing the seat was asked — the judgment on it was answered on the
-    // row before — so it is out of the window, the share, the latency and
-    // the run of failures, and a reader that wants it asks for it by name.
+    // Code settled the question, so nothing was asked: the row is out of the
+    // window, the share, the latency and the run of failures, and a reader
+    // that wants it asks for it by name.
     let rows = [
         json!({"at": 1, "outcome": "answered", "elapsedMs": 10, "requests": 1}),
         json!({"at": 2, "outcome": CONTROL, "elapsedMs": 0, "requests": 0, "cached": false}),

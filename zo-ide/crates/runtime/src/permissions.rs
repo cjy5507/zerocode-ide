@@ -187,7 +187,7 @@ impl ReadOnlyHold {
     }
 }
 
-/// A refusal of the deep gate's PLAN/VERIFY phase, told again from its words
+/// A refusal of a PLAN/VERIFY phase, told again from its words
 /// (t-132606). The phase runs read-only and delegates nothing whatever the
 /// session's mode, in a held turn too, so — as with a [`ReadOnlyHold`] — no
 /// permission change lifts it: neither a repeat of the refusal nor the
@@ -265,7 +265,7 @@ struct HeldMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionPolicy {
     active_mode: PermissionMode,
-    /// The session mode saved while a deep-gate PLAN/VERIFY sub-turn holds
+    /// The session mode saved while a PLAN/VERIFY phase holds
     /// `active_mode` at read-only (see [`Self::begin_phase_clamp`]), whatever
     /// that mode is. Lets denial text name the phase instead of
     /// misattributing the restriction to the user's permission mode.
@@ -336,11 +336,11 @@ impl PermissionPolicy {
         std::mem::take(&mut self.newly_granted)
     }
 
-    /// Add ephemeral allow rules for the duration of a scoped phase (e.g. the
-    /// deep-lane read-only PLAN/VERIFY sub-turns), returning an opaque grant the
-    /// caller passes back to [`Self::remove_temporary_allow_rules`] to restore
-    /// the prior rule set exactly. Rules already present are not duplicated nor
-    /// recorded, so removal never strips a pre-existing grant. Unlike
+    /// Add ephemeral allow rules for the duration of a scoped phase, returning
+    /// an opaque grant the caller passes back to
+    /// [`Self::remove_temporary_allow_rules`] to restore the prior rule set
+    /// exactly. Rules already present are not duplicated nor recorded, so
+    /// removal never strips a pre-existing grant. Unlike
     /// [`Self::grant_always`] these are NOT queued for persistence -- they are
     /// intentionally transient (a phase grant must never leak to disk).
     #[must_use]
@@ -458,18 +458,16 @@ impl PermissionPolicy {
     ///
     /// `authorize_with_context` reads `active_mode` live on every tool call, so
     /// a turn-local override takes effect immediately and is undone by restoring
-    /// the returned value. The deep-lane gate uses this to run its PLAN and
-    /// VERIFY sub-turns under [`PermissionMode::ReadOnly`] (no edits before a
-    /// valid plan; the verifier inspects but never mutates), then restore.
+    /// the returned value.
     pub fn set_active_mode(&mut self, mode: PermissionMode) -> PermissionMode {
         std::mem::replace(&mut self.active_mode, mode)
     }
 
-    /// Swap in the read-only mode of a deep-gate PLAN/VERIFY sub-turn — the
-    /// only caller — remembering the session's mode, whatever it is, so every
-    /// denial in the phase names the phase instead of telling the model to
-    /// ask the user for a permission change no mode would grant there
-    /// (t-132606). Returns the prior mode for [`Self::end_phase_clamp`].
+    /// Swap in the read-only mode of a PLAN/VERIFY phase, remembering the
+    /// session's mode, whatever it is, so every denial in the phase names the
+    /// phase instead of telling the model to ask the user for a permission
+    /// change no mode would grant there (t-132606). Returns the prior mode for
+    /// [`Self::end_phase_clamp`].
     pub fn begin_phase_clamp(&mut self, mode: PermissionMode) -> PermissionMode {
         let saved = std::mem::replace(&mut self.active_mode, mode);
         self.phase_clamp_base = Some(saved);

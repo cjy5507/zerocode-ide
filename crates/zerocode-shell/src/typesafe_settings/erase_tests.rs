@@ -425,7 +425,7 @@ fn a_person_s_decision_row_waits_for_a_rewrite_to_finish() {
 }
 
 /// A record that cannot wait loses its row and nothing else: the window's writer
-/// logs and returns, and a writer whose row acknowledges an effect is told.
+/// logs and returns.
 #[test]
 fn a_row_gives_up_on_a_lock_held_too_long() {
     let home = tempfile::tempdir().unwrap();
@@ -434,13 +434,7 @@ fn a_row_gives_up_on_a_lock_held_too_long() {
     write(&ledger, "");
     let held = shared_ledger_lock(&ledger).unwrap();
     assert!(held.is_some(), "the shared ledger takes no lock");
-    let row = json!({ "decision": "d-kept" });
 
-    crate::systemone::append_rows(&ledger, std::slice::from_ref(&row));
-    assert_eq!(fs::read_to_string(&ledger).unwrap(), "");
-
-    let error =
-        crate::systemone::append_rows_checked(&ledger, &[row]).expect_err("the lock stayed held");
-    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    crate::systemone::append_rows(&ledger, &[json!({ "decision": "d-kept" })]);
     assert_eq!(fs::read_to_string(&ledger).unwrap(), "");
 }

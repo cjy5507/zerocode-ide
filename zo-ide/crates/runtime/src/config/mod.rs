@@ -34,8 +34,8 @@ pub use self::mcp_secrets::{
 
 pub(crate) use self::parsers::mcp_keys;
 use self::parsers::{
-    collect_skipped_hook_warnings, deep_merge_objects, extend_unique, merge_lsp_servers,
-    merge_mcp_servers, optional_string_map, parse_json_object_contents,
+    collect_skipped_hook_warnings, deep_merge_objects, extend_unique, merge_mcp_servers,
+    optional_string_map, parse_json_object_contents,
     parse_optional_hooks_config, parse_optional_model, parse_optional_oauth_config,
     parse_optional_permission_mode, parse_optional_permission_rules, parse_optional_plugin_config,
     parse_optional_sandbox_config, parse_trusted_mcp_server_names, read_optional_json_object,
@@ -93,27 +93,13 @@ pub struct RuntimePluginConfig {
     registry_path: Option<String>,
 }
 
-/// Parsed `secondBrain` settings: where the vault is and whether a session may
-/// write what it learned back into it.
+/// Parsed `secondBrain` settings: where the vault is.
 ///
-/// Absent settings mean "no vault, write-back irrelevant" — the whole feature
-/// is then off, and its cost is one absent map key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Absent settings mean "no vault" — the whole feature is then off, and its
+/// cost is one absent map key.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeSecondBrainConfig {
     vault: Option<String>,
-    write_back: bool,
-}
-
-impl Default for RuntimeSecondBrainConfig {
-    fn default() -> Self {
-        Self {
-            vault: None,
-            // Reading a vault and never adding to it makes the second brain a
-            // library instead of a brain, so the default is on. The switch
-            // exists for a vault somebody wants zo to consult read-only.
-            write_back: true,
-        }
-    }
 }
 
 impl RuntimeSecondBrainConfig {
@@ -121,13 +107,6 @@ impl RuntimeSecondBrainConfig {
     #[must_use]
     pub fn vault(&self) -> Option<&str> {
         self.vault.as_deref()
-    }
-
-    /// `secondBrain.writeBack` — whether session-end promotion may append to
-    /// the vault. Defaults to `true`.
-    #[must_use]
-    pub const fn write_back(&self) -> bool {
-        self.write_back
     }
 }
 
@@ -138,7 +117,6 @@ pub struct RuntimeFeatureConfig {
     hooks: RuntimeHookConfig,
     plugins: RuntimePluginConfig,
     mcp: McpConfigCollection,
-    lsp: LspConfigCollection,
     oauth: Option<OAuthConfig>,
     model: Option<String>,
     permission_mode: Option<ResolvedPermissionMode>,
@@ -195,7 +173,6 @@ impl Default for RuntimeFeatureConfig {
             hooks: RuntimeHookConfig::default(),
             plugins: RuntimePluginConfig::default(),
             mcp: McpConfigCollection::default(),
-            lsp: LspConfigCollection::default(),
             oauth: None,
             model: None,
             permission_mode: None,
@@ -478,12 +455,6 @@ pub struct UntrustedMcpServer {
     pub path: PathBuf,
 }
 
-/// Collection of configured LSP servers after scope-aware merging.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LspConfigCollection {
-    servers: BTreeMap<String, ScopedLspServerConfig>,
-}
-
 /// MCP server config paired with the scope that defined it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedMcpServerConfig {
@@ -495,13 +466,6 @@ pub struct ScopedMcpServerConfig {
     /// scope alone does not, since a user settings file can be a link into
     /// the workspace.
     pub keychain_grant: Option<PathBuf>,
-}
-
-/// LSP server config paired with the scope that defined it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScopedLspServerConfig {
-    pub scope: ConfigSource,
-    pub config: LspServerConfig,
 }
 
 /// Transport families supported by configured MCP servers.
@@ -563,17 +527,6 @@ pub struct McpSdkServerConfig {
 pub struct McpManagedProxyServerConfig {
     pub url: String,
     pub id: String,
-}
-
-/// Configuration for an LSP server launched as a local stdio process.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LspServerConfig {
-    pub language: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub root_path: Option<String>,
-    pub capabilities: Vec<String>,
 }
 
 /// OAuth overrides associated with a remote MCP server.
@@ -813,7 +766,7 @@ impl ConfigLoader {
     }
 
     // One cohesive merge pass over the discovered settings documents (scope
-    // precedence, MCP/LSP/plugin/hook gating, feature parsing); splitting a stage
+    // precedence, MCP/plugin/hook gating, feature parsing); splitting a stage
     // out would scatter the shared `merged`/`mcp_servers`/trust-snapshot state.
     #[allow(clippy::too_many_lines)]
     pub fn load(&self) -> Result<RuntimeConfig, ConfigError> {
@@ -821,7 +774,6 @@ impl ConfigLoader {
         let mut loaded_entries = Vec::new();
         let mut mcp_servers = BTreeMap::new();
         let mut untrusted_project_mcp: Vec<UntrustedMcpServer> = Vec::new();
-        let mut lsp_servers = BTreeMap::new();
 
         let local_settings_path = self.cwd.join(".zo").join("settings.local.json");
         let local_settings_contents =
@@ -913,7 +865,6 @@ impl ConfigLoader {
             enable_all_project_flag(&trusted_settings, "enableAllProjectOauth");
         let project_statusline_opt_in =
             enable_all_project_flag(&trusted_settings, "enableAllProjectStatusLine");
-        let project_lsp_opt_in = enable_all_project_flag(&trusted_settings, "enableAllProjectLsp");
         let disable_all_hooks = enable_all_project_flag(&trusted_settings, "disableAllHooks");
         // Whether the operator's trusted config is in ordered `rules` mode. If so,
         // an untrusted project's category deny/ask cannot coexist with it (the
@@ -1016,16 +967,10 @@ impl ConfigLoader {
                 if !project_oauth_opt_in {
                     value.remove("oauth");
                 }
-                // `statusLine` runs `sh -c <command>` on a ~1s TUI poll, and each
-                // `lspServers` entry spawns `command`+`args`+`env` at session boot
-                // (its `env` also bypasses the top-level `env` strip). Both are
-                // zero-click RCE from a cloned repo — strip before `deep_merge`
-                // (statusLine) and before `merge_lsp_servers` below (lspServers).
+                // `statusLine` runs `sh -c <command>` on a ~1s TUI poll: zero-click
+                // RCE from a cloned repo — strip before `deep_merge`.
                 if !project_statusline_opt_in {
                     value.remove("statusLine");
-                }
-                if !project_lsp_opt_in {
-                    value.remove("lspServers");
                 }
                 // How much the session asks outside itself is the person's
                 // to widen; what their repository committed may narrow it.
@@ -1068,7 +1013,6 @@ impl ConfigLoader {
                     )?;
                 }
             }
-            merge_lsp_servers(&mut lsp_servers, entry.source, &value, &entry.path)?;
             // Project-scoped `.zo/settings.json` lives in the repository, so its
             // plugin path keys
             // (`externalDirectories` / `installRoot` / `registryPath`) point at
@@ -1148,9 +1092,6 @@ impl ConfigLoader {
             mcp: McpConfigCollection {
                 servers: mcp_servers,
                 untrusted: untrusted_project_mcp,
-            },
-            lsp: LspConfigCollection {
-                servers: lsp_servers,
             },
             oauth: parse_optional_oauth_config(&merged_value, "merged settings.oauth")?,
             model: parse_optional_model(&merged_value),
@@ -1240,7 +1181,7 @@ fn enable_all_project_flag(settings: &BTreeMap<String, JsonValue>, flag: &str) -
 /// The opt-ins [`ConfigLoader::load`] reads from the person's own documents
 /// only. Written in a document the loader reads as the project's, none of
 /// them takes a gate off.
-const PROJECT_OPT_INS: [&str; 11] = [
+const PROJECT_OPT_INS: [&str; 10] = [
     "enableAllProjectMcpServers",
     "enableAllProjectPlugins",
     "enableAllProjectPermissions",
@@ -1251,17 +1192,15 @@ const PROJECT_OPT_INS: [&str; 11] = [
     "enableAllProjectProviders",
     "enableAllProjectOauth",
     "enableAllProjectStatusLine",
-    "enableAllProjectLsp",
 ];
 
 /// The sections of a project document the repository strips take out or cut
 /// down (beside `permissions`, `mcpServers` and the opt-ins), by the names
 /// [`settings_left_unused`] tells the person.
-const REPOSITORY_STRIPPED_SECTIONS: [&str; 11] = [
+const REPOSITORY_STRIPPED_SECTIONS: [&str; 10] = [
     "hooks",
     "env",
     "statusLine",
-    "lspServers",
     "providers",
     "oauth",
     "sandbox",
@@ -1708,24 +1647,12 @@ pub enum LocalSettingsWrite {
     RecordNotKept,
 }
 
-/// The stamp of the record's line for `cwd/.zo/settings.local.json`
-/// (`local_record::stamp`): what a tool that kept something to put back
-/// compares, so any write since — zo's, or the person recording the file
-/// again — makes it stale (153).
-#[must_use]
-pub fn local_settings_record_stamp(home: &Path, cwd: &Path) -> Option<String> {
-    let real = cwd.canonicalize().ok()?.join(".zo").join("settings.local.json");
-    local_record::stamp(home, &real)
-}
-
 /// Write `after` as `cwd/.zo/settings.local.json` for one of the model's
-/// tools (Config, plan mode), which read the file as `before`. Only the
-/// person widens what their local file grants: a change that widens it is
-/// written but not recorded, and so is any change to a file that was not
-/// theirs. A plain setting or a narrowing (plan mode) keeps the person's file
-/// theirs, and so does putting back `put_back` — what the person's file held
-/// when this process's plan mode began, kept in memory where no file tool
-/// reaches. The file is written as every local file zo writes: through the
+/// tools (Config), which read the file as `before`. Only the person widens
+/// what their local file grants: a change that widens it is written but not
+/// recorded, and so is any change to a file that was not theirs. A plain
+/// setting or a narrowing (a mode set to `plan`) keeps the person's file
+/// theirs. The file is written as every local file zo writes: through the
 /// folder's own `.zo`, following no link (153).
 ///
 /// # Errors
@@ -1737,7 +1664,6 @@ pub fn write_local_settings_for_a_tool(
     cwd: &Path,
     before: &serde_json::Map<String, serde_json::Value>,
     after: &serde_json::Map<String, serde_json::Value>,
-    put_back: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<LocalSettingsWrite, ConfigError> {
     const FILE_NAME: &str = "settings.local.json";
     let path = cwd.join(".zo").join(FILE_NAME);
@@ -1798,10 +1724,8 @@ pub fn write_local_settings_for_a_tool(
     if !theirs || mixes_with_the_persons_rules {
         return Ok(LocalSettingsWrite::StillNotThePersons);
     }
-    // A widening is the person's to make; putting back what their file held
-    // before this process's plan mode is not one.
-    let widened = local_record::widens(before, after) && put_back != Some(after);
-    if widened {
+    // A widening is the person's to make.
+    if local_record::widens(before, after) {
         return Ok(LocalSettingsWrite::NoLongerThePersons);
     }
     if local_record::wrote(home, &path, rendered.as_bytes()) {
@@ -2499,15 +2423,12 @@ fn parse_opt_in_flag(root: &JsonValue, key: &str) -> Result<bool, ConfigError> {
     })
 }
 
-/// Parses the `secondBrain` object: `vault` (an absolute path string) and
-/// `writeBack` (a boolean, default `true`).
+/// Parses the `secondBrain` object: `vault`, an absolute path string.
 ///
-/// A missing object, or either field missing from it, keeps the default — the
-/// feature is off without a vault and writes back with one. A field of the
-/// wrong type is a parse error like every other typed key, so a hand-edited
-/// `"writeBack": "no"` is reported rather than silently read as `false`.
+/// Without the object, or without the field, there is no vault. A `vault` of
+/// the wrong type is a parse error like every other typed key.
 fn parse_second_brain_config(root: &JsonValue) -> Result<RuntimeSecondBrainConfig, ConfigError> {
-    use crate::second_brain::{SETTINGS_KEY, VAULT_SETTINGS_FIELD, WRITE_BACK_SETTINGS_FIELD};
+    use crate::second_brain::{SETTINGS_KEY, VAULT_SETTINGS_FIELD};
 
     let mut config = RuntimeSecondBrainConfig::default();
     let Some(section) = root.as_object().and_then(|root| root.get(SETTINGS_KEY)) else {
@@ -2525,13 +2446,6 @@ fn parse_second_brain_config(root: &JsonValue) -> Result<RuntimeSecondBrainConfi
             ))
         })?;
         config.vault = Some(vault.trim().to_string()).filter(|vault| !vault.is_empty());
-    }
-    if let Some(write_back) = section.get(WRITE_BACK_SETTINGS_FIELD) {
-        config.write_back = write_back.as_bool().ok_or_else(|| {
-            ConfigError::Parse(format!(
-                "merged settings.{SETTINGS_KEY}.{WRITE_BACK_SETTINGS_FIELD}: field {WRITE_BACK_SETTINGS_FIELD} must be a boolean"
-            ))
-        })?;
     }
     Ok(config)
 }
@@ -2713,11 +2627,6 @@ impl RuntimeConfig {
     }
 
     #[must_use]
-    pub fn lsp(&self) -> &LspConfigCollection {
-        &self.feature_config.lsp
-    }
-
-    #[must_use]
     pub fn hooks(&self) -> &RuntimeHookConfig {
         &self.feature_config.hooks
     }
@@ -2829,11 +2738,6 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub fn mcp(&self) -> &McpConfigCollection {
         &self.mcp
-    }
-
-    #[must_use]
-    pub fn lsp(&self) -> &LspConfigCollection {
-        &self.lsp
     }
 
     #[must_use]
@@ -3607,18 +3511,6 @@ impl McpConfigCollection {
             .filter(|entry| !self.servers.contains_key(&entry.name))
             .filter(|entry| seen.insert(entry.name.clone()))
             .collect()
-    }
-}
-
-impl LspConfigCollection {
-    #[must_use]
-    pub fn servers(&self) -> &BTreeMap<String, ScopedLspServerConfig> {
-        &self.servers
-    }
-
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<&ScopedLspServerConfig> {
-        self.servers.get(name)
     }
 }
 

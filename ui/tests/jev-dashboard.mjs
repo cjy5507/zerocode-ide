@@ -139,7 +139,7 @@ export function jevDashboardFixture(real = null) {
    * simplest method's over the same marks — and, where one is given
    * (`notComparedBy`), why the day's rows that compared nothing say so, word
    * by word (t-9556). `null` is a day nothing asked. */
-  const noMarks = () => ({ compared: 0, agreed: 0, lowerBound: null, controlRows: 0,
+  const noMarks = () => ({ compared: 0, agreed: 0, lowerBound: null,
     baselineCompared: 0, baselineAgreed: 0, baselineShare: null, notCompared: 0, notComparedBy: {} });
   /* Rows that compared nothing, by the words their writers gave, and how
    * many they are — the two numbers zo sends beside every agreement. */
@@ -180,7 +180,7 @@ export function jevDashboardFixture(real = null) {
       seat.clearsRiseFloor = false;
       seat.rowsToNextJudgment = 10;
       seat.judged = { window: counted(34, 34), windowWanted: 34,
-        agreement: { compared: 44, agreed: 16, lowerBound: 0.24, controlRows: 0 } };
+        agreement: { compared: 44, agreed: 16, lowerBound: 0.24 } };
       // The id asked and the version that answered, and the version a change
       // of version cut away (t-6187) — what the why column and the card say.
       seat.askedModel = "jev-latest";
@@ -228,7 +228,7 @@ export function jevDashboardFixture(real = null) {
       seat.riseFloorPermille = 800;
       seat.clearsRiseFloor = true;
       seat.rowsToNextJudgment = 5;
-      seat.judged = { window: counted(25, 25), windowWanted: 25, agreement: { compared: 21, agreed: 12, lowerBound: 0.37, controlRows: 0 } };
+      seat.judged = { window: counted(25, 25), windowWanted: 25, agreement: { compared: 21, agreed: 12, lowerBound: 0.37 } };
       seat.verdict = { verdict: "hold", line: "agreement" };
       // Three graded days: the simplest method did as well on the first two
       // and worse on the last — and most of its week compared nothing: a pane
@@ -269,8 +269,8 @@ export function jevDashboardFixture(real = null) {
       seat.costUsd = 0;
       seat.days = days([null, null, null, null, null, null, { rows: 2, answered: 0 }]);
     }
-    if (id === "routing") {
-      seat.found = "/h/state/smart-router/decision-shadow.jsonl";
+    if (id === "step_effort") {
+      seat.found = "/h/state/smart-router/step-effort-zo.jsonl";
       seat.today = counted(3, 3, { p50Ms: 541, p95Ms: 600 });
       // Three requests the door refused for want of a key, one the wire timed
       // out on (t-6243 D5).
@@ -283,7 +283,7 @@ export function jevDashboardFixture(real = null) {
       // The core's countdown while the window fills is what the window
       // still wants (`promote::rows_to_next_judgment`): 73 − 35.
       seat.rowsToNextJudgment = 38;
-      seat.judged = { window: counted(35, 31), windowWanted: 73, agreement: { compared: 3, agreed: 3, lowerBound: 0.43, controlRows: 1 } };
+      seat.judged = { window: counted(35, 31), windowWanted: 73, agreement: { compared: 3, agreed: 3, lowerBound: 0.43 } };
       seat.verdict = { verdict: "hold", line: "too_few_rows" };
       // Three marks are too few to read a confidence bar off: the reason is
       // the judge's own line, by its word (t-9468's `NoLine::Line`).
@@ -357,8 +357,6 @@ export function jevDashboardFixture(real = null) {
       registered: id !== rules.feature && !builtin.saved[id]?.deleted && (!builtin.empty || !!builtin.saved[id]),
       registerable: id !== rules.feature,
       decision: builtin.saved[id], modes, written: true, agreementRowsWanted: 20 })),
-    classifier: { setting: "autoClassifier", mode: "probed", probes: true, gates: seats[0],
-      modes: [{ mode: "probed", runs: true, markers: false, probes: true }] },
   });
   window.__ANSWER__.typesafe_settings = settings;
   window.__ANSWER__.builtin_decision_definition = ({ id }) => ({
@@ -943,11 +941,11 @@ export async function testJevDashboard(browser, origin, ok) {
       // lines with how many points, and what the cell says when there is none.
       // A week that compared nothing says so under the row's accuracy, in
       // words (2026-11-08: the week's picture lives in the drawer now).
-      const notes = Object.fromEntries(["summon", "placement", "routing", "recall", "notify", "browser"]
+      const notes = Object.fromEntries(["summon", "placement", "step_effort", "recall", "notify", "browser"]
         .map((id) => [id, cell(id, "acted").querySelector(".jev-row-note")?.textContent ?? null]));
       // What the rate and accuracy cells say (t-6243 D3).
       const said = (id) => ({ answered: cell(id, "answered").textContent, agreement: fact(id, "agreement") });
-      const small = Object.fromEntries(["summon", "placement", "routing", "notify", "browser"].map((id) => [id, said(id)]));
+      const small = Object.fromEntries(["summon", "placement", "step_effort", "notify", "browser"].map((id) => [id, said(id)]));
       // The switch over the table (§6.1), and whether any feature still
       // offers a mode to choose.
       const mirror = view().querySelector(".jev-switch");
@@ -984,7 +982,7 @@ export async function testJevDashboard(browser, origin, ok) {
     // fold into one row after them (t-6243 D1).
     const cardName = (id) => opened.cardNames[opened.cardSeats.indexOf(id)];
     ok("the table leads with the features in use, busiest first, and folds the unused ones into one row",
-      opened.rowIds.join(",") === "summon,placement,recall,routing,notify,browser"
+      opened.rowIds.join(",") === "summon,placement,recall,step_effort,notify,browser"
         && opened.rowNames.join("|") === opened.rowIds.map(cardName).join("|")
         && opened.fold !== null && opened.fold.at === 6 && opened.bodyRows === 7
         && opened.fold.text.includes(String(BUILT_IN - 6)) && opened.fold.expanded === "false",
@@ -1237,38 +1235,26 @@ export async function testJevDashboard(browser, origin, ok) {
         && askers.drawer.said.opencode === "못 봄 — 훅을 설치하지 않는 에이전트"
         && askers.elsewhere,
       JSON.stringify(askers));
-    // The completion claim and file pick seats a pane's turns ask too
-    // (t-11349): the same line under each, drawn by the same code off the
-    // same agent lines the backend writes — a count with what is said beside
-    // it, and an agent whose hooks do not report the person's request shown
-    // as not seen for the file pick, whose question needs it.
-    const turnSeats = await page.evaluate(async () => {
+    // The completion claim seat a pane's turns ask too (t-11349): the same
+    // line under it, drawn by the same code off the same agent lines the
+    // backend writes — a count with what is said beside it.
+    const claimSeat = await page.evaluate(async () => {
       const view = document.querySelector("#jev-view");
       const saved = jevNumbers;
-      const lines = {
-        claim: [
-          { agent: "zo", label: "ZO", requests: 1, notes: ["own_runtime"] },
-          { agent: "claude", label: "Claude", requests: 4 },
-          { agent: "antigravity", label: "Antigravity", requests: 2, notes: ["no_prompt_event"] },
-        ],
-        file_pick: [
-          { agent: "zo", label: "ZO", requests: 2, notes: ["own_runtime"] },
-          { agent: "codex", label: "Codex", requests: 3 },
-          { agent: "antigravity", label: "Antigravity", requests: 0, unseen: "no_prompt_event" },
-        ],
-      };
-      jevNumbers = saved.map((seat) => (!lines[seat.id] ? seat : {
+      const lines = [
+        { agent: "zo", label: "ZO", requests: 1, notes: ["own_runtime"] },
+        { agent: "claude", label: "Claude", requests: 4 },
+        { agent: "antigravity", label: "Antigravity", requests: 2, notes: ["no_prompt_event"] },
+      ];
+      jevNumbers = saved.map((seat) => (seat.id !== "claim" ? seat : {
         ...seat, today: { ...seat.today, rows: 3, answered: 3 }, week: { ...seat.week, rows: 7, answered: 7 },
-        askers: lines[seat.id],
+        askers: lines,
       }));
       paintJevViews();
       await window.__PAINTED__();
-      const chips = (id) => [...(view.querySelector(`[data-jev-dash-row="${id}"] [data-jev-cell="rows"] [data-jev-askers]`)?.children ?? [])]
-        .map((chip) => chip.textContent);
       const seen = {
-        claim: chips("claim"),
-        filePick: chips("file_pick"),
-        tip: view.querySelector('[data-jev-dash-row="file_pick"] [data-jev-askers] [data-jev-fact="unseen"]')?.dataset.tip ?? null,
+        chips: [...(view.querySelector('[data-jev-dash-row="claim"] [data-jev-cell="rows"] [data-jev-askers]')?.children ?? [])]
+          .map((chip) => chip.textContent),
       };
       view.querySelector('[data-jev-dash-row="claim"] .jev-row-open').click();
       await window.__PAINTED__();
@@ -1280,13 +1266,11 @@ export async function testJevDashboard(browser, origin, ok) {
       await window.__PAINTED__();
       return seen;
     });
-    ok("the claim and file pick seats name who asked them and which agents they cannot see, in the same plain words",
-      turnSeats.claim.join("|") === "ZO 1|Claude 4|Antigravity 2"
-        && turnSeats.filePick.join("|") === "ZO 2|Codex 3|못 봄 1"
-        && turnSeats.tip === "Antigravity — 사람의 요청을 알리지 않음"
-        && turnSeats.said.antigravity === "2건 · 사람의 요청을 알리지 않음"
-        && turnSeats.said.claude === "4건",
-      JSON.stringify(turnSeats));
+    ok("the claim seat names who asked it, in the same plain words",
+      claimSeat.chips.join("|") === "ZO 1|Claude 4|Antigravity 2"
+        && claimSeat.said.antigravity === "2건 · 사람의 요청을 알리지 않음"
+        && claimSeat.said.claude === "4건",
+      JSON.stringify(claimSeat));
     // Every machine judges the design's line, a busy one too; a GitHub-hosted runner records it (`judgedBudgetHolds`).
     // There the window gate runs three or four browsers on as many cores: 49.4 ms on macOS before the split, 263.3 ms
     // after it (runs 47683483728 and 47953471440).
@@ -1312,8 +1296,8 @@ export async function testJevDashboard(browser, origin, ok) {
       Object.values(st).every((one) => one.chips === 1 && one.bars === 0 && ["꺼짐", "기록만", "켜짐", "적용 중", "쉬는 중", "키 필요", "동의 필요", "확인 필요"].includes(one.chip))
         && st.summon.chip === "켜짐" && st.summon.tone === "recording" && st.summon.reason === "적용하게 두었지만 지난 7일 실제로 바꾼 것이 없습니다"
         && st.summon.owed === null && st.summon.facts.join("|") === "이전 버전 jev-1.12.0의 기록은 제외"
-        && st.routing.chip === "적용 중" && st.routing.tone === "applying" && st.routing.reason === "직접 켰습니다"
-        && st.routing.owed === "판정까지 38건"
+        && st.step_effort.chip === "적용 중" && st.step_effort.tone === "applying" && st.step_effort.reason === "직접 켰습니다"
+        && st.step_effort.owed === "판정까지 38건"
         && st.browser.chip === "켜짐" && st.browser.tone === "recording" && st.browser.reason === "적용하게 두었지만 지난 7일 실제로 바꾼 것이 없습니다"
         && st.recall.chip === "기록만" && st.recall.tone === "recording" && st.recall.reason === "자동 적용 대상이 아니라 기록만 합니다"
         && st.placement.chip === "기록만" && st.placement.tone === "recording" && st.placement.reason === "정확도가 기준에 못 미칩니다"
@@ -1328,7 +1312,7 @@ export async function testJevDashboard(browser, origin, ok) {
     ok("a small sample says its size rather than a share, and a feature refused throughout says so",
       small.browser.answered === "표본 4건" && small.notify.answered === "거절 2건"
         && small.summon.answered === "96% 신뢰 하한 84%"
-        && small.routing.agreement === "표본 3건" && small.summon.agreement === "16/44 (24%)"
+        && small.step_effort.agreement === "표본 3건" && small.summon.agreement === "16/44 (24%)"
         && small.placement.agreement === "12/21 (37%)",
       JSON.stringify(small));
     // Every failure a feature's week carries is a chip in words; the ones a
@@ -1337,18 +1321,18 @@ export async function testJevDashboard(browser, origin, ok) {
       const view = document.querySelector("#jev-view");
       const chipsOf = (id) => [...view.querySelectorAll(`[data-jev-dash-row="${id}"] [data-jev-cell="rows"] .jev-token`)]
         .map((chip) => `${chip.dataset.token}|${chip.textContent}|${chip.tagName === "BUTTON" ? "button" : "word"}`);
-      return { routing: chipsOf("routing"), recall: chipsOf("recall"), notify: chipsOf("notify"), summon: chipsOf("summon"),
+      return { stepEffort: chipsOf("step_effort"), recall: chipsOf("recall"), notify: chipsOf("notify"), summon: chipsOf("summon"),
         placement: chipsOf("placement") };
     });
     ok("every failure a feature's week carries is a chip in words, and the ones a person fixes are buttons",
-      chips.routing.join(",") === "no_key|API 키 없음 3|button,timeout|시간 초과 1|word"
+      chips.stepEffort.join(",") === "no_key|API 키 없음 3|button,timeout|시간 초과 1|word"
         && chips.recall.join(",") === "schema|형식 오류 65|word,timeout|시간 초과 5|word"
         && chips.notify.join(",") === "not_consented|동의 안 된 폴더 2|button"
         && chips.summon.join(",") === "not_consented|동의 안 된 폴더 2|button" && chips.placement.length === 0,
       JSON.stringify(chips));
     const fixed = await page.evaluate(async () => {
       const view = document.querySelector("#jev-view");
-      view.querySelector('[data-jev-dash-row="routing"] .jev-token[data-token="no_key"]').click();
+      view.querySelector('[data-jev-dash-row="step_effort"] .jev-token[data-token="no_key"]').click();
       await window.__PAINTED__();
       const key = { open: !settingsView.hidden, focus: document.activeElement?.id ?? null,
         connectionOpen: document.getElementById("judgment-connection-settings").open };
@@ -1424,7 +1408,7 @@ export async function testJevDashboard(browser, origin, ok) {
         reason: cell("desktop", "status").querySelector(".jev-status-reason")?.textContent ?? "" };
       return opened;
     });
-    const inUse = ["summon", "placement", "recall", "routing", "notify", "browser"];
+    const inUse = ["summon", "placement", "recall", "step_effort", "notify", "browser"];
     const unusedInOrder = opened.cardSeats.filter((id) => !inUse.includes(id) && id !== opened.personal);
     ok("one press unfolds the unused features in the card's order, and the next open remembers it",
       unfolded.rows.join(",") === [...inUse, ...unusedInOrder].join(",")
@@ -1433,7 +1417,7 @@ export async function testJevDashboard(browser, origin, ok) {
     const notes = opened.notes;
     ok("a week that compared nothing says so under the row's accuracy, and a week nothing asked says nothing of it",
       notes.recall === "비교한 판단 없음" && notes.notify === "비교한 판단 없음" && notes.browser === "비교한 판단 없음"
-        && notes.summon === null && notes.placement === null && notes.routing === null && unfolded.quiet.note === null,
+        && notes.summon === null && notes.placement === null && notes.step_effort === null && unfolded.quiet.note === null,
       JSON.stringify({ ...notes, quiet: unfolded.quiet.note }));
     ok("a feature switched off says so in its one chip; one nothing asked all week says its row is empty, not zero",
       unfolded.quiet.week === "0" && unfolded.quiet.chips === 0 && unfolded.quiet.chip === "꺼짐"
@@ -1485,9 +1469,9 @@ export async function testJevDashboard(browser, origin, ok) {
           toasts: toastSide(),
         };
       };
-      view.querySelector('[data-jev-dash-row="routing"] [data-jev-cell="latency"]').click();
+      view.querySelector('[data-jev-dash-row="step_effort"] [data-jev-cell="latency"]').click();
       await window.__PAINTED__();
-      const routing = read();
+      const stepEffort = read();
       view.querySelector('[data-jev-dash-row="summon"] .jev-row-open').click();
       await window.__PAINTED__();
       const summon = read();
@@ -1513,34 +1497,34 @@ export async function testJevDashboard(browser, origin, ok) {
       view.querySelector('[data-jev-dash-row="summon"] .jev-row-open').click();
       await window.__PAINTED__();
       const toggled = view.querySelector(".jev-drawer").hidden;
-      return { routing, summon, browser, pinned, escaped, toggled, closedSide, toggledSide: toastSide(), asks: window.__COUNTS__.jev_summary - before };
+      return { stepEffort, summon, browser, pinned, escaped, toggled, closedSide, toggledSide: toastSide(), asks: window.__COUNTS__.jev_summary - before };
     });
     const dr = drawer;
     // The drawer stands deep in its tab, beside the conversations, where a
     // `:has()` would be matched again over the whole window at every `hidden`
     // that changed (t-84136): its own paint tells the layer.
     ok("a feature's drawer steps the toasts to the left edge while it stands, and they come back as it closes",
-      dr.closedSide === "right" && dr.routing.toasts === "left" && dr.summon.toasts === "left" && dr.escaped.toasts === "right" &&
+      dr.closedSide === "right" && dr.stepEffort.toasts === "left" && dr.summon.toasts === "left" && dr.escaped.toasts === "right" &&
         dr.toggledSide === "right",
-      JSON.stringify({ closed: dr.closedSide, routing: dr.routing.toasts, summon: dr.summon.toasts, escaped: dr.escaped.toasts, toggled: dr.toggledSide }));
+      JSON.stringify({ closed: dr.closedSide, stepEffort: dr.stepEffort.toasts, summon: dr.summon.toasts, escaped: dr.escaped.toasts, toggled: dr.toggledSide }));
     ok("a row opens its drawer on the feature's last judgments, and opening asks zo nothing",
-      !dr.routing.hidden && dr.routing.id === "routing" && dr.routing.title === opened.cardNames[opened.cardSeats.indexOf("routing")]
-        && dr.routing.decisions === 1 && dr.routing.first.includes("task: 68212a1194a4e327")
-        && dr.routing.first.includes("complexity=small") && dr.routing.first.includes("적용")
+      !dr.stepEffort.hidden && dr.stepEffort.id === "step_effort" && dr.stepEffort.title === opened.cardNames[opened.cardSeats.indexOf("step_effort")]
+        && dr.stepEffort.decisions === 1 && dr.stepEffort.first.includes("task: 68212a1194a4e327")
+        && dr.stepEffort.first.includes("complexity=small") && dr.stepEffort.first.includes("적용")
         && dr.summon.decisions === 5 && dr.summon.refused === "동의 안 된 폴더"
         && dr.summon.marks[0].includes("확신도 19%") && dr.summon.marks[0].includes("적용됨") && dr.summon.marks[0].includes("일치")
         && dr.summon.marks[1].includes("기록만")
         && dr.summon.open.join(",") === "summon" && dr.summon.expanded === "true" && dr.summon.focus.includes("jev-drawer-close")
         && dr.asks === 0,
-      JSON.stringify({ routing: dr.routing, summonDecisions: dr.summon.decisions, marks: dr.summon.marks, asks: dr.asks }));
+      JSON.stringify({ stepEffort: dr.stepEffort, summonDecisions: dr.summon.decisions, marks: dr.summon.marks, asks: dr.asks }));
     ok("the drawer says how often the judgment matched, the model and the version cut away, and what the feature sends",
       dr.summon.agreement.join("|") === "판정 표본=16/44건 일치 · 신뢰 하한 24%|지난 7일=20/50건 일치"
         && dr.summon.version.join("|") === "응답한 모델=모델 jev-1.13.0|버전 변경=이전 버전 jev-1.12.0의 기록은 제외"
         && dr.summon.sends.length > 80 && dr.summon.summary.length > 10 && dr.summon.written
-        && dr.routing.agreement.join("|") === "판정 표본=3/3건 일치 · 신뢰 하한 43% · 대조 표본 1건 포함",
-      JSON.stringify({ agreement: dr.summon.agreement, version: dr.summon.version, routing: dr.routing.agreement }));
+        && dr.stepEffort.agreement.join("|") === "판정 표본=3/3건 일치 · 신뢰 하한 43%",
+      JSON.stringify({ agreement: dr.summon.agreement, version: dr.summon.version, stepEffort: dr.stepEffort.agreement }));
     ok("a screen feature's drawer says what its guards stopped and what it handed to the person; others say nothing of it",
-      dr.summon.guardsHidden && dr.routing.guardsHidden && !dr.browser.guardsHidden
+      dr.summon.guardsHidden && dr.stepEffort.guardsHidden && !dr.browser.guardsHidden
         && dr.browser.guards.join("|") === "화면의 글이 지시해 멈춤=2|로그인·오류 화면이라 멈춤=1|되돌릴 수 없는 조작을 사람에게=1건 (조작 판단 4건 중)",
       JSON.stringify({ browser: dr.browser.guards }));
     ok("the drawer stays over the page's window while the table scrolls, and Escape or a second press closes it",
@@ -1580,7 +1564,7 @@ export async function testJevDashboard(browser, origin, ok) {
       };
       const placement = await read("placement");
       const summon = await read("summon");
-      const routing = await read("routing");
+      const stepEffort = await read("step_effort");
       const recall = await read("recall");
       const unread = await again("summon", (seat) => ({ ...seat, calibration: { ...seat.calibration, readsActLine: false } }));
       const drawn = await again("summon", (seat) => ({ ...seat, calibration: { ...seat.calibration, reason: null, actFromPermille: 800,
@@ -1592,18 +1576,18 @@ export async function testJevDashboard(browser, origin, ok) {
       setLocale("ko");
       view.querySelector(".jev-drawer-close").click();
       await window.__PAINTED__();
-      return { placement, summon, routing, recall, unread, drawn, english: english?.text ?? null };
+      return { placement, summon, stepEffort, recall, unread, drawn, english: english?.text ?? null };
     });
     const wd = whyDrawer;
     ok("a drawer says the check's result, the confidence bar the feature acts from with what it applies and how often that is wrong",
       wd.placement !== null && !wd.placement.hidden
         && wd.placement.facts.join("|") === "판정 결과=정확도가 기준에 못 미칩니다|확신도 기준=70% 이상|적용 몫=45%|적용한 답의 오류=66‰|단순 방식의 오류=333‰"
         && wd.summon?.facts.join("|") === "판정 결과=응답률이 기준에 못 미칩니다|확신도 기준=없음 — 확신도가 높은 답이 더 자주 틀림"
-        && wd.routing?.facts.join("|") === "판정 결과=판단 기록이 더 쌓여야 합니다|확신도 기준=없음 — 정확도를 비교할 표본이 더 필요합니다"
+        && wd.stepEffort?.facts.join("|") === "판정 결과=판단 기록이 더 쌓여야 합니다|확신도 기준=없음 — 정확도를 비교할 표본이 더 필요합니다"
         && wd.recall?.facts.join("|") === "판정 결과=자동 적용 대상이 아니라 기록만 합니다"
         && wd.unread?.facts.join("|") === "판정 결과=응답률이 기준에 못 미칩니다|확신도 기준=쓰지 않음 — 확신도와 상관없이 답을 모두 적용합니다"
         && wd.drawn?.facts.join("|") === "판정 결과=응답률이 기준에 못 미칩니다|확신도 기준=80% 이상 — 기록이 가리키지만 아직 쓰지 않음|적용 몫=36%|적용한 답의 오류=40‰|단순 방식의 오류=280‰",
-      JSON.stringify({ placement: wd.placement?.facts, summon: wd.summon?.facts, routing: wd.routing?.facts, recall: wd.recall?.facts,
+      JSON.stringify({ placement: wd.placement?.facts, summon: wd.summon?.facts, stepEffort: wd.stepEffort?.facts, recall: wd.recall?.facts,
         unread: wd.unread?.facts, drawn: wd.drawn?.facts }));
     ok("a drawer says why its week's rows compared nothing, reason by reason — the week's count, its share and today's — each with its bar",
       wd.placement?.head === "비교하지 못한 판단 98건 — 지난 7일, 까닭별"
@@ -1788,7 +1772,7 @@ export async function testJevDashboard(browser, origin, ok) {
       const cell = (id) => view.querySelector(`[data-jev-dash-row="${id}"] [data-jev-cell="rows"]`);
       const count = (id) => box(cell(id).querySelector('[data-jev-fact="today"]')).left;
       const word = cell("recall").querySelector("span.jev-token");
-      const button = cell("routing").querySelector("button.jev-token");
+      const button = cell("step_effort").querySelector("button.jev-token");
       const seen = {
         holderFramed: framed(holder),
         holderGround: getComputedStyle(holder).backgroundColor,
@@ -1797,7 +1781,7 @@ export async function testJevDashboard(browser, origin, ok) {
         partialShown: !partial.hidden,
         partial: [box(partial).left - box(row).left, box(partial).right - box(row).right].map(Math.round),
         word: Math.round(text(word).left - count("recall")),
-        button: Math.round(box(button).left - count("routing")),
+        button: Math.round(box(button).left - count("step_effort")),
       };
       typesafeState = { ...typesafeState, jev: held };
       paintJevSwitches();
@@ -2219,15 +2203,15 @@ export async function testJevConnection(browser, origin, ok) {
     const held = await page.evaluate(async () => {
       const saved = { state: typesafeState, numbers: jevNumbers };
       typesafeState = { ...typesafeState, calibrated: false,
-        switches: typesafeState.switches.map((row) => (row.id === "routing" ? { ...row, providerHoldsBack: true } : row)) };
-      jevNumbers = jevNumbers.map((seat) => (seat.id === "routing" ? { ...seat, applies: false } : seat.id !== "command_guard" ? seat : {
+        switches: typesafeState.switches.map((row) => (row.id === "step_effort" ? { ...row, providerHoldsBack: true } : row)) };
+      jevNumbers = jevNumbers.map((seat) => (seat.id === "step_effort" ? { ...seat, applies: false } : seat.id !== "command_guard" ? seat : {
         ...seat, today: { ...seat.today, rows: 2, answered: 2 }, week: { ...seat.week, rows: 6, answered: 6 },
         askers: [{ agent: "claude", label: "Claude", requests: 6, notes: ["recorded_only"] }],
       }));
       paintJevViews();
       await window.__PAINTED__();
       const view = document.querySelector("#jev-view");
-      const status = view.querySelector('[data-jev-dash-row="routing"] [data-jev-cell="status"]');
+      const status = view.querySelector('[data-jev-dash-row="step_effort"] [data-jev-cell="status"]');
       const seen = { chip: status.querySelector(".jev-chip")?.textContent ?? null, reason: status.querySelector(".jev-status-reason")?.textContent ?? "" };
       view.querySelector('[data-jev-dash-row="command_guard"] .jev-row-open').click();
       await window.__PAINTED__();
@@ -2374,7 +2358,7 @@ export async function testJevDashboardPictures(browser, origin, ok) {
           role: picture("judgment")?.getAttribute("role") ?? null,
           label: picture("judgment")?.getAttribute("aria-label") ?? "",
         },
-        names: Object.fromEntries(["summon", "placement", "routing"].map((id) => [id, jevSeatName(id)])),
+        names: Object.fromEntries(["summon", "placement", "step_effort"].map((id) => [id, jevSeatName(id)])),
       };
     });
     const tk = charts.tokens;
@@ -2400,8 +2384,8 @@ export async function testJevDashboardPictures(browser, origin, ok) {
         && accounting.mixed === "추정 비용 —" && accounting.empty === "요청의 입력 토큰 사용량을 확인하지 못했습니다",
       JSON.stringify(accounting));
     ok("(c) the features waiting on a judgment stand nearest first, each with the samples it has and how many requests remain",
-      jd.kind === "judgment" && jd.rows.join(",") === "placement,summon,routing"
-        && jd.names.join("|") === ["placement", "summon", "routing"].map((id) => charts.names[id]).join("|")
+      jd.kind === "judgment" && jd.rows.join(",") === "placement,summon,step_effort"
+        && jd.names.join("|") === ["placement", "summon", "step_effort"].map((id) => charts.names[id]).join("|")
         && jd.owed.join("|") === "다음 판정까지 5건|다음 판정까지 10건|판정까지 38건"
         && jd.bars === "25/25,34/34,35/73" && jd.figure === "3"
         && jd.table.map((row) => row.slice(1).join(" ")).join("|") === "25/25 5|34/34 10|35/73 38",
@@ -2438,13 +2422,13 @@ export async function testJevDashboardPictures(browser, origin, ok) {
         return seen;
       };
       const seen = {};
-      for (const id of ["summon", "placement", "routing", "recall", "notify", "browser"]) seen[id] = await of(id);
+      for (const id of ["summon", "placement", "step_effort", "recall", "notify", "browser"]) seen[id] = await of(id);
       return seen;
     });
     ok("(a) each feature's week is a strip of days — asked or not, graded or not, beaten by the simplest method or not — ending where it stands now",
       rows.summon.states === "idle,measured,measured,measured,idle,measured,behind" && rows.summon.now === "recording"
         && rows.placement.states === "idle,idle,idle,idle,behind,behind,measured" && rows.placement.now === "recording"
-        && rows.routing.states === "recorded,recorded,thin,recorded,recorded,recorded,recorded" && rows.routing.now === "applying"
+        && rows.step_effort.states === "recorded,recorded,thin,recorded,recorded,recorded,recorded" && rows.step_effort.now === "applying"
         && rows.recall.states === Array(7).fill("recorded").join(",")
         && rows.notify.states === "idle,idle,idle,idle,idle,idle,recorded" && rows.notify.now === "blocked"
         && rows.summon.stripLabel.includes("단순 방식이 같거나 나음") && rows.summon.stripLabel.includes("지금 켜짐")
@@ -2457,17 +2441,17 @@ export async function testJevDashboardPictures(browser, origin, ok) {
         agreement: [null, 0.75, 0.875, 0.625, null, 1, 0.875],
       }) && JSON.stringify(rows.placement.trend?.baseline) === JSON.stringify([null, null, null, null, 0.714, 0.571, 0.571])
         && rows.summon.short === null && rows.summon.legend
-        && JSON.stringify(rows.routing.trend?.agreement) === JSON.stringify([null, null, 1, null, null, null, null]) && rows.routing.short === "1일치만 있음"
+        && JSON.stringify(rows.step_effort.trend?.agreement) === JSON.stringify([null, null, 1, null, null, null, null]) && rows.step_effort.short === "1일치만 있음"
         && rows.recall.trend === null && rows.recall.short === "비교한 판단 없음" && !rows.recall.legend
         && rows.summon.trendLabel.includes("75%") && rows.summon.trendLabel.includes("88%"),
-      JSON.stringify({ summon: rows.summon.trend, placement: rows.placement.trend, routing: [rows.routing.trend, rows.routing.short],
+      JSON.stringify({ summon: rows.summon.trend, placement: rows.placement.trend, stepEffort: [rows.step_effort.trend, rows.step_effort.short],
         recall: [rows.recall.trend, rows.recall.short], label: rows.summon.trendLabel }));
     ok("(d) the latency picture carries each day's typical and slow answer, drawn from three days that answered",
       JSON.stringify(rows.summon.latency) === JSON.stringify({ p50: [null, 210, 220, 230, null, 250, 260], p95: [null, 420, 440, 460, null, 500, 520] })
-        && JSON.stringify(rows.routing.latency?.p50) === JSON.stringify([200, 210, 220, 230, 240, 250, 260])
+        && JSON.stringify(rows.step_effort.latency?.p50) === JSON.stringify([200, 210, 220, 230, 240, 250, 260])
         && rows.browser.latency === null && rows.notify.latency === null
         && rows.summon.latencyLabel.includes("230 · 460 ms"),
-      JSON.stringify({ summon: rows.summon.latency, routing: rows.routing.latency, label: rows.summon.latencyLabel }));
+      JSON.stringify({ summon: rows.summon.latency, stepEffort: rows.step_effort.latency, label: rows.summon.latencyLabel }));
 
     // Every picture is named for a screen reader, with its numbers; a chart
     // over the table has a table of the same numbers behind it.
@@ -2504,9 +2488,9 @@ export async function testJevDashboardPictures(browser, origin, ok) {
       colours[theme] = await page.evaluate(async () => {
         const view = document.querySelector("#jev-view");
         // A drawer draws one feature's week: summon's has graded days, a day
-        // measured and one behind; routing's a thin day and recorded ones.
+        // measured and one behind; the step effort's a thin day and recorded ones.
         const drawn = new Map();
-        for (const id of ["summon", "routing"]) {
+        for (const id of ["summon", "step_effort"]) {
           view.querySelector(`[data-jev-dash-row="${id}"] .jev-row-open`).click();
           await window.__PAINTED__();
           for (const selector of ['[data-jev-picture="trend"] [data-line="agreement"]', '[data-jev-picture="trend"] [data-line="band"]',
@@ -2623,7 +2607,7 @@ export async function testJevDashboardPictures(browser, origin, ok) {
       const same = await watch(null);
       const answer = await watch(() => fresh(() => null));
       const one = await watch(() => fresh((seat) => (seat.id === "recall" ? { ...seat, week: { ...seat.week, rows: seat.week.rows + 1 } } : null)));
-      const tokens = await watch(() => fresh((seat) => (seat.id === "routing"
+      const tokens = await watch(() => fresh((seat) => (seat.id === "step_effort"
         ? { ...seat, days: seat.days.map((day, at) => (at === 6 ? { ...day, tally: { ...day.tally, inputTokens: day.tally.inputTokens + 500 } } : day)) }
         : null)));
       // The reasons a feature's week compared nothing (t-9935): one more
@@ -2655,7 +2639,7 @@ export async function testJevDashboardPictures(browser, origin, ok) {
       redrawn.same.rows.length === 0 && redrawn.same.charts.length === 0
         && redrawn.answer.rows.length === 0 && redrawn.answer.charts.length === 0
         && redrawn.one.rows.join(",") === "recall" && redrawn.one.charts.length === 0
-        && redrawn.tokens.rows.join(",") === "routing" && redrawn.tokens.charts.join(",") === "tokens",
+        && redrawn.tokens.rows.join(",") === "step_effort" && redrawn.tokens.charts.join(",") === "tokens",
       JSON.stringify(redrawn));
     ok("a reason that moved draws its feature's row again, which says so, and the same reasons draw nothing; today's move only the open drawer",
       redrawn.reason.rows.join(",") === "placement" && redrawn.reason.charts.length === 0
@@ -2908,9 +2892,9 @@ export async function testJevDashboardScope(browser, origin, ok) {
           choices: [...view().querySelectorAll("[data-jev-scope-choice]")]
             .map((one) => `${one.dataset.jevScopeChoice}:${one.getAttribute("aria-pressed")}`),
           summon: { week: fact("summon", "week"), reach: reachOf("summon") },
-          routing: {
-            week: fact("routing", "week"), reach: reachOf("routing"),
-            across: view().querySelector('[data-jev-dash-row="routing"] [data-jev-across]')?.textContent.trim() ?? null,
+          stepEffort: {
+            week: fact("step_effort", "week"), reach: reachOf("step_effort"),
+            across: view().querySelector('[data-jev-dash-row="step_effort"] [data-jev-across]')?.textContent.trim() ?? null,
           },
           // The charts say what the reading in hand says (t-9633): the days'
           // input tokens all counted, the estimate the strip's bill spread
@@ -2926,8 +2910,8 @@ export async function testJevDashboardScope(browser, origin, ok) {
               cost: tokens?.querySelector(".jev-chart-sub")?.textContent ?? null,
               strip: view().querySelector('[data-jev-stat="cost"] dd')?.textContent ?? null,
               judged: [...view().querySelectorAll('[data-jev-chart="judgment"] [data-jev-judgment]')].map((one) => one.dataset.jevJudgment),
-              routingLatency: view().querySelector('[data-jev-dash-row="routing"] svg[data-jev-picture="latency"]') !== null,
-              routingP50: fact("routing", "p50"),
+              stepEffortLatency: view().querySelector('[data-jev-dash-row="step_effort"] svg[data-jev-picture="latency"]') !== null,
+              stepEffortP50: fact("step_effort", "p50"),
             };
           })(),
           ask: window.__JEV__.asks.at(-1) ?? null,
@@ -2941,7 +2925,7 @@ export async function testJevDashboardScope(browser, origin, ok) {
       view().querySelector('[data-jev-scope-choice="projects"]')?.click();
       // Whether the other scope was asked for and drawn is itself a finding:
       // a dashboard with no switch never asks, and each claim below says so.
-      const drawnAgain = await until(() => window.__JEV__.asks.length > asked && fact("routing", "week") === "70")
+      const drawnAgain = await until(() => window.__JEV__.asks.length > asked && fact("step_effort", "week") === "70")
         .then(() => true, () => false);
       const everywhere = { ...read(), pressed, drawnAgain };
       // A summed feature's drawer (t-9935): its check and its confidence bar
@@ -2978,20 +2962,20 @@ export async function testJevDashboardScope(browser, origin, ok) {
     ok("every project, asked, is summed: the table says in how many projects a feature acts",
       !seen.error && everywhere.ask?.scope === "projects" && everywhere.line?.includes("2") && everywhere.note === null
         && everywhere.choices.join(",") === "workspace:false,projects:true"
-        && everywhere.routing.week === "70" && Boolean(everywhere.routing.across?.includes("2") && everywhere.routing.across?.includes("1")),
+        && everywhere.stepEffort.week === "70" && Boolean(everywhere.stepEffort.across?.includes("2") && everywhere.stepEffort.across?.includes("1")),
       JSON.stringify(seen.error ?? everywhere));
     ok("the charts say what each scope counted: every day's input tokens, the strip's bill, no judgment or latency picture a sum cannot have",
       !seen.error && here.charts.tokens === here.charts.expected && here.charts.tokens > 0
         && everywhere.charts.tokens === everywhere.charts.expected && everywhere.charts.tokens > here.charts.tokens
         && Boolean(here.charts.cost?.includes(here.charts.strip)) && Boolean(everywhere.charts.cost?.includes(everywhere.charts.strip))
         && here.charts.strip !== everywhere.charts.strip
-        && everywhere.charts.judged.join(",") === "placement,summon" && !everywhere.charts.routingLatency
-        && everywhere.charts.routingP50 === "합산 안 함",
+        && everywhere.charts.judged.join(",") === "placement,summon" && !everywhere.charts.stepEffortLatency
+        && everywhere.charts.stepEffortP50 === "합산 안 함",
       JSON.stringify(seen.error ?? { here: here.charts, everywhere: everywhere.charts }));
     ok("a feature this computer keeps in one place is marked, reads the same in both scopes, and is the only one marked",
       !seen.error && here.summon.reach === "machine" && everywhere.summon.reach === "machine"
-        && here.summon.week === "50" && everywhere.summon.week === "50" && everywhere.routing.reach === null,
-      JSON.stringify(seen.error ?? { here: here.summon, everywhere: everywhere.summon, routing: everywhere.routing.reach }));
+        && here.summon.week === "50" && everywhere.summon.week === "50" && everywhere.stepEffort.reach === null,
+      JSON.stringify(seen.error ?? { here: here.summon, everywhere: everywhere.summon, stepEffort: everywhere.stepEffort.reach }));
     ok("a summed feature's drawer says its check and its bar are each project's own, and adds up why its rows compared nothing",
       !seen.error && everywhere.drawer !== null && everywhere.drawer.facts.join("|") === "판정 결과=—|확신도 기준=—"
         && everywhere.drawer.tips.length === 2 && everywhere.drawer.tips.every((tip) => tip.includes("프로젝트"))
@@ -3024,7 +3008,7 @@ export async function testJevDashboardResting(browser, origin, ok) {
       const untilMs = Date.now() + 20 * 60_000;
       const rests = {
         recall: { untilMs, cause: "timeout", unanswered: count },
-        routing: { untilMs, cause: "waiting", unanswered: null },
+        step_effort: { untilMs, cause: "waiting", unanswered: null },
         placement: { untilMs: Date.now() - 1_000, cause: "timeout", unanswered: count },
       };
       window.__ANSWER__.jev_summary = (args) => {
@@ -3062,23 +3046,23 @@ export async function testJevDashboardResting(browser, origin, ok) {
         };
       };
       return {
-        recall: restOf("recall"), routing: restOf("routing"), placement: restOf("placement"),
+        recall: restOf("recall"), stepEffort: restOf("step_effort"), placement: restOf("placement"),
         time, waitTone, count: jevCount(count), word: t("jev.token.resting", "쉬는 중"),
         timeout: t("jev.rest.cause.timeout", "시간 초과"), waiting: t("jev.rest.cause.waiting", "서버가 기다려 달라고 했습니다"),
       };
     }, unanswered).catch((error) => ({ error: String(error) }));
-    const { recall, routing, placement } = seen;
+    const { recall, stepEffort, placement } = seen;
     ok("a resting feature says until when, why and after how many unanswered requests, beside the rest's own chip",
       !seen.error && recall.chip === seen.word && Boolean(recall.sentence?.includes(seen.time))
         && recall.sentence.includes(seen.timeout) && recall.numbers.join(",") === seen.count,
       JSON.stringify(seen.error ?? { recall, time: seen.time, cause: seen.timeout, count: seen.count }));
     ok("a feature its server asked to wait says until when and why, and counts nothing",
-      !seen.error && routing.chip === seen.word && Boolean(routing.sentence?.includes(seen.time))
-        && routing.sentence.includes(seen.waiting) && routing.numbers.length === 0,
-      JSON.stringify(seen.error ?? { routing, time: seen.time, cause: seen.waiting }));
+      !seen.error && stepEffort.chip === seen.word && Boolean(stepEffort.sentence?.includes(seen.time))
+        && stepEffort.sentence.includes(seen.waiting) && stepEffort.numbers.length === 0,
+      JSON.stringify(seen.error ?? { stepEffort, time: seen.time, cause: seen.waiting }));
     ok("a resting feature's chip takes a wait's tone",
-      !seen.error && Boolean(seen.waitTone) && recall.tone === seen.waitTone && routing.tone === seen.waitTone,
-      JSON.stringify(seen.error ?? { recall: recall.tone, routing: routing.tone, wait: seen.waitTone }));
+      !seen.error && Boolean(seen.waitTone) && recall.tone === seen.waitTone && stepEffort.tone === seen.waitTone,
+      JSON.stringify(seen.error ?? { recall: recall.tone, stepEffort: stepEffort.tone, wait: seen.waitTone }));
     ok("a feature whose rest has passed shows neither the chip nor the sentence",
       !seen.error && placement.chip === null && placement.sentence === null,
       JSON.stringify(seen.error ?? placement));
@@ -3101,7 +3085,7 @@ async function testJevReview(page, ok) {
       };
       tick();
     });
-    const sample = (id, words) => ({ case: { id, seat: "routing", rubricVersion: 1, model: "jev-test",
+    const sample = (id, words) => ({ case: { id, seat: "step_effort", rubricVersion: 1, model: "jev-test",
       request: { state: words, questions: { q: { type: "noul" } } }, answers: { q: { type: "noul", noul: 0.5 } } },
       reason: "uncertain", remaining: ["q"] });
     const answer = (id, words) => ({ enabled: true, samples: [sample(id, words)], total: 1, capacity: 512, invalid: 0 });
@@ -3110,7 +3094,7 @@ async function testJevReview(page, ok) {
     const outcomes = [];
     window.__ANSWER__.jev_review_outcome = (args) => { outcomes.push(args); return new Promise((resolve) => { finishOutcome = resolve; }); };
     jevToggleDrawer(view, null);
-    jevToggleDrawer(view, "routing");
+    jevToggleDrawer(view, "step_effort");
     const drawer = view.querySelector(".jev-drawer");
     const noCallsFromPainting = calls.length === 0;
     await jevLoadReviews(drawer);
@@ -3162,7 +3146,7 @@ async function testJevReview(page, ok) {
       rolledBack: checkbox.checked && !checkbox.disabled, outcomes };
   }).catch((error) => ({ error: String(error) }));
   ok("Jev review reads local evidence only after an explicit load", !seen.error && seen.noCallsFromPainting
-    && seen.calls.length === 1 && seen.calls[0].seat === "routing", JSON.stringify(seen));
+    && seen.calls.length === 1 && seen.calls[0].seat === "step_effort", JSON.stringify(seen));
   ok("a Jev review needs evidence and prevents duplicate writes while saving", !seen.error && seen.emptyHeld && seen.pendingHeld,
     JSON.stringify(seen));
   ok("Jev source text is inert and an outcome stays with the displayed case after navigation", !seen.error && seen.safeText

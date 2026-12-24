@@ -284,7 +284,7 @@ fn parses_workspace_rewind_commands() {
 /// modifiers are prepended so the host's leading-flag parser still consumes them.
 #[test]
 fn loop_recipe_presets_expand_to_recurring_loops() {
-    // ci → every 5m, template mentions CI + the digest channel + overnight protocol.
+    // ci → every 5m, template mentions CI + the overnight protocol.
     let ci = SlashCommand::parse("/loop ci")
         .expect("parse should succeed")
         .expect("slash command expected");
@@ -296,10 +296,6 @@ fn loop_recipe_presets_expand_to_recurring_loops() {
     };
     assert_eq!(every.duration, Duration::from_secs(300), "ci runs every 5m");
     assert!(prompt.contains("gh run list"), "ci template drives the CI check");
-    assert!(
-        prompt.contains("channel: \"digest\""),
-        "ci records into the digest channel"
-    );
     assert!(
         prompt.contains("send_to_user"),
         "the overnight protocol footer is appended"

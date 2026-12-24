@@ -310,13 +310,12 @@ pub fn start(local_data_root: &Path) -> Option<HookBridgeReceivers> {
      * actually offered a route is the catalog's measured answer, asked at the
      * moment of the knock. */
     let state = state.with_artifacts(std::sync::Arc::new(crate::artifact_runtime::ArtifactDoor));
-    // What the file pick seat says at a turn's start, where it acts for a
-    // summoned worker's pane, and its answer to the agent's own
-    // `zerocode-find` (t-14869).
+    // What a turn's start and a tool's boundary are told, and the answer to
+    // the agent's own `zerocode-find` (t-14869).
     let state = state
         .with_turn_brief(std::sync::Arc::new(crate::pane_guard::PaneBrief))
         .with_boundary_lines(std::sync::Arc::new(crate::pane_guard::PaneBoundaryLines))
-        .with_file_find(std::sync::Arc::new(crate::pane_guard::PaneFind));
+        .with_file_find(std::sync::Arc::new(crate::project_search::ProjectFind));
     let state = state.with_pointer_mailbox(crate::orchestration_pointer_mailbox::mailbox());
     // A pane's command that would signal the window or another pane is
     // refused in its own pre-tool hook's reply (t-80602): the window says
@@ -1096,8 +1095,8 @@ pub(crate) fn write_shim_dir(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&artifact, std::fs::Permissions::from_mode(0o755))?;
     }
-    // The file pick seat, called by the agent itself (t-14869): the bridge's
-    // own token, like the artifact door's.
+    // The search an agent calls itself (t-14869): the bridge's own token,
+    // like the artifact door's.
     let find = dir.join(zerocode_core::file_find::SHIM);
     std::fs::write(
         &find,
@@ -5944,14 +5943,18 @@ pub(crate) mod tests {
                 hook_token_door || powershell.contains(&format!("$tokenFile = $env:{file_var}")),
                 "{door}.ps1 does not read its private token file"
             );
-            // The asking pane and its folder ride the artifact and find
-            // doors' argv, as their POSIX twins send them; no other door
-            // names either.
-            let names_its_pane = powershell.contains("@('--pane', $env:ZEROCODE_PANE_KEY)")
-                && powershell.contains("@('--cwd', (Get-Location).Path)");
+            // The asking folder rides the artifact and find doors' argv and
+            // the asking pane the artifact door's, as their POSIX twins send
+            // them; no other door names either.
             assert_eq!(
-                names_its_pane, hook_token_door,
-                "{door}.ps1 pane and folder:\n{powershell}"
+                powershell.contains("@('--cwd', (Get-Location).Path)"),
+                hook_token_door,
+                "{door}.ps1 folder:\n{powershell}"
+            );
+            assert_eq!(
+                powershell.contains("@('--pane', $env:ZEROCODE_PANE_KEY)"),
+                door == "zerocode-artifact",
+                "{door}.ps1 pane:\n{powershell}"
             );
             let route = if door == "zerocode-browser" {
                 "/browser"

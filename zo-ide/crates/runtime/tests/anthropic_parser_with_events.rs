@@ -4,15 +4,9 @@
 //!
 //! 1. A `RenderBlock` stream **byte-equivalent** to the existing
 //!    `parse_source` path (the TUI feel is unchanged).
-//! 2. An `AssistantEvent` sequence matching what the legacy
-//!    `zo_cli::main::AnthropicRuntimeClient::stream`
-//!    collector builds from the same SSE frames, so that
+//! 2. The `AssistantEvent` sequence
 //!    `ConversationRuntime::run_turn_streaming`'s bookkeeping path
-//!    (`build_assistant_message`) remains byte-equivalent when L7c-2
-//!    swaps it onto this helper.
-//!
-//! This is the guardrail Lead attached to the L7c-1b sub-commit in
-//! `.zo/tasks/L7c-tui-integration.md`.
+//!    (`build_assistant_message`) reads.
 
 // Every test opens with the trace-root call, ahead of the test's own local items.
 #![allow(clippy::items_after_statements)]

@@ -98,15 +98,15 @@ use zerocode_core::jev::tool_guard::{
 #[cfg(test)]
 use zerocode_core::jev::COMMAND_GUARD_REGRET_TURNS;
 use zerocode_core::jev::{
-    digest_of, fingerprint_of, promote, JevMode, JevUse, COMMAND_GUARD, COMMAND_GUARD_APPLY_DEADLINE_MS,
-    COMMAND_GUARD_FLAG_FLOOR_PERMILLE, ROUTE_USE_APPLIED, ROUTE_USE_FALLBACK, TOOL_TEXT_GUARD,
+    digest_of, fingerprint_of, promote, task_fingerprint, JevMode, JevUse, COMMAND_GUARD,
+    COMMAND_GUARD_APPLY_DEADLINE_MS, COMMAND_GUARD_FLAG_FLOOR_PERMILLE, ROUTE_USE_APPLIED, ROUTE_USE_FALLBACK,
+    TOOL_TEXT_GUARD,
     TOOL_TEXT_GUARD_APPLY_DEADLINE_MS, TOOL_TEXT_INSTRUCTED_FLOOR_PERMILLE,
 };
 
 use super::jev_gate::{self, detach, JevDoor};
-use super::probe_exec::task_fingerprint;
 use super::settings::{jev_command_guard_mode_from, jev_tool_text_guard_mode_from};
-use super::shadow_ledger::{append_shadow_row, SHADOW_LEDGER_MAX_BYTES};
+use super::shadow_ledger::{append_shadow_row, now_ms, unix_millis, SHADOW_LEDGER_MAX_BYTES};
 
 /// Outcome of a row whose question answered and checked out — the door's
 /// word, because the one counter every seat shares reads it.
@@ -412,7 +412,7 @@ fn refresh_standing(seat: &JevUse, ledger: &Path) {
 fn write_row<R: Serialize + Send + 'static>(ledger: PathBuf, seat: &'static JevUse, row: R) {
     drop(tokio::task::spawn_blocking(move || {
         let _ = append_shadow_row(&ledger, &row, SHADOW_LEDGER_MAX_BYTES);
-        let _ = super::shadow_ledger::judge_seat_ledger(seat, &ledger, super::decision_shadow::now_ms());
+        let _ = super::shadow_ledger::judge_seat_ledger(seat, &ledger, now_ms());
         refresh_standing(seat, &ledger);
     }));
 }
@@ -502,7 +502,7 @@ fn guard_command(project: &Path, ask: CommandAsk) {
         shelve(book.entry(project.to_path_buf()).or_default(), waiting);
     }
     let row = CommandGuardRow {
-        at: super::decision_shadow::unix_millis(),
+        at: unix_millis(),
         attempt: Some(ask.attempt.trim())
             .filter(|attempt| !attempt.is_empty())
             .map(str::to_string),
@@ -627,7 +627,7 @@ fn settle_command(project: &Path, ledger: &Path, judged: u64, verdict: Verdict, 
 }
 
 fn write_command_labels(ledger: &Path, done: Vec<CommandWaiting>) -> usize {
-    let at = super::decision_shadow::unix_millis();
+    let at = unix_millis();
     let rows: Vec<CommandGuardLabelRow> = done.into_iter().filter_map(|one| one.label(at)).collect();
     write_labels(ledger, COMMAND.seat, &rows)
 }
@@ -642,7 +642,7 @@ fn write_labels<R: Serialize>(ledger: &Path, seat: &JevUse, rows: &[R]) -> usize
         .iter()
         .filter(|row| append_shadow_row(ledger, row, SHADOW_LEDGER_MAX_BYTES).is_ok())
         .count();
-    let _ = super::shadow_ledger::judge_seat_ledger(seat, ledger, super::decision_shadow::now_ms());
+    let _ = super::shadow_ledger::judge_seat_ledger(seat, ledger, now_ms());
     refresh_standing(seat, ledger);
     written
 }
@@ -780,7 +780,7 @@ async fn judge_text(project: PathBuf, ledger: PathBuf, ask: TextAsk, judged: u64
     let confidence = asked.answers.as_ref().and_then(confidence_of);
     settle_text(&project, &ledger, judged, verdict, confidence, asked.applied);
     let row = ToolTextGuardRow {
-        at: super::decision_shadow::unix_millis(),
+        at: unix_millis(),
         attempt: Some(ask.attempt.trim())
             .filter(|attempt| !attempt.is_empty())
             .map(str::to_string),
@@ -836,7 +836,7 @@ fn settle_text(project: &Path, ledger: &Path, judged: u64, verdict: Verdict, con
 }
 
 fn write_text_labels(ledger: &Path, done: Vec<TextWaiting>) -> usize {
-    let at = super::decision_shadow::unix_millis();
+    let at = unix_millis();
     let rows: Vec<ToolTextGuardLabelRow> = done.into_iter().filter_map(|one| one.label(at)).collect();
     write_labels(ledger, TEXT.seat, &rows)
 }

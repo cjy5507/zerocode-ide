@@ -39,7 +39,7 @@ fn screen_press_confidence_is_distinct_from_the_promotion_answer_rate() {
             );
         }
     }
-    assert!(!ROUTING.permits_press(1.0, crate::guarded::ControlKind::Plain));
+    assert!(!RECALL.permits_press(1.0, crate::guarded::ControlKind::Plain));
 }
 
 /// A control a press cannot take back asks nine in ten of every screen seat,
@@ -61,7 +61,7 @@ fn a_destructive_control_asks_nine_in_ten_of_every_screen_seat() {
         );
         assert!(seat.permits_press(destructive, Destructive), "{}", seat.id);
     }
-    assert!(!ROUTING.permits_press(1.0, Destructive));
+    assert!(!RECALL.permits_press(1.0, Destructive));
 }
 
 #[test]
@@ -120,9 +120,9 @@ fn every_screen_seat_rises_on_the_lines_the_wave_wrote_down() {
     assert_eq!(SCREEN_ANSWER_FLOOR_PERMILLE, 900);
     assert_eq!(SCREEN_AGREEMENT_FLOOR_PERMILLE, 800);
     assert_eq!(SCREEN_APPLY_DEADLINE_MS, 1_500);
-    // Nine in ten is a line thirty-five walks can clear — the routing seat's
-    // 73 is its own floor's window, not this one's — and the agreement is
-    // read over the judgment's own cadence of twenty comparisons.
+    // Nine in ten is a line thirty-five walks can clear — the 950‰ line's 73
+    // is its own window, not this one's — and the agreement is read over the
+    // judgment's own cadence of twenty comparisons.
     assert_eq!(
         summary::rows_that_can_clear(SCREEN_ANSWER_FLOOR_PERMILLE),
         35
@@ -178,8 +178,9 @@ fn every_use_is_off_until_a_person_says_otherwise() {
             row.id
         );
     }
-    let set = fixtures::selected(json!({ SMART_SETTINGS_KEY: { ROUTING.setting: "shadow" } }));
-    assert_eq!(ROUTING.mode_in(&set), JevMode::Shadow);
+    let set =
+        fixtures::selected(json!({ SMART_SETTINGS_KEY: { ZO_STEP_EFFORT.setting: "shadow" } }));
+    assert_eq!(ZO_STEP_EFFORT.mode_in(&set), JevMode::Shadow);
     assert_eq!(
         RECALL.mode_in(&set),
         JevMode::Off,
@@ -557,9 +558,7 @@ fn every_seat_waits_for_a_window_of_marks_whatever_kind_they_are() {
             PLACEMENT.id,
             SUMMON_DIFFICULTY.id,
             SUMMON_MODEL.id,
-            COMPACTION.id,
             CLAIM.id,
-            FILE_PICK.id,
             COMMAND_GUARD.id,
             TOOL_TEXT_GUARD.id,
             REFLEX_DECIDE.id,
@@ -694,9 +693,13 @@ fn uses_are_told_apart_by_every_name_they_answer_to() {
 
 #[test]
 fn a_writer_takes_exactly_the_words_a_use_offers() {
-    assert_eq!(ROUTING.offered("shadow"), Some(JevMode::Shadow));
-    assert_eq!(ROUTING.offered("auto"), Some(JevMode::Auto));
-    assert_eq!(ROUTING.offered("Shadow"), None, "a writer spells the word");
+    assert_eq!(ZO_STEP_EFFORT.offered("shadow"), Some(JevMode::Shadow));
+    assert_eq!(ZO_STEP_EFFORT.offered("auto"), Some(JevMode::Auto));
+    assert_eq!(
+        ZO_STEP_EFFORT.offered("Shadow"),
+        None,
+        "a writer spells the word"
+    );
     assert_eq!(RECALL.offered("on"), Some(JevMode::On));
     assert_eq!(BROWSER.offered("actual"), None);
 }
@@ -709,7 +712,6 @@ fn the_builders_cut_at_the_tables_caps() {
         SCREEN_CANDIDATE_CAP
     );
     let caps = |row: &JevUse| -> Vec<Cap> { row.sends.iter().map(|sent| sent.cap).collect() };
-    assert!(caps(&ROUTING).contains(&Cap::Chars(ROUTING_TASK_CHAR_CAP)));
     assert!(caps(&RECALL).contains(&Cap::Chars(RECALL_REQUEST_CHAR_CAP)));
     assert!(caps(&RECALL).contains(&Cap::Items(RECALL_NOTE_CAP)));
     assert!(caps(&RECALL).contains(&Cap::Bytes(RECALL_SUMMARY_BYTE_CAP)));
@@ -722,7 +724,7 @@ fn the_builders_cut_at_the_tables_caps() {
     assert!(caps(&SKILLS).contains(&Cap::Items(SKILL_SUGGESTION_CATALOG_CAP)));
     assert!(caps(&SKILLS).contains(&Cap::Items(SKILL_SUGGESTION_SHORTLIST)));
     assert!(caps(&SKILLS).contains(&Cap::Chars(SKILL_DESCRIPTION_CHAR_CAP)));
-    assert!(caps(&ZO_STEP_EFFORT).contains(&Cap::Chars(ROUTING_TASK_CHAR_CAP)));
+    assert!(caps(&ZO_STEP_EFFORT).contains(&Cap::Chars(TASK_CHAR_CAP)));
 }
 
 /// The second pass sends a bounded instruction excerpt for three candidates.
@@ -824,45 +826,22 @@ fn the_skill_seat_rises_on_its_own_lines() {
     }
 }
 
-/// The routing seat sends the head of the task under its cap, by the
-/// pointer the catalog's own state key makes, and the facts code wrote whole
-/// (t-6346) — the door cuts a string only where a pointer names it.
+/// The step governor's seat sends the head of a turn, rises on its own
+/// progress marks, and offers every word — a seat whose answer moves a
+/// request field is one a person can switch on and one evidence can raise
+/// (docs/design/zo-step-effort-governor-20260921.md §5).
 #[test]
-fn the_routing_seat_sends_the_task_under_its_cap_and_its_facts_whole() {
-    use crate::jev::questions::{ROUTING_STATE_FACTS, ROUTING_STATE_TASK};
-    let sent: Vec<(&str, Cap)> = ROUTING
-        .sends
-        .iter()
-        .map(|sent| (sent.at, sent.cap))
-        .collect();
-    let task = format!("/state/{ROUTING_STATE_TASK}");
-    let facts = format!("/state/{ROUTING_STATE_FACTS}");
-    assert_eq!(
-        sent,
-        vec![
-            (task.as_str(), Cap::Chars(ROUTING_TASK_CHAR_CAP)),
-            (facts.as_str(), Cap::Uncut),
-        ]
-    );
-}
-
-/// The step governor's seat sends the same head of a turn the routing seat
-/// sends, rises on its own progress marks, and offers every word — a seat
-/// whose answer moves a request field is one a person can switch on and one
-/// evidence can raise (docs/design/zo-step-effort-governor-20260921.md §5).
-#[test]
-fn the_step_effort_seat_reads_the_turn_like_routing_and_rises_on_its_own_marks() {
+fn the_step_effort_seat_sends_the_turns_head_and_rises_on_its_own_marks() {
     assert_eq!(jev_use("step_effort"), Some(&ZO_STEP_EFFORT));
-    // The same head of the turn under the same key and cap as the routing
-    // seat's, and the step's counts as fields of their own beside it — the
-    // step and a count line once rode after the words as prose, where the
-    // cut of a long turn took them (t-10010).
+    // The head of the turn, and the step's counts as fields of their own
+    // beside it — the step and a count line once rode after the words as
+    // prose, where the cut of a long turn took them (t-10010).
     assert_eq!(
         ZO_STEP_EFFORT.sends,
         &[
             Sent {
                 at: "/state/task",
-                cap: Cap::Chars(ROUTING_TASK_CHAR_CAP),
+                cap: Cap::Chars(TASK_CHAR_CAP),
             },
             Sent {
                 at: "/state/step",
@@ -874,24 +853,11 @@ fn the_step_effort_seat_reads_the_turn_like_routing_and_rises_on_its_own_marks()
             },
         ]
     );
-    assert_eq!(
-        ZO_STEP_EFFORT.sends[0], ROUTING.sends[0],
-        "the turn's words go under the routing seat's own pointer and cap"
-    );
-    assert!(
-        ROUTING
-            .sends
-            .iter()
-            .any(|sent| sent.cap == Cap::Chars(ROUTING_TASK_CHAR_CAP))
-    );
     const { assert!(ZO_STEP_EFFORT.promotes) };
-    assert_eq!(
-        ZO_STEP_EFFORT.answer_floor_permille,
-        ROUTING.answer_floor_permille
-    );
+    assert_eq!(ZO_STEP_EFFORT.answer_floor_permille, Some(950));
     assert_eq!(
         ZO_STEP_EFFORT.agreement_floor_permille,
-        ROUTING.agreement_floor_permille
+        Some(ZO_STEP_EFFORT_AGREEMENT_FLOOR_PERMILLE)
     );
     assert_eq!(
         ZO_STEP_EFFORT.apply_deadline_ms,
@@ -911,73 +877,6 @@ fn the_step_effort_seat_reads_the_turn_like_routing_and_rises_on_its_own_marks()
     assert!(
         !ZO_STEP_EFFORT.permits_press(1.0, crate::guarded::ControlKind::Plain),
         "a step judgment presses nothing"
-    );
-}
-
-/// A tool result about to be summarized away is kept or dropped on the
-/// remaining work, not on its age: the seat sends the goal, the newest words
-/// and each block's head, answers a closed keep/drop, drops only past its
-/// own lean, and rises on the hindsight of the turns after — a dropped block
-/// read again inside the window is the regret its label records.
-#[test]
-fn the_compaction_seat_drops_by_relevance_and_rises_on_its_regret_marks() {
-    assert_eq!(jev_use("compaction"), Some(&COMPACTION));
-    let sent: Vec<&str> = COMPACTION.sends.iter().map(|sent| sent.at).collect();
-    assert_eq!(
-        sent,
-        [
-            "/state/goal",
-            "/state/recent",
-            "/state/blocks",
-            "/state/blocks/*/tool",
-            "/state/blocks/*/input",
-            "/state/blocks/*/head",
-        ],
-        "heads only: a body never leaves, and the tail is not asked about"
-    );
-    let caps = |row: &JevUse| -> Vec<Cap> { row.sends.iter().map(|sent| sent.cap).collect() };
-    assert!(caps(&COMPACTION).contains(&Cap::Chars(COMPACTION_GOAL_CHAR_CAP)));
-    assert!(caps(&COMPACTION).contains(&Cap::Items(COMPACTION_SHARD_TARGET)));
-    assert!(caps(&COMPACTION).contains(&Cap::Bytes(COMPACTION_BLOCK_HEAD_BYTE_CAP)));
-    assert!(caps(&COMPACTION).contains(&Cap::Chars(COMPACTION_INPUT_CHAR_CAP)));
-
-    const { assert!(COMPACTION.promotes) };
-    assert_eq!(COMPACTION.agreement_kind, AgreementKind::Hindsight);
-    assert_eq!(
-        COMPACTION.answer_floor_permille,
-        Some(COMPACTION_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        COMPACTION.agreement_floor_permille,
-        Some(COMPACTION_AGREEMENT_FLOOR_PERMILLE)
-    );
-    assert_eq!(
-        COMPACTION.apply_deadline_ms,
-        Some(COMPACTION_APPLY_DEADLINE_MS),
-        "the one wall the whole batch waits is the row's"
-    );
-    // A miss costs nothing, so the seat waits longer than a turn's route
-    // and shorter than a summons: it sits beside a summary round-trip.
-    const { assert!(COMPACTION_APPLY_DEADLINE_MS > ROUTING_APPLY_DEADLINE_MS) };
-    const { assert!(COMPACTION_APPLY_DEADLINE_MS < SUMMON_APPLY_DEADLINE_MS) };
-
-    assert_eq!(COMPACTION_OPTIONS, [COMPACTION_KEEP, COMPACTION_DROP]);
-    assert_ne!(COMPACTION_KEEP, COMPACTION_DROP);
-    // The drop lean is a lean: over one half, under certainty.
-    const { assert!(COMPACTION_DROP_FLOOR_PERMILLE > 500 && COMPACTION_DROP_FLOOR_PERMILLE < 1_000) };
-    const { assert!(COMPACTION_REGRET_TURNS > 0) };
-
-    assert!(COMPACTION.mode_of(Some(&json!("on"))).applies());
-    assert!(!COMPACTION.mode_of(Some(&json!("auto"))).applies_with(false));
-    assert!(COMPACTION.mode_of(Some(&json!("auto"))).applies_with(true));
-    assert!(
-        !COMPACTION
-            .mode_of(Some(&json!("shadow")))
-            .applies_with(true)
-    );
-    assert!(
-        !COMPACTION.permits_press(1.0, crate::guarded::ControlKind::Plain),
-        "a compaction judgment presses nothing"
     );
 }
 
@@ -1182,166 +1081,6 @@ fn a_summon_question_sends_the_brief_and_the_task_titles_and_nothing_else() {
     );
 }
 
-/// The classifier's four words are zo's four words, and its absent-key answer
-/// is zo's.
-///
-/// The words live here now because the window puts them on a card; zo's own
-/// enum stays where it routes from. Both read one settings key, so this reads
-/// zo's file and holds the two together — a fifth word, a renamed one, or a
-/// changed default in zo is a red test here rather than a card offering a mode
-/// zo would read as something else.
-#[test]
-fn the_classifier_words_are_the_ones_zo_routes_on() {
-    let policy = include_str!("../../../../zo-ide/crates/runtime/src/model_router/policy.rs");
-    let zo = &policy[policy
-        .find("pub enum RouteAutoClassifierMode {")
-        .expect("zo's classifier enum")..];
-    let zo = &zo[..zo
-        .find("\nimpl RouteAutoClassifierMode")
-        .expect("the enum closes")];
-    for mode in ClassifierMode::ALL {
-        assert!(
-            policy.contains(&format!("value == \"{}\"", mode.key()))
-                || mode == ClassifierMode::Deterministic,
-            "zo does not read `{}`",
-            mode.key()
-        );
-    }
-    // Deterministic is zo's else-branch rather than a compared word, so it is
-    // named by the variant it falls through to.
-    assert!(
-        zo.matches("    Off,").count()
-            + zo.matches("    Deterministic,").count()
-            + zo.matches("    Assisted,").count()
-            + zo.matches("    Probed,").count()
-            == ClassifierMode::ALL.len(),
-        "zo offers a different number of classifier modes:\n{zo}"
-    );
-
-    // Absent means probed — zo's settings reader, not its enum default.
-    let settings =
-        include_str!("../../../../zo-ide/crates/tools/src/misc_tools/smart_router/settings.rs");
-    assert!(
-        settings.contains("None => RouteAutoClassifierMode::Probed"),
-        "zo no longer reads an absent `{CLASSIFIER_SETTING}` as probed"
-    );
-    assert_eq!(ClassifierMode::of(None), ClassifierMode::Probed);
-    assert_eq!(
-        ClassifierMode::of(Some(&json!(" probed "))),
-        ClassifierMode::Probed
-    );
-    // zo compares the trimmed word letter for letter, so another case is a
-    // word it does not route on — and the card must not name a probe zo
-    // never calls (zo's `tools` reads one table both ways).
-    for other_case in [" PROBED ", "Probed", "Off", "Assisted"] {
-        assert_eq!(
-            ClassifierMode::of(Some(&json!(other_case))),
-            ClassifierMode::Deterministic,
-            "zo routes `{other_case}` as the provider-free word, and so must the card"
-        );
-    }
-    assert_eq!(
-        ClassifierMode::of(Some(&json!("surprise"))),
-        ClassifierMode::Deterministic,
-        "a word nobody reads is the provider-free verdict, never the probing one"
-    );
-    assert_eq!(
-        ClassifierMode::of(Some(&json!(true))),
-        ClassifierMode::Deterministic
-    );
-    assert_eq!(
-        ClassifierMode::offered("probed"),
-        Some(ClassifierMode::Probed)
-    );
-    assert_eq!(
-        ClassifierMode::offered("PROBED"),
-        None,
-        "a writer is held to the word"
-    );
-    assert_eq!(
-        ClassifierMode::in_settings(&json!({ "smart": { "autoClassifier": "assisted" } })),
-        ClassifierMode::Assisted
-    );
-}
-
-/// Every word but `off` asks the routing seat; only the probing word calls
-/// the chat probe (t-4727, t-6346).
-///
-/// This is the fact the card has to say out loud, so it is held to zo's
-/// source: the decision shadow is fired from `probe_and_shadow` alone, the
-/// spawn road reads a task whenever automatic routing runs and the seat asks
-/// (`spawn_is_read`), and the probe inside that road waits on `Probed`. If zo
-/// ever gates the judgment on the probe again, the card's notice becomes a lie
-/// and this goes red first.
-#[test]
-fn the_routing_seat_is_asked_under_every_word_but_off() {
-    let probe_exec =
-        include_str!("../../../../zo-ide/crates/tools/src/misc_tools/smart_router/probe_exec.rs");
-    let apply =
-        include_str!("../../../../zo-ide/crates/tools/src/misc_tools/smart_router/apply.rs");
-    let product = |source: &'static str| source.split("#[cfg(test)]").next().unwrap_or(source);
-    assert_eq!(
-        product(probe_exec)
-            .matches("decision_shadow::fire(")
-            .count(),
-        1,
-        "the shadow is fired from more than one place"
-    );
-    assert_eq!(
-        product(probe_exec)
-            .matches("decision_shadow::active_assessments(")
-            .count(),
-        1,
-        "the shadow's active road has more than one entrance"
-    );
-    let reads = &product(apply)[product(apply)
-        .find("fn spawn_is_read(")
-        .expect("the spawn road's one gate")..];
-    let reads = &reads[..reads.find("\n}\n").expect("the gate closes")];
-    assert!(
-        reads.contains("RouteAutoClassifierMode::Off") && reads.contains("asks_here()"),
-        "the spawn road reads a task for the seat under a word other than `off`:\n{reads}"
-    );
-    for entry in ["route_probe_assessment(", "route_probe_assessments("] {
-        for at in product(apply).match_indices(entry).map(|(at, _)| at) {
-            let before = &product(apply)[..at];
-            let gate = before
-                .rfind("spawn_is_read(")
-                .expect("a spawn read with no gate above it");
-            assert!(
-                before.len() - gate < 800,
-                "a `{entry}` call is not under the spawn road's gate"
-            );
-            let admitted = &product(apply)[at..];
-            let admitted = &admitted[..admitted
-                .find(')')
-                .map_or(admitted.len(), |close| close + 200)
-                .min(admitted.len())];
-            assert!(
-                admitted.contains("Admitted::spawn(probes)"),
-                "a spawn read lets the probe run without the probing word"
-            );
-        }
-    }
-    assert!(
-        ClassifierMode::ALL
-            .iter()
-            .filter(|mode| mode.probes())
-            .count()
-            == 1,
-        "more than one word claims to probe"
-    );
-    for mode in ClassifierMode::ALL {
-        assert_eq!(
-            mode.reaches(),
-            mode.runs(),
-            "`{}`: the seat is asked exactly where routing runs",
-            mode.key()
-        );
-    }
-    assert!(ROUTING.modes.iter().copied().any(JevMode::applies));
-}
-
 #[test]
 fn only_auto_changes_its_mind_when_the_judge_speaks() {
     // A person's word is theirs: `on` acts whatever a window says and `off`
@@ -1410,7 +1149,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
             ),
         }
     }
-    assert_eq!(AGENT_TOOL_TEXT_CHAR_CAP, ROUTING_TASK_CHAR_CAP);
+    assert_eq!(AGENT_TOOL_TEXT_CHAR_CAP, TASK_CHAR_CAP);
     // The wire's own ceilings (docs.typesafe.ai: a choice takes up to 255
     // options, a score between two and ten levels), spelled once here.
     assert_eq!(AGENT_TOOL_OPTION_CAP, 255);
@@ -1422,7 +1161,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 27);
+    assert_eq!(JEV_USES.len(), 22);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -1638,43 +1377,6 @@ fn the_branching_seat_forks_a_phone_step_and_rises_on_the_walks_next_step() {
 }
 
 #[test]
-fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
-    use crate::jev::{FILE_PICK, FILE_PICK_ANSWER_FLOOR_PERMILLE, FILE_PICK_MATCH_FLOOR_PERMILLE};
-
-    assert_eq!(jev_use("file_pick"), Some(&FILE_PICK));
-    assert_eq!(FILE_PICK.setting, "jevFilePick");
-    assert_eq!(FILE_PICK.ledger, "file-pick.jsonl");
-    assert!(FILE_PICK.modes.contains(&JevMode::Auto));
-    assert!(jev_use("file_pick").is_some_and(|row| row.promotes));
-    assert_eq!(FILE_PICK.repeat, None);
-    assert_eq!(FILE_PICK.baseline, Baseline::TodaysRule);
-    assert_eq!(FILE_PICK.negatives_wanted, Some(NEGATIVES_WANTED));
-    assert_eq!(
-        FILE_PICK.answer_floor_permille,
-        Some(FILE_PICK_ANSWER_FLOOR_PERMILLE)
-    );
-    assert_eq!(FILE_PICK.agreement_floor_permille, Some(600));
-    assert_eq!(
-        FILE_PICK.confidence_bands,
-        Some(ConfidenceBands::on_a_noul(
-            700,
-            FILE_PICK_MATCH_FLOOR_PERMILLE
-        ))
-    );
-    assert_eq!(FILE_PICK.sends.len(), 4);
-    assert_eq!(FILE_PICK.sends[0].at, "/state/request");
-    assert_eq!(FILE_PICK.sends[0].cap, Cap::Chars(2_000));
-    assert_eq!(FILE_PICK.sends[1].at, "/state/files");
-    assert_eq!(FILE_PICK.sends[1].cap, Cap::Items(30));
-    assert_eq!(FILE_PICK.sends[2].at, "/state/files/*/path");
-    assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
-    assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
-    assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 27);
-    assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
-}
-
-#[test]
 fn completion_claims_are_a_recording_hindsight_seat_with_bounded_evidence() {
     assert_eq!(jev_use("claim"), Some(&CLAIM));
     assert_eq!(CLAIM.setting, "jevClaimCheck");
@@ -1686,7 +1388,7 @@ fn completion_claims_are_a_recording_hindsight_seat_with_bounded_evidence() {
     assert_eq!(CLAIM.sends[0].cap, Cap::Items(CLAIM_LIMIT));
     assert_eq!(CLAIM.sends[1].cap, Cap::Chars(CLAIM_TEXT_CHAR_CAP));
     assert_eq!(CLAIM.sends[2].cap, Cap::Bytes(CLAIM_EVIDENCE_BYTE_CAP));
-    assert_eq!(JEV_USES.get(JEV_USES.len() - 5), Some(&CLAIM));
+    assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&CLAIM));
 }
 
 /// The command guard (t-6348): right before zo runs a shell command, the
@@ -1807,7 +1509,7 @@ fn the_tool_text_guard_sends_a_block_head_and_its_source_and_rises_on_hindsight(
     for (sent, key) in TOOL_TEXT_GUARD.sends.iter().zip(TOOL_TEXT_GUARD_STATE_KEYS) {
         assert_eq!(sent.at, format!("/state/{key}"));
     }
-    assert_eq!(TOOL_TEXT_GUARD_TEXT_CHAR_CAP, ROUTING_TASK_CHAR_CAP);
+    assert_eq!(TOOL_TEXT_GUARD_TEXT_CHAR_CAP, TASK_CHAR_CAP);
     assert_eq!(TOOL_TEXT_GUARD.mode_in(&json!({})), JevMode::Off);
     assert_eq!(JEV_USES.get(JEV_USES.len() - 2), Some(&TOOL_TEXT_GUARD));
 }
@@ -1878,7 +1580,6 @@ fn the_reflex_decision_rises_on_what_the_hand_did_after_it() {
     );
     assert_eq!(REFLEX_DECIDE.request_name, &["run", "decision"]);
     assert_eq!(REFLEX_DECIDE.names, Naming::Request);
-    assert!(REFLEX_DECIDE.label_part.is_empty());
     // Nothing rises unasked: `auto` records until its judge says otherwise.
     assert!(!JevMode::Auto.applies());
     assert!(JevMode::Auto.applies_with(true));
@@ -2356,34 +2057,6 @@ fn an_answer_falls_in_one_band_by_its_confidence() {
     assert_eq!(AGENT_TOOL.band_of(0.99), None);
 }
 
-/// The language column (t-6324 §6-1, t-6346): how much of a request's
-/// letters are Hangul, per thousand — counted by code, so a seat's agreement
-/// can be read apart by language without keeping a word of the text.
-#[test]
-fn a_requests_hangul_share_is_counted_over_its_letters() {
-    assert_eq!(
-        hangul_share_permille("이 함수의 버그를 수정해줘"),
-        Some(1_000)
-    );
-    assert_eq!(hangul_share_permille("fix the bug"), Some(0));
-    assert_eq!(
-        hangul_share_permille("fix 버그"),
-        Some(400),
-        "two of five letters"
-    );
-    assert_eq!(
-        hangul_share_permille("ㄱㄴ ab"),
-        Some(500),
-        "jamo are Hangul too"
-    );
-    assert_eq!(
-        hangul_share_permille("123 !? -"),
-        None,
-        "no letters, no share"
-    );
-    assert_eq!(hangul_share_permille(""), None);
-}
-
 /// A seat that never rises names no apply wall (the column's own contract,
 /// [`JevUse::apply_deadline_ms`]): the wall is the latency line a rising seat
 /// is judged against, and a number nobody is judged on only tells a screen
@@ -2450,12 +2123,6 @@ fn every_seat_names_its_rubric_and_how_its_labels_name_a_request() {
         questions::TOOL_TEXT_GUARD_RUBRIC_VERSION
     );
     assert_eq!(TOOL_TEXT_GUARD.request_name, &["judged"]);
-    assert_eq!(ROUTING.rubric_version, questions::ROUTING_RUBRIC_VERSION);
-    assert_eq!(
-        CHALLENGER.rubric_version,
-        questions::CHALLENGER_RUBRIC_VERSION,
-        "the number the arm stamps on every row that asked"
-    );
     assert_eq!(RECALL.request_name, &["query", "notes"]);
     assert_eq!(
         ZO_STEP_EFFORT.request_name,
@@ -2738,17 +2405,6 @@ fn asked_here(row: &JevUse) -> Option<Vec<Value>> {
                 .questions,
             ]
         }
-        id if id == CHALLENGER.id => vec![
-            challenger::ask(
-                "dp-1",
-                "make the index faster",
-                &challenger::Designs {
-                    incumbent: "cache it",
-                    challenger: "stream it",
-                },
-            )
-            .questions,
-        ],
         // Alone, and with every branch a reading is asked ahead of (t-32797).
         id if id == REFLEX_DECIDE.id => vec![
             reflex_decide::questions(),
@@ -2837,29 +2493,11 @@ fn asked_here(row: &JevUse) -> Option<Vec<Value>> {
 /// table and placed nowhere is red here.
 #[test]
 fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
-    use crate::jev::questions::{self as words, Contrast};
-    let contrast = |option: &Contrast| [option.what, option.not_for];
+    use crate::jev::questions as words;
     for row in &JEV_USES {
         let asked = match asked_here(row) {
             Some(requests) => Asked::Here(requests),
             None => match row.id {
-                id if id == ROUTING.id => Asked::Spelled(
-                    words::ROUTING_COMPLEXITY_LEVELS
-                        .into_iter()
-                        .chain(words::ROUTING_RISK_LEVELS)
-                        .chain(
-                            words::ROUTING_INTENTS
-                                .iter()
-                                .flat_map(|intent| contrast(&intent.option)),
-                        )
-                        .chain(words::ROUTING_REASONING.iter().flat_map(contrast))
-                        .chain(
-                            words::ROUTING_FACTS
-                                .iter()
-                                .flat_map(|fact| [fact.yes, fact.no]),
-                        )
-                        .collect(),
-                ),
                 id if id == SKILL_SUGGESTION.id => Asked::Spelled(vec![
                     words::SKILL_OPTION,
                     words::SKILL_NO_MATCH_CRITERION,
@@ -2880,21 +2518,13 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
                     RECALL.id,
                     SKILLS.id,
                     ZO_STEP_EFFORT.id,
-                    COMPACTION.id,
                     AGENT_TOOL.id,
                     CLAIM.id,
-                    FILE_PICK.id,
                 ]
                 .contains(&id) =>
                 {
                     Asked::InZo
                 }
-                id if id == PROJECT_RULES.id => Asked::Spelled(
-                    super::project_rules::CRITERIA
-                        .iter()
-                        .map(|(_, meaning)| *meaning)
-                        .collect(),
-                ),
                 id => panic!("{id}: a seat the audit places nowhere"),
             },
         };
@@ -2932,18 +2562,14 @@ fn every_seat_offers_no_option_without_the_words_that_say_what_it_means() {
 }
 
 /// What a request's name picks out is the table's to say, seat by seat
-/// (t-6877 round 3, astra R1b): the routing seat's attempt names a turn of
-/// several judgments; the recall, mention and both skills seats name the
+/// (t-6877 round 3, astra R1b): the recall and both skills seats name the
 /// words asked, which the same words asked again carry again — so their
 /// labels name the time of the asking they grade; every other seat's name
-/// is an id its writer made for one request. A label grades a part of its
-/// request only where the request has several — the compaction seat's
-/// dropped blocks — and a part's keys are keys a label row carries.
+/// is an id its writer made for one request.
 #[test]
 fn every_seat_says_what_its_request_name_picks_out() {
     for row in &JEV_USES {
         let expected = match row.id {
-            id if id == ROUTING.id => Naming::Turn,
             id if [RECALL.id, SKILLS.id, SKILL_SUGGESTION.id].contains(&id) => Naming::Words,
             _ => Naming::Request,
         };
@@ -2951,23 +2577,10 @@ fn every_seat_says_what_its_request_name_picks_out() {
         if row.names != Naming::Request {
             assert!(
                 !row.request_name.is_empty(),
-                "{}: a name that picks out words or a turn is carried under some key",
+                "{}: a name that picks out words is carried under some key",
                 row.id
             );
         }
-        for key in row.label_part {
-            assert!(
-                !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric()),
-                "{}: {key:?} is not a key a label row carries",
-                row.id
-            );
-        }
-        let parts: &[&str] = if row.id == COMPACTION.id {
-            &["block"]
-        } else {
-            &[]
-        };
-        assert_eq!(row.label_part, parts, "{}", row.id);
     }
 }
 
@@ -3076,10 +2689,6 @@ fn every_seat_that_guards_is_on_a_short_wall() {
             seat.id
         );
     }
-    // The one seat that names no apply wall: it applies nothing, and its own
-    // request carries the wall.
-    assert!(PROJECT_RULES.apply_deadline_ms.is_none());
-    const { assert!(project_rules::REQUEST_DEADLINE_MS <= LONGEST_WAIT_MS) };
 }
 
 /// Decision 1 (2026-11-08): a chat model asked to write its probabilities

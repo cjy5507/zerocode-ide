@@ -32,51 +32,6 @@ use serde_json::Value;
 
 use crate::misc_tools::AgentOutput;
 
-/// Weight a verdict signal contributes to the learned-specialty scorer
-/// (Phase 6 consumer of the v2 `signalWeight` field). A strict pass/fail
-/// judgement — the repair loop's focused reverify, a validator's own
-/// usable-output check, the deep-gate VERIFY panel, a planner-bound
-/// reviewer→worker pair, or an ad-hoc standalone review — is direct evidence
-/// about correctness, so it counts at full weight. A preference judgement
-/// (e.g. a council/self-consistency "pick the better of N" — no caller wired
-/// yet, reserved for a future source) only says "better than its peers", a
-/// strictly weaker claim than "correct in isolation", so it counts at half
-/// weight. Constants are simple, documented, fixed points — not fit to any
-/// live data — so a future caller can rely on them without re-deriving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VerdictKind {
-    PassFail,
-    #[allow(
-        dead_code,
-        reason = "reserved for a future preference-based verdict source (Phase 6 \
-                  council/self-consistency winner) — no caller constructs it yet, \
-                  exercised only by the attribution unit test"
-    )]
-    Preference,
-    /// The validator's OWN output was unusable (`SemanticVerdict::Invalid`):
-    /// a decisive failure for the validator's model, recorded against it, but
-    /// stamped `verdict_subject: validator` so the accuracy report never counts
-    /// it as a defect caught in the work.
-    ValidatorFault,
-}
-
-impl VerdictKind {
-    const fn weight(self) -> f32 {
-        match self {
-            Self::PassFail | Self::ValidatorFault => 1.0,
-            Self::Preference => 0.5,
-        }
-    }
-
-    /// Who the recorded verdict is about.
-    const fn subject(self) -> runtime::VerdictSubject {
-        match self {
-            Self::PassFail | Self::Preference => runtime::VerdictSubject::Work,
-            Self::ValidatorFault => runtime::VerdictSubject::Validator,
-        }
-    }
-}
-
 /// Best-effort production entry: resolve the agent store and project cwd, then
 /// attribute `passed` to the agent's manifest model. Silent on any failure —
 /// attribution must never disturb the workflow that produced the verdict.
@@ -84,13 +39,13 @@ pub(crate) fn record_verdict_outcome_for_agent(
     registry: Option<&crate::misc_tools::AgentRegistry>,
     agent_id: &str,
     passed: bool,
-    kind: VerdictKind,
+    subject: runtime::VerdictSubject,
     basis: runtime::VerdictBasis,
 ) {
     let Some((cwd, store)) = resolve_cwd_and_store(registry, agent_id) else {
         return;
     };
-    record_verdict_outcome_at(&cwd, &store, agent_id, passed, kind, basis);
+    record_verdict_outcome_at(&cwd, &store, agent_id, passed, subject, basis);
 }
 
 /// Bind a verification to `agent_id`'s CURRENT attempt: its manifest as the
@@ -115,24 +70,16 @@ pub(crate) fn bind_attempt(
 /// ([`bind_attempt`], or the spawn path's own copy), so the attempt it names
 /// and the model and route it credits are the judged run's, whatever the
 /// store says by now. `None` (nothing was bound) records nothing.
-///
-/// `source` is the source state the verifier saw when it settled
-/// (`RouteOutcomeRecord::source`), where the recorder knows it — a bound
-/// verifier's own working tree — and `None` where it does not: a verdict
-/// that cannot say which work it judged is never a receipt for a
-/// comparison of the attempt's (t-6263), and counts for the router as
-/// before.
 pub(crate) fn record_verdict_outcome_for_attempt(
     attempt: Option<&AgentOutput>,
     passed: bool,
-    kind: VerdictKind,
+    subject: runtime::VerdictSubject,
     basis: runtime::VerdictBasis,
-    source: Option<String>,
 ) {
     let (Some(attempt), Ok(cwd)) = (attempt, std::env::current_dir()) else {
         return;
     };
-    record_attempt_verdict_at(&cwd, attempt, passed, kind, basis, source);
+    record_attempt_verdict_at(&cwd, attempt, passed, subject, basis);
 }
 
 /// Record that a verification BOUND to an attempt ended without a settled
@@ -145,7 +92,7 @@ pub(crate) fn record_verdict_outcome_for_attempt(
 /// same attempt still outranks it. Written, like every bound verdict, from
 /// the manifest frozen at binding. Same best-effort doctrine as the verdict
 /// recorder. The VERIFIER's own fault, when its output was unusable, is a
-/// separate [`VerdictKind::ValidatorFault`] verdict on its own attempt.
+/// separate [`runtime::VerdictSubject::Validator`] verdict on its own attempt.
 pub(crate) fn record_verification_unavailable_for_attempt(attempt: Option<&AgentOutput>) {
     let (Some(attempt), Ok(cwd)) = (attempt, std::env::current_dir()) else {
         return;
@@ -280,13 +227,13 @@ fn record_verdict_outcome_at(
     store: &Path,
     agent_id: &str,
     passed: bool,
-    kind: VerdictKind,
+    subject: runtime::VerdictSubject,
     basis: runtime::VerdictBasis,
 ) {
     let Some(record) = base_record_for_agent(store, agent_id, verdict_status(passed)) else {
         return;
     };
-    write_verdict_record(cwd, record, kind, basis);
+    write_verdict_record(cwd, record, subject, basis);
 }
 
 /// Cwd-injected bound-attempt verdict recorder, the seam the tests exercise.
@@ -294,14 +241,13 @@ fn record_attempt_verdict_at(
     cwd: &Path,
     attempt: &AgentOutput,
     passed: bool,
-    kind: VerdictKind,
+    subject: runtime::VerdictSubject,
     basis: runtime::VerdictBasis,
-    source: Option<String>,
 ) {
     let Some(record) = base_record_for_attempt(attempt, verdict_status(passed)) else {
         return;
     };
-    write_verdict_record(cwd, record.with_source(source), kind, basis);
+    write_verdict_record(cwd, record, subject, basis);
 }
 
 /// Terminal-only by construction: a verdict is always a settled pass/fail
@@ -319,20 +265,15 @@ const fn verdict_status(passed: bool) -> &'static str {
 fn write_verdict_record(
     cwd: &Path,
     record: RouteOutcomeRecord,
-    kind: VerdictKind,
+    subject: runtime::VerdictSubject,
     basis: runtime::VerdictBasis,
 ) {
     let record = record
         .with_signal("verdict")
         .with_decision(runtime::DecisionKind::Verify)
-        .with_verdict_subject(kind.subject())
-        .with_verdict_basis(basis)
-        .with_signal_weight(Some(kind.weight()));
+        .with_verdict_subject(subject)
+        .with_verdict_basis(basis);
     let _ = runtime::record_route_outcome(cwd, &record);
-    // A verdict about an attempt is the receipt the challenger arm's
-    // comparison of that attempt has been waiting for (t-6263): its label is
-    // written here, where the verdict lands, and never off a completion.
-    let _labelled = crate::misc_tools::note_challenger_verdicts(cwd);
 }
 
 /// The objective verdict a command gate settles for a single-item phase: a
@@ -381,7 +322,9 @@ fn manifest_string_field(manifest: &Value, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{record_verdict_outcome_at, VerdictKind};
+    use runtime::VerdictSubject;
+
+    use super::record_verdict_outcome_at;
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -465,8 +408,8 @@ mod tests {
             }),
         );
 
-        record_verdict_outcome_at(&cwd, &store, "agent-1", true, VerdictKind::PassFail, runtime::VerdictBasis::Model);
-        record_verdict_outcome_at(&cwd, &store, "agent-1", false, VerdictKind::PassFail, runtime::VerdictBasis::Model);
+        record_verdict_outcome_at(&cwd, &store, "agent-1", true, VerdictSubject::Work, runtime::VerdictBasis::Model);
+        record_verdict_outcome_at(&cwd, &store, "agent-1", false, VerdictSubject::Work, runtime::VerdictBasis::Model);
 
         let outcomes = read_outcomes(&cwd);
         assert_eq!(outcomes.len(), 2, "one record per verdict");
@@ -476,7 +419,6 @@ mod tests {
                 && record.signal.as_deref() == Some("verdict")
                 && record.requested_model.as_deref() == Some("requested-model")
                 && record.output_tokens == 350
-                && record.signal_weight == Some(1.0)
         }));
         assert_eq!(outcomes[0].status, "completed");
         assert_eq!(outcomes[1].status, "failed");
@@ -499,7 +441,7 @@ mod tests {
         );
 
         record_verdict_outcome_at(
-            &cwd, &store, "agent-val", false, VerdictKind::ValidatorFault, runtime::VerdictBasis::Model,
+            &cwd, &store, "agent-val", false, VerdictSubject::Validator, runtime::VerdictBasis::Model,
         );
 
         let outcomes = read_outcomes(&cwd);
@@ -527,7 +469,7 @@ mod tests {
         );
 
         record_verdict_outcome_at(
-            &cwd, &store, "agent-obj", true, VerdictKind::PassFail, runtime::VerdictBasis::Objective,
+            &cwd, &store, "agent-obj", true, VerdictSubject::Work, runtime::VerdictBasis::Objective,
         );
 
         let outcomes = read_outcomes(&cwd);
@@ -592,7 +534,7 @@ mod tests {
             &json!({"agentId": "agent-legacy", "subagentType": "Refactor", "resolvedModel": "worker-model"}),
         );
 
-        record_verdict_outcome_at(&cwd, &store, "agent-resumed", false, VerdictKind::PassFail, runtime::VerdictBasis::Model);
+        record_verdict_outcome_at(&cwd, &store, "agent-resumed", false, VerdictSubject::Work, runtime::VerdictBasis::Model);
         super::record_fold_outcome_at(&cwd, &store, "agent-legacy");
 
         let outcomes = read_outcomes(&cwd);
@@ -673,8 +615,8 @@ mod tests {
             "routeSource": "pin", "runGeneration": 2, "tokenHistory": [999],
         }));
 
-        super::record_attempt_verdict_at(&cwd, &judged, true, VerdictKind::PassFail, runtime::VerdictBasis::Model, None);
-        super::record_attempt_verdict_at(&cwd, &judged, false, VerdictKind::PassFail, runtime::VerdictBasis::Model, None);
+        super::record_attempt_verdict_at(&cwd, &judged, true, VerdictSubject::Work, runtime::VerdictBasis::Model);
+        super::record_attempt_verdict_at(&cwd, &judged, false, VerdictSubject::Work, runtime::VerdictBasis::Model);
         super::record_verification_unavailable_at(&cwd, &judged);
 
         let outcomes = read_outcomes(&cwd);
@@ -693,30 +635,6 @@ mod tests {
             outcomes.iter().map(|record| record.status.as_str()).collect::<Vec<_>>(),
             ["completed", "failed", "stopped"]
         );
-        let _ = std::fs::remove_dir_all(cwd);
-        let _ = std::fs::remove_dir_all(store);
-    }
-
-    #[test]
-    fn verdict_outcome_weights_a_preference_signal_at_half() {
-        let _env = locked_env();
-        let cwd = unique_dir("pref-cwd");
-        let store = unique_dir("pref-store");
-        write_manifest(
-            &store,
-            "agent-pref",
-            &json!({
-                "agentId": "agent-pref",
-                "subagentType": "Refactor",
-                "resolvedModel": "worker-model"
-            }),
-        );
-
-        record_verdict_outcome_at(&cwd, &store, "agent-pref", true, VerdictKind::Preference, runtime::VerdictBasis::Model);
-
-        let outcomes = read_outcomes(&cwd);
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(outcomes[0].signal_weight, Some(0.5));
         let _ = std::fs::remove_dir_all(cwd);
         let _ = std::fs::remove_dir_all(store);
     }
@@ -741,7 +659,7 @@ mod tests {
             }),
         );
 
-        record_verdict_outcome_at(&cwd, &store, "agent-2", true, VerdictKind::PassFail, runtime::VerdictBasis::Model);
+        record_verdict_outcome_at(&cwd, &store, "agent-2", true, VerdictSubject::Work, runtime::VerdictBasis::Model);
 
         let outcomes = read_outcomes(&cwd);
         assert_eq!(outcomes.len(), 1);
@@ -767,12 +685,12 @@ mod tests {
         let store = unique_dir("silent-store");
 
         // No manifest at all.
-        record_verdict_outcome_at(&cwd, &store, "missing", false, VerdictKind::PassFail, runtime::VerdictBasis::Model);
+        record_verdict_outcome_at(&cwd, &store, "missing", false, VerdictSubject::Work, runtime::VerdictBasis::Model);
         // Manifest without any model — nothing to credit or blame.
         write_manifest(&store, "modelless", &json!({"subagentType": "Explore"}));
-        record_verdict_outcome_at(&cwd, &store, "modelless", true, VerdictKind::PassFail, runtime::VerdictBasis::Model);
+        record_verdict_outcome_at(&cwd, &store, "modelless", true, VerdictSubject::Work, runtime::VerdictBasis::Model);
         // Blank agent id.
-        record_verdict_outcome_at(&cwd, &store, "  ", true, VerdictKind::PassFail, runtime::VerdictBasis::Model);
+        record_verdict_outcome_at(&cwd, &store, "  ", true, VerdictSubject::Work, runtime::VerdictBasis::Model);
 
         assert!(
             read_outcomes(&cwd).is_empty(),

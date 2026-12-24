@@ -3,8 +3,8 @@
 //! 소켓 쪽([`super::server`])과 프런트엔드 쪽([`crate::ide::events`])이 이
 //! 하나를 `Arc` 로 나눠 쥔다. 세션(`PlainSession`)은 여기 들어오지 않는다:
 //! 턴이 도는 동안 세션은 턴 future 가 소유하고 있어, 소켓 핸들러가 그것을
-//! 잠그려 들면 답이 턴을 기다리게 된다. 대신 프런트엔드가 상태 카드와
-//! 히스토리를 **밀어 넣고**, 소켓은 마지막으로 밀린 값만 읽는다.
+//! 잠그려 들면 답이 턴을 기다리게 된다. 대신 프런트엔드가 상태 카드를
+//! **밀어 넣고**, 소켓은 마지막으로 밀린 값만 읽는다.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -232,17 +232,6 @@ pub struct AccountCard {
     pub origin: String,
 }
 
-/// `session.subscribe` 가 돌려주는 히스토리 한 줄. `zo serve` 의
-/// `HistoryEntry` 와 같은 모양이라 하네스 `first_question_in` 이 세션 이름을
-/// 여기서 읽어 낸다.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HistoryEntry {
-    /// `system` | `user` | `assistant` | `tool`.
-    pub role: String,
-    /// 납작하게 편 본문.
-    pub text: String,
-}
-
 /// 등록된 프롬프트 하나 — 답이 오면 `watch` 로 기다리는 모두에게 알린다.
 ///
 /// oneshot 이 아닌 이유는 둘이다. 답 하나를 **둘**이 볼 수 있어야 하고(파킹된
@@ -468,8 +457,8 @@ impl CommandQueue {
 }
 
 /// The kinds whose LATEST frame the channel keeps for a late subscriber, in
-/// the order `session.subscribe` appends them after the replay history —
-/// the order the window hydrates them in (`note_zo_session_history`).
+/// the order `session.subscribe` hands them over — the order the window
+/// hydrates them in (`note_zo_session_history`).
 pub const SNAPSHOT_KINDS: [&str; 4] = [
     super::wire::FRAME_SESSION_STATUS,
     super::wire::FRAME_TURN,
@@ -484,12 +473,11 @@ pub struct ChannelState {
     frames: broadcast::Sender<Arc<String>>,
     status: Mutex<StatusCard>,
     capabilities: Mutex<super::capabilities::Snapshot>,
-    history: Mutex<Vec<HistoryEntry>>,
     /// The last frame of each snapshot kind (`session_status`, `turn`,
     /// `subagents`), as the bytes it went out as. A subscriber that attaches
-    /// after the fact gets them appended to its history so its status bar,
-    /// turn indicator and helper roster come back without waiting for the
-    /// next change (design t-2511 §3). Replaced, never appended: a snapshot
+    /// after the fact gets them as its history, so its status bar, turn
+    /// indicator and helper roster come back without waiting for the next
+    /// change (design t-2511 §3). Replaced, never appended: a snapshot
     /// is the whole state of its kind.
     snapshots: Mutex<HashMap<&'static str, String>>,
     prompts: Mutex<HashMap<u64, PromptSlot>>,
@@ -539,7 +527,6 @@ impl ChannelState {
             session_id,
             frames,
             status: Mutex::new(StatusCard::default()),
-            history: Mutex::new(Vec::new()),
             snapshots: Mutex::new(HashMap::new()),
             prompts: Mutex::new(HashMap::new()),
             running_calls: Mutex::new(HashSet::new()),
@@ -767,9 +754,10 @@ impl ChannelState {
             .cloned()
     }
 
-    /// What `session.subscribe` hands a new subscriber: the replay history
-    /// (`{role,text}` entries) followed by the latest snapshot of each kind in
-    /// [`SNAPSHOT_KINDS`] order, as frame-shaped objects carrying `type`.
+    /// What `session.subscribe` hands a new subscriber as its `history`: the
+    /// latest snapshot of each kind in [`SNAPSHOT_KINDS`] order, as
+    /// frame-shaped objects carrying `type`. The conversation is not in it:
+    /// the window reads that from the transcript.
     ///
     /// Read AFTER the subscription is taken (`server::dispatch`), so a change
     /// that lands between the two is in the snapshot or in the stream or in
@@ -778,24 +766,14 @@ impl ChannelState {
     /// older of two.
     #[must_use]
     pub fn hydration_history(&self) -> Vec<serde_json::Value> {
-        let mut history: Vec<serde_json::Value> = self
-            .history()
-            .into_iter()
-            .filter_map(|entry| serde_json::to_value(entry).ok())
-            .collect();
         let snapshots = self
             .snapshots
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for kind in SNAPSHOT_KINDS {
-            if let Some(frame) = snapshots
-                .get(kind)
-                .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            {
-                history.push(frame);
-            }
-        }
-        history
+        SNAPSHOT_KINDS
+            .iter()
+            .filter_map(|kind| serde_json::from_str(snapshots.get(kind)?).ok())
+            .collect()
     }
 
     /// Clone only: the request handler never performs discovery or selection.
@@ -858,20 +836,6 @@ impl ChannelState {
             .unwrap_or_else(PoisonError::into_inner)
             .context_window;
         (window > 0).then_some(window)
-    }
-
-    /// 하이드레이션 히스토리를 갈아 끼운다.
-    pub fn set_history(&self, history: Vec<HistoryEntry>) {
-        *self.history.lock().unwrap_or_else(PoisonError::into_inner) = history;
-    }
-
-    /// 마지막으로 밀린 히스토리.
-    #[must_use]
-    pub fn history(&self) -> Vec<HistoryEntry> {
-        self.history
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
     }
 
     /// 프롬프트 하나를 등록하고 채널 전역 `prompt_id` 를 준다.
@@ -1489,7 +1453,6 @@ mod tests {
     #[test]
     fn capability_revisions_dedupe_and_hydrate_after_the_legacy_trio() {
         let state = ChannelState::new("endpoint".into());
-        state.set_history(vec![HistoryEntry { role:"user".into(), text:"hello".into() }]);
         for kind in super::SNAPSHOT_KINDS.iter().take(3) {
             state.publish_snapshot(kind, &serde_json::json!({"type":kind}));
         }
@@ -1503,11 +1466,10 @@ mod tests {
         assert!(stream.try_recv().is_err());
         assert_eq!(state.next_seq(),4);
         let history = state.hydration_history();
-        assert_eq!(history[0]["text"], "hello");
-        assert_eq!(history[4],frame);
-        assert_eq!(history[1]["type"],"session_status");
-        assert_eq!(history[2]["type"],"turn");
-        assert_eq!(history[3]["type"],"subagents");
+        assert_eq!(history[0]["type"],"session_status");
+        assert_eq!(history[1]["type"],"turn");
+        assert_eq!(history[2]["type"],"subagents");
+        assert_eq!(history[3],frame);
         assert!(state.update_capabilities(|s| s.identity["session_id"] = serde_json::json!("resumed")));
         assert_eq!(state.capabilities().revision,2);
         assert_eq!(state.capabilities().process,first.process);
@@ -1585,16 +1547,11 @@ mod tests {
         assert_eq!(waiter.await.expect("join"), None);
     }
 
-    /// The replay history keeps its `{role,text}` shape and the three snapshot
-    /// kinds follow it as frame-shaped objects, latest of each, in the order
-    /// the window hydrates them.
+    /// The snapshot kinds as frame-shaped objects, latest of each, in the
+    /// order the window hydrates them.
     #[test]
-    fn subscribe_history_is_replay_then_the_latest_snapshot_of_each_kind() {
+    fn subscribe_history_is_the_latest_snapshot_of_each_kind() {
         let state = ChannelState::new("s".to_string());
-        state.set_history(vec![HistoryEntry {
-            role: "user".to_string(),
-            text: "first question".to_string(),
-        }]);
         state.publish_snapshot(
             super::super::wire::FRAME_TURN,
             &serde_json::json!({"type": "turn", "turn_id": 1, "phase": "start"}),
@@ -1611,24 +1568,21 @@ mod tests {
         );
 
         let history = state.hydration_history();
-        assert_eq!(history[0]["role"], "user");
-        assert_eq!(history[0]["text"], "first question");
-        let kinds: Vec<&str> = history[1..]
+        let kinds: Vec<&str> = history
             .iter()
             .map(|frame| frame["type"].as_str().expect("type"))
             .collect();
         assert_eq!(kinds, ["session_status", "turn", "subagents"]);
-        let roster = &history[3];
+        let roster = &history[2];
         assert_eq!(roster["generation"], 4, "the LATEST subagents frame, not the first");
         assert_eq!(roster["running"], serde_json::json!([]));
         // turn (1), subagents (2), subagents (3), session_status (4).
         assert_eq!(roster["seq"], 3, "seq is the channel's frame position");
         assert_eq!(state.next_seq(), 4);
-        assert_eq!(state.history().len(), 1, "session.list still counts messages only");
     }
 
-    /// Nothing published, nothing appended: an idle channel's history is the
-    /// replay alone.
+    /// Nothing published, nothing handed over: an idle channel's history is
+    /// empty.
     #[test]
     fn an_idle_channel_appends_no_snapshot() {
         let state = ChannelState::new("s".to_string());

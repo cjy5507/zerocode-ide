@@ -2051,8 +2051,8 @@ mod tests {
                 "{agent:?} prompt"
             );
             assert_eq!(row.turn_end.yes(), carries(&["stop"]), "{agent:?} turn end");
-            // The claim and file pick seats (t-11349): an answer rides the
-            // turn's end, and an edit's files the event before a tool runs.
+            // The claim seat and a decision at a turn's end: an answer rides
+            // the turn's end, an edit's files the event before a tool runs.
             assert_eq!(
                 row.turn_answer.yes(),
                 carries(&["stop"]),

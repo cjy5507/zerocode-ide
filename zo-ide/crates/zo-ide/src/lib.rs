@@ -27,7 +27,6 @@ pub mod build_runner;
 pub mod line_cli;
 pub mod conversation_support;
 pub mod cron_cli;
-pub mod decision_shadow_cli;
 pub mod jev_cli;
 pub mod mcp_cli;
 pub mod settings_cli;
@@ -53,10 +52,8 @@ pub mod automation;
 pub mod review;
 pub mod resume;
 pub mod session_cli;
-pub mod response_events;
 pub mod runtime_support;
 pub mod session;
-pub mod session_format;
 pub mod session_registry;
 pub mod slash;
 pub mod sinks;
@@ -73,14 +70,10 @@ pub(crate) use cli_tool_executor::CliToolExecutor;
 pub(crate) use conversation_support::mark_conversation_cache_breakpoints;
 pub(crate) use runtime_support::AnthropicRuntimeClient;
 pub(crate) use session::{BuiltRuntime, RuntimePluginState};
-pub(crate) use session_format::{
-    format_missing_session_reference, format_no_managed_sessions,
-};
 pub(crate) use session_registry::write_atomic;
 pub(crate) use support::{
     build_plugin_manager, current_cli_cwd, default_prompt_date, filter_tool_specs,
-    max_tokens_for_model, DEFAULT_MODEL, LATEST_SESSION_REFERENCE,
-    LEGACY_SESSION_EXTENSION, PRIMARY_SESSION_EXTENSION, SESSION_REFERENCE_ALIASES,
+    max_tokens_for_model, DEFAULT_MODEL,
 };
 
 pub use doctor::{diagnose as diagnose_environment, DoctorReport, Finding as DoctorFinding};
@@ -202,22 +195,22 @@ mod main_contract {
     }
 
     /// A mode alone never registers a question. The window's registered
-    /// mode reads back through the same loader the router uses.
+    /// mode reads back through the same loader zo reads it with.
     #[test]
-    fn the_decision_shadow_the_windows_settings_write_is_the_one_zo_reads() {
+    fn the_recall_mode_the_windows_settings_write_is_the_one_zo_reads() {
         let home = tempfile::tempdir().expect("a config home");
-        let routing = zerocode_core::jev::ROUTING;
-        for mode in routing.modes {
+        let recall = zerocode_core::jev::RECALL;
+        for mode in recall.modes {
             let settings = serde_json::json!({
-                (zerocode_core::jev::SMART_SETTINGS_KEY): { (routing.setting): mode.key() }
+                (zerocode_core::jev::SMART_SETTINGS_KEY): { (recall.setting): mode.key() }
             });
             std::fs::write(home.path().join("settings.json"), settings.to_string()).expect("settings");
             let loader = runtime::ConfigLoader::new(home.path(), home.path());
-            assert_eq!(tools::decision_shadow_mode_from(&loader), Some(zerocode_core::jev::JevMode::Off));
+            assert_eq!(tools::rerank_shadow_mode_from(&loader), Some(zerocode_core::jev::JevMode::Off));
             let registered = zerocode_core::jev::fixtures::selected(settings);
             std::fs::write(home.path().join("settings.json"), registered.to_string()).expect("registration");
             let loader = runtime::ConfigLoader::new(home.path(), home.path());
-            assert_eq!(tools::decision_shadow_mode_from(&loader), Some(*mode), "{registered}");
+            assert_eq!(tools::rerank_shadow_mode_from(&loader), Some(*mode), "{registered}");
         }
     }
 

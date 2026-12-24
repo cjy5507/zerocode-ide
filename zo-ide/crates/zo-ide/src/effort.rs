@@ -8,10 +8,7 @@
 /// budget, the slash-command preset table ([`crate::tui`] re-exports it
 /// for the dispatcher), and the slider stops in `EFFORT_STEPS`.
 ///
-/// `Smart` additionally injects a parallel-orchestration system
-/// reminder at turn time (handled by the session layer), which is why
-/// its description mentions agent fan-out rather than a raw budget —
-/// and unlike every other level, its wire effort is a DYNAMIC BAND
+/// Unlike every other level, the wire effort of `Smart` is a DYNAMIC BAND
 /// (`[xhigh .. model ceiling]`, resolved per request by
 /// `api::resolve_effort_band`) rather than one static tier: see
 /// [`Self::level`] (returns the band floor) and [`Self::band_ceiling`]
@@ -26,12 +23,12 @@ pub enum Effort {
     Xhigh,
     Max,
     /// Static top-tier pin, one rung above `Max`. Unlike `Smart`, this is a
-    /// single named wire level with no per-request escalation and no
-    /// orchestration hint — the "just always send the real top tier" preset.
+    /// single named wire level with no per-request escalation — the "just
+    /// always send the real top tier" preset.
     Ultra,
-    /// Dynamic band `[xhigh .. model ceiling]` plus a parallel-agent
-    /// orchestration hint. Formerly named `Ultracode`; still accepts
-    /// `ultracode` as a legacy alias (including in persisted settings).
+    /// Dynamic band `[xhigh .. model ceiling]`. Formerly named `Ultracode`;
+    /// still accepts `ultracode` as a legacy alias (including in persisted
+    /// settings).
     Smart,
 }
 
@@ -174,7 +171,7 @@ impl Effort {
             Effort::High => "deep reasoning, longer turns",
             Effort::Xhigh => "extended thinking + bigger budget",
             Effort::Max => "maximum thinking budget",
-            Effort::Ultra => "true top-tier reasoning, no orchestration",
+            Effort::Ultra => "true top-tier reasoning",
             // Deliberately arrow-free: this string is always shown in the
             // full levels table (`format_effort_levels`), including when
             // rendering a status banner for a DIFFERENT level — a "→" here

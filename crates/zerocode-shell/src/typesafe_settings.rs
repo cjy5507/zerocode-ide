@@ -9,10 +9,9 @@
 //! so nothing zo spawns inherits it. The switch is `smart.jev.enabled` in zo's
 //! global settings file, the key both programs' door reads; what a press
 //! writes beside it is the core's (`door::switch_on`, `door::switch_off`), and
-//! nothing else of that file moves. Whether a saved key works is zo's answer,
-//! not this window's:
-//! the check execs `zo decision-shadow check --json`, which puts the shadow's
-//! own question through the same key road, request and answer check.
+//! nothing else of that file moves. Whether a saved key works is asked of the
+//! provider itself, with the wire every window question takes
+//! ([`preflight_provider`]).
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::path::Path;
@@ -23,9 +22,8 @@ use serde_json::{Map, Value};
 use zerocode_core::jev::custom;
 use zerocode_core::jev::door::{self, JevSettings, NotAnObject};
 use zerocode_core::jev::{
-    AGENT_TOOL_ASK_OPTIONS, CLASSIFIER_SETTING, ClassifierMode, DEFAULT_MODEL, JEV_USES, JevMode,
-    JevUse, MODEL_SETTING, ROUTING, SMART_SETTINGS_KEY, choice, count, model_in, noul, pin_in,
-    promote, score,
+    AGENT_TOOL_ASK_OPTIONS, DEFAULT_MODEL, JEV_USES, JevMode, JevUse, MODEL_SETTING,
+    SMART_SETTINGS_KEY, choice, count, model_in, noul, pin_in, promote, score,
 };
 use zerocode_harness::{SERVICE_KEYCHAIN_SERVICE_PREFIX, TYPESAFE_API_KEY_ENV};
 
@@ -120,56 +118,6 @@ pub struct SwitchRow {
     /// paragraph reads, so no catalog writes the number down (t-45961).
     /// `None` for a feature whose words name none.
     pub wall_ms: Option<u64>,
-}
-
-/// One word the routing classifier may hold, as the pane lists it: the word it
-/// writes and what that word DOES. The pane words a choice by what it does, so
-/// no classifier word is spelled anywhere but the core table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClassifierChoice {
-    pub mode: &'static str,
-    pub runs: bool,
-    pub markers: bool,
-    pub probes: bool,
-    /// Whether the routing seat can be asked under this word (t-6346).
-    pub reaches: bool,
-}
-
-impl ClassifierChoice {
-    fn of(mode: ClassifierMode) -> Self {
-        Self {
-            mode: mode.key(),
-            runs: mode.runs(),
-            markers: mode.markers(),
-            probes: mode.probes(),
-            reaches: mode.reaches(),
-        }
-    }
-}
-
-/// The gate in front of the routing seat, as the pane paints it: the settings
-/// key it writes, where it stands, whether where it stands calls the chat
-/// probe and whether it reaches the seat at all (every word but `off`,
-/// t-6346), and the words it offers.
-///
-/// It is not a Jev use and has no row in that table — it is zo's own routing
-/// setting. It is answered here because it is the one fact the routing row
-/// cannot tell the truth without: `smart.decisionShadow` may say the seat
-/// applies while this says nothing is ever asked.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClassifierRow {
-    pub setting: &'static str,
-    pub mode: &'static str,
-    pub probes: bool,
-    /// Whether the seat this gate stands in front of can be asked at all.
-    pub reaches: bool,
-    /// The seat this gate stands in front of, by that use's own name — so the
-    /// card reads which row to warn on rather than carrying a second copy of
-    /// the coupling.
-    pub gates: &'static str,
-    pub modes: Vec<ClassifierChoice>,
 }
 
 /// The model every request names, as the pane paints it (t-6187): the
@@ -279,9 +227,6 @@ pub struct TypeSafeSettings {
     /// Every row of the use table, in the table's order — what the dashboard
     /// reads each feature's standing off.
     pub switches: Vec<SwitchRow>,
-    /// The routing classifier, which decides whether the routing seat is asked
-    /// anything at all.
-    pub classifier: ClassifierRow,
     /// What the editor of the person's own decisions offers and bounds.
     pub custom_decisions: CustomDecisionRules,
 }
@@ -357,7 +302,6 @@ pub fn read_settings(
     keys_kept_here: bool,
 ) -> Result<TypeSafeSettings, RouterRefusal> {
     let root = crate::api_routers::read_zo_settings_root(path)?;
-    let classifier = classifier_in(&root);
     // Read by the core's own readers, as zo and the door read it: a seat
     // with no word of its own follows the switch (§6.1).
     let document = Value::Object(root.clone());
@@ -435,25 +379,8 @@ pub fn read_settings(
                 wall_ms: zerocode_core::jev::worded_wall_ms(row),
             })
             .collect(),
-        classifier: ClassifierRow {
-            setting: CLASSIFIER_SETTING,
-            mode: classifier.key(),
-            probes: classifier.probes(),
-            reaches: classifier.reaches(),
-            gates: ROUTING.id,
-            modes: ClassifierMode::ALL.map(ClassifierChoice::of).to_vec(),
-        },
         custom_decisions: CustomDecisionRules::of(&document),
     })
-}
-
-/// The classifier's word in a settings document, read by the core table's own
-/// parser — including its absence, which is not the same as its default.
-fn classifier_in(root: &Map<String, Value>) -> ClassifierMode {
-    ClassifierMode::of(
-        root.get(SMART_SETTINGS_KEY)
-            .and_then(|smart| smart.get(CLASSIFIER_SETTING)),
-    )
 }
 
 /// The modes a use's switch offers, in the table's order.
@@ -873,9 +800,9 @@ pub fn set_enabled(path: &Path, on: bool, everywhere: bool) -> Result<(), String
 }
 
 /// Change `smart` in zo's settings file and nothing else — the one door the
-/// switch, the classifier and the model pin write through. A missing `smart`
-/// is made; one that is not an object is refused rather than overwritten, and
-/// a change that refuses writes nothing.
+/// switch and the model pin write through. A missing `smart` is made; one that
+/// is not an object is refused rather than overwritten, and a change that
+/// refuses writes nothing.
 fn update_smart(
     path: &Path,
     change: impl FnOnce(&mut Map<String, Value>) -> Result<(), String>,
@@ -1071,30 +998,6 @@ pub fn update_builtin_decision(
     Ok(())
 }
 
-/// Set the routing classifier to one of its four words, leaving every other
-/// key as it stood.
-///
-/// Its own door, beside the switch's ([`set_enabled`]), because it is not a
-/// feature and writes a different key with a different vocabulary. A word the table does not offer is refused rather than written:
-/// zo reads an unknown word as the provider-free verdict, so a typo here would
-/// quietly stop the routing seat being asked anything.
-///
-/// # Errors
-/// A word the classifier does not offer, a `smart` value that is not an object,
-/// or an unreadable or unwritable file.
-pub fn set_classifier(path: &Path, mode: &str) -> Result<(), String> {
-    let word = ClassifierMode::offered(mode)
-        .ok_or_else(|| format!("알 수 없는 분류기 모드입니다: {mode}"))?
-        .key();
-    update_smart(path, |smart| {
-        smart.insert(
-            CLASSIFIER_SETTING.to_string(),
-            Value::String(word.to_string()),
-        );
-        Ok(())
-    })
-}
-
 /// Save the editable launch table without changing any other settings.
 /// Why one difficulty's row was not saved: the lineup's refusal by name
 /// (`refusal`), or the settings file's own sentence.
@@ -1223,51 +1126,7 @@ pub fn set_label_drafts(path: &Path, on: bool) -> Result<(), String> {
     })
 }
 
-/// What `zo decision-shadow check --json` said: the model that answered and
-/// how long it took, or the failure token of why none did (`no_key`,
-/// `unauthorized`, `timeout`, …).
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TypeSafeCheck {
-    pub answered: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<String>,
-    pub elapsed_ms: u64,
-}
-
-#[cfg(test)]
-pub fn checked_provider(
-    provider: &judgment_provider::Provider,
-    check: TypeSafeCheck,
-) -> Result<TypeSafeCheck, String> {
-    if check.answered
-        && provider.kind != judgment_provider::ProviderKind::Jev
-        && !check
-            .model
-            .as_deref()
-            .is_some_and(|model| model.starts_with(&format!("{}:", provider.identity())))
-    {
-        return Err("provider_client_outdated".to_string());
-    }
-    Ok(check)
-}
-
-/// The check's answer from zo's stdout — the one JSON object it prints, whether
-/// or not anything answered (zo exits 1 when nothing did). `None` when stdout
-/// holds no such object: a zo too old to know the verb, or one that crashed.
-#[cfg(test)]
-#[must_use]
-pub fn read_check(stdout: &[u8]) -> Option<TypeSafeCheck> {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .find_map(|line| serde_json::from_str::<TypeSafeCheck>(line.trim()).ok())
-}
-
-/// How long a preflight waits for a Jev or remote candidate: zo's own key
-/// check's deadline (`DECISION_SHADOW_DEADLINE`).
+/// How long a preflight waits for a Jev or remote candidate.
 pub const PREFLIGHT_DEADLINE: Duration = Duration::from_secs(8);
 /// How long it waits for a loopback candidate, which may load its model on
 /// the first request: the managed runtime's own native check's.
@@ -1763,10 +1622,10 @@ impl CustomDecisionRules {
         Self {
             feature: jev::CUSTOM_DECISIONS.id,
             input_limits: std::collections::BTreeMap::from([
-                ("task", jev::ROUTING_TASK_CHAR_CAP),
+                ("task", jev::TASK_CHAR_CAP),
                 ("reply", jev::CUSTOM_FINAL_TEXT_CHAR_CAP),
                 ("evidence", jev::CUSTOM_EVIDENCE_BYTE_CAP / 1024),
-                ("paths", jev::project_rules::MAX_EDITED_PATHS),
+                ("paths", jev::CUSTOM_EDITED_PATH_CAP),
                 ("command", jev::COMMAND_GUARD_COMMAND_CHAR_CAP),
                 ("firstLine", jev::COMMAND_GUARD_TASK_CHAR_CAP),
                 ("items", jev::SKILL_SHARD_TARGET),
@@ -2113,21 +1972,6 @@ pub fn set_custom_decision_mode_at(
         return Err(custom::store::Error::Refused(vec![custom::Refusal::Mode]));
     };
     custom::store::set_mode(home, id, mode, now_ms)
-}
-
-#[cfg(test)]
-pub const ZO_KEY_CHECK_ARGS: [&str; 3] = ["decision-shadow", "check", "--json"];
-#[cfg(test)]
-pub const ZO_CHECK_PROVIDER_FLAG: &str = "--judgment-provider";
-
-#[cfg(test)]
-#[must_use]
-pub fn key_check_args(provider: &judgment_provider::Provider) -> Vec<String> {
-    let mut args = ZO_KEY_CHECK_ARGS.map(str::to_string).to_vec();
-    if provider.kind != judgment_provider::ProviderKind::Jev {
-        args.extend([ZO_CHECK_PROVIDER_FLAG.to_string(), provider.identity()]);
-    }
-    args
 }
 
 #[cfg(test)]
@@ -2577,7 +2421,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
         let before = serde_json::json!({
-            "smart": {"plan": {"minEdge": 3}, "decisionShadow": "shadow"},
+            "smart": {"plan": {"minEdge": 3}, "rerankShadow": "shadow"},
             "model": "fable",
         });
         std::fs::write(&path, before.to_string()).expect("write");
@@ -2605,7 +2449,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
         assert_eq!(after["smart"][MODEL_SETTING], "jev-1.13.0");
         assert_eq!(after["smart"]["plan"], before["smart"]["plan"]);
-        assert_eq!(after["smart"]["decisionShadow"], "shadow");
+        assert_eq!(after["smart"]["rerankShadow"], "shadow");
         assert_eq!(
             after["model"], "fable",
             "zo's own model setting is not the pin"
@@ -2721,33 +2565,6 @@ mod tests {
         assert!(split.jev.on, "the suggestion asks on its own word");
     }
 
-    /// zo prints one JSON object whether or not anything answered; anything
-    /// else on stdout is no answer at all.
-    #[test]
-    fn the_check_is_read_from_zos_one_json_line() {
-        assert_eq!(
-            read_check(
-                b"{\"answered\":true,\"elapsedMs\":664,\"model\":\"jev-1.13.0\",\"retries\":0}\n"
-            ),
-            Some(TypeSafeCheck {
-                answered: true,
-                model: Some("jev-1.13.0".to_string()),
-                failure: None,
-                elapsed_ms: 664,
-            })
-        );
-        assert_eq!(
-            read_check(b"{\"answered\":false,\"elapsedMs\":515,\"failure\":\"unauthorized\",\"retries\":0}"),
-            Some(TypeSafeCheck {
-                answered: false,
-                model: None,
-                failure: Some("unauthorized".to_string()),
-                elapsed_ms: 515,
-            })
-        );
-        assert_eq!(read_check(b"unknown argument 'decision-shadow'"), None);
-    }
-
     /// The pane lists each row's modes, in the row's order, from the state it
     /// paints — the page holds no option of its own — asks every command it
     /// paints from, and every command it asks is registered.
@@ -2827,11 +2644,9 @@ mod tests {
             "model selection and the connection editor add no per-feature mode controls"
         );
         assert!(page.contains("id=\"router-judgment-protocol\""));
-        // The worker rows and the classifier stand on the orchestration pane
-        // (t-75762 v2, decision 4), each on a card of its own since the
-        // person passed the before/after draft (2026-10-27): nothing folds
-        // them away, and the classifier is still the only choice that names
-        // a mode there.
+        // The worker rows stand on the orchestration pane (t-75762 v2,
+        // decision 4), on a card of their own since the person passed the
+        // before/after draft (2026-10-27): nothing folds them away.
         let orchestration = &page[page
             .find("<section class=\"settings-pane\" data-pane=\"orchestration\"")
             .expect("the orchestration pane")..];
@@ -2839,19 +2654,13 @@ mod tests {
         let orchestration = &orchestration[..orchestration
             .find("<section class=\"settings-pane\"")
             .expect("the next pane")];
-        for card in ["id=\"worker-models-card\"", "id=\"route-classifier-card\""] {
-            let at = orchestration
-                .find(card)
-                .unwrap_or_else(|| panic!("the orchestration pane has no {card}"));
-            assert!(
-                orchestration[..at].matches("<details").count()
-                    == orchestration[..at].matches("</details>").count(),
-                "{card} stands under a fold"
-            );
-        }
+        let at = orchestration
+            .find("id=\"worker-models-card\"")
+            .expect("the orchestration pane has the worker models' card");
         assert!(
-            orchestration.contains("id=\"route-classifier-choices\""),
-            "the classifier's choices are on its card"
+            orchestration[..at].matches("<details").count()
+                == orchestration[..at].matches("</details>").count(),
+            "the worker models' card stands under a fold"
         );
         assert!(
             page.contains("id=\"jev-builtin-form\""),
@@ -2882,7 +2691,6 @@ mod tests {
             "set_jev_enabled",
             "builtin_decision_definition",
             "update_builtin_decision",
-            "set_route_classifier",
             "set_judgment_provider",
             "preflight_judgment_provider",
             "jev_summary",
@@ -3411,10 +3219,9 @@ mod tests {
     }
 
     /// A mode word is spelled in the Jev use table and nowhere its readers
-    /// live: zo's executors, parser, doctor row and key check, the window's
-    /// settings, its commands and its browser recovery, and the pane. A file is
-    /// read up to where its tests begin; a file Jev shares with others, only
-    /// where Jev is.
+    /// live: zo's executors and parser, the window's settings, its commands and
+    /// its browser recovery, and the pane. A file is read up to where its tests
+    /// begin; a file Jev shares with others, only where Jev is.
     #[test]
     fn the_mode_words_are_spelled_only_in_the_use_table() {
         // Up to the file's test module — not its first test attribute, which
@@ -3436,12 +3243,6 @@ mod tests {
         let page = include_str!("../../../ui/index.html");
         let readers = [
             (
-                "zo routing judgment",
-                product(include_str!(
-                    "../../../zo-ide/crates/tools/src/misc_tools/smart_router/decision_shadow.rs"
-                )),
-            ),
-            (
                 "zo recall judgment",
                 product(include_str!(
                     "../../../zo-ide/crates/tools/src/misc_tools/smart_router/rerank_shadow.rs"
@@ -3459,23 +3260,9 @@ mod tests {
                     include_str!(
                         "../../../zo-ide/crates/tools/src/misc_tools/smart_router/settings.rs"
                     ),
-                    "/// How a Jev use is set",
-                    "/// The plan scorer's knobs",
+                    "/// `smart.rerankShadow`: whether every recall's notes",
+                    "pub(super) fn read_smart_runtime_settings()",
                 ),
-            ),
-            (
-                "zo doctor",
-                between(
-                    include_str!("../../../zo-ide/crates/zo-ide/src/doctor.rs"),
-                    "fn inspect_decision_shadow(",
-                    "fn percent(",
-                ),
-            ),
-            (
-                "zo key check",
-                product(include_str!(
-                    "../../../zo-ide/crates/zo-ide/src/decision_shadow_cli.rs"
-                )),
             ),
             (
                 "window settings",
@@ -3538,97 +3325,6 @@ mod tests {
         }
     }
 
-    /// The gate in front of the routing seat is on the card, offers the four
-    /// words the core table has, and spells none of them.
-    ///
-    /// Everything this pane says about the classifier is a claim about zo's
-    /// routing, so the claim is held to zo's own source in
-    /// `zerocode_core::jev` (`the_routing_seat_is_only_asked_under_the_probing_word`);
-    /// what is held HERE is that the card reads that table rather than
-    /// carrying a second copy of it.
-    #[test]
-    fn the_classifier_stands_on_the_card_and_spells_no_word_of_its_own() {
-        let page = include_str!("../../../ui/index.html");
-        let choices = &page[page
-            .find("id=\"route-classifier-choices\"")
-            .expect("the card has no classifier choices")..];
-        let choices = &choices[..choices.find("</div>").expect("the choices close")];
-        assert!(
-            !choices.contains("<input") && !choices.contains("<option"),
-            "the classifier lists a word of its own: {choices}"
-        );
-        // The row the gate stands in front of is named by the backend, so the
-        // page carries a warning with no seat written into it.
-        assert!(
-            page.contains("data-jev-unreachable"),
-            "no row can say its mode cannot be reached"
-        );
-        assert!(
-            !page.contains("data-jev-unreachable-routing"),
-            "the warning names its seat instead of being told which one"
-        );
-
-        // Each reader is cut to where the classifier is, because two of these
-        // four words are ordinary English elsewhere in the same file and one
-        // of them (`off`) is also a Jev mode word, which a different contract
-        // above already holds.
-        fn between<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
-            let start = source.find(from).unwrap_or_else(|| panic!("no `{from}`"));
-            let rest = &source[start..];
-            let end = rest[from.len()..]
-                .find(to)
-                .unwrap_or_else(|| panic!("nothing ends `{from}` at `{to}`"));
-            &rest[..from.len() + end]
-        }
-        let script = include_str!("../../../ui/shell-settings.js");
-        let readers = [
-            (
-                "window settings",
-                include_str!("typesafe_settings.rs")
-                    .split("#[cfg(test)]")
-                    .next()
-                    .unwrap_or_default(),
-            ),
-            ("window commands", include_str!("cmd/typesafe.rs")),
-            (
-                "pane script",
-                between(
-                    script,
-                    "function paintClassifierChoices(",
-                    "\nasync function",
-                ),
-            ),
-            (
-                "pane script gate",
-                between(
-                    script,
-                    "el(\"route-classifier-choices\")?.addEventListener",
-                    "\n  });",
-                ),
-            ),
-            // The classifier's card, up to its status line.
-            (
-                "pane card",
-                between(
-                    page,
-                    "id=\"route-classifier-card\"",
-                    "id=\"route-classifier-status\"",
-                ),
-            ),
-        ];
-        for (reader, source) in readers {
-            for mode in ClassifierMode::ALL {
-                assert!(
-                    !source.contains(&format!("\"{}\"", mode.key())),
-                    "{reader} spells the classifier word `{}` — read it from \
-                     zerocode_core::jev::ClassifierMode",
-                    mode.key()
-                );
-            }
-        }
-        assert_eq!(CLASSIFIER_SETTING, "autoClassifier");
-    }
-
     /// The harness's fake backend presses the switch the way the core does
     /// (§6.1): the door's own object and the every-folder word are the
     /// core's, and the card asks the switch's own door.
@@ -3665,127 +3361,6 @@ mod tests {
         assert!(
             harness.contains(&format!("const JEV_MODEL_ALIAS = \"{DEFAULT_MODEL}\"")),
             "the harness's alias is not the core's"
-        );
-    }
-
-    /// The harness's fake backend answers the classifier the way the window
-    /// does: the four words, what each one does, and which seat it gates.
-    #[test]
-    fn the_settings_harness_mirrors_the_classifier() {
-        let harness = include_str!("../../../ui/tests/settings.mjs");
-        let list = &harness[harness.find("const CLASSIFIER_MODES").expect("the fixture")..];
-        let list = &list[..list.find("]);").expect("the fixture closes")];
-        let said: Vec<&str> = list
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.contains("mode:"))
-            .collect();
-        let every: Vec<String> = ClassifierMode::ALL
-            .iter()
-            .map(|mode| {
-                format!(
-                    "Object.freeze({{ mode: \"{}\", runs: {}, markers: {}, probes: {}, reaches: {} }}),",
-                    mode.key(),
-                    mode.runs(),
-                    mode.markers(),
-                    mode.probes(),
-                    mode.reaches()
-                )
-            })
-            .collect();
-        assert_eq!(said, every);
-        assert!(
-            harness.contains(&format!(
-                "const CLASSIFIER_SETTING = \"{CLASSIFIER_SETTING}\""
-            )),
-            "the fixture writes a different settings key"
-        );
-    }
-
-    /// The card's gate answers the file it reads, the seat it stands in front
-    /// of, and refuses a word the setting does not offer.
-    #[test]
-    fn the_gate_reads_its_file_and_refuses_a_word_zo_would_not_honour() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("settings.json");
-        let keys = HeldKeys::default();
-        let read = || {
-            read_settings(&path, &keys, true)
-                .expect("settings")
-                .classifier
-        };
-
-        // Nothing written: zo reads that as the probing word, so the card says
-        // the seat below is reachable.
-        let untouched = read();
-        assert_eq!(untouched.setting, CLASSIFIER_SETTING);
-        assert_eq!(untouched.mode, ClassifierMode::Probed.key());
-        assert!(untouched.probes);
-        assert!(untouched.reaches);
-        assert_eq!(
-            untouched.gates, ROUTING.id,
-            "the gate names the seat it gates"
-        );
-        assert_eq!(untouched.modes.len(), ClassifierMode::ALL.len());
-
-        // A word this setting does not offer is refused rather than written:
-        // zo would read it as the provider-free verdict and the seat would go
-        // quiet without anybody being told.
-        assert!(set_classifier(&path, "surprise").is_err());
-        assert!(set_classifier(&path, "PROBED").is_err());
-        assert_eq!(read().mode, ClassifierMode::Probed.key());
-
-        // A word in another case, written by hand, is not one zo routes on:
-        // zo runs it as the provider-free word and asks no model, so the card
-        // stands there too rather than naming a probe nobody calls.
-        std::fs::write(&path, br#"{"smart":{"autoClassifier":"Probed"}}"#).expect("seed");
-        let other_case = read();
-        assert_eq!(other_case.mode, ClassifierMode::Deterministic.key());
-        assert!(!other_case.probes, "the card names a probe zo never calls");
-        assert!(other_case.reaches);
-        std::fs::remove_file(&path).expect("unsay it");
-        assert_eq!(read().mode, ClassifierMode::Probed.key());
-
-        // A written word stands, and nothing else of the file moves.
-        std::fs::write(
-            &path,
-            zerocode_core::jev::fixtures::selected(
-                serde_json::json!({"providers":[{"name":"keep"}],"smart":{ROUTING.setting:"on"}}),
-            )
-            .to_string(),
-        )
-        .expect("seed");
-        set_classifier(&path, ClassifierMode::Deterministic.key()).expect("set");
-        let quiet = read();
-        assert_eq!(quiet.mode, ClassifierMode::Deterministic.key());
-        assert!(!quiet.probes, "the provider-free word reaches no probe");
-        assert!(
-            quiet.reaches,
-            "the provider-free word still reaches the routing seat (t-6346)"
-        );
-        set_classifier(&path, ClassifierMode::Off.key()).expect("set");
-        assert!(
-            !read().reaches,
-            "with automatic routing off nothing reaches the seat"
-        );
-        set_classifier(&path, ClassifierMode::Deterministic.key()).expect("set");
-        let root = crate::api_routers::read_zo_settings_root(&path).expect("root");
-        assert_eq!(
-            root.get("providers")
-                .and_then(|rows| rows.as_array())
-                .map(Vec::len),
-            Some(1),
-            "moving the gate moved the router rows"
-        );
-        assert_eq!(
-            read_settings(&path, &keys, true)
-                .expect("settings")
-                .switches
-                .iter()
-                .find(|row| row.id == ROUTING.id)
-                .map(|row| row.mode),
-            Some(JevMode::On.key()),
-            "moving the gate moved the seat it gates"
         );
     }
 
@@ -4009,7 +3584,7 @@ mod tests {
            "judged":{"window":{"rows":34,"answered":34,"answeredShare":1.0,"answeredLowerBound":0.89,
                      "called":34,"requests":34,"redactedLines":0,"inputTokens":0,"p50Ms":230,"p95Ms":410,
                      "failures":[]},"windowWanted":34,
-                     "agreement":{"compared":44,"agreed":16,"lowerBound":0.24,"controlRows":0,
+                     "agreement":{"compared":44,"agreed":16,"lowerBound":0.24,
                                   "baselineCompared":44,"baselineAgreed":40,"baselineShare":0.91,"notCompared":3,
                                   "notComparedBy":{"not_offered":2,"pinned":1}}},
            "agreementWeek":{"compared":50,"agreed":20,"notCompared":5,
@@ -4169,22 +3744,11 @@ mod tests {
         );
     }
 
-    /// The command line the window execs is the one zo's CLI documents.
-    #[test]
-    fn the_check_command_line_is_the_one_zo_documents() {
-        let zo = include_str!("../../../zo-ide/crates/zo-ide/src/decision_shadow_cli.rs");
-        let documented = format!("zo {}", ZO_KEY_CHECK_ARGS[..2].join(" "));
-        assert!(
-            zo.contains(&format!("{documented} [{}]", ZO_KEY_CHECK_ARGS[2])),
-            "zo no longer documents `{documented}`"
-        );
-    }
-
     #[test]
     fn a_summary_is_read_seat_by_seat_and_a_seat_nobody_asked_keeps_its_empties() {
         let stdout = br#"{"windowDays":7,"judgedEveryRows":20,"seats":[
-          {"id":"routing","setting":"decisionShadow","mode":"on","ledger":"decision-shadow.jsonl",
-           "found":"/x/decision-shadow.jsonl",
+          {"id":"recall","setting":"rerankShadow","mode":"on","ledger":"rerank-shadow.jsonl",
+           "found":"/x/rerank-shadow.jsonl",
            "today":{"rows":1,"answered":1,"answeredShare":1.0,"answeredLowerBound":0.2,"called":1,
                     "requests":1,"redactedLines":2,"inputTokens":9,"p50Ms":616,"p95Ms":616,"failures":[]},
            "week":{"rows":26,"answered":23,"answeredShare":0.8846,"answeredLowerBound":0.7102,"called":26,
@@ -4205,34 +3769,34 @@ mod tests {
         let seats = read_summary(stdout).expect("a summary");
         assert_eq!(seats.len(), 2);
 
-        let routing = &seats[0];
-        assert_eq!(routing.id, "routing");
-        assert_eq!(routing.week.rows, 26);
-        assert_eq!(routing.week.p95_ms, Some(4_847));
-        assert_eq!(routing.week.redacted_lines, 30);
+        let recall = &seats[0];
+        assert_eq!(recall.id, "recall");
+        assert_eq!(recall.week.rows, 26);
+        assert_eq!(recall.week.p95_ms, Some(4_847));
+        assert_eq!(recall.week.redacted_lines, 30);
         // What a screen seat's guards stopped and the controls it handed over
         // (t-6277 D6), as the core counted them.
         assert_eq!(
-            routing.week.guards,
+            recall.week.guards,
             SeatGuards {
                 instructed: 2,
                 walled: 1
             }
         );
         assert_eq!(
-            routing.week.controls,
+            recall.week.controls,
             SeatControls {
                 named: 7,
                 destructive_held: 2
             }
         );
-        assert_eq!(routing.rise_floor_permille, Some(950));
-        assert_eq!(routing.rows_to_next_judgment, Some(14));
+        assert_eq!(recall.rise_floor_permille, Some(950));
+        assert_eq!(recall.rows_to_next_judgment, Some(14));
         assert!(
-            routing.applies,
+            recall.applies,
             "a person's `on` acts whatever the judge says"
         );
-        let verdict = routing.verdict.as_ref().expect("a judged seat");
+        let verdict = recall.verdict.as_ref().expect("a judged seat");
         assert_eq!(
             (verdict.verdict.as_str(), verdict.line.as_deref()),
             ("hold", Some("answered"))
@@ -4503,10 +4067,10 @@ mod tests {
             serde_json::json!({
                 "feature": zerocode_core::jev::CUSTOM_DECISIONS.id,
                 "inputLimits": {
-                    "task": zerocode_core::jev::ROUTING_TASK_CHAR_CAP,
+                    "task": zerocode_core::jev::TASK_CHAR_CAP,
                     "reply": zerocode_core::jev::CUSTOM_FINAL_TEXT_CHAR_CAP,
                     "evidence": zerocode_core::jev::CUSTOM_EVIDENCE_BYTE_CAP / 1024,
-                    "paths": zerocode_core::jev::project_rules::MAX_EDITED_PATHS,
+                    "paths": zerocode_core::jev::CUSTOM_EDITED_PATH_CAP,
                     "command": zerocode_core::jev::COMMAND_GUARD_COMMAND_CHAR_CAP,
                     "firstLine": zerocode_core::jev::COMMAND_GUARD_TASK_CHAR_CAP,
                     "items": zerocode_core::jev::SKILL_SHARD_TARGET,
@@ -5521,7 +5085,7 @@ pub struct SeatFailure {
 }
 
 /// The numbers a seat is promoted on: the last requests its floor can be
-/// cleared on, and how often its judgment named what the probe named there.
+/// cleared on, and how often its judgment was right there.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeatJudged {
@@ -5532,7 +5096,7 @@ pub struct SeatJudged {
     pub agreement: SeatAgreement,
 }
 
-/// Comparisons with the probe over the judged window.
+/// A seat's marks over the judged window.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeatAgreement {
@@ -5540,10 +5104,6 @@ pub struct SeatAgreement {
     pub agreed: usize,
     #[serde(default)]
     pub lower_bound: Option<f64>,
-    /// Control rows the comparison borrowed — the routing seat's probe run
-    /// once more beside a judgment already acted on; zero elsewhere.
-    #[serde(default)]
-    pub control_rows: usize,
     /// The seat's cheapest baseline over the same marks, and its share
     /// (t-6342); zeros and `None` from a zo older than the baseline.
     #[serde(default)]

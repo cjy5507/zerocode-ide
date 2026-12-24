@@ -4,7 +4,7 @@
 //! 신작 프런트엔드다. ratatui App·HUD·모달·attach/serve 클라이언트는 링크
 //! 경로에 존재하지 않는다.
 //!
-//! 순서가 중요하다: 세션(런타임·MCP·LSP·플러그인)은 tokio **밖**에서 열고,
+//! 순서가 중요하다: 세션(런타임·MCP·플러그인)은 tokio **밖**에서 열고,
 //! 그다음 멀티스레드 런타임을 만들어 REPL 을 `block_on` 한다 — 런타임 빌드는
 //! ambient tokio 런타임 안에서 패닉하고, 질문 채널의 `blocking_recv` 는
 //! 멀티스레드 런타임을 요구한다(zo-cli `run_repl` 과 같은 배치).
@@ -15,6 +15,7 @@ use std::process::ExitCode;
 use zo_ide::ide::args::{self, Action};
 use zo_ide::ide::channel::capabilities::{Contract, Requested};
 use zo_ide::ide::events::{self, EventsChannel, EventsConfig};
+use zo_ide::ide::input::{read_text_beside_a_prompt, read_whole_stdin};
 use zo_ide::ide::run_loop;
 use zo_ide::launch_contract;
 use zo_ide::permission_mode::interactive_default_permission_mode;
@@ -157,7 +158,6 @@ const ANSWERED_BEFORE_A_SESSION: &[(&str, Answer)] = &[
     ("line", run_line),
     ("cron", run_cron),
     ("scoreboard", run_scoreboard),
-    ("decision-shadow", run_decision_shadow),
     ("jev", run_jev),
     ("mcp", run_mcp),
     ("session", run_session),
@@ -351,22 +351,19 @@ fn print_status(session: &PlainSession) {
 
 /// All file/input/target errors precede trust prompts, sessions, and model calls.
 fn prepare_invocation(launch: &mut args::Launch) -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::Read;
+    let stdin_named = launch.prompt_file.as_deref() == Some(std::path::Path::new("-"));
     if let Some(path) = &launch.prompt_file {
-        let prompt = if path == std::path::Path::new("-") {
-            let mut prompt = String::new();
-            std::io::stdin().read_to_string(&mut prompt)?;
-            prompt
+        let prompt = if stdin_named {
+            read_whole_stdin()?
         } else {
             std::fs::read_to_string(path).map_err(|error| format!("cannot read prompt file {}: {error}", path.display()))?
         };
         if prompt.trim().is_empty() { return Err("prompt file is empty".into()); }
         launch.invocation.prompt = Some(prompt);
     }
-    if launch.invocation.prompt.is_some() && !std::io::stdin().is_terminal() && launch.prompt_file.as_deref() != Some(std::path::Path::new("-")) {
-        let mut piped = String::new();
-        std::io::stdin().read_to_string(&mut piped)?;
-        if !piped.trim().is_empty() { return Err("choose one prompt source: positional text, --prompt-file, or stdin".into()); }
+    if let Some(prompt) = launch.invocation.prompt.as_mut().filter(|_| !stdin_named && !std::io::stdin().is_terminal()) {
+        let piped = read_text_beside_a_prompt()?;
+        if !piped.trim().is_empty() { *prompt = zo_ide::automation::with_piped_text(prompt, &piped); }
     }
     if let Some(target) = &launch.review_target {
         zo_ide::review::prepare_git_environment(&launch.open.cwd)?;
@@ -374,8 +371,7 @@ fn prepare_invocation(launch: &mut args::Launch) -> Result<(), Box<dyn std::erro
     }
     if launch.invocation.schema.is_some() && launch.invocation.prompt.is_none() {
         if std::io::stdin().is_terminal() { return Err("--output-schema requires a prompt or piped stdin".into()); }
-        let mut prompt = String::new();
-        std::io::stdin().read_to_string(&mut prompt)?;
+        let prompt = read_whole_stdin()?;
         if prompt.trim().is_empty() { return Err("--output-schema requires a non-empty prompt".into()); }
         launch.invocation.prompt = Some(prompt);
     }
@@ -439,24 +435,6 @@ fn run_jev(args: &[String]) -> Result<(&'static str, u8), Box<dyn std::error::Er
         Err(refused) => {
             eprintln!("zo jev: {}", refused.message);
             ("jev-refused", refused.exit)
-        }
-    })
-}
-
-fn run_decision_shadow(args: &[String]) -> Result<(&'static str, u8), Box<dyn std::error::Error>> {
-    let cwd = std::env::current_dir()?;
-    Ok(match zo_ide::decision_shadow_cli::run(args, &cwd) {
-        Ok(report) => {
-            println!("{}", report.text);
-            if report.answered {
-                success("decision-shadow")
-            } else {
-                ("decision-shadow-unanswered", 1)
-            }
-        }
-        Err(message) => {
-            eprintln!("zo decision-shadow: {message}");
-            ("decision-shadow-refused", 1)
         }
     })
 }
@@ -840,9 +818,8 @@ fn open_events_channel(
     let mut channel = tokio_rt.block_on(EventsChannel::bind(&config))?;
     channel.install_capabilities(requested, session, brief, contract);
     // 창이 붙자마자 묻는 것들(`session.list`/`info`/`subscribe`)이 첫 요청부터
-    // 진실을 말하도록, 상태와 히스토리를 세우는 자리에서 한 번 밀어 넣는다.
+    // 진실을 말하도록, 상태를 세우는 자리에서 한 번 밀어 넣는다.
     channel.publish_status(&session.status(), &session.cwd);
-    channel.set_history(&session.replay_items());
     tokio_rt.block_on(async { channel.serve(&config) })?;
     let discovery_file = config.discovery_file.clone();
     events::install(channel);
@@ -892,8 +869,8 @@ fn run_teammate(
         let _ = writeln!(std::io::stdout(), "{}", zo_ide::tui::strings::TEAMMATE_SPLIT_GIVEN_UP);
         return Ok(success("teammate"));
     }
-    // This process is a child: no panes for its helpers, no host pre-analysis
-    // of the brief it was handed (`runtime::subagent_panes::nested`).
+    // This process is a child: no panes for its helpers
+    // (`runtime::subagent_panes::nested`).
     runtime::subagent_panes::declare_nested(true);
     let brief = match Brief::read(directory) {
         Ok(brief) => brief,

@@ -38,7 +38,7 @@ fn the_last_requests_come_newest_first_and_the_judges_notes_are_not_among_them()
 
 #[test]
 fn what_was_answered_is_read_in_the_shape_the_seat_wrote_it() {
-    let routing = json!({
+    let step = json!({
         "at": 1, "outcome": ANSWERED, "routeUse": "applied", "task": "68212a1194a4e327",
         "jev": {
             "complexity": {"choice": "small", "probabilities": {}, "confidence": 0.26},
@@ -55,14 +55,11 @@ fn what_was_answered_is_read_in_the_shape_the_seat_wrote_it() {
     });
     let one = |row: Value| recent(&[row], 1).remove(0);
 
-    let routing = one(routing);
+    let step = one(step);
+    assert_eq!(step.answered, json!({"complexity": "small", "risk": "low"}));
+    assert_eq!(step.applied, Some(true));
     assert_eq!(
-        routing.answered,
-        json!({"complexity": "small", "risk": "low"})
-    );
-    assert_eq!(routing.applied, Some(true));
-    assert_eq!(
-        routing.asked,
+        step.asked,
         json!({"task": "68212a1194a4e327"})
             .as_object()
             .cloned()

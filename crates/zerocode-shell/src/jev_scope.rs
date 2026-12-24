@@ -207,7 +207,7 @@ pub fn read(
 /// is a count like any other, with that said beside it.
 #[must_use]
 pub fn with_askers(mut seats: Vec<SeatNumbers>) -> Vec<SeatNumbers> {
-    use zerocode_core::hook_guard::{RECORDED_ONLY, Sees, seat_says, seat_sight};
+    use zerocode_core::hook_guard::{RECORDED_ONLY, Sees, seat_sight};
     for seat in &mut seats {
         let Some(row) = zerocode_core::jev::jev_use(&seat.id) else {
             continue;
@@ -225,7 +225,7 @@ pub fn with_askers(mut seats: Vec<SeatNumbers>) -> Vec<SeatNumbers> {
                 let mut notes: Vec<String> =
                     notes.iter().map(|why| why.word().to_string()).collect();
                 // Asked here and never said: the line says the answer stays a record.
-                if asked_here && !seat_says(row, agent) {
+                if asked_here {
                     notes.push(RECORDED_ONLY.to_string());
                 }
                 Some(crate::typesafe_settings::SeatAsker {
@@ -558,7 +558,6 @@ pub const AGREEMENT: &[(&str, Carry)] = &[
     ("compared", Carry::Add),
     ("agreed", Carry::Add),
     (LOWER_BOUND, Carry::Recounted),
-    ("controlRows", Carry::Add),
     ("baselineCompared", Carry::Add),
     ("baselineAgreed", Carry::Add),
     (BASELINE_SHARE, Carry::Recounted),
@@ -1057,7 +1056,7 @@ mod tests {
         };
         let project = home.path().join(ZO_PROJECTS_DIR).join("atlas-1");
         let ledgers = project.join(ZO_PROJECT_STATE_DIR).join(JEV_LEDGER_DIR);
-        write(&ledgers.join("decision-shadow.jsonl"), "{}\n");
+        write(&ledgers.join("rerank-shadow.jsonl"), "{}\n");
         write(
             &project.join(ZO_SESSIONS_DIR).join("session-1.cwd"),
             &json!({ "cwd": workspace }).to_string(),
@@ -1070,7 +1069,7 @@ mod tests {
         )
         .expect("a time");
         assert_eq!(recorded_projects(home.path(), now_ms, &[], &[]).len(), 1);
-        std::fs::remove_file(ledgers.join("decision-shadow.jsonl")).expect("the ledger goes");
+        std::fs::remove_file(ledgers.join("rerank-shadow.jsonl")).expect("the ledger goes");
         assert!(newest_record_ms(&ledgers).is_none());
         assert!(recorded_projects(home.path(), now_ms, &[], &[]).is_empty());
     }
@@ -1095,7 +1094,7 @@ mod tests {
             write_at(
                 &at.join(ZO_PROJECT_STATE_DIR)
                     .join(JEV_LEDGER_DIR)
-                    .join("decision-shadow.jsonl"),
+                    .join("rerank-shadow.jsonl"),
                 "{}\n",
                 record,
             );
@@ -1156,7 +1155,7 @@ mod tests {
         );
         assert_eq!(
             reach_of(
-                "/h/.zo/projects/p-1/state/smart-router/decision-shadow.jsonl",
+                "/h/.zo/projects/p-1/state/smart-router/rerank-shadow.jsonl",
                 &machine
             ),
             Reach::Project
@@ -1181,9 +1180,9 @@ mod tests {
 
     const MACHINE: &str = "/h/.zo/jev/notify-call.jsonl";
 
-    /// Two projects' readings of three seats: routing the projects' own in
-    /// both, recall the first project's alone, notify the machine's — one set
-    /// of rows both projects read.
+    /// Two projects' readings of three seats: the step effort the projects' own
+    /// in both, recall the first project's alone, notify the machine's — one
+    /// set of rows both projects read.
     fn two_projects() -> Vec<Vec<SeatNumbers>> {
         let day = |start: i64, rows: u64| json!({ "startMs": start, "tally": { "rows": rows, "answered": rows }, "agreement": { "compared": 1, "agreed": 1 } });
         let machine = machine_places(Path::new("/h/.zo"), Path::new("/w/sessions"));
@@ -1200,8 +1199,8 @@ mod tests {
         );
         let a = reading(&[
             seat(
-                "routing",
-                Some("/h/.zo/projects/a/state/smart-router/decision-shadow.jsonl"),
+                "step_effort",
+                Some("/h/.zo/projects/a/state/smart-router/step-effort-zo.jsonl"),
                 (23, 23, 0),
                 false,
                 json!({
@@ -1222,9 +1221,9 @@ mod tests {
             ),
             notify.clone(),
         ]);
-        let mut routing_b = seat(
-            "routing",
-            Some("/h/.zo/projects/b/state/smart-router/decision-shadow.jsonl"),
+        let mut effort_b = seat(
+            "step_effort",
+            Some("/h/.zo/projects/b/state/smart-router/step-effort-zo.jsonl"),
             (5, 4, 1),
             true,
             json!({
@@ -1235,11 +1234,11 @@ mod tests {
                 "recent": [{ "at": 20, "outcome": "timeout" }],
             }),
         );
-        routing_b["week"]["failures"] =
+        effort_b["week"]["failures"] =
             json!([{ "token": "no_key", "rows": 1 }, { "token": "timeout", "rows": 2 }]);
-        routing_b["week"]["p50Ms"] = json!(300);
+        effort_b["week"]["p50Ms"] = json!(300);
         let b = reading(&[
-            routing_b,
+            effort_b,
             seat("recall", None, (0, 0, 0), true, json!({})),
             notify,
         ]);
@@ -1256,13 +1255,9 @@ mod tests {
     #[test]
     fn every_project_is_summed_by_the_one_table() {
         let summed = summed(&two_projects()).expect("a sum");
-        let routing = of(&summed, "routing");
+        let effort = of(&summed, "step_effort");
         assert_eq!(
-            (
-                routing.week.rows,
-                routing.week.answered,
-                routing.week.refused
-            ),
+            (effort.week.rows, effort.week.answered, effort.week.refused),
             (28, 27, 1)
         );
         let tally = zerocode_core::jev::summary::Tally {
@@ -1271,16 +1266,16 @@ mod tests {
             refused: 1,
             ..zerocode_core::jev::summary::Tally::default()
         };
-        assert_eq!(routing.week.answered_share, tally.answered_share());
+        assert_eq!(effort.week.answered_share, tally.answered_share());
         assert_eq!(
-            routing.week.answered_lower_bound,
+            effort.week.answered_lower_bound,
             tally.answered_lower_bound()
         );
         assert_eq!(
-            routing.week.p50_ms, None,
+            effort.week.p50_ms, None,
             "a latency percentile is not a sum"
         );
-        let failures: Vec<(&str, usize)> = routing
+        let failures: Vec<(&str, usize)> = effort
             .week
             .failures
             .iter()
@@ -1288,18 +1283,14 @@ mod tests {
             .collect();
         assert_eq!(failures, vec![("timeout", 2), ("no_key", 1)]);
         assert!(
-            routing
+            effort
                 .cost_usd
                 .is_some_and(|cost| (cost - 0.003).abs() < 1e-12)
         );
-        assert!(routing.verdict.is_none() && routing.rows_to_next_judgment.is_none());
-        assert_eq!(
-            routing.rise_floor_permille,
-            Some(950),
-            "the use table's own"
-        );
-        assert_eq!(routing.model, None, "two versions answered");
-        let week = routing.agreement_week.as_ref().expect("the marks");
+        assert!(effort.verdict.is_none() && effort.rows_to_next_judgment.is_none());
+        assert_eq!(effort.rise_floor_permille, Some(950), "the use table's own");
+        assert_eq!(effort.model, None, "two versions answered");
+        let week = effort.agreement_week.as_ref().expect("the marks");
         assert_eq!(
             (week.compared, week.agreed, week.baseline_compared),
             (4, 3, 2)
@@ -1315,13 +1306,13 @@ mod tests {
         assert_eq!(week.lower_bound, marks.lower_bound());
         assert_eq!(week.baseline_share, marks.baseline_share());
         // Why the rows compared nothing, added word by word (t-9556).
-        let sent = serde_json::to_value(routing).expect("the seat, sent");
+        let sent = serde_json::to_value(effort).expect("the seat, sent");
         assert_eq!(sent["agreementWeek"]["notCompared"], 3);
         assert_eq!(
             sent["agreementWeek"]["notComparedBy"],
             json!({ "unanswered": 2, "away": 1 })
         );
-        let days: Vec<(i64, usize)> = routing
+        let days: Vec<(i64, usize)> = effort
             .days
             .iter()
             .map(|day| (day.start_ms, day.tally.rows))
@@ -1331,17 +1322,17 @@ mod tests {
             vec![(2_000, 8), (3_000, 1)],
             "the last two days, matched by start"
         );
-        let recent: Vec<i64> = routing.recent.iter().map(|one| one.at).collect();
+        let recent: Vec<i64> = effort.recent.iter().map(|one| one.at).collect();
         assert_eq!(
             recent,
             vec![30, 20],
             "newest first, as many as one project lists"
         );
-        assert!(routing.applies, "it acts in one of the two");
-        assert_eq!(routing.stand, "applying");
-        assert_eq!(routing.reach, Some(Reach::Project));
+        assert!(effort.applies, "it acts in one of the two");
+        assert_eq!(effort.stand, "applying");
+        assert_eq!(effort.reach, Some(Reach::Project));
         assert_eq!(
-            routing.across,
+            effort.across,
             Some(SeatAcross {
                 projects: 2,
                 applying: 1,
@@ -1370,11 +1361,11 @@ mod tests {
         let mut readings = two_projects();
         readings[1]
             .iter_mut()
-            .find(|seat| seat.id == "routing")
-            .expect("a routing reading")
+            .find(|seat| seat.id == "step_effort")
+            .expect("a step effort reading")
             .cost_usd = None;
         let total = summed(&readings).expect("the readings add");
-        assert_eq!(of(&total, "routing").cost_usd, None);
+        assert_eq!(of(&total, "step_effort").cost_usd, None);
     }
 
     /// A seat whose rows the machine keeps reads the same numbers in every
@@ -1482,7 +1473,7 @@ mod tests {
         assert_eq!(requests, [("zo", 3), ("claude", 1)]);
 
         let quiet = with_askers(reading(&[seat(
-            "routing",
+            "step_effort",
             None,
             (0, 0, 0),
             false,
@@ -1500,10 +1491,10 @@ mod tests {
         let window = json!({ "rows": 1, "answered": 1, "refused": 0, "answeredShare": 1.0, "answeredLowerBound": 0.2,
             "p50Ms": 1, "p95Ms": 1, "redactedLines": 0, "called": 1, "requests": 1, "inputTokens": 1, "applied": 0,
             "failures": [], "refusals": [], "guards": {}, "controls": {} });
-        let marks = json!({ "compared": 1, "agreed": 1, "lowerBound": 0.2, "controlRows": 0, "baselineCompared": 1,
+        let marks = json!({ "compared": 1, "agreed": 1, "lowerBound": 0.2, "baselineCompared": 1,
             "baselineAgreed": 1, "baselineShare": 1.0, "notCompared": 0, "notComparedBy": {} });
         let full: SeatNumbers = serde_json::from_value(json!({
-            "id": "routing", "stand": "recording", "applies": false, "mode": "auto",
+            "id": "step_effort", "stand": "recording", "applies": false, "mode": "auto",
             "verdict": { "verdict": "hold" }, "rowsToNextJudgment": 1, "riseFloorPermille": 950, "clearsRiseFloor": false,
             "today": window, "week": window,
             "judged": { "window": window, "windowWanted": 20, "agreement": marks },
@@ -1627,7 +1618,7 @@ mod tests {
             let records = project == atlas || *with_records.lock().expect("the switch");
             let seats = reading(&[
                 seat(
-                    "routing",
+                    "step_effort",
                     records.then(|| own.to_str().expect("a path")),
                     if records { (9, 9, 0) } else { (0, 0, 0) },
                     false,
@@ -1703,10 +1694,10 @@ mod tests {
             [("d-1", Some(1))],
             "the decisions counted with the seats"
         );
-        let routing = of(&every.seats, "routing");
-        assert_eq!(routing.week.rows, 9);
+        let effort = of(&every.seats, "step_effort");
+        assert_eq!(effort.week.rows, 9);
         assert_eq!(
-            routing.across,
+            effort.across,
             Some(SeatAcross {
                 projects: 1,
                 applying: 0,
@@ -1728,7 +1719,7 @@ mod tests {
                 .join(JEV_LEDGER_DIR)
                 .join("providers")
                 .join("judgment-12345678")
-                .join("routing-call.jsonl"),
+                .join("rerank-shadow.jsonl"),
             "{}\n",
             now,
         );

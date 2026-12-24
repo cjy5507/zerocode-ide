@@ -38,7 +38,6 @@ impl Fixture {
             ("ZO_CONFIG_HOME", home.clone().into_os_string()),
             ("ZO_STATE_DIR", state.clone().into_os_string()),
             ("ZO_WORKFLOW_STORE", store.clone().into_os_string()),
-            ("ZO_TEAM_INBOX_STORE", state.join("inbox").into_os_string()),
             ("ZO_BASH_TIMEOUT_MS", "5000".into()),
         ];
         let previous_env = overrides.iter()
@@ -60,8 +59,9 @@ impl Fixture {
         fs::read_to_string(self.workspace.join("graph-witness.txt")).unwrap_or_default()
     }
 
-    fn memory_slugs(&self) -> Vec<String> {
-        runtime::memory::FsMemoryStore::local_at_cwd(&self.workspace).existing_slugs()
+    /// Whether a run left a note in a memory store of the workspace.
+    fn has_memory(&self) -> bool {
+        runtime::memory::paths::memory_index_candidates(&self.workspace).iter().any(|index| index.exists())
     }
 }
 
@@ -120,7 +120,7 @@ fn production_graph_checks_and_replays_without_repeating_effects() {
     let first = run(&first_input, "source-one");
     assert_completed(&first);
     assert_eq!(fixture.witness(), "checked\n");
-    assert!(fixture.memory_slugs().is_empty());
+    assert!(!fixture.has_memory());
 
     // A caller's new session replays recorded evidence without re-running the check.
     let replay = run(&json!({"spec":check_graph(), "resumeFromRunId":"nightly-one"}), "replay-session");
@@ -129,7 +129,7 @@ fn production_graph_checks_and_replays_without_repeating_effects() {
     assert_eq!(replay["graph"]["visits"], first["graph"]["visits"]);
     assert_eq!(replay["graph"]["outputs"], first["graph"]["outputs"]);
     assert_eq!(fixture.witness(), "checked\n");
-    assert!(fixture.memory_slugs().is_empty());
+    assert!(!fixture.has_memory());
 
     let second = run(&json!({"spec":check_graph(), "runId":"nightly-two"}), "source-two");
     assert_completed(&second);
@@ -138,7 +138,7 @@ fn production_graph_checks_and_replays_without_repeating_effects() {
     let second_replay = run(&json!({"spec":check_graph(), "runId":"nightly-two"}), "source-three");
     assert_completed(&second_replay);
     assert_eq!(fixture.witness(), "checked\nchecked\n");
-    assert!(fixture.memory_slugs().is_empty());
+    assert!(!fixture.has_memory());
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn production_bare_graph_ignores_fresh_dispatch_ids_for_resume_identity() {
     assert_eq!(first["graph"]["run_id"], replay["graph"]["run_id"]);
     assert_eq!(replay["graph"]["resumed"], true);
     assert_eq!(fixture.witness(), "checked\n");
-    assert!(fixture.memory_slugs().is_empty());
+    assert!(!fixture.has_memory());
 }
 
 fn tree_entries(root: &Path) -> Vec<PathBuf> {
@@ -209,5 +209,5 @@ fn shipped_graph_example_validates_without_touching_execution_state() {
     assert_eq!(tree_entries(fixture.root.path()), before);
     assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 0);
     assert!(fixture.witness().is_empty());
-    assert!(fixture.memory_slugs().is_empty());
+    assert!(!fixture.has_memory());
 }

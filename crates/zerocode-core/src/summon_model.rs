@@ -14,7 +14,8 @@
 //! model a tier down at its top effort can beat a tier up at a low one, so
 //! the two are judged together). Code filters the answer, never the judge: a
 //! pair outside the offered set is refused by the reader, and an agent that
-//! cannot run a model never had it offered.
+//! cannot run a model never had it offered. A model holds a majority of the
+//! answer over all its efforts, or the ladder's default runs.
 //!
 //! A model this ledger has no record of cannot be chosen on evidence, so a
 //! share of easy and ordinary summonses tries one first ([`challenger`]); the
@@ -33,7 +34,7 @@ pub const QUESTION: &str = "summon_model";
 /// The option that leaves the ladder's default in place.
 pub const ABSTAIN: &str = "abstain";
 /// The version of the words below; bump it when any of them changes.
-pub const RUBRIC_VERSION: u32 = 3;
+pub const RUBRIC_VERSION: u32 = 4;
 /// The fewest models that make a choice: one model beside `abstain` is a
 /// yes-or-no about a default, not a pick.
 pub const FEWEST_MODELS: usize = 2;
@@ -44,7 +45,7 @@ pub const EFFORT_KEY: &str = "chosenEffort";
 /// The row key that marks a summons a challenger's turn launched.
 pub const CHALLENGE_KEY: &str = "challenge";
 
-const INSTRUCTIONS: &str = "A worker is about to be summoned to carry out the work in `title` and `spec` (the first 400 characters). Choose the model it runs on and the effort it runs at: each option names one model and one effort that model accepts, as `model|effort`. `models` holds every model this agent's command line accepts today, each under its `id`: where its provider's own classifier ranks it (`band`: `top` plans and verifies, `second` takes hard implementation, `rest` ordinary and easy work; `rungs` the implementation work it serves; both null when unranked), the `efforts` it accepts from lowest to highest, whether it arrived recently (`new`), how much of its provider's quota is spent (`quotaSpentPercent` of its `quotaWindow`, both null when unread), and this ledger's record of the summonses it carried here: how many (`summoned`), how many have `ended`, how many of those passed on the first attempt (`passedFirstTry`), and the median rework rounds, tokens and minutes of the ended ones (`medianReworkRounds`, `medianTokens`, `medianMinutes`). `byEffort` holds those same measurements separately for each effort that actually ran; null means that pair has no measured history. The model-wide record is only a prior for a pair with little evidence, not a measurement of every effort. A record built on a handful of summonses is weak evidence, and a model with none has not been shown either way. `attempt` counts earlier summonses of this task, `failures` its consecutive failures, and `retryOf` says whether this summons replaces an ended attempt. Choose the least costly pair that will carry this work well on the first attempt. Choose `abstain` when nothing here tells the models apart for this work.";
+const INSTRUCTIONS: &str = "A worker is about to be summoned to carry out the work in `title` and `spec` (the first 400 characters). Choose the model it runs on and the effort it runs at: each option names one model and one effort that model accepts, as `model|effort`. `models` holds the models this summons may choose from, each under its `id`: where its provider's own classifier ranks it (`band`, by strength: `top`, `second`, `rest`; `rungs`, the implementation work it serves by strength and price; both null when unranked), the `efforts` it accepts from lowest to highest, whether it arrived recently (`new`), how much of its provider's quota is spent (`quotaSpentPercent` of its `quotaWindow`, both null when unread), and this ledger's record of the tasks it began here: how many (`summoned`), how many have `ended`, how many of those passed on the first attempt (`passedFirstTry`), and the median rework rounds, tokens and minutes of the ended ones (`medianReworkRounds`, `medianTokens`, `medianMinutes`). `byEffort` holds those same measurements separately for each effort that actually ran; null means that pair has no measured history. The model-wide record is only a prior for a pair with little evidence, not a measurement of every effort. A record built on a handful of summonses is weak evidence, and a model with none has not been shown either way. `attempt` counts earlier summonses of this task, `failures` its consecutive failures, and `retryOf` says whether this summons replaces an ended attempt. Choose the least costly pair that will carry this work well on the first attempt. Choose `abstain` when nothing here tells the models apart for this work.";
 const OPTION_MEANS: &str =
     "The worker runs on {model} at {effort} effort; the model's facts are its entry in `models`.";
 const ABSTAIN_MEANS: &str = "Nothing here tells the models apart for this work; the ladder's model for its difficulty runs at the effort already set for it, else at its command line's default.";
@@ -66,9 +67,9 @@ const MODEL_KEYS: [&str; 14] = [
     "byEffort",
 ];
 
-/// What this ledger saw one model do: every summons that ran on it and the
-/// outcome of those whose work ended — read off the outcome rows the
-/// summons seats already keep, never kept a second time.
+/// What this ledger saw one model do: every work it began and the outcome
+/// of those that ended — read off the outcome rows the summons seats already
+/// keep, never kept a second time.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRecord {
@@ -104,6 +105,11 @@ pub fn records<'a>(
     let mut by_summons: BTreeMap<(&str, &str), &Value> = BTreeMap::new();
     for row in rows {
         if row["agent"].as_str() != Some(agent) || row.get(KEY).is_none() {
+            continue;
+        }
+        // Every attempt of a work tried twice says that its first one failed,
+        // so a later one is no mark of the model that took the work up.
+        if row["attempt"].as_u64().is_some_and(|before| before > 0) || row["retryOf"] == true {
             continue;
         }
         let (Some(run), Some(dispatch)) = (row["run"].as_str(), row["dispatch"].as_str()) else {
@@ -196,7 +202,8 @@ pub struct ModelOption {
 
 /// Every live model of `lineup` with the efforts it accepts — each of
 /// `ladder`'s for a model that names none; `quota` reads a model's gauge the
-/// way the quota gate does.
+/// way the quota gate does. A model of the person's own connections is left
+/// out: no rank, price or effort is known of it to choose it by.
 #[must_use]
 pub fn options(
     agent: &str,
@@ -210,7 +217,7 @@ pub fn options(
     lineup
         .models
         .iter()
-        .filter(|model| !model.folded())
+        .filter(|model| !model.folded() && !model.connection)
         .map(|model| {
             let (spent, window) = quota(&model.id).unzip();
             ModelOption {
@@ -277,8 +284,8 @@ pub struct ModelAsk {
     scope: Option<String>,
 }
 
-/// A validated answer: a model and the effort it runs at, or `None` for
-/// `abstain`.
+/// A validated answer: the model that holds a majority of it and the effort
+/// it runs at, or `None` where no model does.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelPick {
     pub chosen: Option<(String, String)>,
@@ -407,6 +414,9 @@ fn ask_in(scope: Option<&str>, look: &Look, options: &[ModelOption]) -> Option<M
 
 impl ModelAsk {
     /// What `answers` says, read against the models offered and `abstain`.
+    /// A model stands in the question once for every effort it takes, which
+    /// splits its share of the answer: the model is read by the sum of its
+    /// shares, the effort by the largest of them.
     ///
     /// # Errors
     /// The first rule the answer broke.
@@ -418,11 +428,21 @@ impl ModelAsk {
             .chain([ABSTAIN.to_string()])
             .collect();
         let read = choice::read(answers, &self.question, &words)?;
+        let share =
+            |(model, effort): &(String, String)| read.probabilities[&option_word(model, effort)];
+        let has_majority = |model: &str| {
+            let of_model = self.offered.iter().filter(|(offered, _)| offered == model);
+            of_model.map(share).sum::<f64>() > 0.5
+        };
         Ok(ModelPick {
+            // The efforts lie lowest first, and `max_by` keeps the last of
+            // equals: read backwards, an even split runs the lower one.
             chosen: self
                 .offered
                 .iter()
-                .find(|(model, effort)| option_word(model, effort) == read.chosen)
+                .rev()
+                .filter(|(model, _)| has_majority(model))
+                .max_by(|a, b| share(a).total_cmp(&share(b)))
                 .cloned(),
             probabilities: read.probabilities,
             confidence: read.confidence,
@@ -575,6 +595,26 @@ mod tests {
         assert!(!records.contains_key("model-alias"));
     }
 
+    /// A work tried twice failed for the model that began it, and not for the
+    /// one that took it up: whatever that one did, its row says "failed" too.
+    #[test]
+    fn a_work_taken_up_again_is_no_mark_of_the_model_that_took_it_up() {
+        let attempt = |model: &str, dispatch: &str, before: u64, retry: bool| {
+            let mut row = outcome("claude", model, dispatch, Some(false), 100);
+            row["attempt"] = json!(before);
+            row["retryOf"] = json!(retry);
+            row
+        };
+        let rows = [
+            attempt("model-a", "dp-1", 0, false),
+            attempt("model-b", "dp-2", 1, false),
+            attempt("model-b", "dp-3", 0, true),
+        ];
+        let records = records(rows.iter(), "claude", str::to_string);
+        assert_eq!(records["model-a"].overall.ended, 1);
+        assert!(!records.contains_key("model-b"), "{records:?}");
+    }
+
     #[test]
     fn every_live_model_is_offered_with_every_effort_it_accepts() {
         let mut seen = Seen::default();
@@ -725,12 +765,74 @@ mod tests {
         );
     }
 
+    /// What a model gets is spread over its efforts, so the largest single
+    /// share says little: the model runs when its shares add up to a majority,
+    /// and short of one the ladder's default does.
+    #[test]
+    fn a_model_runs_when_its_efforts_together_hold_a_majority() {
+        let options = options(
+            "claude",
+            &lineup(),
+            None,
+            &BTreeMap::new(),
+            &["high"],
+            |_| None,
+            NOW,
+        );
+        let asked = ask(&look(), &options).expect("two models make a choice");
+        let chosen = |word: &str, shares: &[(&str, f64)]| {
+            let mut probabilities: Map<String, Value> = asked.questions[QUESTION]["criteria"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|option| (option.clone(), json!(0.0)))
+                .collect();
+            for (option, share) in shares {
+                probabilities.insert((*option).to_string(), json!(share));
+            }
+            let answer = json!({QUESTION: {
+                "type": "choice", "choice": word, "probabilities": probabilities, "confidence": 0.3,
+            }});
+            asked.read(&answer).unwrap().chosen
+        };
+        let [low, medium, high] =
+            ["low", "medium", "high"].map(|effort| option_word("model-b", effort));
+        let other = option_word("model-a", "max");
+        assert_eq!(
+            chosen(
+                ABSTAIN,
+                &[(&low, 0.15), (&medium, 0.25), (&high, 0.2), (ABSTAIN, 0.4)],
+            ),
+            Some(("model-b".to_string(), "medium".to_string())),
+            "0.6 is for the model, most of it at medium effort"
+        );
+        assert_eq!(
+            chosen(ABSTAIN, &[(&medium, 0.3), (&high, 0.3), (ABSTAIN, 0.4)],),
+            Some(("model-b".to_string(), "medium".to_string())),
+            "an even split runs the lower effort"
+        );
+        assert_eq!(
+            chosen(
+                &medium,
+                &[
+                    (&low, 0.05),
+                    (&medium, 0.3),
+                    (&high, 0.05),
+                    (&other, 0.35),
+                    (ABSTAIN, 0.25),
+                ],
+            ),
+            None,
+            "0.4 is no majority, though it is more than any other answer got"
+        );
+    }
+
     #[test]
     fn the_version_is_pinned_to_the_words() {
-        assert_eq!(RUBRIC_VERSION, 3);
+        assert_eq!(RUBRIC_VERSION, 4);
         assert_eq!(
             crate::jev::rubric_fingerprint(rubric_words),
-            "5984c6ab0344bbcf"
+            "635be971a979ae9a"
         );
     }
 

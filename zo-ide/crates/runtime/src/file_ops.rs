@@ -504,7 +504,12 @@ fn read_notebook_file(
             .get("cell_type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("unknown");
-        let _ = writeln!(content, "[cell {}] ({cell_type})", index + 1);
+        let _ = write!(content, "[cell {}] ({cell_type})", index + 1);
+        // The name `NotebookEdit` takes for the cell.
+        if let Some(id) = cell.get("id").and_then(serde_json::Value::as_str) {
+            let _ = write!(content, " id: {id}");
+        }
+        content.push('\n');
         if cell_type == "code" {
             if let Some(count) = cell.get("execution_count") {
                 if count.is_null() {
@@ -2018,6 +2023,7 @@ mod tests {
                 },
                 {
                     "cell_type": "code",
+                    "id": "cell-b",
                     "execution_count": 7,
                     "source": "print('hi')\n",
                     "outputs": [{
@@ -2032,9 +2038,9 @@ mod tests {
 
         let output = read_file(path.to_string_lossy().as_ref(), None, None).expect("read notebook");
         assert_eq!(output.kind, "notebook");
-        assert!(output.file.content.contains("[cell 1] (markdown)"));
+        assert!(output.file.content.contains("[cell 1] (markdown)\n"));
         assert!(output.file.content.contains("# Title"));
-        assert!(output.file.content.contains("[cell 2] (code)"));
+        assert!(output.file.content.contains("[cell 2] (code) id: cell-b\n"));
         assert!(output.file.content.contains("execution_count: 7"));
         assert!(output.file.content.contains("print('hi')"));
         assert!(output.file.content.contains("stream: hi"));

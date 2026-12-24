@@ -1336,7 +1336,7 @@ async fn streaming_stop_hook_followup_reinjects_until_bounded() {
     let drain_task = tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
     runtime
-        .run_turn_streaming_maybe_deep("start", Vec::new(), tx, prompter)
+        .run_turn_streaming_to_end("start", Vec::new(), tx, prompter)
         .await
         .expect("streaming stop-loop turn should succeed");
     drain_task.await.expect("drain");

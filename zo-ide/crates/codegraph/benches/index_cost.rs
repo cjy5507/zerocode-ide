@@ -1,6 +1,6 @@
 //! What the codegraph index costs on a real workspace (t-5970): the first
 //! build, the cache on disk, a load and what it keeps resident, one saved
-//! file, and the queries the zo tools make.
+//! file, and the queries it answers.
 //!
 //! One phase per process, so a load's resident size is the load's and not the
 //! build's. `tools/codegraph-bench/run.py` drives the phases against a
@@ -10,10 +10,10 @@
 //! cargo bench -p codegraph --bench index_cost -- build --workspace <dir> --cache-dir <dir>
 //! ```
 //!
-//! Every phase goes through the crate's public API only — the same calls the
-//! zo tools make — so one harness measures any index behind that API. Two
-//! phases only dump what the index answers (`links`, `sample`), for
-//! `tools/codegraph-bench/truth.py` to hold against rust-analyzer's LSIF.
+//! Every phase goes through the crate's public API only, so one harness
+//! measures any index behind that API. One phase only dumps what the index
+//! answers (`links`), for `tools/codegraph-bench/truth.py` to hold against
+//! rust-analyzer's LSIF.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use codegraph::{CodeGraph, CodeGraphError, Symbol, SymbolKind, DEFAULT_CACHE_FILE_NAME};
+use codegraph::{CodeGraph, CodeGraphError, SymbolKind, DEFAULT_CACHE_FILE_NAME};
 use serde_json::{json, Value};
 
 /// Timed repetitions of one query when the driver names none.
@@ -32,10 +32,6 @@ const DEFAULT_EDIT_SAMPLES: usize = 5;
 /// to have indexed the save. Rust syntax: the phase refuses other files.
 const EDIT_PROBE_PREFIX: &str = "codegraph_bench_probe_";
 const EDIT_PROBE_EXTENSION: &str = "rs";
-/// Definitions the `sample` phase draws when the driver names no count.
-const DEFAULT_SAMPLE_SIZE: usize = 100;
-/// Seed for the `sample` phase's draw; any fixed value makes it repeatable.
-const DEFAULT_SAMPLE_SEED: u64 = 5_970;
 const MILLIS_PER_SECOND: f64 = 1_000.0;
 const KIB_PER_MIB: f64 = 1_024.0;
 const BYTES_PER_MIB: f64 = 1_024.0 * 1_024.0;
@@ -50,9 +46,8 @@ fn main() {
         "query" => query(&options),
         "edit" => edit(&options),
         "links" => links(&options),
-        "sample" => sample(&options),
         other => Err(format!(
-            "unknown phase `{other}`; expected build, load, query, edit, links or sample"
+            "unknown phase `{other}`; expected build, load, query, edit or links"
         )),
     });
     match outcome {
@@ -90,7 +85,7 @@ impl Options {
                 return Err(format!("unexpected argument `{argument}`"));
             }
         }
-        let phase = phase.ok_or("name a phase: build, load, query, edit, links or sample")?;
+        let phase = phase.ok_or("name a phase: build, load, query, edit or links")?;
         Ok(Self { phase, values })
     }
 
@@ -102,14 +97,6 @@ impl Options {
     }
 
     fn count(&self, key: &str, default: usize) -> Result<usize, String> {
-        self.number(key, default)
-    }
-
-    fn number<T>(&self, key: &str, default: T) -> Result<T, String>
-    where
-        T: std::str::FromStr,
-        T::Err: std::fmt::Display,
-    {
         self.values.get(key).map_or(Ok(default), |value| {
             value
                 .parse()
@@ -167,7 +154,7 @@ fn build(options: &Options) -> PhaseResult {
 }
 
 /// A session's first touch of an existing cache: the load, what it keeps
-/// resident, and the first answer a tool call would wait for.
+/// resident, and the first answer.
 fn load(options: &Options) -> PhaseResult {
     let workspace = options.workspace()?;
     let (_, cache) = options.cache()?;
@@ -180,14 +167,6 @@ fn load(options: &Options) -> PhaseResult {
     let matches = graph.find_references(&names[0]).map_err(describe)?.len();
     let first_query_ms = elapsed_ms(started);
     let resident_after_query = resident_mb();
-    drop(graph);
-    // What a file read pays for an index it did not open: open what is on
-    // disk, never build.
-    let started = Instant::now();
-    let opened = CodeGraph::open_existing(&workspace, &cache)
-        .map_err(describe)?
-        .is_some();
-    let open_existing_ms = elapsed_ms(started);
     Ok(json!({
         "phase": "load",
         "load_ms": load_ms,
@@ -195,13 +174,11 @@ fn load(options: &Options) -> PhaseResult {
         "first_query_ms": first_query_ms,
         "first_query_matches": matches,
         "resident_after_query_mb": resident_after_query,
-        "open_existing_ms": open_existing_ms,
-        "open_existing_found": opened,
     }))
 }
 
-/// The three tool queries, repeated on a loaded index. Each call pays what a
-/// tool call pays — its own freshness check included.
+/// The queries, repeated on a loaded index. A reference, symbol or outline
+/// query pays its own freshness check each time.
 fn query(options: &Options) -> PhaseResult {
     let workspace = options.workspace()?;
     let (_, cache) = options.cache()?;
@@ -242,10 +219,8 @@ fn query(options: &Options) -> PhaseResult {
             .map_or(0, |symbols| symbols.len());
         outline_samples.push(elapsed_ms(started));
     }
-    let definition_queries =
-        definition_queries(&mut graph, &outline_file, &symbol_names, repetitions)?;
-    // The neighbour list's question, every link kept: the cost does not
-    // depend on how many the caller shows.
+    // What the code lens asks for each file it draws, every link kept: the
+    // cost does not depend on how many the caller takes.
     let mut links_samples = Vec::new();
     let mut links_found = (0, 0);
     for _ in 0..repetitions {
@@ -265,7 +240,6 @@ fn query(options: &Options) -> PhaseResult {
     }
     Ok(json!({
         "phase": "query",
-        "definition_queries": definition_queries,
         "file_links_ms": percentiles(&mut links_samples),
         "file_links_found": { "uses": links_found.0, "used_by": links_found.1 },
         "repetitions": repetitions,
@@ -365,61 +339,9 @@ fn count_functions(graph: &mut CodeGraph, name: &str) -> Result<usize, String> {
         .map_err(describe)
 }
 
-/// The two questions asked of one definition — `find_references` narrowed
-/// to it and `impact` — for each of `names` that `file` defines.
-fn definition_queries(
-    graph: &mut CodeGraph,
-    file: &Path,
-    names: &[String],
-    repetitions: usize,
-) -> PhaseResult {
-    // `find_references` narrowed to a definition: the symbol names the
-    // outline file itself defines.
-    let mut narrowed_samples = Vec::new();
-    let mut narrowed_counts = BTreeMap::new();
-    for name in names {
-        for _ in 0..repetitions {
-            let started = Instant::now();
-            let Some(found) = graph
-                .references_to(file, name)
-                .map_err(describe)?
-            else {
-                break;
-            };
-            narrowed_samples.push(elapsed_ms(started));
-            narrowed_counts.insert(name.clone(), found.len());
-        }
-    }
-    // The `impact` tool's question for the same names.
-    let mut impact_samples = Vec::new();
-    let mut impact_found = BTreeMap::new();
-    for name in names {
-        for _ in 0..repetitions {
-            let started = Instant::now();
-            let Some(impact) = graph.impact(file, name).map_err(describe)? else {
-                break;
-            };
-            impact_samples.push(elapsed_ms(started));
-            impact_found.insert(
-                name.clone(),
-                json!({
-                    "references": impact.references,
-                    "callers": impact.callers(),
-                    "tests": impact.tests(),
-                }),
-            );
-        }
-    }
-    Ok(json!({
-        "references_to_ms": percentiles(&mut narrowed_samples),
-        "references_to_matches": narrowed_counts,
-        "impact_ms": percentiles(&mut impact_samples),
-        "impact_found": impact_found,
-    }))
-}
-
-/// Every indexed file's links, every link kept — the neighbour list's source,
-/// dumped for the truth script to check file by file.
+/// Every indexed file's links, every link kept — the source of the code
+/// lens's lines between files, dumped for the truth script to check file by
+/// file.
 fn links(options: &Options) -> PhaseResult {
     let workspace = options.workspace()?;
     let (_, cache) = options.cache()?;
@@ -436,98 +358,6 @@ fn links(options: &Options) -> PhaseResult {
         }
     }
     Ok(json!({ "phase": "links", "files": files }))
-}
-
-/// A seeded draw of definitions under `--under` in `.rs` files, each with
-/// every occurrence of its name `find_references` answers — the exact-name
-/// answer whose precision the truth script measures. Each occurrence says
-/// whether its file's imports spell the name, and each definition how many
-/// files define its name: the two cheap filters that precision is weighed
-/// against.
-fn sample(options: &Options) -> PhaseResult {
-    let workspace = options.workspace()?;
-    let (_, cache) = options.cache()?;
-    let under = options.path("under")?;
-    let count = options.count("count", DEFAULT_SAMPLE_SIZE)?;
-    let seed = options.number("seed", DEFAULT_SAMPLE_SEED)?;
-    let mut graph = CodeGraph::load_or_build(&workspace, &cache).map_err(describe)?;
-    graph.refresh().map_err(describe)?;
-    let mut definitions = Vec::<Symbol>::new();
-    for file in graph.indexed_files() {
-        let rust = file.extension().and_then(|extension| extension.to_str())
-            == Some(EDIT_PROBE_EXTENSION);
-        if rust && file.starts_with(&under) {
-            let outline = graph.file_outline(&file).map_err(describe)?;
-            definitions.extend(outline.unwrap_or_default());
-        }
-    }
-    let population = definitions.len();
-    let drawn = draw(&mut definitions, count, seed);
-    // Each file's imports, read once: every `file_imports` call pays the
-    // freshness walk, and the heaviest names occur in most files.
-    let mut imports = BTreeMap::<PathBuf, Vec<codegraph::Import>>::new();
-    let mut samples = Vec::new();
-    for definition in drawn {
-        let definers = graph
-            .find_symbols(&definition.name, None)
-            .map_err(describe)?
-            .iter()
-            .map(|symbol| symbol.file.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
-        let mut occurrences = Vec::new();
-        for reference in graph.find_references(&definition.name).map_err(describe)? {
-            if !imports.contains_key(&reference.file) {
-                let read = graph.file_imports(&reference.file).map_err(describe)?;
-                imports.insert(reference.file.clone(), read.unwrap_or_default());
-            }
-            let spelled_by = |name: &str| {
-                imports[&reference.file]
-                    .iter()
-                    .any(|import| import.spells(name))
-            };
-            occurrences.push(json!({
-                "file": reference.file,
-                "row": reference.range.start.row,
-                "column": reference.range.start.column,
-                "imports_spell": spelled_by(&definition.name),
-                "imports_spell_container": definition.container.as_deref().is_some_and(spelled_by),
-            }));
-        }
-        samples.push(json!({
-            "definition": definition,
-            "definers": definers,
-            "occurrences": occurrences,
-        }));
-    }
-    Ok(json!({
-        "phase": "sample",
-        "population": population,
-        "seed": seed,
-        "samples": samples,
-    }))
-}
-
-/// `count` items drawn without replacement by a seeded xorshift64* — the
-/// same draw for the same seed and the same population order.
-fn draw<T>(items: &mut [T], count: usize, seed: u64) -> Vec<T>
-where
-    T: Clone,
-{
-    let mut state = seed.max(1);
-    let mut next = || {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        state.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    };
-    let count = count.min(items.len());
-    for position in 0..count {
-        let remaining = u64::try_from(items.len() - position).unwrap_or(u64::MAX);
-        let offset = usize::try_from(next() % remaining).unwrap_or_default();
-        items.swap(position, position + offset);
-    }
-    items[..count].to_vec()
 }
 
 #[allow(clippy::needless_pass_by_value)] // the shape `map_err` hands over

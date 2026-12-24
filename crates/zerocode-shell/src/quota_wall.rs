@@ -29,7 +29,7 @@ use std::path::Path;
 
 use zerocode_core::orchestration::{
     ClassifierDeclineMarker, DeclineScreen, ModelDeviation, QuotaWallMarker, Text,
-    TransientErrorMarker,
+    TransientErrorMarker, turn_was_refused,
 };
 use zerocode_shell_state::durable_file::{FileIdentity, file_identity};
 
@@ -327,17 +327,10 @@ const ZO_DECLINE_KINDS: &[&str] = &["surfaced", "standing"];
 /// says them as the turn's `error`, and the ledger keeps them.
 const ZO_TRANSIENT_TURN_ERRORS: &[&str] = &["stream_startup_no_progress", "api failed after "];
 
-/// The words that make one of those a wall or a refusal instead, which the
-/// next request meets again: a quota or rate wall, a login, a request the
-/// provider refused as malformed.
-const ZO_TURN_ERRORS_NOT_TRANSIENT: &[&str] = &[
-    "429",
-    "rate_limit",
-    "usage limit",
-    "401",
-    "403",
-    "invalid_request",
-];
+/// zo's word for a request the provider refused as malformed: the next one
+/// meets it again, as it meets a refusal of the account or the model
+/// ([`turn_was_refused`]).
+const ZO_MALFORMED_REQUEST: &str = "invalid_request";
 
 /// Whether a turn that failed with `error` failed on a fault the next
 /// request may well not meet — the zo row of what a declared
@@ -348,9 +341,8 @@ pub(crate) fn transient_turn_failure(agent: &str, error: &str) -> bool {
         && ZO_TRANSIENT_TURN_ERRORS
             .iter()
             .any(|said| error.contains(said))
-        && !ZO_TURN_ERRORS_NOT_TRANSIENT
-            .iter()
-            .any(|said| error.contains(said))
+        && !error.contains(ZO_MALFORMED_REQUEST)
+        && !turn_was_refused(error)
 }
 
 /// The longest the mail pointer holds back from a pane whose last answer is
@@ -2266,7 +2258,9 @@ pub(crate) mod tests {
         for error in [
             "api failed after 3 attempts: 429 Too Many Requests rate_limit",
             "api failed after 2 attempts: 401 Unauthorized",
+            "api failed after 2 attempts: 404 Not Found",
             "invalid_request: prompt is too long",
+            "api failed after 2 attempts: invalid_request: prompt is too long",
             "",
         ] {
             assert!(!transient_turn_failure("zo", error), "{error}");

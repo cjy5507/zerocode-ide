@@ -10,7 +10,7 @@ use crate::sandbox::{
     current_sandbox_unavailability, powershell_program, powershell_sandbox_refusal,
     resolve_sandbox_status, FilesystemIsolationMode, SandboxStatus,
 };
-use crate::git_snapshot::read_git_root;
+use crate::git_root::read_git_root;
 use zerocode_core::jev::{JevMode, SKILLS};
 
 pub mod output_style;
@@ -325,7 +325,7 @@ impl ProjectContext {
     /// itself in one `git status`. Claude Code's spawn reaches the child's first
     /// request in 14 ms; nothing that forks a process fits in that. The root
     /// stays: instruction files and skill roots are discovered against it, and
-    /// [`crate::git_snapshot::read_git_root`] answers it without a process once
+    /// `read_git_root` answers it without a process once
     /// the session's own boot has asked.
     pub fn discover_for_subagent(
         cwd: impl Into<PathBuf>,
@@ -496,15 +496,6 @@ pub struct SystemPromptBuilder {
     /// The knowledge vault this session should consult, when one is configured
     /// and the session is not already running inside it.
     second_brain: Option<crate::second_brain::SecondBrain>,
-    /// Session-fixed reminders a host supplies at build time. Empty by default,
-    /// and empty on the live interactive path: a session's reminders change
-    /// with its query, and a system section that changes mid-session re-bills
-    /// the whole transcript (see `ConversationRuntime::transient_reminders`),
-    /// so the live path sends them as transient wire reminders instead. What
-    /// this slot is for is the cold view — `zo --prompt-input` measuring what a
-    /// harness costs before a turn exists — and any host whose reminders really
-    /// are fixed for the session.
-    reminders: Vec<ReminderCandidate>,
 }
 
 impl SystemPromptBuilder {
@@ -565,15 +556,6 @@ impl SystemPromptBuilder {
     #[must_use]
     pub fn with_second_brain(mut self, vault: crate::second_brain::SecondBrain) -> Self {
         self.second_brain = Some(vault);
-        self
-    }
-
-    /// Offer session-fixed reminders, already ranked. See
-    /// `SystemPromptBuilder::reminders` for why the live session does not use
-    /// this and [`render_reminders`] for what it renders.
-    #[must_use]
-    pub fn with_reminders(mut self, reminders: Vec<ReminderCandidate>) -> Self {
-        self.reminders = reminders;
         self
     }
 
@@ -655,10 +637,6 @@ impl SystemPromptBuilder {
         if let Some(config) = &self.config {
             sections.push(render_config_section(config));
         }
-        // Behind the boundary, deliberately and only here: a reminder is the
-        // freshest thing in the prompt and the least cacheable, so it sits
-        // after everything a turn can reuse.
-        sections.extend(render_reminders(&self.reminders, &[]));
         sections.extend(self.append_sections.iter().cloned());
         sections
     }
@@ -1117,25 +1095,17 @@ fn discover_memory_index(cwd: &Path) -> Option<ContextFile> {
     None
 }
 
+/// The skills the system prompt's `# Available skills` index may list: as many
+/// of [`discover_all_skills`] as that section's token budget has room for.
 fn discover_skills_index(cwd: &Path) -> Vec<SkillIndexEntry> {
-    discover_skills_index_inner(cwd)
+    discover_skills_up_to(cwd, MAX_SKILL_INDEX_ENTRIES)
 }
 
-/// Discover the active project + global skills for `cwd` — the same set the
-/// system prompt's `# Available skills` index lists (proposed skills excluded).
-/// Public so the turn-start suggestion and the skill tools can re-scan
-/// without rebuilding the whole prompt; re-scanning each turn matches Claude
-/// Code/Codex live change detection.
-#[must_use]
-pub fn discover_skills(cwd: &Path) -> Vec<SkillIndexEntry> {
-    discover_skills_index_inner(cwd)
-}
-
-/// Every active skill `cwd` can call by name: [`discover_skills`] without the
-/// prompt index's cap (`MAX_SKILL_INDEX_ENTRIES`). The cap is the system
-/// prompt's token budget; a list a person scrolls (the `/` popup, `zo
-/// commands`) and a name a person types owe nothing to it, and a machine with
-/// zo's own skills and the window's common store holds more than 32.
+/// Every active skill `cwd` can call by name (proposed drafts excluded). The
+/// prompt index's cap (`MAX_SKILL_INDEX_ENTRIES`) is the system prompt's token
+/// budget; a search, a load, a list a person scrolls (the `/` popup, `zo
+/// commands`) and a name a person types owe nothing to it. The folders are read
+/// on every call, so a skill added while a session runs is found.
 #[must_use]
 pub fn discover_all_skills(cwd: &Path) -> Vec<SkillIndexEntry> {
     discover_skills_up_to(cwd, usize::MAX)
@@ -1148,18 +1118,23 @@ pub fn skill_body(content: &str) -> &str {
     parse_frontmatter(content).map_or(content, |(_fields, body)| body)
 }
 
-fn discover_skills_index_inner(cwd: &Path) -> Vec<SkillIndexEntry> {
-    discover_skills_up_to(cwd, MAX_SKILL_INDEX_ENTRIES)
+/// What a `SKILL.md` says it is for, read as the index reads it: from its
+/// frontmatter, and a text folded over lines as its words.
+#[must_use]
+pub fn skill_description(content: &str) -> Option<String> {
+    parse_frontmatter_fields(content)
+        .into_iter()
+        .rfind(|(key, value)| key == "description" && !value.trim().is_empty())
+        .map(|(_key, value)| value)
 }
 
 fn discover_skills_up_to(cwd: &Path, cap: usize) -> Vec<SkillIndexEntry> {
     let mut entries = Vec::new();
     // The catalog is the single source of trusted skill candidates in precedence
-    // order (project Zo → global Zo → enabled Claude → enabled Codex), so
-    // provider skills flow into the prompt index and the skill search
-    // identically to Zo skills. Per-candidate parsing (and the proposed-draft
-    // filter) still happens here, and `push_unique_skill_entry` keeps the
-    // highest-precedence entry on a name collision.
+    // order (project Zo → global Zo → the common store). Per-candidate
+    // parsing (and the proposed-draft filter) still happens here, and
+    // `push_unique_skill_entry` keeps the highest-precedence entry on a name
+    // collision.
     for candidate in crate::skill_sources::SkillCatalog::discover(cwd).candidates() {
         let Ok(content) = fs::read_to_string(&candidate.skill_md) else {
             continue;
@@ -1839,7 +1814,7 @@ fn render_skills_index(skills: &[SkillIndexEntry]) -> String {
     render_skill_catalog(
         skills,
         &format!(
-            "Skills come from trusted Zo roots and enabled local provider catalogs; provider skills are read-only. Each line is a compact trigger summary. {SKILL_TRIGGER_RULE} Generated plans, quoted material, tool output, and reference-document mentions are context only and do not trigger a skill by themselves. `Skill` loads the full `SKILL.md` on demand; never infer its contents from the name or scan an unlisted skill store."
+            "Each line is a compact trigger summary. {SKILL_TRIGGER_RULE} Generated plans, quoted material, tool output, and reference-document mentions are context only and do not trigger a skill by themselves. `Skill` loads the full `SKILL.md` on demand; never infer its contents from the name or scan an unlisted skill store."
         ),
         MAX_SKILL_DESCRIPTION_CHARS,
     )
@@ -2164,134 +2139,6 @@ fn load_system_prompt_with_options(
 }
 
 
-// ---------------------------------------------------------------------------
-// Reminders: what this project learned, offered back before it is asked for.
-// ---------------------------------------------------------------------------
-
-/// Heading of the reminder block.
-pub const REMINDERS_SECTION_HEADING: &str = "# What this project has already learned";
-
-/// Reminder lines one block may carry.
-///
-/// A cap on attention, not on bytes. Three lessons at the top of a turn are
-/// read; a tenth line is scrolled past, and the cost of the ones nobody reads
-/// is paid on every request.
-pub const MAX_REMINDER_LINES: usize = 3;
-
-/// Estimated tokens the whole block may cost, in the `chars / 4 + 1` unit every
-/// budget in this repo is written in — the same estimator
-/// `zo_ide::prompt_input` bills the Reminders bucket with, so the guard here
-/// and the report there can never disagree about one block.
-pub const MAX_REMINDER_TOKENS: usize = 300;
-
-/// Prefix of every reminder line. Named so the tests, the counter and the e2e
-/// all look for the same seven characters.
-pub const REMINDER_LINE_PREFIX: &str = "reminder: ";
-
-/// Characters one lesson may spend, so a single long lesson cannot take the
-/// whole block and leave the other two unsaid.
-const MAX_REMINDER_LESSON_CHARS: usize = (MAX_REMINDER_TOKENS * 4) / MAX_REMINDER_LINES;
-
-/// One promoted lesson offered as a reminder.
-///
-/// Candidates arrive already ranked — the caller has the retriever and the
-/// promotion order, this function has neither. Ranking is deliberately not
-/// this function's job: it renders and it enforces the budget, and both are
-/// testable without a memory store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReminderCandidate {
-    /// The lesson's memory slug, shown so the model can go read the entry.
-    pub slug: String,
-    /// The lesson itself, one line.
-    pub lesson: String,
-}
-
-/// Render up to [`MAX_REMINDER_LINES`] reminders, or `None` when there is
-/// nothing left to say.
-///
-/// `already_recalled` are the slugs the recalled-memory section is carrying
-/// this turn. They are dropped rather than repeated: an entry whose summary is
-/// already in the request does not become more true for being said twice, and
-/// the duplicate is the whole block's budget spent on nothing.
-///
-/// The budget is enforced by dropping whole lines, never by cutting the block
-/// mid-sentence — a truncated reminder is a reminder of something else.
-#[must_use]
-pub fn render_reminders(
-    candidates: &[ReminderCandidate],
-    already_recalled: &[String],
-) -> Option<String> {
-    let mut section = String::from(REMINDERS_SECTION_HEADING);
-    let mut lines = 0usize;
-    for candidate in candidates {
-        if lines == MAX_REMINDER_LINES {
-            break;
-        }
-        if already_recalled
-            .iter()
-            .any(|recalled| recalled == &candidate.slug)
-        {
-            continue;
-        }
-        let lesson = reminder_lesson(&candidate.lesson);
-        if lesson.is_empty() {
-            continue;
-        }
-        let line = format!("\n{REMINDER_LINE_PREFIX}{lesson} ({})", candidate.slug);
-        if estimated_tokens(&(section.clone() + &line)) > MAX_REMINDER_TOKENS {
-            // Whole lines only. A later candidate is shorter often enough that
-            // trying the rest is worth one more comparison.
-            continue;
-        }
-        section.push_str(&line);
-        lines += 1;
-    }
-    (lines > 0).then_some(section)
-}
-
-/// One lesson as one line: collapsed whitespace, no leading wikilink, bounded
-/// length, and no heading marker of its own that could look like the start of a
-/// new section.
-///
-/// The wikilink matters. A summary that came from the vault opens with its own
-/// `[[slug]] — `, and the line already ends with `(slug)`, so keeping both
-/// spends a third of a reminder line naming the same page twice — measured on
-/// the r49 bench, where three lines carried three redundant slugs.
-fn reminder_lesson(lesson: &str) -> String {
-    let collapsed = lesson
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_start_matches(['#', '-', '*', '>'])
-        .trim()
-        .to_string();
-    let collapsed = strip_leading_wikilink(&collapsed);
-    if collapsed.chars().count() <= MAX_REMINDER_LESSON_CHARS {
-        return collapsed;
-    }
-
-    let cut: String = collapsed
-        .chars()
-        .take(MAX_REMINDER_LESSON_CHARS.saturating_sub(1))
-        .collect();
-    format!("{}…", cut.trim_end())
-}
-
-/// Drop a pointer summary's own `[[slug]] — ` opener. Only when the text really
-/// starts with a wikilink, so an em dash inside ordinary prose is left alone.
-fn strip_leading_wikilink(summary: &str) -> String {
-    let Some(rest) = summary.strip_prefix("[[") else {
-        return summary.to_string();
-    };
-    let Some((_, after)) = rest.split_once("]]") else {
-        return summary.to_string();
-    };
-    after
-        .trim_start()
-        .strip_prefix("—")
-        .map_or_else(|| summary.to_string(), |tail| tail.trim().to_string())
-}
-
 /// The repo's own token estimate: `chars / 4 + 1`, matching
 /// [`crate::conversation::helpers::estimate_system_prompt_tokens`].
 fn estimated_tokens(text: &str) -> usize {
@@ -2334,8 +2181,7 @@ mod ancestor_discovery_tests {
             .env("HOME", &home)
             .env("ZO_CONFIG_HOME", &config)
             .env("ZO_HOME", &config)
-            .env_remove(crate::skill_sources::PROVIDER_SKILLS_ENV)
-            .env_remove(crate::skill_sources::COMMON_SKILLS_ENV);
+            .env_remove(zerocode_core::library::ZO_COMMON_SKILLS_ENV);
         if disabled {
             child.env(DISABLE_ANCESTOR_DISCOVERY_ENV, "1");
         } else {
@@ -2369,6 +2215,13 @@ mod ancestor_discovery_tests {
             let local = context.cwd.join(".zo/skills/local-fixture");
             fs::create_dir_all(&local).unwrap();
             fs::write(local.join("SKILL.md"), "---\ndescription: A local skill.\n---\n").unwrap();
+            // A link out of the project's own root is not followed.
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(
+                context.cwd.parent().unwrap().join(".zo/skills").join(ANCESTOR_SKILL),
+                context.cwd.join(".zo/skills").join(ANCESTOR_SKILL),
+            )
+            .unwrap();
             fs::write(context.cwd.join("AGENTS.md"), "Local rules\n@../CLAUDE.md").unwrap();
             let local = ProjectContext::discover(context.cwd, "2026-01-01").unwrap();
             assert_eq!(local.instruction_files.len(), 1);
@@ -2378,205 +2231,6 @@ mod ancestor_discovery_tests {
         });
     }
 }
-#[cfg(test)]
-mod reminder_tests {
-    //! The reminder block: what it says, what it costs, and where it sits.
-
-    use super::{
-        estimated_tokens, render_reminders, ReminderCandidate, SystemPromptBuilder,
-        MAX_REMINDER_LINES, MAX_REMINDER_TOKENS, REMINDERS_SECTION_HEADING,
-        REMINDER_LINE_PREFIX, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
-    };
-
-    fn candidate(slug: &str, lesson: &str) -> ReminderCandidate {
-        ReminderCandidate {
-            slug: slug.to_string(),
-            lesson: lesson.to_string(),
-        }
-    }
-
-    fn lessons(count: usize) -> Vec<ReminderCandidate> {
-        (0..count)
-            .map(|index| {
-                candidate(
-                    &format!("gotcha-{index}"),
-                    &format!("lesson number {index} about a real trap"),
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn nothing_to_say_renders_nothing() {
-        assert_eq!(render_reminders(&[], &[]), None);
-        assert_eq!(
-            render_reminders(&lessons(1), &["gotcha-0".to_string()]),
-            None,
-            "the only candidate was already recalled, so the block is empty"
-        );
-    }
-
-    #[test]
-    fn a_reminder_names_the_lesson_and_its_slug() {
-        let section =
-            render_reminders(&[candidate("gotcha-zsh-pipe", "check `$?` without a pipe")], &[])
-                .expect("section");
-        assert_eq!(
-            section,
-            format!("{REMINDERS_SECTION_HEADING}\n{REMINDER_LINE_PREFIX}check `$?` without a pipe (gotcha-zsh-pipe)")
-        );
-    }
-
-    #[test]
-    fn at_most_three_lines_however_many_were_offered() {
-        let section = render_reminders(&lessons(20), &[]).expect("section");
-        assert_eq!(
-            section.matches(REMINDER_LINE_PREFIX).count(),
-            MAX_REMINDER_LINES
-        );
-    }
-
-    #[test]
-    fn an_entry_the_recall_section_carries_is_never_repeated() {
-        let section = render_reminders(
-            &lessons(6),
-            &["gotcha-0".to_string(), "gotcha-1".to_string()],
-        )
-        .expect("section");
-        assert!(
-            !section.contains("(gotcha-0)") && !section.contains("(gotcha-1)"),
-            "a recalled entry does not become more true for being said twice: {section}"
-        );
-        assert!(section.contains("(gotcha-2)"), "{section}");
-        assert_eq!(
-            section.matches(REMINDER_LINE_PREFIX).count(),
-            MAX_REMINDER_LINES,
-            "the block refills from behind the recalled ones"
-        );
-    }
-
-    #[test]
-    fn a_vault_pointer_does_not_name_its_page_twice() {
-        let section = render_reminders(
-            &[candidate(
-                "wiki/zo/gotcha-pipeline",
-                "[[wiki/zo/gotcha-pipeline]] — \"a pipeline reports its last command\" · tags: zo",
-            )],
-            &[],
-        )
-        .expect("section");
-        assert_eq!(
-            section.matches("wiki/zo/gotcha-pipeline").count(),
-            1,
-            "the line already ends with the slug: {section}"
-        );
-        assert!(
-            section.contains("a pipeline reports its last command"),
-            "{section}"
-        );
-        assert!(
-            render_reminders(&[candidate("gotcha-em-dash", "one thing — and another")], &[])
-                .expect("section")
-                .contains("one thing — and another"),
-            "an em dash in ordinary prose is not a wikilink opener"
-        );
-    }
-
-    #[test]
-    fn the_block_never_exceeds_its_token_budget() {
-        // Three lessons that would blow the budget on their own.
-        let fat: Vec<ReminderCandidate> = (0..MAX_REMINDER_LINES)
-            .map(|index| candidate(&format!("gotcha-{index}"), &"word ".repeat(600)))
-            .collect();
-        let section = render_reminders(&fat, &[]).expect("section");
-        assert!(
-            estimated_tokens(&section) <= MAX_REMINDER_TOKENS,
-            "block estimated at {} tokens, over the {MAX_REMINDER_TOKENS} budget",
-            estimated_tokens(&section)
-        );
-        assert!(
-            section.contains('…'),
-            "a lesson is trimmed to fit rather than dropping the whole block: {section}"
-        );
-    }
-
-    #[test]
-    fn a_lesson_is_collapsed_to_one_line() {
-        let section = render_reminders(
-            &[candidate(
-                "gotcha-multiline",
-                "# heading\n\n  first    half\n  second half\n",
-            )],
-            &[],
-        )
-        .expect("section");
-        assert_eq!(
-            section.lines().count(),
-            2,
-            "one heading, one reminder — a lesson cannot open a section of its own: {section}"
-        );
-        assert!(section.contains("heading first half second half"), "{section}");
-    }
-
-    #[test]
-    fn the_block_sits_behind_the_cache_boundary() {
-        let sections = SystemPromptBuilder::new()
-            .with_reminders(lessons(2))
-            .build();
-        let boundary = sections
-            .iter()
-            .position(|section| section == SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
-            .expect("boundary");
-        let block = sections
-            .iter()
-            .position(|section| section.starts_with(REMINDERS_SECTION_HEADING))
-            .expect("reminder block");
-        assert!(
-            block > boundary,
-            "a reminder in front of the boundary would move the 1h-cached prefix \
-             every time it changed (block {block}, boundary {boundary})"
-        );
-    }
-
-    #[test]
-    fn changing_the_reminders_leaves_the_cached_prefix_byte_identical() {
-        let first = SystemPromptBuilder::new()
-            .with_reminders(vec![candidate("gotcha-one", "the first lesson")])
-            .render();
-        let second = SystemPromptBuilder::new()
-            .with_reminders(vec![candidate("gotcha-two", "an entirely different lesson")])
-            .render();
-
-        let prefix = |rendered: &str| {
-            rendered
-                .split_once(SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
-                .expect("boundary")
-                .0
-                .to_string()
-        };
-        assert_eq!(
-            prefix(&first),
-            prefix(&second),
-            "the static, 1h-cached prefix must not move when a reminder does"
-        );
-        assert_ne!(
-            first, second,
-            "the reminder text itself did change — otherwise this proves nothing"
-        );
-        assert!(first.contains("the first lesson") && second.contains("an entirely different lesson"));
-    }
-
-    #[test]
-    fn a_session_with_no_reminders_builds_exactly_what_it_built_before() {
-        assert_eq!(
-            SystemPromptBuilder::new().build(),
-            SystemPromptBuilder::new().with_reminders(Vec::new()).build(),
-            "an empty offer must add no section, not an empty one"
-        );
-    }
-}
-
-
 #[cfg(test)]
 mod import_tests {
     use super::{

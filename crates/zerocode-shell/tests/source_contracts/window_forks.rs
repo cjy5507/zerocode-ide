@@ -63,10 +63,6 @@ const GUARDED_LOCKS: &[(&str, &str)] = &[
         "fn lock_store_with_clock(",
     ),
     ("zerocode-core/src/jev/custom/store.rs", "fn lock("),
-    (
-        "zerocode-core/src/jev/project_rules/store.rs",
-        "fn lock_file(",
-    ),
     ("zerocode-core/src/jev/count.rs", "fn lock_hours("),
     (
         "zerocode-core/src/settings_file_lock.rs",

@@ -7,8 +7,8 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    // The unoptimized measured-plan turn overflows the default 1 MiB main
-    // stack on Windows. Reserve 8 MiB for zo alone, leaving commit unchanged.
+    // An unoptimized build's turn has overflowed the default 1 MiB main stack
+    // on Windows. Reserve 8 MiB for zo alone, leaving commit unchanged.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {

@@ -41,8 +41,8 @@ rand = "0.9"
 ring = "0.17"
 base64 = "0.22"
 
-# Storage — SQLite event/artifact store. `bundled` compiles SQLite from
-# source so there is no system libsqlite3 dependency (portable release builds).
+# Storage — SQLite, for the code graph. `bundled` compiles it from source so
+# there is no system libsqlite3 dependency (portable release builds).
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 # Markdown — CommonMark, as the renderer draws an answer and the recall seat

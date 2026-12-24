@@ -4,6 +4,7 @@
 //! runs once that one answer is back.
 
 use super::*;
+use crate::jev::JevMode;
 use crate::summon_assign::{AssignAsk, Receipts};
 use crate::summon_difficulty::lineup::{self, Lineup, Seen, row_at};
 use crate::summon_difficulty::{LADDER, PROFILES_SETTING, UNJUDGED_DIFFICULTY};
@@ -236,6 +237,12 @@ fn a_challengers_turn_sends_the_difficulty_alone() {
     let model = prepared.model_shadow.expect("the question is kept");
     assert!(model.challenge);
     assert_eq!(model.receipt, None, "nothing was asked on the path for it");
+    let difficulty = prepared.difficulty_shadow.and_then(|asked| asked.receipt);
+    assert_eq!(
+        difficulty.expect("the answer")[crate::summon_model::CHALLENGE_KEY],
+        true,
+        "the trial's outcome would grade the difficulty answer"
+    );
 }
 
 /// A4: a late or broken answer leaves both defaults — the row for unjudged
@@ -306,31 +313,34 @@ fn an_unjudged_summons_runs_the_top_implementer_and_says_who_chose() {
     );
 }
 
+/// A window whose difficulty seat stands as named: whether its answers run,
+/// and how its last recorded question ended.
+struct Judging(JevMode, bool, Option<&'static str>);
+
+impl Launcher for Judging {
+    fn command_for(&self, agent: &str, prompt: &str, tuning: &[String]) -> Result<String, String> {
+        Catalog(&["claude"]).command_for(agent, prompt, tuning)
+    }
+    fn summon_judgment(&self) -> Option<SummonJudgment> {
+        Some(SummonJudgment {
+            mode: self.0.key().to_string(),
+            applies: self.1,
+            last_outcome: self.2.map(str::to_string),
+            last_at_ms: Some(1),
+        })
+    }
+}
+
 /// t-45961: agent-list says whether summonses are being judged and why not
 /// — here the judgment service refused the last request with HTTP 402 —
 /// and what a summons nobody judged runs; a host that cannot say says
 /// nothing.
 #[test]
 fn agent_list_says_why_summonses_go_unjudged() {
-    struct Refusing;
-    impl Launcher for Refusing {
-        fn command_for(
-            &self,
-            agent: &str,
-            prompt: &str,
-            tuning: &[String],
-        ) -> Result<String, String> {
-            Catalog(&["claude"]).command_for(agent, prompt, tuning)
-        }
-        fn summon_judgment(&self) -> Option<SummonJudgment> {
-            Some(SummonJudgment {
-                mode: crate::jev::JevMode::Auto.key().to_string(),
-                last_outcome: Some("http_402".to_string()),
-                last_at_ms: Some(1),
-            })
-        }
-    }
-    let said = answered(&Refusing, "agent-list");
+    let said = answered(
+        &Judging(JevMode::Auto, true, Some("http_402")),
+        "agent-list",
+    );
     let seat = &said["summonJudgment"];
     assert_eq!(seat["unjudged"]["why"], "http_402", "{said}");
     assert!(
@@ -344,6 +354,28 @@ fn agent_list_says_why_summonses_go_unjudged() {
         answered(&Catalog(&["claude"]), "agent-list")["summonJudgment"].is_null(),
         "a host that cannot say says nothing"
     );
+}
+
+/// The list is what a coordinator reads first, and one told that nothing is
+/// judged names a model itself: while the seat's answers run, no summons is
+/// called unjudged. An answer that was only recorded is, and a seat that is
+/// off now was not asked, however its last question ended.
+#[test]
+fn agent_list_calls_no_summons_unjudged_while_its_answers_run() {
+    let answer = Some(crate::jev::door::ANSWERED_OUTCOME);
+    for (mode, applies, last, why) in [
+        (JevMode::Auto, true, answer, None),
+        (JevMode::Auto, true, None, None),
+        (JevMode::On, true, Some("off"), None),
+        (JevMode::Auto, false, answer, Some("not_applied")),
+        (JevMode::Auto, false, None, Some("not_asked")),
+        (JevMode::Off, false, answer, Some("not_asked")),
+    ] {
+        let said = answered(&Judging(mode, applies, last), "agent-list");
+        let seat = &said["summonJudgment"];
+        assert_eq!(seat["applies"], applies, "{seat}");
+        assert_eq!(seat["unjudged"]["why"].as_str(), why, "{seat}");
+    }
 }
 
 /// t-45961: the dials say the difficulty as a word every time (it was null
@@ -414,6 +446,283 @@ fn a_persons_row_keeps_its_model_and_the_pair_is_only_recorded() {
         Some(serde_json::json!(false)),
         "the answer is written down, never said to have run"
     );
+}
+
+/// A window whose judge names no model, so the ladder's own rows run.
+fn unsure() -> Assigned {
+    let mut launcher = Assigned::answering(recorded(), ("model-b", "max"));
+    launcher.model =
+        serde_json::json!({"outcome": "answered", "chosen": "abstain", "applied": false});
+    launcher
+}
+
+/// A worker of `agent` on `model`, carrying a task of its own, and its pane.
+fn seat_on(bench: &mut Bench, agent: &str, model: &str) -> (String, String) {
+    let task = bench.json("task-create --spec ordinary-work")["taskId"]
+        .as_str()
+        .expect("a task")
+        .to_string();
+    bench.seat(&format!(
+        "worker-start --agent {agent} --model {model} --task {task}"
+    ))
+}
+
+/// A bench whose worker of `agent` on `model` had a turn fail with `error`,
+/// told at 9_100: the worker with it.
+fn failed_on(agent: &str, model: &str, error: &str) -> (Bench, String) {
+    let mut bench = Bench::new();
+    bench.json("run-create --name assign");
+    let (worker, pane) = seat_on(&mut bench, agent, model);
+    bench
+        .ledger
+        .worker_turn_failed(("team-1", &pane), 9_000, error, 9_100)
+        .expect("the failed turn is told");
+    (bench, worker)
+}
+
+/// [`failed_on`] with the provider refusing the account.
+fn refused_on(agent: &str, model: &str) -> (Bench, String) {
+    failed_on(agent, model, "api returned 403 Forbidden")
+}
+
+const OPEN: &str = "worker-start --agent claude --prompt translate-labels";
+
+/// What `line` answers under `launcher` on `bench`, at `at`.
+fn reply_at(bench: &mut Bench, launcher: &Assigned, line: &str, at: i64) -> serde_json::Value {
+    let planned = planned_on(&mut bench.ledger, &mut bench.team, launcher, line, at);
+    assert_eq!(planned.reply.exit_code, 0, "{}", planned.reply.stderr);
+    serde_json::from_str(&planned.reply.stdout).unwrap()
+}
+
+/// The model that ran, where it came from, and the models said to be refused.
+fn ran(reply: &serde_json::Value) -> serde_json::Value {
+    let from = &reply["dials"]["modelFrom"];
+    serde_json::json!([reply["model"], from, reply["refusedModels"]])
+}
+
+/// Easy work whose model is refused now goes to the next harder row's model,
+/// and back to its own once a worker on it writes a letter, or once the
+/// refusal is older than the longest wall.
+#[test]
+fn a_refused_model_gives_way_to_the_next_row_until_it_answers_again() {
+    let launcher = unsure();
+    let passed_over = serde_json::json!(["model-a", "next-row", ["model-b"]]);
+    let ladder = serde_json::json!(["model-b", "lineup", null]);
+
+    let (mut bench, worker) = refused_on("claude", "model-b");
+    let at = |bench: &mut Bench, now: i64| ran(&reply_at(bench, &launcher, OPEN, now));
+    assert_eq!(at(&mut bench, 9_200), passed_over);
+    // The window tells its coordinator that the pane went silent, and the
+    // attempt is given up: the refusal is still the newest word about the
+    // model.
+    let silent = 9_100 + QUIET_GRACE_MS;
+    let stalled = [(worker.clone(), 9_000)];
+    assert_eq!(bench.ledger.workers_stalled(&stalled, silent), 1);
+    assert_eq!(at(&mut bench, silent + 1), passed_over);
+    bench.clock = silent + 2;
+    bench.json(&format!("worker-stop --worker {worker} --reason refused"));
+    assert_eq!(at(&mut bench, silent + 9), passed_over);
+    let lifted = wall_stands_until(9_100, None);
+    assert_eq!(at(&mut bench, lifted - 1), passed_over);
+    assert_eq!(at(&mut bench, lifted), ladder);
+
+    let (mut bench, _) = refused_on("claude", "model-b");
+    bench.clock = 9_400;
+    let (_, pane) = seat_on(&mut bench, "claude", "model-b");
+    // A worker that only started has not shown that the model answers.
+    assert_eq!(at(&mut bench, 9_500), passed_over);
+    bench.clock = 9_600;
+    bench.json_at(&pane, "send --type status --body reading");
+    assert_eq!(at(&mut bench, 9_700), ladder);
+    // Nor does its letter outlive the provider's next refusal.
+    let failed = ("team-1", pane.as_str());
+    let error = "last status: 429 Too Many Requests";
+    let told = bench.ledger.worker_turn_failed(failed, 9_800, error, 9_900);
+    assert!(told.is_some());
+    assert_eq!(at(&mut bench, 9_950), passed_over);
+}
+
+/// The harder model that ran in a refused one's place grades neither answer:
+/// the difficulty's row did not run, and the reply still says why the judge
+/// chose no model.
+#[test]
+fn a_model_that_stood_in_grades_no_answer() {
+    let (mut bench, _) = refused_on("claude", "model-b");
+    let planned = planned_on(&mut bench.ledger, &mut bench.team, &unsure(), OPEN, 9_200);
+    let reply: serde_json::Value = serde_json::from_str(&planned.reply.stdout).unwrap();
+    assert_eq!(reply["dials"]["difficulty"], LADDER[0].0, "{reply}");
+    assert!(
+        reply["dials"]["modelUnjudged"]["why"].is_string(),
+        "{reply}"
+    );
+    let difficulty = planned
+        .prepared_worker_start
+        .and_then(|prepared| prepared.difficulty_shadow)
+        .and_then(|asked| asked.receipt)
+        .expect("the answer");
+    assert_eq!(difficulty["chosen"], LADDER[0].0, "{difficulty}");
+    assert_eq!(difficulty["applied"], false, "{difficulty}");
+}
+
+/// A model named by its alias is the release the list holds: refused under one
+/// name, it is passed over under the other.
+#[test]
+fn a_model_refused_under_its_alias_is_refused_under_its_id() {
+    let mut launcher = unsure();
+    let alias = ("b".to_string(), "model-b".to_string());
+    launcher.lineup.aliases.insert(alias.0, alias.1);
+    let (mut bench, _) = refused_on("claude", "b");
+    let reply = reply_at(&mut bench, &launcher, OPEN, 9_200);
+    assert_eq!(
+        ran(&reply),
+        serde_json::json!(["model-a", "next-row", ["model-b"]]),
+        "{reply}"
+    );
+}
+
+/// A summons that names a refused model is held to it, so the list says which
+/// models are refused before one is named, until a worker on it answers.
+#[test]
+fn agent_list_names_the_models_refused_now() {
+    let (mut bench, _) = refused_on("claude", "model-b");
+    let refused = |bench: &mut Bench, agent: &str, at: i64| {
+        let said = reply_at(bench, &unsure(), "agent-list", at);
+        row_for(&said, agent)["refusedModels"].clone()
+    };
+    assert_eq!(
+        refused(&mut bench, "claude", 9_200),
+        serde_json::json!(["model-b"])
+    );
+    assert!(refused(&mut bench, "codex", 9_200).is_null());
+    bench.clock = 9_300;
+    let (_, pane) = seat_on(&mut bench, "claude", "model-b");
+    bench.json_at(&pane, "send --type status --body reading");
+    assert!(refused(&mut bench, "claude", 9_400).is_null());
+}
+
+/// Which failed turns are the provider refusing the account or the model: the
+/// errors Codex and zo ended a turn on here, their ids and hosts left out.
+#[test]
+fn a_dropped_connection_refuses_no_model_and_a_plan_does() {
+    for (error, refused) in [
+        ("api returned 401 Unauthorized", true),
+        ("api returned 402 Payment Required", true),
+        ("api returned 404 Not Found", true),
+        ("last status: 429 Too Many Requests", true),
+        ("You've hit your usage limit.", true),
+        (
+            "auth error: the ChatGPT login expired and holds no refresh token",
+            true,
+        ),
+        (
+            "missing Anthropic credentials; sign in before calling the Anthropic API",
+            true,
+        ),
+        (
+            "Antigravity could not complete the request. Check the selected account and model in agy.",
+            true,
+        ),
+        (
+            "stream disconnected before completion: websocket closed by server",
+            false,
+        ),
+        ("prompt is too long: 214290 tokens", false),
+        ("api returned 500 Internal Server Error", false),
+        ("render block receiver dropped — turn cancelled", false),
+        (
+            "The key supplied at launch belongs to an older model connection. Restart zo with the saved connection's key.",
+            false,
+        ),
+    ] {
+        let (mut bench, _) = failed_on("claude", "model-b", error);
+        let reply = reply_at(&mut bench, &unsure(), OPEN, 9_200);
+        let model = if refused { "model-a" } else { "model-b" };
+        assert_eq!(reply["model"], model, "{error}: {reply}");
+    }
+}
+
+/// A silence, a coordinator's stop and another agent's failure are no refusal
+/// of the model.
+#[test]
+fn a_silence_and_a_stop_refuse_no_model() {
+    let mut stopped = Bench::new();
+    stopped.json("run-create --name assign");
+    let (worker, pane) = seat_on(&mut stopped, "claude", "model-b");
+    assert!(
+        stopped
+            .ledger
+            .worker_fell_silent(("team-1", &pane), 9_000, false, 9_100)
+            .is_some()
+    );
+    stopped.clock = 9_200;
+    stopped.json(&format!("worker-stop --worker {worker} --reason done"));
+    let (other, _) = refused_on("codex", "model-b");
+    for mut bench in [stopped, other] {
+        let reply = reply_at(&mut bench, &unsure(), OPEN, 9_300);
+        assert_eq!(
+            ran(&reply),
+            serde_json::json!(["model-b", "lineup", null]),
+            "{reply}"
+        );
+    }
+}
+
+/// A refused model is neither offered to the judge nor tried on a
+/// challenger's turn, and the judge is then asked on that turn.
+#[test]
+fn a_refused_model_is_not_asked_about_and_not_tried() {
+    let offers = |launcher: &Assigned, model: &str| {
+        let asked = launcher.asked.borrow();
+        let ask = asked[0].model.as_ref().expect("the pair is asked");
+        ask.offered().iter().any(|(offered, _)| offered == model)
+    };
+    let (mut bench, _) = refused_on("claude", "model-c");
+    let launcher = Assigned::answering(recorded(), ("model-b", "max"));
+    reply_at(&mut bench, &launcher, OPEN, 9_200);
+    assert!(offers(&launcher, "model-b") && !offers(&launcher, "model-c"));
+
+    // A challenger's turn with nothing on record tries the easy row's
+    // candidate, model-c.
+    let (mut bench, _) = refused_on("claude", "model-c");
+    for _ in 1..lineup::CHALLENGE_ONE_IN {
+        seat_on(&mut bench, "claude", "model-b");
+    }
+    let launcher = Assigned::answering(BTreeMap::new(), ("model-b", "max"));
+    let reply = reply_at(&mut bench, &launcher, OPEN, 9_200);
+    assert!(offers(&launcher, "model-b") && !offers(&launcher, "model-c"));
+    assert_eq!(
+        ran(&reply),
+        serde_json::json!(["model-b", "jev", ["model-c"]]),
+        "{reply}"
+    );
+}
+
+/// A named model, a person's row and the hardest row run as they stand, and
+/// the reply says that their model is refused.
+#[test]
+fn a_refused_model_still_runs_where_nothing_may_stand_in_for_it() {
+    let mut persons = Assigned::answering(recorded(), ("model-a", "max"));
+    persons.settings = serde_json::json!({crate::jev::SMART_SETTINGS_KEY: {PROFILES_SETTING: {
+        "claude": {LADDER[0].0: {"model": "model-b"}},
+    }}});
+    let mut hardest = unsure();
+    hardest.difficulty["chosen"] = LADDER[2].0.into();
+    let named = format!("{OPEN} --model model-b");
+    let whole = format!("{named} --effort max");
+    for (launcher, line, model, from) in [
+        (&persons, OPEN, "model-b", Some("person")),
+        (&persons, named.as_str(), "model-b", Some("request")),
+        (&persons, whole.as_str(), "model-b", None),
+        (&hardest, OPEN, "model-a", Some("lineup")),
+    ] {
+        let (mut bench, _) = refused_on("claude", model);
+        let reply = reply_at(&mut bench, launcher, line, 9_200);
+        assert_eq!(
+            ran(&reply),
+            serde_json::json!([model, from, [model]]),
+            "{reply}"
+        );
+    }
 }
 
 /// A window like [`Assigned`] for any agent of the catalog: every agent's
@@ -780,5 +1089,19 @@ fn baseline_high_is_the_hard_row_as_it_ran_not_any_summons_of_its_model() {
             .expect("a difficulty row")
             .baseline_high,
         "a request that named the hard row's model ran no row: {reply}"
+    );
+    // A list that ranks no model for hard work: the agent's CLI chose.
+    let unranked = serde_json::json!({"models": [{"provider": "claude", "id": "model-d"}]});
+    let (reply, prepared) = summon(&Assigned {
+        lineup: Lineup::from_catalog(&unranked, "claude").unwrap(),
+        ..Assigned::late()
+    });
+    assert_eq!(reply["dials"]["modelFrom"], "cli-default", "{reply}");
+    assert!(
+        !prepared
+            .difficulty_shadow
+            .expect("a difficulty row")
+            .baseline_high,
+        "the hard row named nothing to run: {reply}"
     );
 }

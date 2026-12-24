@@ -18,8 +18,7 @@
 //! read a screen's words back out of the file.
 //!
 //! The file is bounded ([`MEMO_ROWS_CAP`]): past the cap the oldest half is
-//! dropped on the next write, the way zo's probe memo starts over rather than
-//! grow. Reading it whole on every lookup is the point — a lookup must stay
+//! dropped on the next write. Reading it whole on every lookup is the point — a lookup must stay
 //! cheaper than the question it answers for.
 //!
 //! A deleted seat's rows go by a rewrite ([`super::erase`]), so every write holds

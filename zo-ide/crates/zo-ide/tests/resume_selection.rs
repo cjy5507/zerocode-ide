@@ -24,7 +24,7 @@ impl Fixture {
             fs::create_dir_all(path).unwrap();
         }
         fs::write(root.path().join("config/settings.json"), json!({
-            "smart": {"autoClassifier":"off", "orchestration":"model"},
+            "smart": {"autoClassifier":"off"},
             "mcpServers": {}
         }).to_string()).unwrap();
         Self { root, cwd, sessions }
@@ -95,7 +95,6 @@ impl Fixture {
             .env("ZO_DISABLE_MODEL_DISCOVERY", "1")
             .env("ZO_DISABLE_KEYCHAIN", "1")
             .env("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1")
-            .env("ZO_CLAUDE_HOME", "").env("ZO_CODEX_HOME", "")
             .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
             .env("ANTHROPIC_API_KEY", "test-dummy-key")
             .kill_on_drop(true);

@@ -84,7 +84,7 @@ impl ImageQuality {
 pub(crate) fn tool_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         name: "imagegen",
-        description: "Generate one image through the active OpenAI GPT model's saved OAuth subscription. The image is written under `.zo/generated-images/` and attached to the tool result so the model can inspect it. Available only for current-family GPT models with `zo login openai` credentials. This consumes the account's image-generation allowance.",
+        description: "Generate one image through the active OpenAI GPT model's saved OAuth subscription. The image is written under `.zo/generated-images/` and attached to the tool result so the model can inspect it. Available only for current-family GPT models with a ChatGPT login. This consumes the account's image-generation allowance.",
         input_schema: json!({
             "type": "object",
             "properties": {

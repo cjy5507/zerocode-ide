@@ -221,13 +221,17 @@ impl Autonomy {
         self.persist_budget()
     }
 
-    /// A person's own `/goal` start or resume renews the session's budget
-    /// (t-122771): each command they type is a new consent, and the run it
-    /// arms is held to the four limits again. The budget is goal and loop
-    /// together, so a loop's share renews too — but a loop the spent budget
-    /// paused stays paused. A block on unknown cost stays, and a reopened
-    /// session or the scheduler's own wakeup renews nothing.
+    /// A person's own word — a `/goal` or `/loop` start or resume (t-122771),
+    /// a loop on the command line or a message of theirs — renews the session's
+    /// budget: each is a new consent, and what runs after it is held to the
+    /// four limits again. The budget is goal and loop together, so a loop's
+    /// share renews too — but a loop the spent budget paused stays paused. A
+    /// block on unknown cost stays, and a reopened session, the scheduler's own
+    /// wakeup or a line the window typed renews nothing.
     pub fn renew_session_budget(&mut self) -> io::Result<()> {
+        if (self.budget.assistant_turns, self.budget.output_tokens, self.budget.active_millis) == (0, 0, 0) {
+            return Ok(());
+        }
         self.budget.assistant_turns = 0;
         self.budget.output_tokens = 0;
         self.budget.active_millis = 0;
@@ -395,6 +399,8 @@ mod tests {
         let transcript = temp.path().join("s.jsonl");
         let mut autonomy = Autonomy::load(&transcript, None, false);
         autonomy.limits.max_assistant_turns = 2;
+        autonomy.renew_session_budget().expect("nothing is spent");
+        assert!(!transcript.with_extension("autonomy.json").exists(), "a message wrote a file for nothing");
         autonomy.record_usage(5, 10).expect("a turn");
         autonomy.record_usage(5, 10).expect("a turn");
         assert!(autonomy.exhaustion().is_some());

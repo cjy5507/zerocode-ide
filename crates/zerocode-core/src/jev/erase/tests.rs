@@ -9,7 +9,7 @@ use super::{
 };
 use crate::jev::builtin;
 use crate::jev::door::JEV_SETTINGS_KEY;
-use crate::jev::{COMMAND_GUARD, CUSTOM_DECISIONS, JevMode, NOTIFY, RECALL, ROUTING, STALL};
+use crate::jev::{COMMAND_GUARD, CUSTOM_DECISIONS, JevMode, NOTIFY, RECALL, STALL, ZO_STEP_EFFORT};
 
 const PROVIDER: &str = "judgment-aaaa";
 const OTHER_PROVIDER: &str = "judgment-bbbb";
@@ -162,11 +162,11 @@ fn as_the_person_left_them(home: &Path) -> PathBuf {
         &json!({
             (JEV_SETTINGS_KEY): {"enabled": true},
             (STALL.setting): "off",
-            (ROUTING.setting): "off",
+            (ZO_STEP_EFFORT.setting): "off",
             (RECALL.setting): "off",
             (builtin::SETTING): {
                 (STALL.id): {"deleted": true, "mode": null},
-                (ROUTING.id): {"deleted": true, "mode": null},
+                (ZO_STEP_EFFORT.id): {"deleted": true, "mode": null},
                 (RECALL.id): {"deleted": true, "mode": null},
                 (COMMAND_GUARD.id): {"name": "kept"},
             }
@@ -189,7 +189,7 @@ fn startup_never_registers_or_revives_a_decision() {
         assert_eq!(&after[key], value);
     }
     let root = root_of(&settings);
-    for row in [&STALL, &ROUTING, &RECALL] {
+    for row in [&STALL, &ZO_STEP_EFFORT, &RECALL] {
         assert_eq!(row.mode_in(&root), JevMode::Off);
         assert!(builtin::in_root(&root, row.id).unwrap().deleted);
     }
@@ -277,7 +277,7 @@ fn settings_marking_four(home: &Path) -> PathBuf {
             RECALL.id: { "deleted": true },
             NOTIFY.id: { "deleted": true },
             STALL.id: { "deleted": true },
-            ROUTING.id: { "deleted": true },
+            ZO_STEP_EFFORT.id: { "deleted": true },
         } }),
     )
 }
@@ -319,7 +319,7 @@ fn the_first_start_erases_only_the_explicitly_deleted_decisions() {
     let settings = settings_marking_four(home.path());
     plant_ledgers(
         home.path(),
-        &[&RECALL, &NOTIFY, &STALL, &ROUTING, &COMMAND_GUARD],
+        &[&RECALL, &NOTIFY, &STALL, &ZO_STEP_EFFORT, &COMMAND_GUARD],
     );
 
     let lift = preserve_deletions(&settings);
@@ -328,7 +328,7 @@ fn the_first_start_erases_only_the_explicitly_deleted_decisions() {
     assert!(none_stands(home.path(), &RECALL));
     assert!(none_stands(home.path(), &NOTIFY));
     assert!(none_stands(home.path(), &STALL));
-    assert!(none_stands(home.path(), &ROUTING));
+    assert!(none_stands(home.path(), &ZO_STEP_EFFORT));
     assert!(
         all_stand(home.path(), &COMMAND_GUARD),
         "a seat never deleted"
@@ -457,12 +457,12 @@ fn a_mark_that_is_not_a_persons_delete_erases_nothing() {
             home.path(),
             &json!({ builtin::SETTING: decisions, STALL.setting: JevMode::Shadow.key() }),
         );
-        plant_ledgers(home.path(), &[&RECALL, &STALL, &ROUTING]);
+        plant_ledgers(home.path(), &[&RECALL, &STALL, &ZO_STEP_EFFORT]);
 
         let lift = preserve_deletions(&settings);
         tidy_at_start(&settings, lift.is_ok());
 
-        for seat in [&RECALL, &STALL, &ROUTING] {
+        for seat in [&RECALL, &STALL, &ZO_STEP_EFFORT] {
             assert!(
                 all_stand(home.path(), seat),
                 "{} under {decisions}",
@@ -610,16 +610,16 @@ fn a_broken_note_brings_the_first_start_back_once() {
 }
 
 #[test]
-fn a_deleted_route_with_no_word_stays_off() {
+fn a_deleted_decision_with_no_word_stays_off() {
     let home = home();
     let settings = settings_with(
         home.path(),
-        &json!({ builtin::SETTING: { ROUTING.id: { "deleted": true } } }),
+        &json!({ builtin::SETTING: { ZO_STEP_EFFORT.id: { "deleted": true } } }),
     );
 
     preserve_deletions(&settings).unwrap();
 
-    assert_eq!(ROUTING.mode_in(&root_of(&settings)), JevMode::Off);
+    assert_eq!(ZO_STEP_EFFORT.mode_in(&root_of(&settings)), JevMode::Off);
 }
 
 #[test]
@@ -639,7 +639,7 @@ fn a_rewrite_keeps_bytes_it_cannot_read_as_they_stood() {
 
 /// Seats taken out of the table (t-146298 on), by the id and ledger the table
 /// named them: a person's mark on one outlives its row.
-const RETIRED: [(&str, &str); 7] = [
+const RETIRED: [(&str, &str); 12] = [
     ("model_tiers", "model-tiers.jsonl"),
     ("judgment_cache", "judgment-cache.jsonl"),
     ("browser_read", "browser-read.jsonl"),
@@ -647,6 +647,11 @@ const RETIRED: [(&str, &str); 7] = [
     ("patch_review", "patch-review.jsonl"),
     ("vault_pairs", "vault-pairs.jsonl"),
     ("mention_rerank", "mention-rerank.jsonl"),
+    ("compaction", "compaction-relevance.jsonl"),
+    ("project_rules", "project-rules.jsonl"),
+    ("file_pick", "file-pick.jsonl"),
+    ("challenger", "challenger.jsonl"),
+    ("routing", "decision-shadow.jsonl"),
 ];
 
 /// A home where `ledger` stands in every folder, with the settings `smart`

@@ -97,7 +97,6 @@ pub fn diagnose(cwd: &Path) -> DoctorReport {
         ]
         .into_iter()
         .chain(second_brain_finding)
-        .chain(inspect_decision_shadow(cwd))
         .collect(),
     }
 }
@@ -236,197 +235,6 @@ fn inspect_cache_anchor() -> Finding {
         ),
     }
 }
-
-/// The routing probe's typed twin (`smart.decisionShadow`), read from its
-/// ledger — the only place it can be seen from another process, since the
-/// attestation counters live inside the session that fired them.
-///
-/// Absent, like the second brain's row, when it was never turned on and wrote
-/// nothing: most installs never will, and a report read top to bottom should
-/// not carry a row per feature nobody chose.
-fn inspect_decision_shadow(cwd: &Path) -> Vec<Finding> {
-    use zerocode_core::jev::{door, ROUTING};
-    let mode = tools::merged_settings_root(cwd).map_or_else(tools::DecisionShadowMode::default, |root| {
-        let chosen = ROUTING.mode_in(&root);
-        if !chosen.asks() {
-            return chosen;
-        }
-        let settings = door::JevSettings::from_root(&root);
-        if settings.enabled && settings.daily_requests != Some(0) && settings.consents(&door::resolved_path(cwd)) {
-            chosen
-        } else {
-            tools::DecisionShadowMode::Off
-        }
-    });
-    let rows: Vec<tools::DecisionShadowRow> = tools::read_shadow_rows(&tools::decision_shadow_path(cwd));
-    if !mode.asks() {
-        return decision_shadow_findings_with(mode, None, false, &tools::summarize_decision_shadow(&rows));
-    }
-    let settings_path = runtime::default_config_home().join("settings.json");
-    let provider = judgment_provider::Provider::read(&settings_path).ok();
-    decision_shadow_findings_with(
-        mode,
-        provider.as_ref(),
-        api::SystemOneConfig::from_env().is_ok(),
-        &tools::summarize_decision_shadow(&rows),
-    )
-}
-
-/// The decision shadow's rows from what was read: the setting and what it
-/// sends, the answers and failures, the calls' latency, how often the judgment
-/// named the probe's token, and what it billed.
-#[cfg_attr(not(test), allow(dead_code))]
-fn decision_shadow_findings(
-    mode: tools::DecisionShadowMode,
-    key_present: bool,
-    summary: &tools::DecisionShadowSummary,
-) -> Vec<Finding> {
-    decision_shadow_findings_with(mode, None, key_present, summary)
-}
-
-fn decision_shadow_findings_with(
-    mode: tools::DecisionShadowMode,
-    provider: Option<&judgment_provider::Provider>,
-    key_present: bool,
-    summary: &tools::DecisionShadowSummary,
-) -> Vec<Finding> {
-    let enabled = mode.asks();
-    if !enabled && summary.rows == 0 {
-        return Vec::new();
-    }
-    let default_host = api::SYSTEMONE_BASE_URL
-        .split_once("://")
-        .map_or(api::SYSTEMONE_BASE_URL, |(_, host)| host);
-    let host = provider.map_or_else(
-        || default_host.to_string(),
-        |p| {
-            let url = p.request_url();
-            url.split_once("://")
-                .map_or(url.as_str(), |(_, rest)| rest)
-                .to_string()
-        },
-    );
-    let key_name = provider.map_or(
-        std::borrow::Cow::Borrowed(api::SYSTEMONE_API_KEY_ENV),
-        judgment_provider::Provider::key_env,
-    );
-    let setting = format!("{} = {}", zerocode_core::jev::ROUTING.id, mode.key());
-    // `auto` records until something promotes it, so it reads as record only.
-    let applied = mode.applies();
-    let mut findings = vec![Finding {
-        label: "Jev mode".to_string(),
-        status: if enabled && !key_present { Status::Warn } else { Status::Pass },
-        value: if !enabled {
-            format!("off ({setting}); the ledger keeps {} earlier rows", summary.rows)
-        } else if !key_present {
-            format!(
-                "{} ({setting}), but {} is not set: nothing is sent and routing falls back to the chat probe",
-                if applied { "applied" } else { "record only" },
-                key_name,
-            )
-        } else if applied {
-            format!(
-                "applied ({setting}): validated judgments go to conservative routing fusion; failures fall back to the chat probe"
-            )
-        } else {
-            format!(
-                "record only ({setting}): each probed task's first {} characters go to {host}; routing stays unchanged",
-                crate::prompt_input::thousands(u64::try_from(runtime::RUBRIC_TASK_CHAR_CAP).unwrap_or(u64::MAX)),
-            )
-        },
-    }];
-    if summary.rows > 0 {
-        findings.push(decision_shadow_answers(summary));
-    }
-    if let (Some(p50), Some(p95)) = (summary.latency_p50_ms, summary.latency_p95_ms) {
-        findings.push(Finding {
-            label: "Jev latency".to_string(),
-            status: Status::Pass,
-            value: format!("p50 {p50} ms · p95 {p95} ms over {} calls (recalls excluded)", summary.called),
-        });
-    }
-    if let Some(compared) = summary.agreement.first().map(|agreement| agreement.compared).filter(|n| *n > 0) {
-        let shares = summary
-            .agreement
-            .iter()
-            .map(|agreement| format!("{} {}", agreement.axis.name, percent(tools::basis_points(agreement.agreed, agreement.compared))))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        findings.push(Finding {
-            label: "Jev vs probe".to_string(),
-            status: Status::Pass,
-            value: format!("same token: {shares} over {compared} rows where both answered"),
-        });
-    }
-    if summary.input_tokens > 0 {
-        let rate = api::systemone_rate(api::SYSTEMONE_MODEL).map_or_else(String::new, |rate| {
-            format!(
-                " at ${}/M input ({}, announced {:04}-{:02}-{:02})",
-                rate.input,
-                api::SYSTEMONE_MODEL,
-                rate.announced.year,
-                rate.announced.month,
-                rate.announced.day
-            )
-        });
-        let cost = summary.cost_usd.map_or_else(|| "unpriced".to_string(), |usd| format!("${usd:.4}"));
-        let unpriced = if summary.unpriced_input_tokens > 0 {
-            format!(" · {} tokens on models no price row names", crate::prompt_input::thousands(summary.unpriced_input_tokens))
-        } else {
-            String::new()
-        };
-        findings.push(Finding {
-            label: "Jev cost".to_string(),
-            status: Status::Pass,
-            value: format!(
-                "{} input tokens ≈ {cost}{rate}{unpriced}",
-                crate::prompt_input::thousands(summary.input_tokens)
-            ),
-        });
-    }
-    findings
-}
-
-/// The judgment's answers over the rows that asked — a row the Jev door refused
-/// asked nothing, so it is no answer missed and is listed apart — with the
-/// failures by token. Warns when enough calls went out and none answered.
-fn decision_shadow_answers(summary: &tools::DecisionShadowSummary) -> Finding {
-    let listed = |counts: &[(String, usize)]| {
-        counts.iter().map(|(token, count)| format!("{token} {count}")).collect::<Vec<_>>().join(", ")
-    };
-    let (failures, refused) = (listed(&summary.failures), listed(&summary.refused));
-    let asked = summary.rows - summary.refused.iter().map(|(_, count)| count).sum::<usize>();
-    Finding {
-        label: "Jev answers".to_string(),
-        status: if summary.called >= JUDGMENT_SAMPLE_FLOOR && summary.answered == 0 {
-            Status::Warn
-        } else {
-            Status::Pass
-        },
-        value: format!(
-            "{} of {} rows answered ({}){}{}",
-            summary.answered,
-            asked,
-            percent(tools::basis_points(summary.answered, asked)),
-            if failures.is_empty() { String::new() } else { format!(" · failed: {failures}") },
-            if refused.is_empty() { String::new() } else { format!(" · refused: {refused}") },
-        ),
-    }
-}
-
-/// A share in basis points as the doctor prints one, or a dash for no
-/// population.
-fn percent(basis_points: Option<u64>) -> String {
-    basis_points.map_or_else(
-        || "—".to_string(),
-        |points| format!("{}.{:02}%", points / 100, points % 100),
-    )
-}
-
-/// Calls a ledger needs before "none of them answered" reads as a broken
-/// endpoint rather than a slow start — the shape the routing probe had for
-/// weeks while every call failed.
-const JUDGMENT_SAMPLE_FLOOR: usize = 20;
 
 /// Eligible breaks needed before the anchor share means anything. Rows whose
 /// model, system prompt, or tool block changed are excluded upstream
@@ -743,8 +551,7 @@ fn short_duration(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        credential_finding, decision_shadow_findings, expiry_finding, inspect_decision_shadow,
-        inspect_second_brain, short_duration, Status, JUDGMENT_SAMPLE_FLOOR,
+        credential_finding, expiry_finding, inspect_second_brain, short_duration, Status,
     };
 
     /// Redirect every home the config loader consults at once. `ZO_CONFIG_HOME`
@@ -764,16 +571,8 @@ mod tests {
         std::fs::create_dir_all(root.join("zo-global")).expect("zo home");
         std::fs::create_dir_all(root.join("home")).expect("home");
         std::fs::create_dir_all(root.join("workspace")).expect("workspace");
-        // Saved and restored around every body, including the ones a body sets
-        // for itself (the state dir, the System One key), even on a panic.
-        let keys = [
-            "HOME",
-            "ZO_CONFIG_HOME",
-            "ZO_HOME",
-            "ZEROCODE_SECOND_BRAIN",
-            core_types::paths::ZO_STATE_DIR_ENV,
-            api::SYSTEMONE_API_KEY_ENV,
-        ];
+        // Saved and restored around every body, even on a panic.
+        let keys = ["HOME", "ZO_CONFIG_HOME", "ZO_HOME", "ZEROCODE_SECOND_BRAIN"];
         let previous: Vec<_> = keys
             .iter()
             .map(|key| (*key, std::env::var_os(key)))
@@ -829,105 +628,6 @@ mod tests {
         });
     }
 
-    /// The shadow's rows come from its ledger file: a separate process sees
-    /// what the sessions recorded.
-    #[test]
-    fn the_decision_shadow_rows_read_the_ledger_and_say_what_is_sent() {
-        with_temp_home("decision-shadow", |root| {
-            let workspace = root.join("workspace");
-            std::env::set_var(core_types::paths::ZO_STATE_DIR_ENV, root.join("state"));
-            std::env::set_var(api::SYSTEMONE_API_KEY_ENV, "test-key");
-
-            // Never turned on, nothing written: no row at all.
-            assert!(inspect_decision_shadow(&workspace).is_empty());
-
-            std::fs::write(
-                root.join("zo-global").join("settings.json"),
-                zerocode_core::jev::fixtures::selected(serde_json::json!({
-                    "smart": {(tools::DECISION_SHADOW_SETTING): "shadow", "jev": {"enabled": true, "workspaces": ["*"]}}
-                })).to_string(),
-            )
-            .expect("settings");
-            let ledger = tools::decision_shadow_path(&workspace);
-            std::fs::create_dir_all(ledger.parent().expect("a directory")).expect("ledger dir");
-            let rows = [
-                serde_json::json!({"at": 1, "task": "0000000000000001", "rubricVersion": 1, "model": "jev-latest",
-                    "outcome": tools::OUTCOME_ANSWERED, "elapsedMs": 240, "retries": 0, "cached": false,
-                    "inputTokens": 1_200,
-                    "probe": {"complexity": "large", "risk": "high", "confidence": "high", "intent": "design"},
-                    "jev": {
-                        "complexity": {"choice": "large", "probabilities": {"trivial": 0.0, "small": 0.1, "medium": 0.2, "large": 0.7}, "confidence": 0.5},
-                        "risk": {"choice": "medium", "probabilities": {"low": 0.1, "medium": 0.6, "high": 0.2, "critical": 0.1}, "confidence": 0.4},
-                        "intent": {"choice": "design", "probabilities": {"design": 0.9, "implementation": 0.05, "analysis": 0.03, "other": 0.02}, "confidence": 0.8}}}),
-                serde_json::json!({"at": 2, "task": "0000000000000002", "rubricVersion": 1, "outcome": "timeout",
-                    "elapsedMs": 8_000, "retries": 0, "cached": false, "probe": "provider_failure"}),
-            ];
-            let text = rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n") + "\n";
-            std::fs::write(&ledger, text).expect("ledger");
-
-            let findings = inspect_decision_shadow(&workspace);
-            let labels: Vec<&str> = findings.iter().map(|finding| finding.label.as_str()).collect();
-            assert_eq!(labels, vec!["Jev mode", "Jev answers", "Jev latency", "Jev vs probe", "Jev cost"]);
-            assert!(findings.iter().all(|finding| finding.status == Status::Pass), "{findings:?}");
-            assert!(findings.iter().all(|finding| finding.label.len() <= 12), "labels fit the report's column");
-            let value = |label: &str| findings.iter().find(|finding| finding.label == label).map(|finding| finding.value.clone()).unwrap_or_default();
-            assert!(value("Jev mode").contains("first 2,000 characters go to api.typesafe.ai"), "{}", value("Jev mode"));
-            assert!(value("Jev answers").starts_with("1 of 2 rows answered (50.00%)"), "{}", value("Jev answers"));
-            assert!(value("Jev answers").contains("timeout 1"), "{}", value("Jev answers"));
-            assert!(value("Jev latency").contains("p50 240 ms"), "{}", value("Jev latency"));
-            assert!(value("Jev vs probe").contains("complexity 100.00%") && value("Jev vs probe").contains("risk 0.00%"), "{}", value("Jev vs probe"));
-            assert!(value("Jev cost").starts_with("1,200 input tokens"), "{}", value("Jev cost"));
-            let paused = zerocode_core::jev::fixtures::selected(serde_json::json!({
-                "smart": {(tools::DECISION_SHADOW_SETTING): "shadow", "jev": {"enabled": false, "workspaces": ["*"]}}
-            }));
-            std::fs::write(root.join("zo-global").join("settings.json"), paused.to_string()).unwrap();
-            assert!(inspect_decision_shadow(&workspace)[0].value.starts_with("off ("));
-        });
-    }
-
-    #[test]
-    fn a_shadow_without_a_key_or_with_only_failures_warns() {
-        let quiet = tools::summarize_decision_shadow(&[]);
-        assert!(decision_shadow_findings(tools::DecisionShadowMode::Off, true, &quiet).is_empty());
-        let keyless = decision_shadow_findings(tools::DecisionShadowMode::Shadow, false, &quiet);
-        assert_eq!(keyless.len(), 1);
-        assert_eq!(keyless[0].status, Status::Warn);
-        assert!(keyless[0].value.contains(api::SYSTEMONE_API_KEY_ENV), "{}", keyless[0].value);
-        let active = decision_shadow_findings(tools::DecisionShadowMode::On, true, &quiet);
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].status, Status::Pass);
-        assert!(active[0].value.contains("validated judgments"), "{}", active[0].value);
-        let active_keyless = decision_shadow_findings(tools::DecisionShadowMode::On, false, &quiet);
-        assert_eq!(active_keyless[0].status, Status::Warn);
-        assert!(active_keyless[0].value.contains("falls back"), "{}", active_keyless[0].value);
-        let automatic = decision_shadow_findings(tools::DecisionShadowMode::Auto, true, &quiet);
-        assert_eq!(automatic[0].status, Status::Pass);
-        assert!(
-            automatic[0].value.starts_with("record only (routing = auto)"),
-            "auto records until something promotes it: {}",
-            automatic[0].value
-        );
-
-        let failing: Vec<tools::DecisionShadowRow> = (0..JUDGMENT_SAMPLE_FLOOR)
-            .map(|at| {
-                serde_json::from_value(serde_json::json!({"at": at, "task": "0000000000000003", "rubricVersion": 1,
-                    "outcome": "unauthorized", "elapsedMs": 90, "retries": 0, "cached": false, "probe": "timeout"}))
-                .expect("a row")
-            })
-            .collect();
-        let summary = tools::summarize_decision_shadow(&failing);
-        let findings = decision_shadow_findings(tools::DecisionShadowMode::Shadow, true, &summary);
-        let answers = findings.iter().find(|finding| finding.label == "Jev answers").expect("an answers row");
-        assert_eq!(answers.status, Status::Warn, "every call failed: {}", answers.value);
-        // One call short of the floor is a slow start, not a defect.
-        let summary = tools::summarize_decision_shadow(&failing[1..]);
-        let findings = decision_shadow_findings(tools::DecisionShadowMode::Shadow, true, &summary);
-        assert!(findings.iter().all(|finding| finding.status == Status::Pass));
-        // Switched off later, the ledger still shows what it holds.
-        let findings = decision_shadow_findings(tools::DecisionShadowMode::Off, false, &summary);
-        assert!(findings[0].value.starts_with("off ("), "{}", findings[0].value);
-    }
-
     #[test]
     fn expired_credentials_report_refreshability_without_secrets() {
         let finding = credential_finding(
@@ -977,31 +677,5 @@ mod tests {
         let missing = super::inspect_hook_env_with(|_| false);
         assert_eq!(missing.status, Status::Warn);
         assert!(missing.value.contains(crate::ide::reporter::ENV_HOOK_ENDPOINT));
-    }
-
-    #[test]
-    fn decision_shadow_reports_non_jev_provider_endpoint_and_key_env() {
-        let provider = judgment_provider::Provider {
-            kind: judgment_provider::ProviderKind::Remote,
-            protocol: judgment_provider::Protocol::GeminiDecisions,
-            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
-            model: "gemini-decision-2".to_string(),
-            requires_auth: true,
-            connection: None,
-        };
-        let summary = tools::summarize_decision_shadow(&[]);
-        let findings = super::decision_shadow_findings_with(
-            tools::DecisionShadowMode::Shadow,
-            Some(&provider),
-            true,
-            &summary,
-        );
-        let mode_row = findings.iter().find(|f| f.label == "Jev mode").expect("Jev mode finding");
-        assert!(
-            mode_row.value.contains("generativelanguage.googleapis.com/v1beta/decisions"),
-            "{}",
-            mode_row.value
-        );
-        assert!(!mode_row.value.contains("api.typesafe.ai"), "{}", mode_row.value);
     }
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ContentBlockDelta, EffortLevel, StreamEvent};
+use crate::types::{model_id_matches_family, ContentBlockDelta, EffortLevel, StreamEvent};
 use anthropic::keychain::KeychainAnswer;
 
 pub mod anthropic;
@@ -25,7 +25,6 @@ mod retry_backoff;
 mod retry_headers;
 
 pub const EXPERIMENTAL_PROVIDERS_ENV: &str = "ZO_EXPERIMENTAL_PROVIDERS";
-pub const NON_CLAUDE_ADAPTERS_ENV: &str = "ZO_EXPERIMENTAL_PROVIDER_ADAPTERS";
 
 /// Env var containing a JSON model-context capability catalog. This is an
 /// operational escape hatch for providers whose `/models` endpoint does not
@@ -290,103 +289,9 @@ pub struct RouterPriors {
     pub deep_flagship_tokens: Vec<String>,
     /// The router's cold-start specialty seed: for each route role key
     /// (`coding`, `analysis`, …) the lineage families that get the seed's
-    /// small preference before any verified outcome speaks. A table the
-    /// learned specialty score retires as its confidence ramps; kept as
-    /// catalog data so a preference is an edit, never a rebuild.
+    /// small preference. Kept as catalog data so a preference is an edit,
+    /// never a rebuild.
     pub specialty_seed: BTreeMap<String, Vec<String>>,
-    /// The plan scorer's cold-start figures — see [`PlanPriorsTable`].
-    pub plan: PlanPriorsTable,
-}
-
-/// The figures the plan scorer (`runtime::score_plan`) falls back to before
-/// the verified record speaks: a first-try pass rate per band, the size of a
-/// work turn per complexity, and the fixed costs of judging, checking,
-/// classifying, briefing a lane and handing a conversation to another model.
-/// Every figure is a prior — the outcome store replaces it as evidence
-/// accumulates — and lives here so that a prior is a catalog row, never a
-/// literal in the scorer. Integers only (percent, tokens, milliseconds) so the
-/// section stays `Eq` with the rest of the priors; the JSON `source` says
-/// which figures were measured and which are estimates awaiting a measurement.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PlanPriorsTable {
-    /// First-try verified pass rate, percent, by band.
-    pub pass_percent_top: u8,
-    pub pass_percent_second: u8,
-    pub pass_percent_rest: u8,
-    /// One model-judge verification: its output and wall time.
-    pub judge_output_tokens: u64,
-    pub judge_duration_ms: u64,
-    /// One objective check's wall time.
-    pub objective_check_ms: u64,
-    /// One classification call (probe or decomposition).
-    pub classify_output_tokens: u64,
-    pub classify_ms: u64,
-    /// The brief a lane or delegate reads instead of the parent's context.
-    pub lane_brief_tokens: u64,
-    /// The handoff note a switched-to model reads on top of the context.
-    pub handover_tokens: u64,
-    /// One work turn per complexity label (`trivial`, `small`, `medium`,
-    /// `large`, `unknown` — the lowercase labels the outcome store writes).
-    pub by_complexity: BTreeMap<String, WorkTurnPrior>,
-}
-
-/// The size of one work turn at a complexity.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorkTurnPrior {
-    pub output_tokens: u64,
-    pub requests: u32,
-    pub duration_ms: u64,
-}
-
-impl PlanPriorsTable {
-    /// Whether any figure is set — an absent section deserializes to all-zero.
-    #[must_use]
-    pub fn declares_anything(&self) -> bool {
-        *self != Self::default()
-    }
-
-    /// Take `fallback`'s value for every figure this one leaves at zero, and
-    /// every complexity label this one does not list.
-    pub fn fill_from(&mut self, fallback: &Self) {
-        macro_rules! fill_zero {
-            ($($field:ident),* $(,)?) => {$(
-                if self.$field == 0 {
-                    self.$field = fallback.$field;
-                }
-            )*};
-        }
-        fill_zero!(
-            pass_percent_top,
-            pass_percent_second,
-            pass_percent_rest,
-            judge_output_tokens,
-            judge_duration_ms,
-            objective_check_ms,
-            classify_output_tokens,
-            classify_ms,
-            lane_brief_tokens,
-            handover_tokens,
-        );
-        for (label, prior) in &fallback.by_complexity {
-            self.by_complexity
-                .entry(label.clone())
-                .or_insert(*prior);
-        }
-    }
-
-    /// The work-turn prior for a complexity label, when the table lists it.
-    #[must_use]
-    pub fn work_turn(&self, complexity_label: &str) -> Option<WorkTurnPrior> {
-        self.by_complexity.get(complexity_label).copied()
-    }
-}
-
-/// The plan scorer's priors in force — the `plan` section of [`router_priors`].
-#[must_use]
-pub fn plan_priors() -> &'static PlanPriorsTable {
-    &router_priors().plan
 }
 
 impl RouterPriors {
@@ -398,7 +303,6 @@ impl RouterPriors {
             || !self.frontier_family_tokens.is_empty()
             || !self.deep_flagship_tokens.is_empty()
             || !self.specialty_seed.is_empty()
-            || self.plan.declares_anything()
     }
 
     /// The families the cold-start seed prefers for a route role key; empty
@@ -430,7 +334,6 @@ impl RouterPriors {
         if self.specialty_seed.is_empty() {
             self.specialty_seed.clone_from(&fallback.specialty_seed);
         }
-        self.plan.fill_from(&fallback.plan);
     }
 
     /// The priors an override document declares, if it declares any.
@@ -744,7 +647,7 @@ struct ModelContextEntry {
     #[serde(default)]
     max_request_bytes: Option<u64>,
     /// Provider-declared positioning class (`"frontier"|"balanced"|"fast"`),
-    /// when the provider (or an operator, via [`MODEL_CLASSES_ENV`]) has
+    /// when the provider (or an operator, via [`MODEL_CONTEXT_WINDOWS_ENV`]) has
     /// actually stated one. Absent for every entry whose provider has not
     /// published a positioning signal (Gemini/DeepSeek/Grok/etc. today) —
     /// see [`declared_model_class`]'s doc for the no-invented-quality-tables
@@ -831,8 +734,8 @@ impl ModelContextCatalog {
                 // unknown future GPT id. Versioned/model-specific ids retain
                 // segment-delimited suffix matching.
                 if id != "gpt"
-                    && (model_id_matches_prefix_segment(&raw, &id)
-                        || model_id_matches_prefix_segment(&canonical, &id))
+                    && (model_id_matches_family(&raw, &id)
+                        || model_id_matches_family(&canonical, &id))
                 {
                     let specificity = id.len();
                     if best.is_none_or(|(best_specificity, _)| specificity > best_specificity) {
@@ -906,8 +809,8 @@ impl ModelContextCatalog {
             for id in &entry.ids {
                 let id = id.trim().to_ascii_lowercase();
                 if id != "gpt"
-                    && (model_id_matches_prefix_segment(&raw, &id)
-                        || model_id_matches_prefix_segment(&canonical, &id))
+                    && (model_id_matches_family(&raw, &id)
+                        || model_id_matches_family(&canonical, &id))
                     && best.as_ref().is_none_or(|current| id.len() > current.len())
                 {
                     best = Some(id);
@@ -1086,49 +989,8 @@ fn parse_model_class(value: &str) -> Option<ModelClass> {
     }
 }
 
-/// Env var containing a JSON object of `{"model-or-family-prefix":
-/// "frontier|balanced|fast"}` declared-class overrides, consulted before the
-/// catalog in [`declared_model_class`] — the same zero-rebuild escape hatch
-/// pattern as [`MODEL_EFFORT_CEILINGS_ENV`] (longest matching prefix wins,
-/// segment-boundary aware via `crate::types::model_id_matches_family`).
-pub const MODEL_CLASSES_ENV: &str = "ZO_MODEL_CLASSES";
-
-/// Read fresh (not cached) so tests can set/unset the env var per-case —
-/// mirrors [`env_effort_ceiling_override`].
-fn env_model_class_override(canonical_lower: &str) -> Option<ModelClass> {
-    let raw = std::env::var(MODEL_CLASSES_ENV).ok()?;
-    if raw.trim().is_empty() {
-        return None;
-    }
-    let overrides: std::collections::HashMap<String, String> = serde_json::from_str(&raw).ok()?;
-    let mut best: Option<(usize, ModelClass)> = None;
-    for (prefix, value) in &overrides {
-        let prefix_lower = prefix.trim().to_ascii_lowercase();
-        if prefix_lower.is_empty() {
-            continue;
-        }
-        if !crate::types::model_id_matches_family(canonical_lower, &prefix_lower) {
-            continue;
-        }
-        let Some(class) = parse_model_class(value) else {
-            continue;
-        };
-        if best.is_none_or(|(best_len, _)| prefix_lower.len() > best_len) {
-            best = Some((prefix_lower.len(), class));
-        }
-    }
-    best.map(|(_, class)| class)
-}
-
-/// Catalog-declared class lookup, mirroring [`catalog_max_output_tokens`]'s
-/// env-catalog-then-builtin resolution order.
-fn catalog_model_class(raw_model: &str, canonical_model: &str) -> Option<ModelClass> {
-    catalog_fact(|catalog| catalog.class_for(raw_model, canonical_model))
-}
-
 /// Single source of truth for a model's provider-declared [`ModelClass`],
-/// when one exists. Resolution order: [`MODEL_CLASSES_ENV`] override
-/// (longest matching prefix wins) → [`MODEL_CONTEXT_WINDOWS_ENV`] catalog
+/// when one exists. Resolution order: [`MODEL_CONTEXT_WINDOWS_ENV`] catalog
 /// override (if it happens to carry a `class` field) → the built-in
 /// `model_context_windows.json` catalog. Aliases resolve through
 /// [`resolve_model_alias`] first, then dated/`@`/`[`-suffixed ids resolve
@@ -1143,11 +1005,7 @@ fn catalog_model_class(raw_model: &str, canonical_model: &str) -> Option<ModelCl
 #[must_use]
 pub fn declared_model_class(model: &str) -> Option<ModelClass> {
     let canonical = resolve_model_alias(model);
-    let canonical_lower = canonical.to_ascii_lowercase();
-    if let Some(class) = env_model_class_override(&canonical_lower) {
-        return Some(class);
-    }
-    catalog_model_class(model, &canonical)
+    catalog_fact(|catalog| catalog.class_for(model, &canonical))
 }
 
 fn builtin_model_context_catalog() -> &'static ModelContextCatalog {
@@ -2132,10 +1990,10 @@ pub struct ProviderCatalogEntry {
     pub provider: ProviderKind,
     /// `Some(rank)` when this model is a reasoning-first orchestrator: it
     /// plans, verifies, and supervises rather than doing ordinary
-    /// implementation. Lower rank is preferred for PLAN/VERIFY.
+    /// implementation. Lower rank is preferred when one is picked to advise.
     ///
-    /// The routing policy derives BOTH its reserved set and the default
-    /// PLAN/VERIFY preference order from this, so "what each model is good at"
+    /// The routing policy derives BOTH its reserved set and that order from
+    /// this, so "what each model is good at"
     /// is stated once, here, beside the model's identity — adding a reserved
     /// model is a catalog row, never a policy edit. The rank is explicit
     /// because registry order groups rows by provider and must not silently
@@ -2215,7 +2073,6 @@ pub const ANTHROPIC_LATEST_MODEL_ALIAS: &str = "anthropic-latest";
 pub const ANTHROPIC_OPUS_MODEL_ALIAS: &str = "opus";
 pub const ANTHROPIC_FABLE_MODEL_ALIAS: &str = "fable";
 pub const OPENAI_LATEST_MODEL_ALIAS: &str = "openai-latest";
-pub const OPENAI_FAST_MODEL_ALIAS: &str = "spark";
 pub const GOOGLE_LATEST_MODEL_ALIAS: &str = "google-latest";
 pub const XAI_LATEST_MODEL_ALIAS: &str = "xai-latest";
 
@@ -2306,8 +2163,8 @@ pub fn builtin_provider_catalog() -> &'static [ProviderCatalogEntry] {
 /// plan/verify/orchestrate duty, ordered by their declared
 /// [`ProviderCatalogEntry::orchestration_rank`].
 ///
-/// This is the single source for both the routing policy's reserved set and
-/// the default PLAN/VERIFY pool, so declaring a new reasoning-first model is a
+/// This is the single source for the routing policy's reserved set and the
+/// order its top band is read in, so declaring a new reasoning-first model is a
 /// catalog row change and nothing else. Aliases rather than canonical ids
 /// because users name models by alias.
 ///
@@ -3303,16 +3160,12 @@ fn openai_oauth_present() -> bool {
 }
 
 fn explicit_non_claude_adapter_gate_enabled() -> bool {
-    [EXPERIMENTAL_PROVIDERS_ENV, NON_CLAUDE_ADAPTERS_ENV]
-        .into_iter()
-        .any(|key| {
-            std::env::var(key).ok().is_some_and(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-        })
+    std::env::var(EXPERIMENTAL_PROVIDERS_ENV).ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn provider_configured(kind: ProviderKind) -> bool {
@@ -4215,13 +4068,6 @@ impl std::fmt::Debug for StreamRetryNotifier {
     }
 }
 
-fn model_id_matches_prefix_segment(model_id: &str, prefix: &str) -> bool {
-    model_id == prefix
-        || model_id
-            .strip_prefix(prefix)
-            .is_some_and(|suffix| matches!(suffix.as_bytes().first(), Some(b'-' | b'@' | b'[')))
-}
-
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 64_000;
 const EXTENDED_MAX_OUTPUT_TOKENS: u32 = 128_000;
 const LEGACY_OPUS_MAX_OUTPUT_TOKENS: u32 = 32_000;
@@ -4268,18 +4114,18 @@ fn max_output_tokens_for_model_id(
     // old 32k mid-tool-call truncation without over-claiming unknown providers.
     if model_id.contains("fable")
         || model_id.contains("mythos")
-        || model_id_matches_prefix_segment(model_id, "claude-sonnet-5")
-        || model_id_matches_prefix_segment(model_id, "claude-opus-5")
-        || model_id_matches_prefix_segment(model_id, "claude-opus-4-8")
-        || model_id_matches_prefix_segment(model_id, "claude-opus-4-7")
-        || model_id_matches_prefix_segment(model_id, "claude-opus-4-6")
+        || model_id_matches_family(model_id, "claude-sonnet-5")
+        || model_id_matches_family(model_id, "claude-opus-5")
+        || model_id_matches_family(model_id, "claude-opus-4-8")
+        || model_id_matches_family(model_id, "claude-opus-4-7")
+        || model_id_matches_family(model_id, "claude-opus-4-6")
     {
         return (EXTENDED_MAX_OUTPUT_TOKENS, HarnessValueSource::Declared);
     }
-    if model_id_matches_prefix_segment(model_id, "claude-opus-4-1")
-        || model_id_matches_prefix_segment(model_id, "claude-opus-4-0")
+    if model_id_matches_family(model_id, "claude-opus-4-1")
+        || model_id_matches_family(model_id, "claude-opus-4-0")
         || model_id == "claude-opus-4"
-        || model_id_matches_prefix_segment(model_id, "claude-opus-4-20250514")
+        || model_id_matches_family(model_id, "claude-opus-4-20250514")
     {
         return (LEGACY_OPUS_MAX_OUTPUT_TOKENS, HarnessValueSource::Declared);
     }
@@ -4318,7 +4164,7 @@ pub fn uses_adaptive_thinking(model: &str) -> bool {
 #[must_use]
 pub fn thinking_always_on(model: &str) -> bool {
     let id = thinking_lookup_id(model);
-    model_has_capability(&id, "thinking_always_on") || unlisted_mythos_generation(&id)
+    model_has_capability(&id, "thinking_always_on")
 }
 
 /// Whether `model` returns 400 on a forced tool choice (`tool_choice:
@@ -4327,7 +4173,7 @@ pub fn thinking_always_on(model: &str) -> bool {
 #[must_use]
 pub fn rejects_forced_tool_choice(model: &str) -> bool {
     let id = thinking_lookup_id(model);
-    model_has_capability(&id, "rejects_forced_tool_choice") || unlisted_mythos_generation(&id)
+    model_has_capability(&id, "rejects_forced_tool_choice")
 }
 
 /// Whether `model` binds each thinking block to the model and the conversation
@@ -4336,7 +4182,7 @@ pub fn rejects_forced_tool_choice(model: &str) -> bool {
 #[must_use]
 pub fn preserved_thinking_generation(model: &str) -> bool {
     let id = thinking_lookup_id(model);
-    model_has_capability(&id, "thinking_block_binding") || unlisted_mythos_generation(&id)
+    model_has_capability(&id, "thinking_block_binding")
 }
 
 /// `model` as the catalog's id matcher reads it: resolved through the alias
@@ -4346,15 +4192,6 @@ fn thinking_lookup_id(model: &str) -> String {
     resolve_catalog_alias(model)
         .to_ascii_lowercase()
         .replace('.', "-")
-}
-
-/// Mythos 5.1 has no row in the shipped catalog (its access is vetted, so zo
-/// does not list it), so its id is the only place its facts are stated.
-fn unlisted_mythos_generation(id: &str) -> bool {
-    let bare = id.split('[').next().unwrap_or_default();
-    ["claude-mythos-5-1", "claude-mythos-preview"]
-        .iter()
-        .any(|generation| model_id_matches_prefix_segment(bare, generation))
 }
 
 fn adaptive_thinking_for_canonical(canonical_lower: &str) -> bool {
@@ -4415,7 +4252,7 @@ fn is_legacy_anthropic_generation(canonical_lower: &str) -> bool {
 /// consecutive presets, so an off-preset custom budget snaps to the nearest
 /// tier, and any budget above the top preset clamps to `Max`.
 /// Combine a request's configured thinking budget with an optional escalation
-/// **floor** (e.g. the deep-gate's `ApiRequest::effort_override`). The floor can
+/// **floor** (the caller's). The floor can
 /// only raise effort, never lower it: the result is `max(configured, floor)`
 /// when a floor is present, otherwise the configured budget unchanged. A zero or
 /// absent floor is inert. Both inputs are `Option` so "no thinking configured"
@@ -5003,7 +4840,7 @@ fn context_window_guess(canonical_lower: &str) -> u64 {
     // 1M default/max window; older Sonnet and Haiku variants stay capped below.
     if canonical_lower.contains("fable")
         || canonical_lower.contains("opus")
-        || model_id_matches_prefix_segment(canonical_lower, "claude-sonnet-5")
+        || model_id_matches_family(canonical_lower, "claude-sonnet-5")
     {
         return 1_000_000;
     }
@@ -5032,7 +4869,7 @@ fn context_window_guess(canonical_lower: &str) -> u64 {
     // xAI Grok 3: 131k. Do not project that limit onto newer custom Grok ids;
     // use a custom-provider override or the conservative unknown-model fallback
     // until a docs-verified catalog entry exists.
-    if model_id_matches_prefix_segment(canonical_lower, "grok-3") {
+    if model_id_matches_family(canonical_lower, "grok-3") {
         return 131_072;
     }
 
@@ -5526,9 +5363,9 @@ mod tests {
         thinking_always_on,
     };
     use super::{
-        BandDifficulty, EXPERIMENTAL_PROVIDERS_ENV, MODEL_CLASSES_ENV, MODEL_CONTEXT_WINDOWS_ENV,
+        BandDifficulty, EXPERIMENTAL_PROVIDERS_ENV, MODEL_CONTEXT_WINDOWS_ENV,
         MODEL_EFFORT_CEILINGS_ENV,
-        ModelClass, NON_CLAUDE_ADAPTERS_ENV,
+        ModelClass,
         PromptCacheStrategy, ProviderKind, STREAM_IDLE_TIMEOUT_ENV, STREAM_IDLE_TIMEOUT_MS,
         ULTRA_BAND_ENV,
         apply_non_anthropic_identity, band_difficulty_for_request, context_window_for_model,
@@ -5758,7 +5595,7 @@ mod tests {
             let models = expected["models"].as_array().expect("model rows");
             let aliases = expected["aliases"].as_array().expect("alias rows");
             // The fixture freezes the 20 model rows and 40 aliases shipped in
-            // v1.1.155; the catalog may add newer model rows (currently 22), so
+            // v1.1.155; the catalog may add newer model rows (currently 24), so
             // check every frozen row by id and every shipped row against the
             // v155 edit-tool rule, while keeping the alias count exact.
             assert_eq!(models.len(), 20);
@@ -6772,10 +6609,10 @@ mod tests {
     #[test]
     fn resolves_grok_aliases_only_when_adapter_gate_is_enabled() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         assert_eq!(resolve_model_alias("grok"), "grok");
 
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         assert_eq!(resolve_model_alias("grok"), "grok-3");
     }
 
@@ -6786,7 +6623,7 @@ mod tests {
     #[test]
     fn recovers_near_miss_of_a_builtin_alias() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         // Single fat-finger extra char and a transposition both recover.
         assert_eq!(resolve_model_alias("fable5"), "claude-fable-5-1");
         assert_eq!(resolve_model_alias("fabel"), "claude-fable-5-1");
@@ -6800,11 +6637,11 @@ mod tests {
     fn near_miss_recovery_honors_the_provider_gate() {
         let _lock = crate::test_env_lock();
 
-        let _off = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _off = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         // Gate off: no snap to a disabled provider's alias — passthrough.
         assert_eq!(resolve_model_alias("gemini-flsh"), "gemini-flsh");
 
-        let _on = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _on = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         // Gate on: `gemini-flsh` is a unique word-typo of `gemini-flash`.
         assert_eq!(resolve_model_alias("gemini-flsh"), "gemini-3.6-flash");
     }
@@ -6868,7 +6705,7 @@ mod tests {
     #[test]
     fn near_miss_recovery_never_reroutes_across_versions() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
 
         // Anthropic is always enabled — these are the worst always-on reroutes.
         // `opus-4.6` is a real older Opus that is NOT in the registry: it must
@@ -6894,7 +6731,7 @@ mod tests {
     fn resolves_dotted_and_bare_short_form_to_canonical() {
         let _lock = crate::test_env_lock();
         // Anthropic is always enabled, so these hold regardless of the gate.
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
 
         // The reported 404: dotted version short form → canonical.
         assert_eq!(resolve_model_alias("opus-4.8"), "claude-opus-4-8");
@@ -7022,7 +6859,7 @@ mod tests {
     #[test]
     fn near_miss_recovery_refuses_ambiguous_or_distant_inputs() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
 
         // Bare `gpt-5.6`은 한때 "형제로 스냅 금지" passthrough였으나, 사용자
         // 확정(2026-07-11)으로 terra를 가리키는 **명시 레지스트리 별칭**이 됐다
@@ -7042,7 +6879,7 @@ mod tests {
     #[test]
     fn near_miss_recovery_never_snaps_a_known_canonical_id() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         assert_eq!(resolve_model_alias("claude-fable-5"), "claude-fable-5");
         assert_eq!(resolve_model_alias("claude-opus-4-8"), "claude-opus-4-8");
     }
@@ -7076,10 +6913,10 @@ mod tests {
     #[test]
     fn detects_provider_from_model_name_only_when_adapter_gate_is_enabled() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         assert_eq!(detect_provider_kind("grok"), ProviderKind::Anthropic);
 
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         assert_eq!(detect_provider_kind("grok"), ProviderKind::Xai);
         assert_eq!(
             detect_provider_kind("claude-sonnet-4-6"),
@@ -7137,7 +6974,7 @@ mod tests {
     #[test]
     fn detects_openai_provider_after_alias_resolution() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         let _key = EnvVarGuard::set("OPENAI_API_KEY", None);
         let _base = EnvVarGuard::set("OPENAI_BASE_URL", Some("http://localhost:8080/v1"));
 
@@ -7159,7 +6996,7 @@ mod tests {
     #[test]
     fn resolves_current_gemini_code_assist_aliases_when_google_is_enabled() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
 
         assert_eq!(resolve_model_alias("gemini-flash"), "gemini-3.6-flash");
         assert_eq!(resolve_model_alias("gemini-pro"), "gemini-3.1-pro-preview");
@@ -7180,24 +7017,20 @@ mod tests {
     #[test]
     fn adapter_gate_parses_common_falsey_values() {
         let _lock = crate::test_env_lock();
-        let _legacy_unset = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
-        let _unset = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _unset = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         assert!(!non_claude_adapters_enabled());
 
-        let _legacy_false = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("false"));
-        let _false = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("false"));
+        let _false = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("false"));
         assert!(!non_claude_adapters_enabled());
 
-        let _legacy_true = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
-        let _true = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _true = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         assert!(non_claude_adapters_enabled());
     }
 
     #[test]
     fn custom_base_url_enables_adapters_like_an_api_key() {
         let _lock = crate::test_env_lock();
-        let _f1 = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
-        let _f2 = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _flag = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         // Clear every provider credential/endpoint so the default is clean.
         let _k1 = EnvVarGuard::set("OPENAI_API_KEY", None);
         let _k2 = EnvVarGuard::set("GOOGLE_API_KEY", None);
@@ -7882,9 +7715,8 @@ mod tests {
 
     #[test]
     fn declared_model_class_matches_catalog_declarations() {
-        // `declared_model_class` consults ZO_MODEL_CLASSES. Serialize with
-        // the override tests below so their process-global env cannot leak
-        // into this catalog-only assertion under the parallel test runner.
+        // The catalog can come from the environment, which other tests of this
+        // process set.
         let _lock = crate::test_env_lock();
         let cases = [
             // Codex model cache 2026-07-09: sol=frontier(1), terra=balanced(2), luna=fast(3).
@@ -7920,35 +7752,6 @@ mod tests {
         for (model, expected) in cases {
             assert_eq!(declared_model_class(model), expected, "model={model}");
         }
-    }
-
-    #[test]
-    fn declared_model_class_env_override_wins_and_prefers_longest_prefix() {
-        let _lock = crate::test_env_lock();
-        let _override = EnvVarGuard::set(
-            MODEL_CLASSES_ENV,
-            Some(r#"{"gpt-5.7": "balanced", "gpt-5.7-nova": "frontier"}"#),
-        );
-        // Longest matching prefix wins: the specific `gpt-5.7-nova` override
-        // beats the broader `gpt-5.7` one for a nova id.
-        assert_eq!(declared_model_class("gpt-5.7-nova"), Some(ModelClass::Frontier));
-        // A sibling family under the broader prefix gets the broader override.
-        assert_eq!(declared_model_class("gpt-5.7-other"), Some(ModelClass::Balanced));
-        // The override wins over an existing catalog declaration too.
-        let _override2 = EnvVarGuard::set(MODEL_CLASSES_ENV, Some(r#"{"gpt-5.6-sol": "fast"}"#));
-        assert_eq!(declared_model_class("gpt-5.6-sol"), Some(ModelClass::Fast));
-        // A model the override does not name falls through to the catalog.
-        assert_eq!(declared_model_class("gpt-5.6-terra"), Some(ModelClass::Balanced));
-    }
-
-    #[test]
-    fn declared_model_class_env_override_ignores_garbage() {
-        let _lock = crate::test_env_lock();
-        let _override = EnvVarGuard::set(MODEL_CLASSES_ENV, Some("not-json"));
-        assert_eq!(declared_model_class("gpt-5.6-sol"), Some(ModelClass::Frontier));
-
-        let _override = EnvVarGuard::set(MODEL_CLASSES_ENV, Some(""));
-        assert_eq!(declared_model_class("gpt-5.6-sol"), Some(ModelClass::Frontier));
     }
 
     #[test]
@@ -8103,7 +7906,7 @@ mod tests {
     #[test]
     fn model_metadata_helpers_stay_consistent_across_alias_and_canonical_ids() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         let _override = EnvVarGuard::set(MODEL_CONTEXT_WINDOWS_ENV, None);
 
         for (alias, canonical, provider, context_window, adaptive) in [
@@ -8198,7 +8001,7 @@ mod tests {
     #[test]
     fn model_capability_is_a_narrow_projection_of_existing_helpers() {
         let _lock = crate::test_env_lock();
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         let _override = EnvVarGuard::set(MODEL_CONTEXT_WINDOWS_ENV, None);
 
         for model in ["opus", "gpt-5.5", "gemini-flash", "grok", "unknown-model"] {
@@ -9079,7 +8882,7 @@ mod tests {
     /// interaction this session may not have, a lock another process holds —
     /// is not the answer "this machine keeps no such key". Remembered as one,
     /// zo goes without a key it does have for as long as the process lives,
-    /// which is how a routing judgment writes `no_key` beside a keychain item
+    /// which is how a judgment writes `no_key` beside a keychain item
     /// that is sitting right there. An item that is genuinely absent is still
     /// asked once (`a_router_key_zo_was_not_handed_…`).
     #[test]
@@ -10131,46 +9934,5 @@ mod tests {
             String::new()
         });
         assert!(!built.get());
-    }
-}
-
-
-#[cfg(test)]
-mod plan_priors_tests {
-    use super::{builtin_model_context_catalog, PlanPriorsTable, RouterPriors, WorkTurnPrior};
-
-    #[test]
-    fn the_shipped_plan_priors_name_every_complexity_and_every_fixed_cost() {
-        let plan = &builtin_model_context_catalog().priors.plan;
-        for label in ["trivial", "small", "medium", "large", "unknown"] {
-            let turn = plan.work_turn(label).unwrap_or_else(|| panic!("{label} missing"));
-            assert!(turn.output_tokens > 0 && turn.requests > 0 && turn.duration_ms > 0, "{label}");
-        }
-        assert!(plan.pass_percent_top >= plan.pass_percent_second);
-        assert!(plan.pass_percent_second >= plan.pass_percent_rest);
-        assert!(plan.pass_percent_top <= 100);
-        assert!(plan.judge_output_tokens > 0 && plan.classify_output_tokens > 0);
-        assert!(plan.lane_brief_tokens > 0 && plan.handover_tokens > 0);
-        assert!(plan.declares_anything());
-        assert!(!PlanPriorsTable::default().declares_anything());
-    }
-
-    #[test]
-    fn a_published_plan_layer_fills_only_what_it_leaves_empty() {
-        let shipped = &builtin_model_context_catalog().priors;
-        let mut published = RouterPriors::default();
-        published.plan.pass_percent_top = 95;
-        published.plan.by_complexity.insert(
-            "medium".to_string(),
-            WorkTurnPrior { output_tokens: 1, requests: 1, duration_ms: 1 },
-        );
-        assert!(published.declares_anything());
-        published.fill_from(shipped);
-        // The declared figures keep; the rest come from the shipped section.
-        assert_eq!(published.plan.pass_percent_top, 95);
-        assert_eq!(published.plan.pass_percent_rest, shipped.plan.pass_percent_rest);
-        assert_eq!(published.plan.work_turn("medium").map(|turn| turn.requests), Some(1));
-        assert_eq!(published.plan.work_turn("large"), shipped.plan.work_turn("large"));
-        assert_eq!(published.small_tokens, shipped.small_tokens);
     }
 }

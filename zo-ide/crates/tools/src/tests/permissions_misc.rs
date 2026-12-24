@@ -41,6 +41,37 @@ fn exit_plan_mode_v2_persists_plan_artifact_under_zo_plans() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Claude Code's `ExitPlanMode` submits the plan here too. It never leaves plan
+/// mode and writes no setting, and a call without its plan is told which field
+/// is missing and the shape to send.
+#[test]
+fn exit_plan_mode_submits_the_plan_and_changes_no_setting() {
+    let _guard = env_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = temp_path("plan-claude-codes-name");
+    std::fs::create_dir_all(&root).expect("mkdir temp root");
+    let original_dir = std::env::current_dir().expect("cwd");
+    std::env::set_current_dir(&root).expect("set cwd");
+    let submitted = run_tool("ExitPlanMode", &json!({ "plan": "step 1" }));
+    let without_plan = run_tool("ExitPlanMode", &json!({}));
+    let wrote_a_setting = root.join(".zo").join("settings.local.json").exists();
+    std::env::set_current_dir(&original_dir).expect("restore cwd");
+    let _ = std::fs::remove_dir_all(root);
+
+    let submitted: serde_json::Value =
+        serde_json::from_str(&submitted.expect("the plan is submitted")).expect("json");
+    assert_eq!(submitted["plan"], "step 1");
+    assert_eq!(submitted["planModeExited"], false, "must never self-approve");
+    assert!(!wrote_a_setting, "the folder's permission mode is not a tool's to change here");
+    let refused = without_plan.expect_err("a submission needs its plan").to_string();
+    assert!(refused.contains("missing field `plan`"), "{refused}");
+    assert!(
+        refused.contains(r#"ExitPlanModeV2 takes {"plan": string, "summary"?: string}"#),
+        "{refused}"
+    );
+}
+
 #[test]
 fn sleep_waits_and_reports_duration() {
     let started = std::time::Instant::now();
@@ -295,140 +326,6 @@ fn config_reads_and_writes_supported_values() {
     let smart_unknown_output: serde_json::Value =
         serde_json::from_str(&smart_unknown).expect("json");
     assert_eq!(smart_unknown_output["success"], false);
-
-    std::env::set_current_dir(&original_dir).expect("restore cwd");
-    match original_home {
-        Some(value) => std::env::set_var("HOME", value),
-        None => std::env::remove_var("HOME"),
-    }
-    match original_config_home {
-        Some(value) => std::env::set_var("ZO_CONFIG_HOME", value),
-        None => std::env::remove_var("ZO_CONFIG_HOME"),
-    }
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn enter_and_exit_plan_mode_round_trip_existing_local_override() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = std::env::temp_dir().join(format!(
-        "zo-plan-mode-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    let home = root.join("home");
-    let cwd = root.join("cwd");
-    std::fs::create_dir_all(home.join(".zo")).expect("home dir");
-    std::fs::create_dir_all(cwd.join(".zo")).expect("cwd dir");
-    std::fs::write(
-        cwd.join(".zo").join("settings.local.json"),
-        r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
-    )
-    .expect("write local settings");
-
-    let original_home = std::env::var("HOME").ok();
-    let original_config_home = std::env::var("ZO_CONFIG_HOME").ok();
-    let original_dir = std::env::current_dir().expect("cwd");
-    std::env::set_var("HOME", &home);
-    std::env::remove_var("ZO_CONFIG_HOME");
-    std::env::set_current_dir(&cwd).expect("set cwd");
-
-    let enter = run_tool("EnterPlanMode", &json!({})).expect("enter plan mode");
-    let enter_output: serde_json::Value = serde_json::from_str(&enter).expect("json");
-    assert_eq!(enter_output["changed"], true);
-    assert_eq!(enter_output["managed"], true);
-    assert_eq!(enter_output["previousLocalMode"], "acceptEdits");
-    assert_eq!(enter_output["currentLocalMode"], "plan");
-
-    let local_settings = std::fs::read_to_string(cwd.join(".zo").join("settings.local.json"))
-        .expect("local settings after enter");
-    assert!(local_settings.contains(r#""defaultMode": "plan""#));
-    let state =
-        std::fs::read_to_string(cwd.join(".zo").join("tool-state").join("plan-mode.json"))
-            .expect("plan mode state");
-    assert!(state.contains(r#""hadLocalOverride": true"#));
-    assert!(state.contains(r#""previousLocalMode": "acceptEdits""#));
-
-    let exit = run_tool("ExitPlanMode", &json!({})).expect("exit plan mode");
-    let exit_output: serde_json::Value = serde_json::from_str(&exit).expect("json");
-    assert_eq!(exit_output["changed"], true);
-    assert_eq!(exit_output["managed"], false);
-    assert_eq!(exit_output["previousLocalMode"], "acceptEdits");
-    assert_eq!(exit_output["currentLocalMode"], "acceptEdits");
-
-    let local_settings = std::fs::read_to_string(cwd.join(".zo").join("settings.local.json"))
-        .expect("local settings after exit");
-    assert!(local_settings.contains(r#""defaultMode": "acceptEdits""#));
-    assert!(!cwd
-        .join(".zo")
-        .join("tool-state")
-        .join("plan-mode.json")
-        .exists());
-
-    std::env::set_current_dir(&original_dir).expect("restore cwd");
-    match original_home {
-        Some(value) => std::env::set_var("HOME", value),
-        None => std::env::remove_var("HOME"),
-    }
-    match original_config_home {
-        Some(value) => std::env::set_var("ZO_CONFIG_HOME", value),
-        None => std::env::remove_var("ZO_CONFIG_HOME"),
-    }
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn exit_plan_mode_clears_override_when_enter_created_it_from_empty_local_state() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = std::env::temp_dir().join(format!(
-        "zo-plan-mode-empty-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    let home = root.join("home");
-    let cwd = root.join("cwd");
-    std::fs::create_dir_all(home.join(".zo")).expect("home dir");
-    std::fs::create_dir_all(cwd.join(".zo")).expect("cwd dir");
-
-    let original_home = std::env::var("HOME").ok();
-    let original_config_home = std::env::var("ZO_CONFIG_HOME").ok();
-    let original_dir = std::env::current_dir().expect("cwd");
-    std::env::set_var("HOME", &home);
-    std::env::remove_var("ZO_CONFIG_HOME");
-    std::env::set_current_dir(&cwd).expect("set cwd");
-
-    let enter = run_tool("EnterPlanMode", &json!({})).expect("enter plan mode");
-    let enter_output: serde_json::Value = serde_json::from_str(&enter).expect("json");
-    assert_eq!(enter_output["previousLocalMode"], serde_json::Value::Null);
-    assert_eq!(enter_output["currentLocalMode"], "plan");
-
-    let exit = run_tool("ExitPlanMode", &json!({})).expect("exit plan mode");
-    let exit_output: serde_json::Value = serde_json::from_str(&exit).expect("json");
-    assert_eq!(exit_output["changed"], true);
-    assert_eq!(exit_output["currentLocalMode"], serde_json::Value::Null);
-
-    let local_settings = std::fs::read_to_string(cwd.join(".zo").join("settings.local.json"))
-        .expect("local settings after exit");
-    let local_settings_json: serde_json::Value =
-        serde_json::from_str(&local_settings).expect("valid settings json");
-    assert_eq!(
-        local_settings_json.get("permissions"),
-        None,
-        "permissions override should be removed on exit"
-    );
-    assert!(!cwd
-        .join(".zo")
-        .join("tool-state")
-        .join("plan-mode.json")
-        .exists());
 
     std::env::set_current_dir(&original_dir).expect("restore cwd");
     match original_home {
@@ -873,13 +770,13 @@ fn schedule_wakeup_rejects_empty_prompt() {
     assert!(error.to_string().contains("must not be empty"));
 }
 
-/// Config and plan mode write the folder's local settings through zo's record
-/// (153): a plain setting and plan mode's narrowing keep a file zo recorded as
-/// the person's theirs, and a `defaultMode` of `dontAsk` is written but left
-/// for the person to record.
+/// Config writes the folder's local settings through zo's record (153): a
+/// plain setting and a narrower `defaultMode` keep a file zo recorded as the
+/// person's theirs, and a `defaultMode` of `dontAsk` is written but left for
+/// the person to record.
 #[test]
 #[cfg(unix)]
-fn config_and_plan_mode_keep_the_persons_local_file_theirs_unless_they_widen_it() {
+fn config_keeps_the_persons_local_file_theirs_unless_it_widens_it() {
     let _guard = env_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -915,10 +812,9 @@ fn config_and_plan_mode_keep_the_persons_local_file_theirs_unless_they_widen_it(
         .expect("set the output style");
     assert!(theirs(), "a plain setting keeps the file the person's");
     assert!(!plain.contains("\"note\""), "nothing to say: {plain}");
-    run_tool("EnterPlanMode", &json!({})).expect("enter plan mode");
-    assert!(theirs(), "plan mode narrows");
-    run_tool("ExitPlanMode", &json!({})).expect("exit plan mode");
-    assert!(theirs(), "leaving plan mode puts back nothing wider");
+    run_tool("Config", &json!({"setting": "permissions.defaultMode", "value": "plan"}))
+        .expect("narrow the mode");
+    assert!(theirs(), "a mode of plan narrows");
     let widened = run_tool(
         "Config",
         &json!({"setting": "permissions.defaultMode", "value": "dontAsk"}),
@@ -941,190 +837,4 @@ fn config_and_plan_mode_keep_the_persons_local_file_theirs_unless_they_widen_it(
         None => std::env::remove_var("ZO_CONFIG_HOME"),
     }
     let _ = std::fs::remove_dir_all(root);
-}
-
-/// A person who recorded `dontAsk` in their local file themselves keeps the
-/// file theirs through plan mode: leaving it puts back exactly what the file
-/// held when plan mode began, kept in this process rather than in
-/// `.zo/tool-state` (153).
-#[test]
-#[cfg(unix)]
-fn leaving_plan_mode_keeps_a_persons_recorded_dont_ask_theirs() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = std::env::temp_dir().join(format!(
-        "zo-plan-put-back-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    let home = root.join("home");
-    let cwd = root.join("cwd");
-    let config_home = home.join(".zo");
-    std::fs::create_dir_all(&config_home).expect("home dir");
-    std::fs::create_dir_all(cwd.join(".zo")).expect("cwd dir");
-    let local = cwd.join(".zo").join("settings.local.json");
-    let own = r#"{"permissions":{"allow":["Bash(cargo fmt*)"],"defaultMode":"dontAsk"}}"#;
-    std::fs::write(&local, own).expect("the person's own file");
-    runtime::remember_local_file(&config_home, &local.canonicalize().expect("canonical"), own.as_bytes())
-        .expect("recorded with trust-local");
-
-    let original_home = std::env::var("HOME").ok();
-    let original_config_home = std::env::var("ZO_CONFIG_HOME").ok();
-    let original_dir = std::env::current_dir().expect("cwd");
-    std::env::set_var("HOME", &home);
-    std::env::remove_var("ZO_CONFIG_HOME");
-    std::env::set_current_dir(&cwd).expect("set cwd");
-
-    let theirs = || {
-        let real = local.canonicalize().expect("canonical path");
-        runtime::local_file_recorded(&config_home, &real, &std::fs::read(&local).expect("read"))
-    };
-    run_tool("EnterPlanMode", &json!({})).expect("enter plan mode");
-    assert!(theirs(), "plan mode narrows");
-    let exit = run_tool("ExitPlanMode", &json!({})).expect("exit plan mode");
-    assert!(theirs(), "the person's own dontAsk is put back as theirs: {exit}");
-    assert!(!exit.contains("trust-local"), "nothing to record again: {exit}");
-
-    std::env::set_current_dir(&original_dir).expect("restore cwd");
-    match original_home {
-        Some(value) => std::env::set_var("HOME", value),
-        None => std::env::remove_var("HOME"),
-    }
-    match original_config_home {
-        Some(value) => std::env::set_var("ZO_CONFIG_HOME", value),
-        None => std::env::remove_var("ZO_CONFIG_HOME"),
-    }
-    let _ = std::fs::remove_dir_all(root);
-}
-
-/// A scratch home and folder for the plan-mode put-back tests: the person's
-/// own local file `own`, recorded as with `zo settings trust-local`, and the
-/// environment pointed at them until `restore` is called.
-#[cfg(unix)]
-struct PlanModeScratch {
-    root: std::path::PathBuf,
-    config_home: std::path::PathBuf,
-    local: std::path::PathBuf,
-    original_home: Option<String>,
-    original_config_home: Option<String>,
-    original_dir: std::path::PathBuf,
-}
-
-#[cfg(unix)]
-impl PlanModeScratch {
-    fn new(name: &str, own: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "{name}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        let home = root.join("home");
-        let cwd = root.join("cwd");
-        let config_home = home.join(".zo");
-        std::fs::create_dir_all(&config_home).expect("home dir");
-        std::fs::create_dir_all(cwd.join(".zo")).expect("cwd dir");
-        let local = cwd.join(".zo").join("settings.local.json");
-        std::fs::write(&local, own).expect("the person's own file");
-        let scratch = Self {
-            original_home: std::env::var("HOME").ok(),
-            original_config_home: std::env::var("ZO_CONFIG_HOME").ok(),
-            original_dir: std::env::current_dir().expect("cwd"),
-            root,
-            config_home,
-            local,
-        };
-        scratch.record_as_the_persons();
-        std::env::set_var("HOME", &home);
-        std::env::remove_var("ZO_CONFIG_HOME");
-        std::env::set_current_dir(&cwd).expect("set cwd");
-        scratch
-    }
-
-    fn record_as_the_persons(&self) {
-        let bytes = std::fs::read(&self.local).expect("read");
-        runtime::remember_local_file(
-            &self.config_home,
-            &self.local.canonicalize().expect("canonical"),
-            &bytes,
-        )
-        .expect("recorded with trust-local");
-    }
-
-    fn theirs(&self) -> bool {
-        let real = self.local.canonicalize().expect("canonical path");
-        runtime::local_file_recorded(&self.config_home, &real, &std::fs::read(&self.local).expect("read"))
-    }
-
-    fn restore(self) {
-        std::env::set_current_dir(&self.original_dir).expect("restore cwd");
-        match self.original_home {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
-        match self.original_config_home {
-            Some(value) => std::env::set_var("ZO_CONFIG_HOME", value),
-            None => std::env::remove_var("ZO_CONFIG_HOME"),
-        }
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-/// What plan mode kept to put back goes stale once the file is written since:
-/// a person who narrowed their recorded `dontAsk` and recorded the file again
-/// does not have it brought back by the model setting plan mode with Config
-/// and leaving it (153, review t-109414).
-#[test]
-#[cfg(unix)]
-fn a_narrowed_mode_is_not_brought_back_by_leaving_plan_mode_later() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let scratch = PlanModeScratch::new(
-        "zo-plan-stale",
-        r#"{"permissions":{"allow":["Bash(cargo fmt*)"],"defaultMode":"dontAsk"}}"#,
-    );
-    run_tool("EnterPlanMode", &json!({})).expect("enter plan mode");
-    std::fs::write(
-        &scratch.local,
-        r#"{"permissions":{"allow":["Bash(cargo fmt*)"],"defaultMode":"default"}}"#,
-    )
-    .expect("the person narrows the mode");
-    scratch.record_as_the_persons();
-    run_tool(
-        "Config",
-        &json!({"setting": "permissions.defaultMode", "value": "plan"}),
-    )
-    .expect("the model sets plan mode");
-    let exit = run_tool("ExitPlanMode", &json!({})).expect("exit plan mode");
-    let theirs = scratch.theirs();
-    scratch.restore();
-    assert!(!theirs, "the narrowing stays the person's word: {exit}");
-    assert!(exit.contains("trust-local"), "{exit}");
-}
-
-/// … and so does a person recording the plan-mode file again in between, with
-/// nothing else of zo's written: what plan mode kept is bound to the record's
-/// line its own write left (153).
-#[test]
-#[cfg(unix)]
-fn plan_mode_keeps_nothing_to_put_back_past_the_persons_own_record() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let scratch = PlanModeScratch::new(
-        "zo-plan-stamp",
-        r#"{"permissions":{"allow":["Bash(cargo fmt*)"],"defaultMode":"dontAsk"}}"#,
-    );
-    run_tool("EnterPlanMode", &json!({})).expect("enter plan mode");
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    scratch.record_as_the_persons();
-    let exit = run_tool("ExitPlanMode", &json!({})).expect("exit plan mode");
-    let theirs = scratch.theirs();
-    scratch.restore();
-    assert!(!theirs, "a record the person made since is not plan mode's to undo: {exit}");
 }

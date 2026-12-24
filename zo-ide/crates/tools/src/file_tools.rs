@@ -6,7 +6,6 @@ use serde_json::{json, Value};
 use super::{
     from_value, maybe_enforce_permission_check, to_pretty_json, ToolContext, ToolError, ToolSpec,
 };
-use crate::context::{DebugHypothesis, HypothesisStatus, Probe};
 use core_types::tool_names::CoreTool;
 use runtime::{
     edit_file,
@@ -33,7 +32,7 @@ pub(crate) struct ReadFileInput {
 
 /// A read's `offset` as its JSON gives it — a line number — read into the
 /// count of lines to skip (`core_types::tool_input::read_start_index`).
-fn skipped_lines<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+pub(crate) fn skipped_lines<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -93,31 +92,6 @@ impl GlobSearchInputValue {
     pub(crate) fn pattern_or_default(&self) -> &str {
         self.pattern.as_deref().unwrap_or("**/*")
     }
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct InstrumentLogInput {
-    pub path: String,
-    /// Unique existing text to attach the probe after (the insertion anchor).
-    pub anchor: String,
-    /// The probe statement to inject (e.g. a log/print line). Inserted on its
-    /// own line right after `anchor`, prefixed with a removable marker.
-    pub statement: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct DebugHypothesisInput {
-    /// The root-cause hypothesis being tracked. Restated on each update.
-    pub hypothesis: String,
-    /// Current verdict: open (untested), confirmed, or refuted.
-    pub status: HypothesisStatus,
-    /// Evidence behind the status (test output, probe result, reasoning).
-    #[serde(default)]
-    pub evidence: Option<String>,
-    /// Stable id to UPDATE an existing hypothesis; omit to record a new one
-    /// (an `h<n>` id is assigned and returned).
-    #[serde(default)]
-    pub id: Option<String>,
 }
 
 #[allow(clippy::too_many_lines)] // a flat spec table, clearer unsplit
@@ -234,43 +208,6 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::WorkspaceWrite,
         },
         ToolSpec {
-            name: "InstrumentLog",
-            description: "Debug mode: insert a TEMPORARY, auto-reverted probe (a log/print statement tagged with a `/*ZO_PROBE*/` marker) on its own line right after a unique anchor line. Every probe is removed automatically when the debugging run ends, so instrumentation never leaks into the final diff. Prefer this over `Edit` for throwaway tracing while diagnosing a bug.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "anchor": {
-                        "type": "string",
-                        "description": "Unique existing line/text to insert the probe right after."
-                    },
-                    "statement": {
-                        "type": "string",
-                        "description": "The probe statement to inject (use a comment style valid for the file's language)."
-                    }
-                },
-                "required": ["path", "anchor", "statement"],
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::WorkspaceWrite,
-        },
-        ToolSpec {
-            name: "DebugHypothesis",
-            description: "Debug mode: record or update a root-cause hypothesis while diagnosing a bug. Track each guess with a status (open → confirmed/refuted) and the evidence behind it; the tool returns the FULL hypothesis ledger every call, so your reasoning persists across iterations and you never re-test a theory you already refuted. Pass `id` to update an existing hypothesis, or omit it to add a new one.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "hypothesis": { "type": "string", "description": "The root-cause hypothesis being tracked." },
-                    "status": { "type": "string", "enum": ["open", "confirmed", "refuted"] },
-                    "evidence": { "type": "string", "description": "Evidence behind the status (test output, probe result, reasoning)." },
-                    "id": { "type": "string", "description": "Id of an existing hypothesis to update; omit to record a new one." }
-                },
-                "required": ["hypothesis", "status"],
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::ReadOnly,
-        },
-        ToolSpec {
             name: "glob_search",
             description: "Find files by glob; pattern defaults to `**/*`.",
             input_schema: json!({
@@ -335,7 +272,6 @@ pub(crate) fn dispatch(
                         ctx.workspace_root.as_deref(),
                         ctx.cwd.as_deref(),
                         &ctx.file_reads,
-                        Some(&ctx.codegraph),
                     )
                 })
             }),
@@ -382,17 +318,6 @@ pub(crate) fn dispatch(
                 from_value::<ApplyPatchInput>(input).and_then(|inp| run_apply_patch(&inp, enforcer, ctx))
             }),
         ),
-        "InstrumentLog" => Some(
-            maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
-                from_value::<InstrumentLogInput>(input)
-                    .and_then(|inp| run_instrument_log(&inp, enforcer, ctx))
-            }),
-        ),
-        "DebugHypothesis" => Some(
-            maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
-                from_value::<DebugHypothesisInput>(input).map(|inp| run_debug_hypothesis(inp, ctx))
-            }),
-        ),
         "glob_search" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<GlobSearchInputValue>(input).and_then(|input| {
@@ -436,15 +361,15 @@ pub(crate) fn dispatch(
     }
 }
 
-/// Acquire the cross-process write lease for a `write_file`/`edit_file`/`MultiEdit` target
-/// before the write runs (track 4-2). A no-op unless the context carries a
+/// Acquire the cross-process write lease for a `write_file`/`edit_file`/`MultiEdit`/
+/// `NotebookEdit` target before the write runs (track 4-2). A no-op unless the context carries a
 /// `lease_owner` (a spawned agent / identified session) **and** the workspace
 /// guard is opt-in enabled — so solo, single-process editing is never gated.
 ///
 /// On a live conflict the write is refused with the holder's identity so the
 /// agent can coordinate instead of silently clobbering a sibling's in-flight
 /// edit. The lease is keyed on the same absolute path the write resolves to.
-fn enforce_write_lease(ctx: &ToolContext, path: &str) -> Result<(), ToolError> {
+pub(crate) fn enforce_write_lease(ctx: &ToolContext, path: &str) -> Result<(), ToolError> {
     let Some(owner) = ctx.lease_owner.as_deref() else {
         return Ok(());
     };
@@ -474,7 +399,8 @@ fn enforce_write_lease(ctx: &ToolContext, path: &str) -> Result<(), ToolError> {
             // The writers, as the model calls them (`core_types::tool_names`).
             tool: [CoreTool::Write, CoreTool::Edit, CoreTool::MultiEdit]
                 .map(CoreTool::wire)
-                .join("/"),
+                .join("/")
+                + "/NotebookEdit",
             reason: format!(
                 "file `{}` is being edited by another agent (owner `{}`, pid {}); \
                  coordinate or wait for it to finish instead of overwriting its in-flight changes \
@@ -697,9 +623,6 @@ fn resolve_against_cwd(path: &str, cwd: Option<&Path>) -> Option<std::path::Path
     (!candidate.is_absolute()).then(|| cwd.join(candidate))
 }
 
-/// `codegraph` is the session's index slot: a whole-file code read adds what
-/// the index links the file to (`codegraph_tools::neighbours_for_read`) after
-/// the neighbours its own text names. `None` reads without it.
 pub(crate) fn run_read_file(
     input: &ReadFileInput,
     enforcer: Option<&PermissionEnforcer>,
@@ -707,7 +630,6 @@ pub(crate) fn run_read_file(
     workspace_root: Option<&Path>,
     cwd: Option<&Path>,
     file_reads: &std::sync::Mutex<FileReadRegistry>,
-    codegraph: Option<&std::sync::Mutex<Option<codegraph::CodeGraph>>>,
 ) -> Result<String, ToolError> {
     // Read-only boundary check: symlink-escape and `../` traversal can
     // exfiltrate files outside the workspace even in ReadOnly mode.
@@ -716,22 +638,7 @@ pub(crate) fn run_read_file(
     let target = resolved
         .or_else(|| resolve_against_cwd(&input.path, cwd))
         .map_or_else(|| input.path.clone(), |p| p.to_string_lossy().into_owned());
-    let mut output = read_file(&target, input.offset, input.limit)?;
-    let read_path = std::path::PathBuf::from(&output.file.file_path);
-    if let Some(slot) = codegraph.filter(|_| {
-        runtime::file_neighbours::wants_neighbours(&read_path, input.offset)
-    }) {
-        if let Some(index) =
-            crate::codegraph_tools::neighbours_for_read(slot, cwd, workspace_root, &read_path)
-        {
-            output.file.neighbours = runtime::file_neighbours::with_index_links(
-                &read_path,
-                std::mem::take(&mut output.file.neighbours),
-                &index.uses,
-                &index.tested_by,
-            );
-        }
-    }
+    let output = read_file(&target, input.offset, input.limit)?;
     // 성공한 읽기를 대화 스코프 레지스트리에 등재 — 이후 edit/write 가드의
     // 기준 상태. 부분 읽기(offset/limit)여도 파일 전체 스냅샷을 기록한다
     // (CC 패리티: 부분 Read도 "읽음"으로 친다).
@@ -1356,7 +1263,7 @@ fn patch_report(files: &[PatchedFile<'_>]) -> Result<String, ToolError> {
     to_pretty_json(json!({ "summary": summary, "files": listed }))
 }
 
-fn prepare_guarded_file_write(
+pub(crate) fn prepare_guarded_file_write(
     ctx: &ToolContext,
     enforcer: Option<&PermissionEnforcer>,
     tool_name: &str,
@@ -1676,183 +1583,6 @@ pub(crate) fn forget_file_observation(
         .forget(Path::new(path));
 }
 
-/// Debug mode: insert a temporary instrumentation probe and record it in the
-/// context's probe ledger so it is auto-reverted when the run ends (see
-/// [`ToolContext::revert_probes`]). The probe is `<anchor>` followed by a new
-/// line `/*ZO_PROBE:<id>*/ <statement>`. Reuses `edit_file`'s unique-anchor
-/// guard, so an ambiguous anchor is rejected rather than silently mis-placed.
-/// Same `WorkspaceWrite` boundary as `edit_file`; deliberately *not*
-/// auto-formatted (the dispatch enrich step keys on `edit_file`/`write_file`
-/// only) so the recorded snippet stays byte-identical for an exact strip on
-/// revert.
-pub(crate) fn run_instrument_log(
-    input: &InstrumentLogInput,
-    enforcer: Option<&PermissionEnforcer>,
-    ctx: &ToolContext,
-) -> Result<String, ToolError> {
-    let resolved = enforce_workspace_boundary(
-        enforcer,
-        ctx.session_permission_mode(),
-        &input.path,
-        ctx.workspace_root.as_deref(),
-    )?;
-    let target = resolved
-        .or_else(|| resolve_against_cwd(&input.path, ctx.cwd.as_deref()))
-        .map_or_else(|| input.path.clone(), |p| p.to_string_lossy().into_owned());
-    let marker = format!("/*ZO_PROBE:{}*/", next_probe_id());
-    // Exact bytes inserted, recorded verbatim for a byte-identical revert. Own
-    // line, attached after the anchor.
-    let snippet = format!("\n{marker} {}", input.statement);
-    let output = edit_file(
-        &target,
-        &input.anchor,
-        &format!("{}{snippet}", input.anchor),
-        false,
-    )?;
-    ctx.probe_sink
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(Probe {
-            path: std::path::PathBuf::from(output.file_path.clone()),
-            snippet,
-        });
-    // 프로브 삽입도 모델이 인지한 파일 변경 — read-registry에 반영해 직후의
-    // edit_file이 거짓 "외부 변경" 거부를 맞지 않게 한다. (가드 자체는
-    // InstrumentLog에 걸지 않는다: 자동 revert되는 임시 프로브라 read-first
-    // 강제 대상이 아니다.)
-    record_file_observation(&ctx.file_reads, &output.file_path);
-    to_pretty_json(json!({
-        "instrumented": true,
-        "path": output.file_path,
-        "marker": marker,
-    }))
-}
-
-/// Monotonic per-process id so each probe marker is unique and findable. Only
-/// uniqueness matters (the full snippet is recorded for the literal revert), so
-/// a relaxed counter is sufficient.
-fn next_probe_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    COUNTER.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Record or update a debugging hypothesis in the run's out-of-band ledger and
-/// return the full ledger, so a debugger sub-agent's reasoning persists across
-/// iterations (see [`ToolContext::hypothesis_sink`]). Also mirrors the ledger to
-/// a per-run scratch file under the OS temp dir (never inside the repo) for
-/// post-run inspection — best-effort, like probe revert.
-pub(crate) fn run_debug_hypothesis(input: DebugHypothesisInput, ctx: &ToolContext) -> String {
-    let rendered = {
-        let mut ledger = ctx
-            .hypothesis_sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = upsert_hypothesis(
-            &mut ledger,
-            input.id,
-            input.hypothesis,
-            input.status,
-            input.evidence,
-        );
-        format!("{}\n\nUpdated `{id}`.", render_ledger(&ledger))
-    };
-    match mirror_ledger_to_scratch(&ctx.hypothesis_sink, &rendered) {
-        Some(path) => format!("{rendered} Durable record: {path}"),
-        None => rendered,
-    }
-}
-
-/// Upsert a hypothesis into `ledger`: when `id` matches an existing entry,
-/// replace its statement/status/evidence; otherwise append a new entry (under
-/// the caller's `id`, or an auto-assigned `h<n>` when none is given). Returns the
-/// id used. Pure over the vec so it is unit-testable without a [`ToolContext`].
-fn upsert_hypothesis(
-    ledger: &mut Vec<DebugHypothesis>,
-    id: Option<String>,
-    statement: String,
-    status: HypothesisStatus,
-    evidence: Option<String>,
-) -> String {
-    if let Some(id) = id {
-        if let Some(existing) = ledger.iter_mut().find(|h| h.id == id) {
-            existing.statement = statement;
-            existing.status = status;
-            existing.evidence = evidence;
-            return id;
-        }
-        ledger.push(DebugHypothesis {
-            id: id.clone(),
-            statement,
-            status,
-            evidence,
-        });
-        return id;
-    }
-    let id = next_hypothesis_id(ledger);
-    ledger.push(DebugHypothesis {
-        id: id.clone(),
-        statement,
-        status,
-        evidence,
-    });
-    id
-}
-
-/// First `h<n>` id not already taken in `ledger` (n starts at length + 1), so an
-/// auto-assigned id never collides with a caller-chosen one.
-fn next_hypothesis_id(ledger: &[DebugHypothesis]) -> String {
-    let mut n = ledger.len() + 1;
-    loop {
-        let candidate = format!("h{n}");
-        if ledger.iter().all(|h| h.id != candidate) {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
-/// Render the ledger as a compact, model-readable summary: a count line by
-/// status, then one line per hypothesis (in record order) with its evidence.
-fn render_ledger(ledger: &[DebugHypothesis]) -> String {
-    use std::fmt::Write as _;
-    if ledger.is_empty() {
-        return "Debug hypothesis ledger: (empty)".to_string();
-    }
-    let count = |status: HypothesisStatus| ledger.iter().filter(|h| h.status == status).count();
-    let mut out = format!(
-        "Debug hypothesis ledger ({} total: {} open, {} confirmed, {} refuted)",
-        ledger.len(),
-        count(HypothesisStatus::Open),
-        count(HypothesisStatus::Confirmed),
-        count(HypothesisStatus::Refuted),
-    );
-    for h in ledger {
-        let _ = write!(out, "\n- {} [{}] {}", h.id, h.status.label(), h.statement);
-        if let Some(evidence) = &h.evidence {
-            let _ = write!(out, "\n    \u{21b3} evidence: {evidence}");
-        }
-    }
-    out
-}
-
-/// Mirror `rendered` to a per-run scratch file under the OS temp dir, keyed by
-/// process id + the ledger `Arc`'s address so concurrent runs never collide and
-/// nothing lands inside the repo tree. Best-effort: returns the path on success,
-/// `None` if the temp write fails (the in-memory ledger and tool result are
-/// unaffected).
-fn mirror_ledger_to_scratch(
-    sink: &std::sync::Arc<std::sync::Mutex<Vec<DebugHypothesis>>>,
-    rendered: &str,
-) -> Option<String> {
-    let dir = std::env::temp_dir().join("zo-debug-hypotheses");
-    std::fs::create_dir_all(&dir).ok()?;
-    let key = std::sync::Arc::as_ptr(sink) as usize;
-    let path = dir.join(format!("{}-{key:x}.md", std::process::id()));
-    std::fs::write(&path, format!("# Debug hypotheses\n\n{rendered}\n")).ok()?;
-    Some(path.to_string_lossy().into_owned())
-}
-
 fn resolve_search_base_path(
     path: Option<&str>,
     enforcer: Option<&PermissionEnforcer>,
@@ -1907,299 +1637,6 @@ pub(crate) fn run_grep_search(
         cwd,
     )?;
     to_pretty_json(grep_search(&input)?)
-}
-
-#[cfg(test)]
-mod instrument_log_tests {
-    use super::{run_instrument_log, InstrumentLogInput};
-    use crate::context::ToolContext;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_source(body: &str) -> std::path::PathBuf {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        // No workspace_root in these tests → boundary off; absolute path with no
-        // cwd mutation keeps them deterministic and race-free.
-        let path = std::env::temp_dir().join(format!(
-            "zo-g23-{}-{unique}-{counter}.rs",
-            std::process::id()
-        ));
-        std::fs::write(&path, body).expect("write fixture");
-        path
-    }
-
-    fn probe_count(ctx: &ToolContext) -> usize {
-        ctx.probe_sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-    }
-
-    fn instrument(ctx: &ToolContext, path: &std::path::Path, anchor: &str, statement: &str) {
-        run_instrument_log(
-            &InstrumentLogInput {
-                path: path.to_string_lossy().into_owned(),
-                anchor: anchor.to_string(),
-                statement: statement.to_string(),
-            },
-            None,
-            ctx,
-        )
-        .expect("instrument succeeds");
-    }
-
-    #[test]
-    fn instrument_then_revert_restores_byte_identical() {
-        let original = "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n";
-        let path = temp_source(original);
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-
-        instrument(&ctx, &path, "let x = 1;", "eprintln!(\"probe x={x:?}\");");
-
-        // The probe is in the file and recorded once in the ledger.
-        let after = std::fs::read_to_string(&path).expect("read after instrument");
-        assert!(after.contains("ZO_PROBE"), "probe inserted: {after}");
-        assert!(
-            after.contains("eprintln!(\"probe x={x:?}\");"),
-            "statement: {after}"
-        );
-        assert_eq!(probe_count(&ctx), 1);
-
-        // Auto-revert restores the file exactly and drains the ledger.
-        assert_eq!(ctx.revert_probes(), 1);
-        let restored = std::fs::read_to_string(&path).expect("read after revert");
-        assert_eq!(restored, original, "byte-identical restore");
-        assert_eq!(probe_count(&ctx), 0, "ledger drained");
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn revert_preserves_unrelated_edits_around_the_probe() {
-        // A real fix the agent made elsewhere must survive revert; only the
-        // probe line is stripped — that is the whole point of the marker.
-        let original = "let a = 1;\nlet b = 2;\n";
-        let path = temp_source(original);
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        instrument(&ctx, &path, "let a = 1;", "// trace a");
-
-        // Simulate the agent fixing an unrelated line after instrumenting.
-        let edited = std::fs::read_to_string(&path)
-            .expect("read")
-            .replace("let b = 2;", "let b = 3; // fixed");
-        std::fs::write(&path, &edited).expect("write edit");
-
-        assert_eq!(ctx.revert_probes(), 1);
-        let restored = std::fs::read_to_string(&path).expect("read after revert");
-        assert_eq!(restored, "let a = 1;\nlet b = 3; // fixed\n");
-        assert!(!restored.contains("ZO_PROBE"), "marker gone: {restored}");
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn ambiguous_anchor_is_rejected_and_records_no_probe() {
-        // edit_file's unique-anchor guard surfaces: a probe must target one site,
-        // and a failed insert must not leave a phantom ledger entry.
-        let path = temp_source("dup\ndup\n");
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        let result = run_instrument_log(
-            &InstrumentLogInput {
-                path: path.to_string_lossy().into_owned(),
-                anchor: "dup".to_string(),
-                statement: "// x".to_string(),
-            },
-            None,
-            &ctx,
-        );
-        assert!(result.is_err(), "ambiguous anchor must be rejected");
-        assert_eq!(probe_count(&ctx), 0, "no probe recorded on failure");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn two_probes_revert_independently() {
-        let original = "one\ntwo\n";
-        let path = temp_source(original);
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        instrument(&ctx, &path, "one", "// p1");
-        instrument(&ctx, &path, "two", "// p2");
-        assert_eq!(probe_count(&ctx), 2);
-
-        assert_eq!(ctx.revert_probes(), 2);
-        let restored = std::fs::read_to_string(&path).expect("read after revert");
-        assert_eq!(restored, original, "both probes stripped, byte-identical");
-        let _ = std::fs::remove_file(&path);
-    }
-}
-
-#[cfg(test)]
-mod debug_hypothesis_tests {
-    use super::{
-        next_hypothesis_id, render_ledger, run_debug_hypothesis, upsert_hypothesis,
-        DebugHypothesisInput,
-    };
-    use crate::context::{DebugHypothesis, HypothesisStatus};
-
-    fn entry(id: &str, status: HypothesisStatus) -> DebugHypothesis {
-        DebugHypothesis {
-            id: id.to_string(),
-            statement: format!("statement for {id}"),
-            status,
-            evidence: None,
-        }
-    }
-
-    #[test]
-    fn upsert_appends_new_and_auto_assigns_sequential_ids() {
-        let mut ledger = Vec::new();
-        let first = upsert_hypothesis(
-            &mut ledger,
-            None,
-            "cache is stale".into(),
-            HypothesisStatus::Open,
-            None,
-        );
-        let second = upsert_hypothesis(
-            &mut ledger,
-            None,
-            "race in init".into(),
-            HypothesisStatus::Open,
-            None,
-        );
-        assert_eq!((first.as_str(), second.as_str()), ("h1", "h2"));
-        assert_eq!(ledger.len(), 2);
-    }
-
-    #[test]
-    fn upsert_updates_existing_by_id_in_place() {
-        let mut ledger = vec![entry("h1", HypothesisStatus::Open)];
-        let id = upsert_hypothesis(
-            &mut ledger,
-            Some("h1".into()),
-            "refined statement".into(),
-            HypothesisStatus::Confirmed,
-            Some("the test now passes".into()),
-        );
-        assert_eq!(id, "h1");
-        assert_eq!(ledger.len(), 1, "update must not append a duplicate");
-        assert_eq!(ledger[0].status, HypothesisStatus::Confirmed);
-        assert_eq!(ledger[0].statement, "refined statement");
-        assert_eq!(ledger[0].evidence.as_deref(), Some("the test now passes"));
-    }
-
-    #[test]
-    fn upsert_creates_a_caller_named_id_when_absent() {
-        let mut ledger = Vec::new();
-        let id = upsert_hypothesis(
-            &mut ledger,
-            Some("cache-stale".into()),
-            "named guess".into(),
-            HypothesisStatus::Open,
-            None,
-        );
-        assert_eq!(id, "cache-stale");
-        assert_eq!(ledger.len(), 1);
-    }
-
-    #[test]
-    fn auto_id_skips_a_caller_named_collision() {
-        // A caller named its hypothesis "h2"; the next auto-id must not reuse it.
-        let mut ledger = Vec::new();
-        upsert_hypothesis(
-            &mut ledger,
-            Some("h2".into()),
-            "named h2".into(),
-            HypothesisStatus::Open,
-            None,
-        );
-        let auto = upsert_hypothesis(
-            &mut ledger,
-            None,
-            "auto".into(),
-            HypothesisStatus::Open,
-            None,
-        );
-        assert_eq!(auto, "h3", "auto-id steps past the taken h2");
-        assert_eq!(next_hypothesis_id(&ledger), "h4");
-    }
-
-    #[test]
-    fn render_summarizes_counts_and_evidence() {
-        let ledger = vec![
-            DebugHypothesis {
-                id: "h1".into(),
-                statement: "stale cache".into(),
-                status: HypothesisStatus::Refuted,
-                evidence: Some("cache key matched".into()),
-            },
-            entry("h2", HypothesisStatus::Confirmed),
-            entry("h3", HypothesisStatus::Open),
-        ];
-        let rendered = render_ledger(&ledger);
-        assert!(
-            rendered.contains("3 total: 1 open, 1 confirmed, 1 refuted"),
-            "count line: {rendered}"
-        );
-        assert!(rendered.contains("h1 [refuted] stale cache"), "{rendered}");
-        assert!(
-            rendered.contains("evidence: cache key matched"),
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn render_of_empty_ledger_is_explicit() {
-        assert_eq!(render_ledger(&[]), "Debug hypothesis ledger: (empty)");
-    }
-
-    #[test]
-    fn run_records_to_scratch_and_persists_across_calls() {
-        // The same context shared across calls is the whole point: call two
-        // updates the hypothesis call one recorded, proving the ledger persists
-        // between a debugger sub-agent's iterations.
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        let first = run_debug_hypothesis(
-            DebugHypothesisInput {
-                hypothesis: "the flush is skipped on early return".into(),
-                status: HypothesisStatus::Open,
-                evidence: None,
-                id: None,
-            },
-            &ctx,
-        );
-        assert!(first.contains("h1 [open] the flush is skipped"), "{first}");
-
-        let second = run_debug_hypothesis(
-            DebugHypothesisInput {
-                hypothesis: "the flush is skipped on early return".into(),
-                status: HypothesisStatus::Confirmed,
-                evidence: Some("added a probe; flush never ran".into()),
-                id: Some("h1".into()),
-            },
-            &ctx,
-        );
-        assert!(
-            second.contains("1 total: 0 open, 1 confirmed, 0 refuted"),
-            "ledger persisted and updated in place: {second}"
-        );
-
-        // The scratch mirror exists and holds the latest ledger; clean it up.
-        let path = second
-            .rsplit("Durable record: ")
-            .next()
-            .map(str::trim)
-            .expect("durable record path in result");
-        let on_disk = std::fs::read_to_string(path).expect("scratch file written");
-        assert!(on_disk.contains("confirmed"), "scratch mirror: {on_disk}");
-        let _ = std::fs::remove_file(path);
-    }
 }
 
 #[cfg(test)]
@@ -3153,6 +2590,17 @@ mod boundary_tests {
             "the holder is never blocked by its own lease"
         );
 
+        // A notebook is written under the same lease.
+        let notebook = workspace.join("shared.ipynb").to_string_lossy().into_owned();
+        assert!(super::enforce_write_lease(&ctx_a, &notebook).is_ok());
+        let refused = crate::execute_tool(
+            &ctx_b,
+            "NotebookEdit",
+            &serde_json::json!({ "notebook_path": notebook, "new_source": "x = 1\n" }),
+        )
+        .expect_err("the notebook is agent A's");
+        assert!(refused.to_string().contains("agent-a"), "{refused}");
+
         // A context with no lease owner (solo default) is never gated, even with
         // the guard enabled.
         let ctx_solo = ToolContext::new().with_cwd(workspace.clone());
@@ -3279,7 +2727,6 @@ mod boundary_tests {
             Some(&workspace),
             None,
             &reads(),
-            None,
         );
         assert!(
             result.is_ok(),
@@ -3317,7 +2764,6 @@ mod boundary_tests {
             Some(&workspace),
             None,
             &registry,
-            None,
         )
         .expect("read should succeed");
 
@@ -3360,7 +2806,6 @@ mod boundary_tests {
             Some(&workspace),
             None,
             &reads(),
-            None,
         );
         let output = result.expect("danger-full-access must allow an outside read");
         assert!(
@@ -3391,7 +2836,6 @@ mod boundary_tests {
             Some(&workspace),
             None,
             &reads(),
-            None,
         );
         assert!(
             matches!(result, Err(ToolError::PermissionDenied { .. })),
@@ -3551,7 +2995,6 @@ mod boundary_tests {
             None,
             Some(&dir),
             &reads(),
-            None,
         )
         .expect("relative read should resolve against cwd");
         assert!(result.contains("hi from cwd"), "got: {result}");
@@ -3597,7 +3040,6 @@ mod read_guard_tests {
             None,
             None,
             &ctx.file_reads,
-            None,
         )
     }
 
@@ -3886,7 +3328,6 @@ mod read_guard_tests {
             None,
             None,
             &ctx.file_reads,
-            None,
         )
         .expect("windowed read");
         edit(&ctx, &path, "l3", "L3").expect("edit outside the read window is still allowed");

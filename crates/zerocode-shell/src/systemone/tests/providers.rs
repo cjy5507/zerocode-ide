@@ -226,7 +226,7 @@ fn a_local_model_cannot_inherit_a_cloud_models_promoted_standing() {
     let home = tempfile::tempdir().expect("home");
     let workspace = tempfile::tempdir().expect("workspace");
     let path = home.path().join("settings.json");
-    let seat = zerocode_core::jev::ROUTING;
+    let seat = zerocode_core::jev::STALL;
     assert_eq!(seat.auto_starts, Stand::Recording);
     let cloud = zerocode_core::jev::fixtures::selected(
         json!({"smart":{"jev":{"enabled":true,"workspaces":[door::resolved_path(workspace.path())]},(seat.setting):"auto"}}),
@@ -554,7 +554,6 @@ fn the_window_writes_nothing_for_a_deleted_seat() {
     let folder = home.path().join("jev/providers/judgment-aaaa");
     let row = [json!({"at":1})];
     append_rows(&folder.join(RECALL.ledger), &row);
-    append_rows_checked(&folder.join(RECALL.ledger), &row).expect("a refusal is no error");
     append_rows(&folder.join(NOTIFY.ledger), &row);
     assert!(!folder.join(RECALL.ledger).exists());
     assert!(folder.join(NOTIFY.ledger).exists());

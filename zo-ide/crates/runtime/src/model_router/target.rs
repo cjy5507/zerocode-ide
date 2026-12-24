@@ -53,34 +53,6 @@ impl RouteRole {
             Self::Synthesizer => "synthesizer",
         }
     }
-
-    /// Exact inverse of [`Self::key`] — parses the SAME lowercase key back
-    /// into a role. Added for Phase 6 (`model_router::learned`): the v2
-    /// outcome schema's `role` field is persisted as this key (`tools::
-    /// smart_router::infer::role_key`, which mirrors this projection), so the
-    /// learned-specialty aggregator — living in `runtime`, which cannot
-    /// depend on the `tools` crate's classifier — needs its own way to parse
-    /// that string back into a `RouteRole` without duplicating the tools
-    /// crate's keyword-inference logic (which this deliberately does NOT
-    /// attempt: an unrecognized/foreign key returns `None`, never a guess).
-    #[must_use]
-    pub fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "default" => Some(Self::Default),
-            "fast" => Some(Self::Fast),
-            "coding" => Some(Self::Coding),
-            "debugging" => Some(Self::Debugging),
-            "verifier" => Some(Self::Verifier),
-            "reviewer" => Some(Self::Reviewer),
-            "analysis" => Some(Self::Analysis),
-            "research" => Some(Self::Research),
-            "writing" => Some(Self::Writing),
-            "design" => Some(Self::Design),
-            "judge" => Some(Self::Judge),
-            "synthesizer" => Some(Self::Synthesizer),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

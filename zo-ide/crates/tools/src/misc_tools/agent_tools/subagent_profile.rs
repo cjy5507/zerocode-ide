@@ -1,5 +1,5 @@
-//! Sub-agent profile resolution: harness type, system prompt, and model routing
-//! for a spawn. Behaviour-preserving split out of `agent_tools.rs`; the entry
+//! Sub-agent profile resolution: role instruction, system prompt, and model
+//! routing for a spawn. Behaviour-preserving split out of `agent_tools.rs`; the entry
 //! points stay reachable via re-export so call sites are unchanged.
 
 use std::collections::BTreeSet;
@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use runtime::load_system_prompt;
 
 use super::custom::CustomAgent;
-use super::{AGENT_MODEL_ENV, DEFAULT_AGENT_MODEL, normalize_subagent_type};
+use super::{AGENT_MODEL_ENV, DEFAULT_AGENT_MODEL};
 
 const MEDIUM_EFFORT_TOKENS: u32 = 4_096;
 const HIGH_EFFORT_TOKENS: u32 = 10_000;
@@ -72,247 +72,6 @@ impl std::fmt::Display for AgentModelSelectionError {
     }
 }
 
-/// Resolve the harness type for a spawn. An explicit, non-empty type is
-/// normalized to its canonical form; an absent or blank type is inferred from
-/// the task text so callers (and the model) get the best-fit harness without
-/// having to name it.
-pub(crate) fn resolve_subagent_type(
-    explicit: Option<&str>,
-    description: &str,
-    prompt: &str,
-) -> String {
-    match explicit.map(str::trim) {
-        Some(token) if !token.is_empty() => normalize_subagent_type(Some(token)),
-        _ => infer_subagent_type(description, prompt).to_string(),
-    }
-}
-
-/// Heuristically pick the best built-in harness for a task from its text.
-/// Order encodes precedence: the most specific specialist wins, falling back
-/// through verification → refactor → planning → research → analysis →
-/// exploration → `general-purpose`. Callers (and the model) can always name a
-/// `subagent_type` explicitly to bypass inference.
-#[allow(clippy::too_many_lines)] // a flat keyword table, clearer unsplit
-fn infer_subagent_type(description: &str, prompt: &str) -> &'static str {
-    // `to_ascii_lowercase` leaves non-ASCII (Korean) untouched, so the Korean
-    // keywords below match verbatim — a Korean task gets a proper specialist type
-    // (and harness) instead of falling through to the generic default the way
-    // English-only matching did, which made a "...분석" fan-out spawn generic
-    // agents that then routed to the cheap Fast tier.
-    let haystack = format!("{description}\n{prompt}").to_ascii_lowercase();
-    let has_any = |needles: &[&str]| needles.iter().any(|needle| haystack.contains(needle));
-
-    // Code review (read-only critique) — before Verification so "review the
-    // code" isn't mistaken for a test run.
-    if has_any(&[
-        "code review",
-        "review the code",
-        "review this code",
-        "review the change",
-        "review the diff",
-        "review the pr",
-        "review my",
-        "critique the",
-        "코드 리뷰",
-        "코드리뷰",
-        "리뷰",
-        "검토",
-    ]) {
-        return "code-reviewer";
-    }
-    let has_verification_intent = has_any(&[
-        "run the test",
-        "run tests",
-        "unit test",
-        "integration test",
-        "verify",
-        "verification",
-        "cargo test",
-        "type-check",
-        "typecheck",
-        "lint",
-        "검증",
-        "테스트 실행",
-        "테스트를 실행",
-        "검사",
-    ]);
-    let contains_ordered_pair = |firsts: &[&str], seconds: &[&str]| {
-        firsts.iter().any(|first| {
-            haystack.find(first).is_some_and(|first_idx| {
-                let after_first = &haystack[first_idx + first.len()..];
-                seconds.iter().any(|second| after_first.contains(second))
-            })
-        })
-    };
-    let has_mixed_verify_and_edit_intent = has_verification_intent
-        && (has_any(&[
-            "verify and fix",
-            "verify then fix",
-            "test and fix",
-            "run tests and fix",
-            "fix and verify",
-            "fix and test",
-        ]) || contains_ordered_pair(
-            &["검증", "테스트", "검사"],
-            &["구현", "수정", "고쳐", "변경", "패치"],
-        ));
-    if has_verification_intent && !has_mixed_verify_and_edit_intent {
-        return "Verification";
-    }
-
-    // Debugging (reproduce → root-cause → fix) — before Verification so an
-    // explicit debug task edits rather than only running tests.
-    if has_any(&[
-        "debug",
-        "root cause",
-        "root-cause",
-        "stack trace",
-        "stacktrace",
-        "traceback",
-        "segfault",
-        "panic",
-        "fix the bug",
-        "fix this bug",
-        "why does it crash",
-        "why is it failing",
-        "디버그",
-        "디버깅",
-        "버그 수정",
-        "재현",
-    ]) {
-        return "debugger";
-    }
-    // Implementation/fix intent must beat a verification word when the same
-    // delegated task asks to "verify and fix". Korean continuation prompts often
-    // say "적대적검증 하고 ... 수정"; routing that to a Verification harness drops
-    // the edit intent before the worker sees it. Pure verification still falls
-    // through to the branch below.
-    if has_any(&[
-        "implement",
-        "fix the",
-        "fix this",
-        "fix it",
-        "fix bug",
-        "apply the fix",
-        "and fix",
-        "fix and",
-        "edit the code",
-        "patch the code",
-        "change the code",
-        "modify",
-        "구현",
-        "수정",
-        "고쳐",
-        "변경",
-        "패치",
-    ]) {
-        return "general-purpose";
-    }
-    if has_any(&[
-        "run the test",
-        "run tests",
-        "unit test",
-        "integration test",
-        "verify",
-        "verification",
-        "cargo test",
-        "build fails",
-        "compile error",
-        "type-check",
-        "typecheck",
-        "lint",
-        "reproduce the bug",
-        "reproduce the failure",
-        "검증",
-        "테스트 실행",
-        "테스트를 실행",
-        "검사",
-    ]) {
-        return "Verification";
-    }
-    // Behavior-preserving structural change.
-    if has_any(&[
-        "refactor",
-        "restructure",
-        "clean up the",
-        "deduplicate",
-        "extract a",
-        "extract the",
-        "rename the",
-        "simplify the code",
-        "tidy up",
-    ]) {
-        return "refactor";
-    }
-    if has_any(&[
-        "make a plan",
-        "write a plan",
-        "design ",
-        "architect",
-        "approach",
-        "strategy",
-        "trade-off",
-        "tradeoff",
-        "proposal",
-        "how should we",
-        "how would you structure",
-        "분석",
-        "추론",
-        "계획",
-        "설계",
-        "아키텍처",
-    ]) {
-        return "Plan";
-    }
-    // Multi-pass research/synthesis — a heavier Explore that also reads the web.
-    if has_any(&[
-        "deep research",
-        "deep-research",
-        "comprehensive analysis",
-        "thoroughly research",
-        "in-depth investigation",
-        "survey the",
-        "literature review",
-        "research how",
-        "research the",
-    ]) {
-        return "deep-research";
-    }
-    // Data/log/metric analysis.
-    if has_any(&[
-        "analyze the data",
-        "analyse the data",
-        "data analysis",
-        "analyze the log",
-        "analyse the log",
-        "log analysis",
-        "parse the logs",
-        "dataset",
-        "metrics",
-        "statistics",
-    ]) {
-        return "data-analyst";
-    }
-    if has_any(&[
-        "explore",
-        "search for",
-        "find where",
-        "locate",
-        "where is",
-        "where are",
-        "investigate",
-        "map the",
-        "understand how",
-        "trace ",
-        "look for",
-        "which files",
-        "audit the codebase",
-    ]) {
-        return "Explore";
-    }
-    "general-purpose"
-}
-
 /// Per-type harness guidance appended to a built-in agent's base prompt.
 /// This is the "best harness": each type gets role-specific instructions
 /// instead of one generic line, so an `Explore` agent behaves like a search
@@ -372,19 +131,6 @@ pub(super) fn build_agent_system_prompt(
     model: Option<&str>,
     allowed_tools: &BTreeSet<String>,
 ) -> Result<Vec<String>, String> {
-    // The classifier harness is a micro prompt, not the full system prompt.
-    // Its callers (fan-out triage / decomposition) run one-shot classification
-    // on a CHEAP model from a different family than the parent — a separate
-    // prompt-cache namespace — so the ~4.4k-token full prompt was re-written
-    // there per session with zero cache benefit, and its coding/delegation
-    // guidance is noise for a one-sentence JSON answer. The identity line must
-    // stay first: the Claude Max OAuth path rejects any other first system
-    // block as a fingerprint mismatch (surfaced as a 429).
-    if custom.is_none() && subagent_type == "classifier" {
-        let mut prompt = vec![runtime::CLAUDE_CODE_IDENTITY.to_string()];
-        prompt.extend(agent_role_prompt(subagent_type, custom));
-        return Ok(prompt);
-    }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     // Sub-agents get the live local date, same source as the main session's
     // prompt — a hardcoded date here once froze every sub-agent's "today".
@@ -409,13 +155,6 @@ pub(super) fn build_agent_system_prompt(
 /// worker — a CLI of its own — is handed only this part.
 pub(super) fn agent_role_prompt(subagent_type: &str, custom: Option<&CustomAgent>) -> Vec<String> {
     let Some(custom) = custom else {
-        if subagent_type == "classifier" {
-            return vec![format!(
-                "You are a fast classification agent. Answer the delegated question about the \
-                 given text directly and return ONLY the requested output format — no preamble, \
-                 no tool exploration, no questions. {AGENT_COMPLETION_CONTRACT}"
-            )];
-        }
         return vec![builtin_harness_instruction(subagent_type)];
     };
     let header = if custom.description.is_empty() {
@@ -781,39 +520,6 @@ mod tests {
         resolve_agent_model_selection, same_provider_family, smart_routed_model_selection,
         starvation_demotion,
     };
-
-    #[test]
-    fn classifier_harness_is_a_micro_prompt_with_identity_first() {
-        // Fan-out triage / decomposition runs on a cheap model outside the
-        // parent's cache namespace: the full system prompt (~4.4k tok) would be
-        // re-billed there for a one-sentence JSON answer. The identity line
-        // must stay first — the Claude Max OAuth path 429s on any other first
-        // system block.
-        let prompt = build_agent_system_prompt(
-            "classifier",
-            None,
-            Some("claude-fable-5"),
-            &crate::misc_tools::allowed_tools_for_subagent("classifier"),
-        )
-        .expect("classifier prompt");
-        assert_eq!(prompt[0], runtime::CLAUDE_CODE_IDENTITY);
-        let total_chars: usize = prompt.iter().map(String::len).sum();
-        assert!(
-            total_chars < 1_000,
-            "classifier prompt must stay micro, got {total_chars} chars"
-        );
-        assert!(
-            !prompt.iter().any(|s| s.contains("# Environment context")),
-            "no full-prompt sections in the classifier harness"
-        );
-
-        // The classifier needs no tools beyond the forced StructuredOutput.
-        let allowed = crate::misc_tools::allowed_tools_for_subagent("classifier");
-        assert_eq!(
-            allowed.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec!["StructuredOutput"]
-        );
-    }
 
     /// A sub-agent's prompt teaches only the tools its allow-list holds: the
     /// built-in roles hold none of `Agent`, `AskUserQuestion` or `MemoryWrite`,

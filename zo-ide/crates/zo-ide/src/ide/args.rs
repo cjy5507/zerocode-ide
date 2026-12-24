@@ -40,9 +40,7 @@ zo cron ensure|show|remove --description <name> [--schedule <expr>] [--prompt <t
 zo vault search <words…> [--limit <n>] [--layer <name>] [--json] [--vault <dir>] [--cwd <dir>]
 zo vault source add <folder> [--layer <name>] | list | remove <folder|layer>
 zo vault path <from> <to> [--k <n>] [--json] [--vault <dir>] [--cwd <dir>]
-zo decision-shadow eval --labels <file.jsonl> [--cwd <dir>] [--json]
-zo decision-shadow check [--json]
-zo jev summary|ask|choose|score|decide|definition|review|outcome|export|archive|rules|decisions
+zo jev summary|ask|choose|score|decide|definition|review|outcome|export|archive|decisions
        (zo jev --help for arguments)
 zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [--file-tasks] [--defer <file>]
        [--home <dir>] [--lane-logs <dir>] [--flakes <file>] [--calm-load <n>]
@@ -93,11 +91,13 @@ zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [-
                      transcript even on a terminal (same bytes as a pipe)
   --json             emit one JSON object per line instead of prose — the
                      contract another program drives a long run with. Implies
-                     --plain; nothing is folded, summarized or coloured
+                     --plain; nothing is folded, summarized or coloured. The
+                     first line names the session, for --resume
   --last-message     write the final assistant message to this file (also with
                      --json), so a caller reads one answer without parsing
   --prompt-file      read one UTF-8 prompt from a file, or - for all stdin;
-                     conflicts with positional text and another stdin prompt
+                     conflicts with positional text. Text piped in beside a
+                     prompt or a prompt file goes with it, marked <stdin>
   --output-schema    JSON Schema file (also --json-schema); requires --last-message.
                      Only a validated final JSON value is written there. Local
                      schema references work; external retrieval is disabled.
@@ -135,15 +135,6 @@ zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [-
                      server stays gated until --trust records that one name in
                      the project's trust record — and `login`/`logout` hold a
                      remote server's OAuth token
-  decision-shadow    score the routing probe and its typed twin
-                     (smart.decisionShadow) against a person's labels:
-                     --labels names a JSONL file, one task per line with a
-                     label per axis; the workspace's shadow ledger is joined
-                     by task fingerprint and each reader's accuracy, answers
-                     below the label, Brier score and calibration are printed.
-                     `check` asks System One the twin's own question about a
-                     fixed task with the key zo would use (TYPESAFE_API_KEY or
-                     ZeroCode's settings) and prints the model and latency
   models             print the live model catalog: shipped rows, what the
                      connected providers serve today, and where each family
                      alias (fable, opus, sol, gemini-flash, …) points.
@@ -416,7 +407,7 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
             }
             "--continue" | "-c" => {
                 if resume.is_some() || action == Action::Sessions { return Err("choose one --resume or --continue source".into()); }
-                resume = Some(crate::LATEST_SESSION_REFERENCE.to_string());
+                resume = Some(runtime::session_control::LATEST_SESSION_REFERENCE.to_string());
                 index += 1;
             }
             "--mcp-config" => {
@@ -662,14 +653,52 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
     })
 }
 
+/// The tools that left zo, as the lists saved before spell them.
+const REMOVED_TOOLS: [&str; 33] = [
+    "Audit",
+    "Council",
+    "CronRunDue",
+    "DebugHypothesis",
+    "EnterPlanMode",
+    "file_outline",
+    "find_references",
+    "find_symbol",
+    "impact",
+    "InstrumentLog",
+    "LSP",
+    "Monitor",
+    "RunTaskPacket",
+    "SyntheticOutput",
+    "TaskCreate",
+    "TaskGet",
+    "TaskUpdate",
+    "TeamCreate",
+    "TeamDelete",
+    "TeamInboxAck",
+    "TeamInboxChannels",
+    "TeamInboxJoin",
+    "TeamInboxLeave",
+    "TeamInboxPost",
+    "TeamInboxUnread",
+    "WorkerCreate",
+    "WorkerGet",
+    "WorkerObserve",
+    "WorkerResolveTrust",
+    "WorkerAwaitReady",
+    "WorkerSendPrompt",
+    "WorkerRestart",
+    "WorkerTerminate",
+];
+
 /// `--allowed-tools`: the builtin names as the registry spells them (its own
 /// normalizer, so `computer` is `Computer` and a typo is refused here rather
 /// than leaving a session with no tools), and MCP names as written — those
-/// servers are not running yet to ask.
+/// servers are not running yet to ask. The window reopens a conversation with
+/// the list it was opened under: a tool zo no longer has is left out of it.
 fn allowed_tool_names(raw: &str) -> Result<Option<crate::AllowedToolSet>, String> {
     let (mcp, builtin): (Vec<&str>, Vec<&str>) = raw
         .split(|ch: char| ch == ',' || ch.is_whitespace())
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.is_empty() && !REMOVED_TOOLS.iter().any(|gone| gone.eq_ignore_ascii_case(name)))
         .partition(|name| name.starts_with("mcp__"));
     if mcp.is_empty() && builtin.is_empty() {
         return Err(format!("--allowed-tools needs at least one tool name\n\n{USAGE}"));
@@ -947,6 +976,14 @@ mod tests {
             panic!("a name the registry does not know is refused");
         };
         assert!(typo.contains("Computr"), "{typo}");
+        // A list saved before a tool left zo opens with the rest of it.
+        let saved = "read_file,Monitor,LSP,file_outline,find_references,find_symbol,impact";
+        let reopened = parse(&args(&["--allowed-tools", saved])).expect("parse");
+        assert_eq!(
+            reopened.open.allowed_tools,
+            Some(["read_file".to_string()].into_iter().collect())
+        );
+        assert!(parse(&args(&["--allowed-tools", "Monitor"])).is_err(), "never a session with no tools");
         assert!(parse(&args(&["--allowed-tools", " , "])).is_err());
         assert!(parse(&args(&["--allowed-tools"])).is_err());
         assert_eq!(parse(&args(&[])).expect("parse").open.allowed_tools, None);

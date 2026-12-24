@@ -19,11 +19,11 @@ use crate::json::JsonValue;
 use crate::sandbox::{FilesystemIsolationMode, SandboxConfig};
 
 use super::{
-    ConfigError, ConfigSource, HookMatcher, HookRule, LspServerConfig, McpManagedProxyServerConfig,
+    ConfigError, ConfigSource, HookMatcher, HookRule, McpManagedProxyServerConfig,
     McpOAuthConfig, McpRemoteServerConfig, McpSdkServerConfig, McpServerConfig,
     McpStdioServerConfig, McpTransport, McpWebSocketServerConfig, OAuthConfig,
     ResolvedPermissionMode, RuntimeHookConfig, RuntimePermissionRuleConfig, RuntimePluginConfig,
-    ScopedLspServerConfig, ScopedMcpServerConfig,
+    ScopedMcpServerConfig,
 };
 
 /// Every key the `mcpServers` section is spelled with, named once.
@@ -103,30 +103,6 @@ pub(super) fn parse_trusted_mcp_server_names(
             })
         })
         .collect()
-}
-
-pub(super) fn merge_lsp_servers(
-    target: &mut BTreeMap<String, ScopedLspServerConfig>,
-    source: ConfigSource,
-    root: &BTreeMap<String, JsonValue>,
-    path: &Path,
-) -> Result<(), ConfigError> {
-    let Some(lsp_servers) = root.get("lspServers") else {
-        return Ok(());
-    };
-    let servers = expect_object(lsp_servers, &format!("{}: lspServers", path.display()))?;
-    for (name, value) in servers {
-        let parsed =
-            parse_lsp_server_config(value, &format!("{}: lspServers.{name}", path.display()))?;
-        target.insert(
-            name.clone(),
-            ScopedLspServerConfig {
-                scope: source,
-                config: parsed,
-            },
-        );
-    }
-    Ok(())
 }
 
 impl McpServerConfig {
@@ -647,9 +623,11 @@ pub(super) fn parse_mcp_server_config(
         mcp_keys::SSE => Ok(McpServerConfig::Sse(parse_mcp_remote_server_config(
             object, context,
         )?)),
-        mcp_keys::HTTP => Ok(McpServerConfig::Http(parse_mcp_remote_server_config(
-            object, context,
-        )?)),
+        // Server pages print this transport by a longer name: the one in the
+        // MCP specification, or the one Cline's settings use.
+        mcp_keys::HTTP | "streamable-http" | "streamableHttp" => Ok(McpServerConfig::Http(
+            parse_mcp_remote_server_config(object, context)?,
+        )),
         mcp_keys::WS => Ok(McpServerConfig::Ws(McpWebSocketServerConfig {
             url: expect_string(object, mcp_keys::URL, context)?.to_string(),
             headers: optional_string_map(object, mcp_keys::HEADERS, context)?.unwrap_or_default(),
@@ -675,31 +653,6 @@ pub(super) fn parse_mcp_server_config(
 /// path inside it. Shared so the parser and the writer name the same place.
 pub(super) fn mcp_server_context(path: &Path, name: &str) -> String {
     format!("{}: {}.{name}", path.display(), mcp_keys::SERVERS)
-}
-
-pub(super) fn parse_lsp_server_config(
-    value: &JsonValue,
-    context: &str,
-) -> Result<LspServerConfig, ConfigError> {
-    let object = expect_object(value, context)?;
-    Ok(LspServerConfig {
-        language: expect_string(object, "language", context)?.to_string(),
-        command: expect_string(object, "command", context)?.to_string(),
-        args: optional_string_array(object, "args", context)?.unwrap_or_default(),
-        env: optional_string_map(object, "env", context)?.unwrap_or_default(),
-        root_path: optional_string(object, "rootPath", context)?.map(str::to_string),
-        capabilities: optional_string_array(object, "capabilities", context)?.unwrap_or_else(
-            || {
-                vec![
-                    "diagnostics".to_string(),
-                    "hover".to_string(),
-                    "definition".to_string(),
-                    "references".to_string(),
-                    "symbols".to_string(),
-                ]
-            },
-        ),
-    })
 }
 
 pub(super) fn infer_mcp_server_type(object: &BTreeMap<String, JsonValue>) -> &'static str {

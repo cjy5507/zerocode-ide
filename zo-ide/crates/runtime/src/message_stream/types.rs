@@ -122,8 +122,7 @@ pub enum RenderBlock {
         /// ([`crate::message_stream::anthropic::tools::tool_input_print`]):
         /// what tells two calls apart where `summary` and `preview` keep
         /// only part of the input. `None` while the input is still
-        /// arriving, and on a block rebuilt from a wire frame, which does
-        /// not carry it.
+        /// arriving.
         input_print: Option<String>,
         /// Lifecycle status of the call.
         status: ToolCallStatus,
@@ -344,8 +343,8 @@ pub enum StreamPhase {
 
 /// The model a request is about to run on, and why it is — or is not — the
 /// session's configured model. A Fable safety-classifier refusal retried on
-/// the Opus head, a quota fallback on another provider, a deep-gate leg on its
-/// own model: each is a `System` row in the transcript already, but a footer
+/// the Opus head, a quota fallback on another provider: each is a `System` row
+/// in the transcript already, but a footer
 /// that keeps saying the configured model over a reply another model wrote is
 /// not telling the truth. This is the fact it keys on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,17 +376,13 @@ pub enum WireModelSource {
     /// The provider shed the heavier tier; the turn continues on a lighter tier
     /// of the same provider.
     OverloadDemotion,
-    /// The confidence cascade escalated this turn to a stronger model.
+    /// The step governor moved this turn to another model of the same provider.
     Escalation,
-    /// A deep-gate VERIFY leg on its verifier model.
-    DeepVerify,
-    /// An Architect EXEC leg on the implementer model.
-    ExecImplementer,
 }
 
 impl WireModelSource {
     /// Every source, in resolution order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 7] = [
         Self::Session,
         Self::RefusalFallback,
         Self::RefusalCooldown,
@@ -395,8 +390,6 @@ impl WireModelSource {
         Self::NoAnswerFallback,
         Self::OverloadDemotion,
         Self::Escalation,
-        Self::DeepVerify,
-        Self::ExecImplementer,
     ];
 
     /// Stable `snake_case` wire tag for JSON sinks.
@@ -410,8 +403,6 @@ impl WireModelSource {
             Self::NoAnswerFallback => "no_answer_fallback",
             Self::OverloadDemotion => "overload_demotion",
             Self::Escalation => "escalation",
-            Self::DeepVerify => "deep_verify",
-            Self::ExecImplementer => "exec_implementer",
         }
     }
 }

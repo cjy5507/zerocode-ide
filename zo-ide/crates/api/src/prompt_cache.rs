@@ -7,17 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    CacheControl, InputContentBlock, InputMessage, MessageRequest, MessageResponse, SystemBlock,
-    Usage,
+    CacheControl, InputContentBlock, InputMessage, MessageRequest, SystemBlock, Usage,
 };
 
-/// Local TTL for the on-disk completion cache: how long a stored
-/// `MessageResponse` may be replayed for a byte-identical request. Deliberately
-/// short — the request fingerprint covers model/system/tools/messages but not
-/// the files those messages reference, so a longer window risks replaying an
-/// answer after the underlying tree changed. Identical requests are rare inside
-/// a turn loop (messages grow each turn), so a small window loses little.
-const DEFAULT_COMPLETION_TTL_SECS: u64 = 30;
 /// Mirrors the *provider's* server-side prompt-cache lifetime so
 /// [`detect_cache_break`] can tell a legitimate TTL expiry from an unexpected
 /// break.
@@ -46,7 +38,6 @@ const DEFAULT_PROMPT_TTL_SECS: u64 = crate::cache_policy::CacheTtl::FiveMinutes.
 const DEFAULT_BREAK_MIN_DROP: u32 = 2_000;
 const MAX_SANITIZED_LENGTH: usize = 80;
 const REQUEST_FINGERPRINT_VERSION: u32 = 1;
-const REQUEST_FINGERPRINT_PREFIX: &str = "v1";
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Minimum re-billed volume (input + cache-creation tokens) for a request to
@@ -64,17 +55,8 @@ pub const LOW_CACHE_HIT_STREAK_WARNING_THRESHOLD: u32 = 3;
 #[derive(Debug, Clone)]
 pub struct PromptCacheConfig {
     pub session_id: String,
-    pub completion_ttl: Duration,
     pub prompt_ttl: Duration,
     pub cache_break_min_drop: u32,
-    /// Whether [`PromptCache::lookup_completion`] may answer a request from
-    /// the stored completion of an identical earlier one.
-    ///
-    /// The cache does two separable jobs: it RECORDS what each request cost
-    /// (stats, break rows, request rows) and it can ANSWER a repeat request
-    /// without asking the provider. A caller that wants only the first job
-    /// sets this false — see [`Self::recording_only`].
-    pub completion_lookup: bool,
 }
 
 impl PromptCacheConfig {
@@ -82,28 +64,8 @@ impl PromptCacheConfig {
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
-            completion_ttl: Duration::from_secs(DEFAULT_COMPLETION_TTL_SECS),
             prompt_ttl: Duration::from_secs(DEFAULT_PROMPT_TTL_SECS),
             cache_break_min_drop: DEFAULT_BREAK_MIN_DROP,
-            completion_lookup: true,
-        }
-    }
-
-    /// A cache that only keeps the books: it writes `stats.json`,
-    /// `breaks.jsonl` and `requests.jsonl`, and never answers a request from a
-    /// stored completion.
-    ///
-    /// This is what a spawned agent's client gets. Its requests were the ones
-    /// no ledger recorded — Anthropic caching is prefix-based, so the cache
-    /// SCOPE a sub-agent pins is a no-op there and nothing else attached a
-    /// recorder — which left the most common provider path unable to say what
-    /// an agent's attempt cost. Recording is purely additive; answering from a
-    /// stored completion would not be, so it stays off.
-    #[must_use]
-    pub fn recording_only(session_id: impl Into<String>) -> Self {
-        Self {
-            completion_lookup: false,
-            ..Self::new(session_id)
         }
     }
 }
@@ -118,7 +80,6 @@ impl Default for PromptCacheConfig {
 pub struct PromptCachePaths {
     pub root: PathBuf,
     pub session_dir: PathBuf,
-    pub completion_dir: PathBuf,
     pub session_state_path: PathBuf,
     pub stats_path: PathBuf,
     /// Append-only per-request cache-break ledger (`breaks.jsonl`), one JSON
@@ -155,7 +116,6 @@ impl PromptCachePaths {
     pub fn for_session(session_id: &str) -> Self {
         let root = base_cache_root();
         let session_dir = root.join(sanitize_path_segment(session_id));
-        let completion_dir = session_dir.join("completions");
         Self {
             root,
             session_state_path: session_dir.join("session-state.json"),
@@ -163,13 +123,7 @@ impl PromptCachePaths {
             breaks_path: session_dir.join("breaks.jsonl"),
             requests_path: session_dir.join("requests.jsonl"),
             session_dir,
-            completion_dir,
         }
-    }
-
-    #[must_use]
-    pub fn completion_entry_path(&self, request_hash: &str) -> PathBuf {
-        self.completion_dir.join(format!("{request_hash}.json"))
     }
 }
 
@@ -192,6 +146,9 @@ pub struct PromptCacheStats {
     pub context_trims_declined: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub context_trim_declines: BTreeMap<String, u64>,
+    /// An older zo counted here the answers it kept on disk. Nothing counts
+    /// any more, but that zo refuses a `stats.json` without the three, so
+    /// they are written back as they were read.
     pub completion_cache_hits: u64,
     pub completion_cache_misses: u64,
     pub completion_cache_writes: u64,
@@ -239,10 +196,7 @@ pub struct PromptCacheStats {
     pub last_provider: Option<String>,
     pub last_cache_creation_input_tokens: Option<u32>,
     pub last_cache_read_input_tokens: Option<u32>,
-    pub last_request_hash: Option<String>,
-    pub last_completion_cache_key: Option<String>,
     pub last_break_reason: Option<String>,
-    pub last_cache_source: Option<String>,
     /// Index of the first message whose hash differs from the immediately
     /// preceding request's message at the same position. `None` when the
     /// current request's messages are a pure prefix-preserving extension of
@@ -283,6 +237,24 @@ pub struct PromptCacheStats {
     /// state survives between consecutive requests in a streak.
     #[serde(default)]
     pub low_cache_hit_streak_tokens: u64,
+    /// The models whose server said, in this session, that it read something
+    /// from its cache.
+    #[serde(default)]
+    pub cache_read_models: std::collections::BTreeSet<String>,
+}
+
+impl PromptCacheStats {
+    /// Stamp whose usage this is on every request, not only on a break: the
+    /// sessions that most need explaining are the ones that never broke. The
+    /// two `last_` fields went unwritten for their whole life once — see
+    /// [`Self::last_model`] for how the guarding test hid that.
+    fn name_the_model(&mut self, request: &MessageRequest, usage: &Usage) {
+        self.last_model = Some(request.model.clone());
+        self.last_provider = Some(provider_family_for_model(&request.model).to_string());
+        if usage.cache_read_input_tokens > 0 {
+            self.cache_read_models.insert(request.model.clone());
+        }
+    }
 }
 
 /// What one wire message IS, without its text: enough to name a prefix rewrite
@@ -726,54 +698,6 @@ pub fn warm_prefixes_for_session(session_id: &str) -> BTreeMap<String, WarmPrefi
         .unwrap_or_default()
 }
 
-/// How many turn attempts keep their plan shape in the process slot. A
-/// verdict about a turn can land a turn or two after it (a review spawn that
-/// finishes during the next turn; a gate at the turn's end); nothing looks
-/// further back, so the slot forgets the oldest beyond this many and never
-/// grows with a long session.
-const PLAN_SHAPE_SLOTS: usize = 64;
-
-fn plan_shape_slots() -> &'static Mutex<std::collections::VecDeque<(String, String)>> {
-    static SLOTS: std::sync::OnceLock<Mutex<std::collections::VecDeque<(String, String)>>> =
-        std::sync::OnceLock::new();
-    SLOTS.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
-}
-
-/// Remember the plan shape a turn attempt ran under (a `PlanShape` label —
-/// `solo`, `host-prelude:<w>`, …), keyed by the attempt, so a verdict
-/// recorded about that attempt later — by a gate, a check command, a review
-/// spawn — carries the shape without reaching the host that decided it. The
-/// same door pattern as [`note_attempt`]: the host deposits at the moment it
-/// decides, the recorders withdraw by key. Empty arguments deposit nothing.
-pub fn note_plan_shape(attempt: &str, shape_label: &str) {
-    if attempt.is_empty() || shape_label.is_empty() {
-        return;
-    }
-    let mut slots = plan_shape_slots()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(entry) = slots.iter_mut().find(|(key, _)| key == attempt) {
-        entry.1.clear();
-        entry.1.push_str(shape_label);
-        return;
-    }
-    if slots.len() >= PLAN_SHAPE_SLOTS {
-        slots.pop_front();
-    }
-    slots.push_back((attempt.to_string(), shape_label.to_string()));
-}
-
-/// The plan shape label deposited for `attempt`, if the host said one.
-#[must_use]
-pub fn plan_shape_for_attempt(attempt: &str) -> Option<String> {
-    plan_shape_slots()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .find(|(key, _)| key == attempt)
-        .map(|(_, shape)| shape.clone())
-}
-
 #[derive(Debug, Clone)]
 pub struct PromptCache {
     inner: Arc<Mutex<PromptCacheInner>>,
@@ -782,11 +706,7 @@ pub struct PromptCache {
 impl PromptCache {
     #[must_use]
     pub fn new(session_id: impl Into<String>) -> Self {
-        Self::with_config(PromptCacheConfig::new(session_id))
-    }
-
-    #[must_use]
-    pub fn with_config(config: PromptCacheConfig) -> Self {
+        let config = PromptCacheConfig::new(session_id);
         let paths = PromptCachePaths::for_session(&config.session_id);
         maybe_spawn_stale_session_sweep(&paths);
         let stats = read_json::<PromptCacheStats>(&paths.stats_path).unwrap_or_default();
@@ -816,64 +736,6 @@ impl PromptCache {
     #[must_use]
     pub fn stats(&self) -> PromptCacheStats {
         self.lock().stats.clone()
-    }
-
-    #[must_use]
-    pub fn lookup_completion(&self, request: &MessageRequest) -> Option<MessageResponse> {
-        let (paths, ttl) = {
-            let inner = self.lock();
-            // A recording-only cache never answers: not a miss (which would
-            // be a fact about the store), simply not asked.
-            if !inner.config.completion_lookup {
-                return None;
-            }
-            (inner.paths.clone(), inner.config.completion_ttl)
-        };
-        // Hashed past the switch: the hash serializes the whole request, and
-        // a recording-only cache — every spawned agent's — has no use for it.
-        let request_hash = request_hash_hex(request);
-        let entry_path = paths.completion_entry_path(&request_hash);
-        let entry = read_json::<CompletionCacheEntry>(&entry_path);
-        let Some(entry) = entry else {
-            let mut inner = self.lock();
-            inner.stats.completion_cache_misses += 1;
-            inner.stats.last_completion_cache_key = Some(request_hash);
-            persist_state(&inner);
-            return None;
-        };
-
-        if entry.fingerprint_version != current_fingerprint_version() {
-            let mut inner = self.lock();
-            inner.stats.completion_cache_misses += 1;
-            inner.stats.last_completion_cache_key = Some(request_hash.clone());
-            let _ = fs::remove_file(entry_path);
-            persist_state(&inner);
-            return None;
-        }
-
-        let expired = now_unix_secs().saturating_sub(entry.cached_at_unix_secs) >= ttl.as_secs();
-        let mut inner = self.lock();
-        inner.stats.last_completion_cache_key = Some(request_hash.clone());
-        if expired {
-            inner.stats.completion_cache_misses += 1;
-            let _ = fs::remove_file(entry_path);
-            persist_state(&inner);
-            return None;
-        }
-
-        inner.stats.completion_cache_hits += 1;
-        apply_usage_to_stats(
-            &mut inner.stats,
-            &entry.response.usage,
-            &request_hash,
-            "completion-cache",
-        );
-        inner.previous = Some(TrackedPromptState::from_usage(
-            request,
-            &entry.response.usage,
-        ));
-        persist_state(&inner);
-        Some(entry.response)
     }
 
     /// Deposit what the client is about to send for `request`: the length
@@ -923,26 +785,7 @@ impl PromptCache {
     }
 
     #[must_use]
-    pub fn record_response(
-        &self,
-        request: &MessageRequest,
-        response: &MessageResponse,
-    ) -> PromptCacheRecord {
-        self.record_usage_internal(request, &response.usage, Some(response))
-    }
-
-    #[must_use]
     pub fn record_usage(&self, request: &MessageRequest, usage: &Usage) -> PromptCacheRecord {
-        self.record_usage_internal(request, usage, None)
-    }
-
-    fn record_usage_internal(
-        &self,
-        request: &MessageRequest,
-        usage: &Usage,
-        response: Option<&MessageResponse>,
-    ) -> PromptCacheRecord {
-        let request_hash = request_hash_hex(request);
         let mut inner = self.lock();
         adopt_peer_stats(&mut inner);
         let (trimmed_tokens, trim_quote) = withdraw_trim_credit(&mut inner);
@@ -951,7 +794,7 @@ impl PromptCache {
         current.carry_warm_prefixes(previous.as_mut(), request, usage);
 
         // `previous.message_hashes` — NOT a separate in-memory field — is the
-        // basis for divergence comparison. This matters: `record_usage_internal`
+        // basis for divergence comparison. This matters: `record_usage`
         // is called through two very different lifetimes. The Anthropic client
         // holds one `PromptCache` for the whole session, so an in-memory-only
         // field would survive there; but `record_non_anthropic_prompt_cache_usage`
@@ -980,13 +823,8 @@ impl PromptCache {
         );
 
         inner.stats.tracked_requests += 1;
-        // Stamp the attribution on every request, not only on a break: the
-        // sessions that most need explaining are the ones that never broke.
-        // These two lines were missing for the whole life of the fields — see
-        // `PromptCacheStats::last_model` for how the guarding test hid that.
-        inner.stats.last_model = Some(request.model.clone());
-        inner.stats.last_provider = Some(provider_family_for_model(&request.model).to_string());
-        apply_usage_to_stats(&mut inner.stats, usage, &request_hash, "api-response");
+        inner.stats.name_the_model(request, usage);
+        apply_usage_to_stats(&mut inner.stats, usage);
         inner.stats.last_first_divergence_index = first_divergence_index;
         inner.stats.last_prefix_stable_messages = prefix_stable_count;
         inner.stats.last_prev_message_count = prev_message_count;
@@ -1050,10 +888,6 @@ impl PromptCache {
 
         let markers = MarkerColumns::new(request, &current, previous.as_ref()).with_sent(sent);
         inner.previous = Some(current);
-        if let Some(response) = response {
-            write_completion_entry(&inner.paths, &request_hash, response);
-            inner.stats.completion_cache_writes += 1;
-        }
         persist_state(&inner);
         // AFTER `persist_state` — see `append_request_row` for why the order
         // matters. `tracked_requests` was incremented above for THIS request,
@@ -1127,14 +961,6 @@ struct PromptCacheInner {
     /// The requests the client put on the wire, oldest first, until each is
     /// recorded and withdraws its own ([`SentRequest`]).
     sent: Vec<SentRequest>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CompletionCacheEntry {
-    cached_at_unix_secs: u64,
-    #[serde(default = "current_fingerprint_version")]
-    fingerprint_version: u32,
-    response: MessageResponse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1561,9 +1387,9 @@ fn marker_movement(previous: Option<&[usize]>, current: &[usize]) -> &'static st
 /// `mark_breakpoints_with_ttl` stamps an `api::CacheControl` onto the message
 /// blocks it marks, and that struct — `{"type":"ephemeral"}` or
 /// `{"type":"ephemeral","ttl":"1h"}` — is still in the `MessageRequest` handed
-/// to `record_usage_internal`. So the policy that priced this request is
+/// to `record_usage`. So the policy that priced this request is
 /// readable here directly; no argument had to be threaded from `runtime`
-/// through every `record_usage`/`record_response` call site to learn it.
+/// through every call site to learn it.
 ///
 /// An absent `ttl` key is Anthropic's default lifetime, which is 5 minutes —
 /// recorded as `"5m"` rather than as an empty string so that "the default"
@@ -2191,19 +2017,12 @@ fn withdraw_trim_credit(inner: &mut PromptCacheInner) -> (u64, Option<ContextTri
     (pending.tokens, pending.quote)
 }
 
-fn apply_usage_to_stats(
-    stats: &mut PromptCacheStats,
-    usage: &Usage,
-    request_hash: &str,
-    source: &str,
-) {
+fn apply_usage_to_stats(stats: &mut PromptCacheStats, usage: &Usage) {
     stats.total_cache_creation_input_tokens += u64::from(usage.cache_creation_input_tokens);
     stats.total_cache_read_input_tokens += u64::from(usage.cache_read_input_tokens);
     stats.total_input_tokens += u64::from(usage.input_tokens);
     stats.last_cache_creation_input_tokens = Some(usage.cache_creation_input_tokens);
     stats.last_cache_read_input_tokens = Some(usage.cache_read_input_tokens);
-    stats.last_request_hash = Some(request_hash.to_string());
-    stats.last_cache_source = Some(source.to_string());
 }
 
 fn persist_state(inner: &PromptCacheInner) {
@@ -2214,31 +2033,7 @@ fn persist_state(inner: &PromptCacheInner) {
     }
 }
 
-fn write_completion_entry(
-    paths: &PromptCachePaths,
-    request_hash: &str,
-    response: &MessageResponse,
-) {
-    let _ = ensure_cache_dirs(paths);
-    // The completion store is created here, by its writer, and nowhere else.
-    let _ = ensure_private_dir(&paths.completion_dir);
-    let entry = CompletionCacheEntry {
-        cached_at_unix_secs: now_unix_secs(),
-        fingerprint_version: current_fingerprint_version(),
-        response: response.clone(),
-    };
-    let _ = write_json(&paths.completion_entry_path(request_hash), &entry);
-}
-
-/// Create the directories every session needs. NOT the completion store: that
-/// one is created by its only writer, so an empty `completions/` never appears
-/// for a session that stored no completion.
-///
-/// It used to be created here, unconditionally, per session — and since the
-/// live turn loop is streaming while the completion store is written only from
-/// the non-streaming `send_message`, the result was 548 directories on this
-/// machine, every one of them empty. A directory that exists only to be empty
-/// makes a dead feature look provisioned.
+/// Create the directories every session needs.
 fn ensure_cache_dirs(paths: &PromptCachePaths) -> std::io::Result<()> {
     ensure_private_dir(&paths.root)?;
     ensure_private_dir(&paths.session_dir)
@@ -2966,7 +2761,7 @@ pub struct CacheBreakLedgerRow {
     /// Derived from the wire model id, which is all `PromptCache` is handed:
     /// a custom OpenAI-compatible provider serving a Claude-named model
     /// therefore reads as `anthropic`. Threading the routed `ProviderKind` in
-    /// instead would add an argument to `record_usage`/`record_response` at
+    /// instead would add an argument to `record_usage` at
     /// every call site in `runtime`/`tools`/`zo-cli`, and the model id already
     /// answers the question the ledger gets asked (which family's cache
     /// semantics and pricing apply to this row). Empty when the id matches no
@@ -2984,8 +2779,7 @@ pub struct CacheBreakLedgerRow {
     /// The quote the microcompact firing right before this request fired on
     /// (t-78937) — what `trimmed_tokens_estimate` was weighed
     /// against, at which rates and over how many requests. `None` on rows not
-    /// preceded by a trim, after a trim with no quote (a retained-original
-    /// compaction), and on rows written by builds before this field.
+    /// preceded by a trim, and on rows written by builds before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim_quote: Option<ContextTrimQuote>,
     /// Message indices this request marked with `cache_control`, ascending,
@@ -3230,7 +3024,7 @@ impl MarkerColumns {
     }
 }
 
-/// Build one [`RequestLedgerRow`] from the values `record_usage_internal`
+/// Build one [`RequestLedgerRow`] from the values `record_usage`
 /// already holds. Split out of that function only to keep it under the
 /// line lint; every field is copied, none is derived here except the two the
 /// row's own docs explain (`provider` from the model id, `ttl` from the
@@ -3329,9 +3123,9 @@ fn withdraw_sent_request(inner: &mut PromptCacheInner, request: &MessageRequest)
 /// itself — model, limit, messages, system, tools and the parameters — with
 /// `stream` left out, because a streamed request is sent with the flag set
 /// (`with_streaming`) and recorded as its caller built it. Hashed word at a
-/// time ([`PrefixHasher`]) as it serializes, without a buffer: `request_hash_hex`
-/// would hash the same bytes one at a time, on the send path. `None` when the
-/// request does not serialize: nothing is deposited for it or withdrawn.
+/// time ([`PrefixHasher`]) as it serializes, without a buffer: it runs on the
+/// send path. `None` when the request does not serialize: nothing is deposited
+/// for it or withdrawn.
 fn sent_request_key(request: &MessageRequest) -> Option<u64> {
     let fields = (
         &request.model,
@@ -3840,14 +3634,6 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     None
 }
 
-fn request_hash_hex(request: &MessageRequest) -> String {
-    note_request_hash();
-    format!(
-        "{REQUEST_FINGERPRINT_PREFIX}-{:016x}",
-        hash_serializable(request)
-    )
-}
-
 fn hash_serializable<T: Serialize>(value: &T) -> u64 {
     let json = serde_json::to_vec(value).unwrap_or_default();
     stable_hash_bytes(&json)
@@ -4038,16 +3824,6 @@ pub fn summarize_cache_ledger() -> CacheLedgerSummary {
     summary
 }
 
-/// Every prompt-cache root this machine's config homes hold
-/// (`<home>/cache/prompt-cache`), the primary first — for a reader that sums
-/// the day's request ledgers across sessions (the challenger arm's share of
-/// the day's spend, `tools::smart_router::challenger`). The one spelling of
-/// the folder, so a reader never looks where nothing writes.
-#[must_use]
-pub fn prompt_cache_roots() -> Vec<PathBuf> {
-    cache_roots()
-}
-
 fn cache_roots() -> Vec<PathBuf> {
     let homes = core_types::paths::zo_global_config_roots();
     let homes = if homes.is_empty() {
@@ -4113,19 +3889,6 @@ fn hash_byte(hash: u64, byte: u8) -> u64 {
     (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
 }
 
-/// Counts one hash of a whole request (`request_hash_hex`) in a test build,
-/// where a test reads the count. A shipped build counts nothing. The counting
-/// half stands here, above the tests: a check that reads this source for
-/// shipped code stops at the file's first test marker, so one inside a
-/// function hid everything below it.
-#[cfg(not(test))]
-fn note_request_hash() {}
-
-#[cfg(test)]
-fn note_request_hash() {
-    tests::REQUEST_HASHES.with(|hashes| hashes.set(hashes.get() + 1));
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -4133,14 +3896,14 @@ mod tests {
 
     use super::{
         base_cache_root, detect_cache_break, ensure_private_dir, first_divergence, read_json,
-        request_hash_hex, sanitize_path_segment, write_json, CacheBreakLedgerRow, PromptCache,
-        PromptCacheConfig, PromptCachePaths, TrackedPromptState, REQUEST_FINGERPRINT_PREFIX,
+        sanitize_path_segment, write_json, CacheBreakLedgerRow, PromptCache, PromptCacheConfig,
+        PromptCachePaths, TrackedPromptState,
     };
     // Tests here mutate the process-wide ZO_CONFIG_HOME env var, so they must
     // serialize through the single crate-wide env lock rather than a private one;
     // two independent locks would let parallel tests race on the same env var.
     use crate::test_env_lock;
-    use crate::types::{InputMessage, MessageRequest, MessageResponse, OutputContentBlock, Usage};
+    use crate::types::{InputMessage, MessageRequest, Usage};
 
     #[test]
     fn path_builder_sanitizes_session_identifier() {
@@ -4151,7 +3914,6 @@ mod tests {
             .and_then(|value| value.to_str())
             .expect("session dir name");
         assert_eq!(session_dir, "session--with-spaces");
-        assert!(paths.completion_dir.ends_with("completions"));
         assert!(paths.stats_path.ends_with("stats.json"));
         assert!(paths.session_state_path.ends_with("session-state.json"));
     }
@@ -4263,32 +4025,6 @@ mod tests {
             std::env::remove_var("ZO_CONFIG_HOME");
             let _ = std::fs::remove_dir_all(&self.home);
         }
-    }
-
-    thread_local! {
-        /// How many times this thread hashed a whole request
-        /// (`request_hash_hex`); each one serializes the conversation.
-        pub(super) static REQUEST_HASHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    }
-
-    /// A spawned agent's cache keeps the books and answers nothing, so the
-    /// key a stored completion is found under is of no use to it. It was
-    /// computed anyway, on the way in: the whole request serialized once
-    /// more for every request of every agent.
-    #[test]
-    fn a_recording_only_cache_hashes_no_request_it_will_not_answer() {
-        let _guard = test_env_lock();
-        let home = CacheHome::new("recording-only-lookup");
-        let request = sample_request("never answered from the store");
-        let hashes_of = |cache: &PromptCache| {
-            REQUEST_HASHES.with(|hashes| hashes.set(0));
-            assert!(cache.lookup_completion(&request).is_none());
-            REQUEST_HASHES.with(std::cell::Cell::get)
-        };
-        let recording = PromptCache::with_config(PromptCacheConfig::recording_only(home.session.clone()));
-        assert_eq!(hashes_of(&recording), 0);
-        let answering = PromptCache::with_config(PromptCacheConfig::new(home.session.clone()));
-        assert_eq!(hashes_of(&answering), 1);
     }
 
     fn plain_usage(cache_creation: u32, cache_read: u32, input: u32) -> Usage {
@@ -4541,34 +4277,9 @@ mod tests {
         assert!(super::warm_prefixes_for_session("no-such-session").is_empty());
     }
 
-    /// The plan-shape slot: deposited by attempt, withdrawn by attempt,
-    /// overwritten in place, bounded so a long session cannot grow it, and
-    /// silent on empty input.
+    /// The TTL mapping: the shortest marker wins, no marker means the default.
     #[test]
-    fn plan_shape_slot_remembers_by_attempt_and_forgets_the_oldest() {
-        let _env = test_env_lock();
-        let tag = format!("shape-slot-{}-{}", std::process::id(), super::now_unix_ms());
-        assert_eq!(super::plan_shape_for_attempt(&format!("{tag}@1")), None);
-        super::note_plan_shape(&format!("{tag}@1"), "solo");
-        super::note_plan_shape(&format!("{tag}@1"), "host-prelude:3");
-        assert_eq!(
-            super::plan_shape_for_attempt(&format!("{tag}@1")).as_deref(),
-            Some("host-prelude:3"),
-            "the latest deposit for an attempt wins"
-        );
-        super::note_plan_shape("", "solo");
-        super::note_plan_shape(&format!("{tag}@2"), "");
-        assert_eq!(super::plan_shape_for_attempt(&format!("{tag}@2")), None);
-        // Fill past the bound: the earliest deposit falls off, the rest stay.
-        for turn in 3..(3 + super::PLAN_SHAPE_SLOTS) {
-            super::note_plan_shape(&format!("{tag}@{turn}"), "solo");
-        }
-        assert_eq!(super::plan_shape_for_attempt(&format!("{tag}@1")), None);
-        assert_eq!(
-            super::plan_shape_for_attempt(&format!("{tag}@{}", 2 + super::PLAN_SHAPE_SLOTS)).as_deref(),
-            Some("solo")
-        );
-        // The TTL mapping: the shortest marker wins, no marker means the default.
+    fn a_warm_prefix_lives_as_long_as_its_shortest_marker() {
         assert_eq!(super::warm_ttl_secs("1h"), 3600);
         assert_eq!(super::warm_ttl_secs("5m+1h"), 300);
         assert_eq!(super::warm_ttl_secs(""), super::DEFAULT_WARM_TTL_SECS);
@@ -6289,7 +6000,6 @@ mod tests {
         let root = store.path().to_path_buf();
         let paths = PromptCachePaths {
             session_dir: root.join("current"),
-            completion_dir: root.join("current").join("completions"),
             session_state_path: root.join("current").join("session-state.json"),
             stats_path: root.join("current").join("stats.json"),
             breaks_path: root.join("current").join("breaks.jsonl"),
@@ -6540,7 +6250,7 @@ mod tests {
     /// question.
     ///
     /// Everything above this test asserts on rows built by hand, so all of it
-    /// stays green if the three assignments in `record_usage_internal` that
+    /// stays green if the three assignments in `record_usage` that
     /// COPY the markers onto the row are deleted — `zo --doctor` would then
     /// report "not observed yet" forever and read as good news. That is the
     /// exact shape r22 found in the attribution stamp: fields, doc comments and
@@ -6798,7 +6508,7 @@ mod tests {
         let home = CacheHome::new("attribution");
         let cache = PromptCache::new(home.session.clone());
         let request = sample_request("hello");
-        let _ = cache.record_response(&request, &sample_response(2, 2, "x"));
+        let _ = cache.record_usage(&request, &plain_usage(5, 2, 10));
 
         let stats = cache.stats();
         assert_eq!(
@@ -6927,135 +6637,6 @@ mod tests {
         assert_eq!(row_for(&event).no_axis_cause(), None);
     }
 
-    /// A session that stores no completion must leave no completion directory.
-    ///
-    /// The store is written only from the non-streaming `send_message`, while
-    /// the live turn loop is streaming — so creating the directory per session
-    /// produced 548 permanently-empty directories on this machine and made a
-    /// feature that never ran look provisioned. Emptiness is the signal; do not
-    /// manufacture it.
-    #[test]
-    fn a_session_that_stores_no_completion_leaves_no_completion_dir() {
-        let _guard = test_env_lock();
-        let temp_root = std::env::temp_dir().join(format!(
-            "prompt-cache-emptydir-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::env::set_var("ZO_CONFIG_HOME", &temp_root);
-
-        let cache = PromptCache::new("no-completion-session");
-        let request = sample_request("stream me");
-        // The streaming path's recording call: usage only, no response body.
-        let _ = cache.record_usage(&request, &sample_response(1, 1, "x").usage);
-        let paths = PromptCachePaths::for_session("no-completion-session");
-        assert!(
-            !paths.completion_dir.exists(),
-            "no completion was stored, so nothing should have created its directory"
-        );
-
-        // …and the writer still creates it when there IS something to store.
-        let _ = cache.record_response(&request, &sample_response(2, 2, "y"));
-        assert!(paths.completion_dir.exists());
-    }
-
-    #[test]
-    fn completion_cache_round_trip_persists_recent_response() {
-        let _guard = test_env_lock();
-        let temp_root = std::env::temp_dir().join(format!(
-            "prompt-cache-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::env::set_var("ZO_CONFIG_HOME", &temp_root);
-        let cache = PromptCache::new("unit-test-session");
-        let request = sample_request("cache me");
-        let response = sample_response(42, 12, "cached");
-
-        assert!(cache.lookup_completion(&request).is_none());
-        let record = cache.record_response(&request, &response);
-        assert!(record.cache_break.is_none());
-
-        let cached = cache
-            .lookup_completion(&request)
-            .expect("cached response should load");
-        assert_eq!(cached.content, response.content);
-
-        let stats = cache.stats();
-        assert_eq!(stats.completion_cache_hits, 1);
-        assert_eq!(stats.completion_cache_misses, 1);
-        assert_eq!(stats.completion_cache_writes, 1);
-
-        let persisted = read_json::<super::PromptCacheStats>(&cache.paths().stats_path)
-            .expect("stats should persist");
-        assert_eq!(persisted.completion_cache_hits, 1);
-
-        std::fs::remove_dir_all(temp_root).expect("cleanup temp root");
-        std::env::remove_var("ZO_CONFIG_HOME");
-    }
-
-    #[test]
-    fn distinct_requests_do_not_collide_in_completion_cache() {
-        let _guard = test_env_lock();
-        let temp_root = std::env::temp_dir().join(format!(
-            "prompt-cache-distinct-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::env::set_var("ZO_CONFIG_HOME", &temp_root);
-        let cache = PromptCache::new("distinct-request-session");
-        let first_request = sample_request("first");
-        let second_request = sample_request("second");
-
-        let response = sample_response(42, 12, "cached");
-        let _ = cache.record_response(&first_request, &response);
-
-        assert!(cache.lookup_completion(&second_request).is_none());
-
-        std::fs::remove_dir_all(temp_root).expect("cleanup temp root");
-        std::env::remove_var("ZO_CONFIG_HOME");
-    }
-
-    #[test]
-    fn expired_completion_entries_are_not_reused() {
-        let _guard = test_env_lock();
-        let temp_root = std::env::temp_dir().join(format!(
-            "prompt-cache-expired-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::env::set_var("ZO_CONFIG_HOME", &temp_root);
-        let cache = PromptCache::with_config(PromptCacheConfig {
-            session_id: "expired-session".to_string(),
-            completion_ttl: Duration::ZERO,
-            ..PromptCacheConfig::default()
-        });
-        let request = sample_request("expire me");
-        let response = sample_response(7, 3, "stale");
-
-        let _ = cache.record_response(&request, &response);
-
-        assert!(cache.lookup_completion(&request).is_none());
-        let stats = cache.stats();
-        assert_eq!(stats.completion_cache_hits, 0);
-        assert_eq!(stats.completion_cache_misses, 1);
-
-        std::fs::remove_dir_all(temp_root).expect("cleanup temp root");
-        std::env::remove_var("ZO_CONFIG_HOME");
-    }
-
     #[test]
     fn distinct_zo_homes_do_not_share_cache_dir() {
         // Regression: base_cache_root() previously ignored ZO_CONFIG_HOME, so
@@ -7096,15 +6677,6 @@ mod tests {
         let long_value = "x".repeat(200);
         let sanitized = sanitize_path_segment(&long_value);
         assert!(sanitized.len() <= 80);
-    }
-
-    #[test]
-    fn request_hashes_are_versioned_and_stable() {
-        let request = sample_request("stable");
-        let first = request_hash_hex(&request);
-        let second = request_hash_hex(&request);
-        assert_eq!(first, second);
-        assert!(first.starts_with(REQUEST_FINGERPRINT_PREFIX));
     }
 
     #[test]
@@ -7470,6 +7042,13 @@ mod tests {
         assert_eq!(stats.low_cache_hit_streak, 0);
         assert_eq!(stats.total_low_cache_hit_requests, 0);
         assert_eq!(stats.low_cache_hit_streak_tokens, 0);
+
+        // The other way round: a zo from before these counters went refuses
+        // the file when one of them is missing.
+        let written = serde_json::to_value(&stats).expect("stats serialize");
+        assert_eq!(written["completion_cache_hits"], 2);
+        assert_eq!(written["completion_cache_misses"], 3);
+        assert_eq!(written["completion_cache_writes"], 4);
     }
 
     /// `TrackedPromptState` also gained a field (`message_hashes`) and is
@@ -7671,37 +7250,6 @@ mod tests {
             reasoning_replay: None,
         }];
         request
-    }
-
-    fn sample_response(
-        cache_read_input_tokens: u32,
-        output_tokens: u32,
-        text: &str,
-    ) -> MessageResponse {
-        MessageResponse {
-            id: "msg_test".to_string(),
-            kind: "message".to_string(),
-            role: "assistant".to_string(),
-            content: vec![OutputContentBlock::Text {
-                text: text.to_string(),
-            }],
-            model: "claude-3-7-sonnet-latest".to_string(),
-            stop_reason: Some("end_turn".to_string()),
-            stop_sequence: None,
-            stop_details: None,
-            usage: Usage {
-                input_tokens: 10,
-                cache_creation_input_tokens: 5,
-                cache_read_input_tokens,
-                output_tokens,
-                output_tokens_details: None,
-                cache_creation: None,
-            },
-            request_id: Some("req_test".to_string()),
-            thought_signature: None,
-            reasoning_replay: None,
-            context_management: None,
-        }
     }
 }
 

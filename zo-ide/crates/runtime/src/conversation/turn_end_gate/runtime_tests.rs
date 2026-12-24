@@ -191,7 +191,7 @@ fn streaming_session_with_promise_check(
         let drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
         let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(Allow);
         runtime
-            .run_turn_streaming_maybe_deep("평가해 줘", Vec::new(), render_tx, prompter)
+            .run_turn_streaming_to_end("평가해 줘", Vec::new(), render_tx, prompter)
             .await
             .expect("streaming turn finishes");
         drain.abort();

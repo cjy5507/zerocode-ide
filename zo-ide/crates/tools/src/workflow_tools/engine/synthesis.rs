@@ -24,7 +24,6 @@ pub(super) fn run_synthesize(
     let all = collect_for_synthesis(phases);
     let prompt = synth.prompt.replace("{all}", &all);
     let agent_input = AgentInput {
-        route_probe_confidence: None,
         launch: synth.launch.clone(),
         fork_source: None,
         allow_cross_provider: synth.model.is_some(),
@@ -38,8 +37,6 @@ pub(super) fn run_synthesize(
         schema: None,
         workflow_member: true,
         one_shot: false,
-        plan_shape: None,
-        route_tax: None,
         background: Some(false),
         // Stamped by the backend spawn seam (`LiveBackend::spawn`); the
         // engine-side literal stays neutral.
@@ -187,7 +184,6 @@ pub(super) fn run_judge(
         schema_instruction(&schema)
     );
     let agent_input = AgentInput {
-        route_probe_confidence: None,
         launch: judge.launch.clone(),
         fork_source: None,
         allow_cross_provider: judge.model.is_some(),
@@ -201,8 +197,6 @@ pub(super) fn run_judge(
         schema: Some(schema),
         workflow_member: true,
         one_shot: false,
-        plan_shape: None,
-        route_tax: None,
         background: Some(false),
         // Stamped by the backend spawn seam (`LiveBackend::spawn`); the
         // engine-side literal stays neutral.

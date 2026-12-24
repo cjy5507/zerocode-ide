@@ -10,8 +10,8 @@ use thiserror::Error;
 use crate::extract::extract;
 use crate::language::spec_for_path;
 use crate::model::{
-    FileFingerprint, FileLinks, Impact, Import, IndexStatus, LinkedFile, Reference, Resolved,
-    SkipReason, SkippedFile, Symbol, SymbolKind,
+    FileFingerprint, FileLinks, Import, IndexStatus, Reference, Resolved, SkipReason, SkippedFile,
+    Symbol, SymbolKind,
 };
 use crate::positions::{pack_by_name, PackedName};
 use crate::scan::{fingerprint, scan_workspace, ScanEntry};
@@ -159,34 +159,6 @@ impl CodeGraph {
         })
     }
 
-    /// The index at `cache_path` when one was already built for this
-    /// workspace; `None` otherwise. Never builds and never walks — for a
-    /// caller that must not pay for a first index, like a file read.
-    pub fn open_existing(
-        workspace_root: impl AsRef<Path>,
-        cache_path: impl AsRef<Path>,
-    ) -> Result<Option<Self>, CodeGraphError> {
-        let workspace_root = canonicalize(workspace_root.as_ref())?;
-        let cache_path = cache_path.as_ref();
-        if !cache_path.is_file() {
-            return Ok(None);
-        }
-        let mut store = Store::open(cache_path)?;
-        if !store.matches(&workspace_root)? {
-            return Ok(None);
-        }
-        store.sync()?;
-        Ok(Some(Self {
-            workspace_root,
-            store,
-        }))
-    }
-
-    #[must_use]
-    pub fn workspace_root(&self) -> &Path {
-        &self.workspace_root
-    }
-
     /// Bring the index up to date with the workspace: parse and store the
     /// files whose fingerprint moved or that are new, forget the ones that are
     /// gone. Parsing happens before the write lock is taken, so another
@@ -245,65 +217,6 @@ impl CodeGraph {
     pub fn find_references(&mut self, name: &str) -> Result<Vec<Reference>, CodeGraphError> {
         self.refresh()?;
         self.store.references(name)
-    }
-
-    /// The references of one definition — `name` as `file` defines it —
-    /// rather than of a spelling: the occurrences in `file`, those in files
-    /// whose imports spell the name ([`Import::spells`]), and every one when
-    /// no other file defines the name. `None` when `file` defines no `name`.
-    ///
-    /// Against rust-analyzer on 267 definitions drawn from this repository's
-    /// Rust (three seeds of 100; t-5970), the spelling alone kept 38,364
-    /// occurrences and 3.6% of them were right — 75.9% for a name one file
-    /// defines, 0.2% for a name ten or more files define (`new`, `finish`).
-    /// This answer keeps 2,323, 57.1% right, and 96.4% of the real
-    /// references. A name one file defines is answered as spelled. For a
-    /// shared name the defining file's own occurrences are kept whole, which
-    /// is what still misleads for the most shared names (7.5% right at ten or
-    /// more definers); what it misses is a method called in another file
-    /// without an import naming it.
-    pub fn references_to(
-        &mut self,
-        file: impl AsRef<Path>,
-        name: &str,
-    ) -> Result<Option<Vec<Reference>>, CodeGraphError> {
-        self.refresh()?;
-        let path = self.relative_path(file.as_ref())?;
-        self.store.references_to(&path, name)
-    }
-
-    /// What changing `name` as `file` defines it reaches: its references
-    /// narrowed to it ([`Self::references_to`]), the files they sit in, and
-    /// which of those are tests ([`Impact`]). `None` when `file` defines no
-    /// `name`.
-    pub fn impact(
-        &mut self,
-        file: impl AsRef<Path>,
-        name: &str,
-    ) -> Result<Option<Impact>, CodeGraphError> {
-        let file = file.as_ref();
-        let Some(references) = self.references_to(file, name)? else {
-            return Ok(None);
-        };
-        let path = self.relative_path(file)?;
-        let definitions = self
-            .store
-            .outline(&path)?
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|symbol| symbol.name == name)
-            .collect();
-        let files = LinkedFile::tally(
-            references
-                .iter()
-                .map(|reference| (reference.file.as_path(), 1)),
-        );
-        Ok(Some(Impact {
-            file: path,
-            definitions,
-            references: references.len(),
-            files,
-        }))
     }
 
     pub fn file_outline(

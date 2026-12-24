@@ -224,8 +224,8 @@ pub async fn parse_stream_async<S: EventSource>(
 pub struct StreamOutputs {
     /// Neutral turn summary identical to [`parse_stream_async`].
     pub summary: TurnSummary,
-    /// Accumulated [`AssistantEvent`] sequence mirroring the legacy
-    /// CLI collector at `zo_cli::main::AnthropicRuntimeClient::stream`.
+    /// Accumulated [`AssistantEvent`] sequence, in the order the stream
+    /// brought it.
     pub events: Vec<AssistantEvent>,
 }
 
@@ -487,13 +487,6 @@ fn collect_assistant_event(
                 events.push(AssistantEvent::ProviderState(
                     ProviderStateBlob::gemini_thought_signature(signature.clone()),
                 ));
-            }
-            // A ChatGPT/Codex non-streaming response carries its
-            // assembled reasoning-replay payload here; a genuine live stream
-            // carries it on the closing `message_delta` instead (see below),
-            // since the full set of `function_call`s isn't known until then.
-            if let Some(replay) = &message.reasoning_replay {
-                events.push(AssistantEvent::ReasoningReplay(replay.clone()));
             }
             // Streaming `message_start` carries no content blocks; a
             // non-streaming payload routed here would, and those blocks are

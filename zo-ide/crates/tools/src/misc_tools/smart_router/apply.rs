@@ -1,8 +1,7 @@
 use runtime::{
     connected_model_inventory, exploration_slot_for_route, route_model,
     route_model_fallback_candidates, summarize_route_outcomes_with_canonicalizer, EffortCeiling,
-    LaneRouteMetadata, LearnedSpecialtyHint, ModelInventory, RouteAutoClassifierMode,
-    RouteDecision, RouteDecisionSource, RouteFeedbackHint, RouteOutcomeSummary,
+    ModelInventory, RouteDecision, RouteDecisionSource, RouteFeedbackHint, RouteOutcomeSummary,
     RoutePolicyContext, RouteRequest, RouteRole, RouteTaskComplexity, RouteTaskRisk,
     RoutingTarget, SubagentProfileId,
 };
@@ -11,17 +10,9 @@ use serde_json::Value;
 use crate::misc_tools::{AgentInput, SpawnMultiAgentInput};
 
 use super::canonical::canonicalize_route_model_id;
-use super::evidence::{
-    infer_route_shape_evidence, shape_input_with_evidence, RouteEvidenceInput,
-};
 use super::infer::{infer_route_role, role_key};
-use super::metadata::{
-    apply_calibration_to_metadata, apply_probe_to_metadata, classify_task_metadata,
-    TaskMetadataInput, TaskRouteMetadata,
-};
-use super::planner::plan_agent_needs;
-use super::settings::{read_smart_runtime_settings, LearnedSpecialtyMode, SmartRuntimeSettings};
-use super::shape::{select_route_shape, RouteShape};
+use super::metadata::{classify_task_metadata, TaskMetadataInput, TaskRouteMetadata};
+use super::settings::{read_smart_runtime_settings, SmartRuntimeSettings};
 
 /// Everything the routing decision reads from disk, loaded ONCE per spawn
 /// call: settings.json, the connected-model inventory (credential probes),
@@ -78,20 +69,11 @@ struct SmartRouteContext {
     /// one — `RoutePolicyContext` only ever sees these plain integers (engine
     /// purity: no IO in the router core).
     provider_headroom: Vec<(String, u8)>,
-    /// Phase 6 learned-specialty hint, computed ONCE per batch from the SAME
-    /// raw records `outcomes` is built from (no extra JSONL read) — empty
-    /// (`LearnedSpecialtyHint::disabled()`) whenever `smart.learnedSpecialty
-    /// = off`, or the store is unreadable/empty. This is the "what learned
-    /// specialty WOULD say" hint; whether/how it is actually injected into a
-    /// route's `RoutePolicyContext` depends on `settings.learned_specialty`
-    /// (off/shadow/on) — see `smart_model_for_fields`.
-    learned_specialty: LearnedSpecialtyHint,
     /// Learned complexity calibration, computed ONCE per batch from the SAME
-    /// raw records as the two fields above (no extra IO): a (role,
+    /// raw records as `outcomes` (no extra IO): a (role,
     /// complexity) class the outcome log shows keeps failing at its assigned
     /// band gets floored one band up at classification time. Active exactly
-    /// when outcome learning already is (feedback or learned specialty on);
-    /// `ZO_ROUTE_CALIBRATION=0` is the operator kill switch.
+    /// unless `ZO_ROUTE_CALIBRATION=0`, the operator kill switch, is set.
     calibration: runtime::ComplexityCalibration,
 }
 
@@ -108,21 +90,17 @@ impl SmartRouteContext {
             return None;
         }
         // Read the raw outcome records ONCE and reuse them for the feedback
-        // summary, Phase 6's learned-specialty hint, AND the complexity
-        // calibration — whichever of the three actually need it. A fan-out
-        // must not pay for independent JSONL reads/parses of the same file;
-        // calibration is in this gate so it works (and matches what `/smart
-        // doctor` displays) even with feedback and learned specialty off.
-        let need_raw_records = settings.feedback_informed_auto
-            || settings.learned_specialty != LearnedSpecialtyMode::Off
-            || route_calibration_enabled();
-        // As every learner reads them: the challenger arm's samples count
-        // only while its seat stands behind them now (t-6263).
+        // summary AND the complexity calibration — whichever of the two
+        // actually needs it. A fan-out must not pay for independent JSONL
+        // reads/parses of the same file; calibration is in this gate so it
+        // works (and matches what `/smart doctor` displays) even with
+        // feedback off.
+        let need_raw_records = settings.feedback_informed_auto || route_calibration_enabled();
         let raw_records = need_raw_records
             .then(|| {
                 std::env::current_dir()
                     .ok()
-                    .and_then(|cwd| super::read_learning_outcomes(&cwd).ok())
+                    .and_then(|cwd| runtime::read_route_outcomes(&cwd).ok())
             })
             .flatten();
         // P3 canonicalization-at-read: summarize through the injected
@@ -137,16 +115,6 @@ impl SmartRouteContext {
         let outcomes = settings.feedback_informed_auto.then_some(raw_records.as_ref()).flatten().map(
             |records| summarize_route_outcomes_with_canonicalizer(records, canonicalize_route_model_id),
         );
-        let learned_specialty = if settings.learned_specialty == LearnedSpecialtyMode::Off {
-            LearnedSpecialtyHint::disabled()
-        } else {
-            raw_records
-                .as_ref()
-                .map(|records| {
-                    LearnedSpecialtyHint::compute(records, epoch_seconds_now(), canonicalize_route_model_id)
-                })
-                .unwrap_or_default()
-        };
         let calibration = if route_calibration_enabled() {
             raw_records
                 .as_ref()
@@ -162,7 +130,6 @@ impl SmartRouteContext {
             records: raw_records,
             cooldown_providers: cooldown_provider_names(),
             provider_headroom: provider_headroom_percents(),
-            learned_specialty,
             calibration,
         })
     }
@@ -170,9 +137,9 @@ impl SmartRouteContext {
     /// Outcome feedback for a route, keyed by the **resolved subagent type**
     /// the spawn will run as. Route outcomes are recorded under
     /// `subagent:{type}` (the manifest's resolved type,
-    /// `agent_tools::resolve_subagent_type`), so keying the lookup the same
-    /// way means BOTH explicit-subagent routes AND role-fallback routes learn
-    /// from history. Served from the batch-loaded summary instead of
+    /// `agent_tools::normalize_subagent_type`), so keying the lookup the same
+    /// way means a call that names no type learns from history too, as
+    /// `general-purpose`. Served from the batch-loaded summary instead of
     /// re-parsing the outcome log per agent.
     fn feedback_for(&self, subagent_type: &str) -> RouteFeedbackHint {
         if !self.settings.feedback_informed_auto || subagent_type.trim().is_empty() {
@@ -252,28 +219,6 @@ impl SmartRouteContext {
     }
 }
 
-/// Providers currently headroom-low, expressed as the same lowercase
-/// provider-name strings `ModelDescriptor::provider()` uses
-/// (`ProviderKind::rate_limit_key`), so `RoutePolicyContext::provider_in_cooldown`
-/// can match them directly against a candidate's provider with no further
-/// translation. Reads the SAME per-provider governor state
-/// (`agent_tools::rate_limit::rate_limit_headroom_low`) the sub-agent spawn
-/// path already gates admission on — an operational quota fact injected at
-/// this application layer, never IO inside the pure router engine.
-/// Current epoch seconds, read ONCE per spawn batch and injected into
-/// [`LearnedSpecialtyHint::compute`] — that fn stays a pure function of its
-/// inputs (no hidden clock read), mirroring
-/// `runtime::weighted_feedback_hint_for_route_key`'s injected-`now` seam.
-/// Plain `SystemTime`/`UNIX_EPOCH` inline read (this crate's established
-/// convention — see e.g. `dispatch::epoch_seconds_now`, `team_tools.rs` —
-/// rather than exporting a clock helper from the `runtime` crate).
-fn epoch_seconds_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 /// Operator kill switch for learned complexity calibration
 /// (`ZO_ROUTE_CALIBRATION=0` disables; the grind/cascade env idiom). Read
 /// per batch so a retune needs no rebuild.
@@ -283,6 +228,14 @@ fn route_calibration_enabled() -> bool {
         .is_none_or(|raw| raw.trim() != "0")
 }
 
+/// Providers currently headroom-low, expressed as the same lowercase
+/// provider-name strings `ModelDescriptor::provider()` uses
+/// (`ProviderKind::rate_limit_key`), so `RoutePolicyContext::provider_in_cooldown`
+/// can match them directly against a candidate's provider with no further
+/// translation. Reads the SAME per-provider governor state
+/// (`agent_tools::rate_limit::rate_limit_headroom_low`) the sub-agent spawn
+/// path already gates admission on — an operational quota fact injected at
+/// this application layer, never IO inside the pure router engine.
 fn cooldown_provider_names() -> Vec<String> {
     [
         api::ProviderKind::Anthropic,
@@ -398,9 +351,6 @@ pub(crate) struct RouteDecisionMeta {
     pub complexity: String,
     pub risk: String,
     pub route_source: String,
-    /// The probe's own stated confidence (`"low"`/`"medium"`/`"high"`), or
-    /// `None` when no probe arrived. Provenance only — nothing routes on it.
-    pub probe_confidence: Option<String>,
 }
 
 /// Projects `RouteRole` to the SAME lowercase label `settings.roles`/
@@ -415,7 +365,7 @@ fn route_role_label(role: RouteRole) -> String {
 /// [`route_source_label_for`]'s). `Pinned` and `ManualSelector` both project to
 /// `"pin"`: both are a `smart.roles`/`smart.subagents` CONFIG override (an
 /// availability signal), not the unconstrained AUTO ranking — the same
-/// distinction Phase 6's pin-zero-weight learning filter relies on.
+/// distinction the outcome learners rely on.
 /// `Exploration` (Phase 5's deterministic under-sampled rotation) gets its
 /// own label, distinct from `"auto"`, so a later learning phase can tell a
 /// deliberate cold-start sampling pick apart from an unforced best-of-breed
@@ -426,10 +376,7 @@ pub(crate) fn route_source_label(source: RouteDecisionSource) -> &'static str {
         RouteDecisionSource::Pinned | RouteDecisionSource::ManualSelector => "pin",
         RouteDecisionSource::AutoSelector => "auto",
         RouteDecisionSource::Exploration => "exploration",
-        RouteDecisionSource::LearnedAdmission => "learned-admission",
-        RouteDecisionSource::MainOnly
-        | RouteDecisionSource::MainModelFallback
-        | RouteDecisionSource::FallbackDisabled => "fallback",
+        RouteDecisionSource::MainModelFallback => "fallback",
     }
 }
 
@@ -459,21 +406,13 @@ pub(crate) fn route_source_is_a_persons(source: &str) -> bool {
     matches!(source, "pin" | "explicit")
 }
 
-/// Whether a persisted `routeSource` word says somebody named the model by
-/// hand — the person, or a repository's committed pin — rather than the
-/// router picking it. Asked by the challenger arm: a model chosen by hand is
-/// not the route it measures.
-pub(crate) fn route_source_was_chosen_by_hand(source: &str) -> bool {
-    route_source_is_a_persons(source) || source == REPOSITORY_PIN_SOURCE
-}
-
 /// Smuggle key carrying the route reason inside a fan-out member's JSON object;
 /// the spawn loop strips it into `AgentInput::route_reason`. SECURITY: the
 /// `__zo_` prefix does NOT make it uncraftable — untrusted agent JSON can
 /// carry this exact key — so [`apply_smart_models_to_spawn_input`] scrubs any
-/// caller-supplied copy up front; dispatch is the other trusted populator when
-/// it appends an auto-inferred agent type (a crafted reason can never be stamped
-/// onto the manifest).
+/// caller-supplied copy up front; dispatch is the other trusted populator, for
+/// a member it sends to the session's helper model (a crafted reason can never
+/// be stamped onto the manifest).
 pub(crate) const ROUTE_REASON_SMUGGLE_KEY: &str = "__zo_route_reason";
 
 /// Smuggle key carrying the resolved smart-route model inside a fan-out member's
@@ -511,12 +450,12 @@ pub(crate) const ROUTE_EFFORT_SMUGGLE_KEY: &str = "__zo_route_effort";
 /// trust boundary on its own).
 pub(crate) const ROUTE_DECISION_META_SMUGGLE_KEY: &str = "__zo_route_decision_meta";
 
-/// Smuggle key carrying the `name` of the fan-out member a verifier/reviewer
-/// member's need plan judges (Phase 4 verdict channel — source #2:
+/// Smuggle key carrying the `name` of the fan-out member that a member in a
+/// verifier's or reviewer's role judges (Phase 4 verdict channel — source #2:
 /// planner-bound reviewer→worker pairing, see
 /// [`planner_bound_judged_agent_names`]); the spawn loop
-/// (`misc_tools::run_spawn_multi_agent_with_timeout_and_hooks`) resolves that
-/// name to the worker's real agent id (once one exists) into
+/// (`misc_tools::run_spawn_multi_agent`) resolves that name to the worker's
+/// real agent id (once one exists) into
 /// `AgentInput::judged_agent`. SECURITY: same trust boundary as the other
 /// route keys — the `__zo_` prefix does NOT make it uncraftable, so
 /// [`apply_smart_models_to_spawn_input`] scrubs any caller-supplied copy up
@@ -616,69 +555,29 @@ fn member_route_role(agent: &Value) -> RouteRole {
     infer_route_role(subagent_type, description, prompt)
 }
 
-/// Whether a spawn's task is read by anyone before its model is routed: the
-/// chat probe under the person's probing classifier word, or the routing
-/// seat whenever its mode asks and automatic routing runs at all (t-4727,
-/// t-6346) — the judgment no longer waits on the probe's word.
-fn spawn_is_read(context: &SmartRouteContext, probes: bool) -> bool {
-    probes
-        || (context.settings.auto_classifier != RouteAutoClassifierMode::Off
-            && super::decision_shadow::asks_here())
-}
-
 pub(crate) fn smart_parent_model_for_agent(
     parent_model: Option<&str>,
     input: &AgentInput,
-) -> Option<SmartRouteChoice> {
-    smart_parent_model_for_agent_with_auto_type(parent_model, input, None)
-}
-
-pub(crate) fn smart_parent_model_for_agent_with_auto_type(
-    parent_model: Option<&str>,
-    input: &AgentInput,
-    auto_type: Option<&str>,
 ) -> Option<SmartRouteChoice> {
     if input.model.as_deref().is_some_and(|model| !model.trim().is_empty()) {
         return None;
     }
     let parent_model = parent_model.map(str::trim).filter(|model| !model.is_empty())?;
     let context = SmartRouteContext::load(parent_model)?;
-    let probes = context.settings.auto_classifier == RouteAutoClassifierMode::Probed;
-    let probe = spawn_is_read(&context, probes)
-        .then(|| {
-            super::probe_exec::route_probe_assessment(
-                parent_model,
-                &input.description,
-                &input.prompt,
-                runtime::RoutingFacts { retry_of_failed_attempt: input.prior_failures > 0 },
-                // The probe is spent deciding THIS spawn's model, so its tax
-                // is billed to the turn that asked for the spawn.
-                &crate::misc_tools::agent_tools::served_turn_attempt(
-                    input.parent_session_id.as_deref(),
-                )
-                .unwrap_or_default(),
-                super::probe_exec::Admitted::spawn(probes),
-            )
-        })
-        .flatten();
     smart_model_for_fields(
         &context,
         parent_model,
-        routing_subagent_type(input.subagent_type.as_deref(), auto_type),
-        input.name.as_deref(),
+        input.subagent_type.as_deref(),
         &input.description,
         &input.prompt,
-        input.schema.is_some(),
-        input.workflow_member,
         input.prior_failures,
         None,
-        probe.as_ref(),
     )
 }
 
 /// [`smart_parent_model_for_agent`] over settings already read — what a
 /// test reads from a workspace of its own, where the spawn reads the process's
-/// working folder — and with no routing probe.
+/// working folder.
 #[cfg(test)]
 pub(super) fn smart_parent_model_for_agent_under(
     settings: SmartRuntimeSettings,
@@ -689,31 +588,18 @@ pub(super) fn smart_parent_model_for_agent_under(
     smart_model_for_fields(
         &context,
         parent_model,
-        routing_subagent_type(input.subagent_type.as_deref(), None),
-        input.name.as_deref(),
+        input.subagent_type.as_deref(),
         &input.description,
         &input.prompt,
-        input.schema.is_some(),
-        input.workflow_member,
         input.prior_failures,
-        None,
         None,
     )
 }
 
-#[cfg(test)]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn apply_smart_models_to_spawn_input(
     parent_model: Option<&str>,
     input: &mut SpawnMultiAgentInput,
-) {
-    apply_smart_models_to_spawn_input_with_auto_types(parent_model, input, &[]);
-}
-
-#[allow(clippy::too_many_lines)]
-pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
-    parent_model: Option<&str>,
-    input: &mut SpawnMultiAgentInput,
-    auto_types: &[Option<String>],
 ) {
     // SECURITY (trust boundary): the route smuggle keys are a HOST-ONLY channel
     // that `run_spawn_multi_agent` reads verbatim — and a routed `model` bypasses
@@ -748,48 +634,6 @@ pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
     // Computed once over the whole (read-only at this point) batch, before the
     // mutable per-member loop below inserts the OTHER route smuggle keys.
     apply_planner_bound_judged_agents(&mut input.agents);
-    // Probed mode: fire the WHOLE batch's probes concurrently up front (one
-    // probe of wall-clock, memoized per task fingerprint), instead of one
-    // blocking probe per member inside the routing loop below. Members that
-    // carry an explicit model never probe — they never route.
-    let probes = context.settings.auto_classifier == RouteAutoClassifierMode::Probed;
-    let member_probes: Vec<Option<runtime::ProbeAssessment>> =
-        if spawn_is_read(&context, probes) {
-            // Single borrowed pass: members carrying an explicit model never
-            // route, so they contribute an empty task (skipped by the probe
-            // executor) instead of paying a probe.
-            let tasks: Vec<(&str, &str)> = input
-                .agents
-                .iter()
-                .map(|agent| {
-                    let Some(object) = agent.as_object() else {
-                        return ("", "");
-                    };
-                    let explicit_model = object
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .is_some_and(|model| !model.trim().is_empty());
-                    if explicit_model {
-                        return ("", "");
-                    }
-                    (
-                        object.get("description").and_then(Value::as_str).unwrap_or_default(),
-                        object.get("prompt").and_then(Value::as_str).unwrap_or_default(),
-                    )
-                })
-                .collect();
-            super::probe_exec::route_probe_assessments(
-                parent_model,
-                &tasks,
-                &crate::misc_tools::agent_tools::served_turn_attempt(
-                    input.parent_session_id.as_deref(),
-                )
-                .unwrap_or_default(),
-                super::probe_exec::Admitted::spawn(probes),
-            )
-        } else {
-            vec![None; input.agents.len()]
-        };
     for (index, agent) in input.agents.iter_mut().enumerate() {
         let Some(object) = agent.as_object_mut() else {
             continue;
@@ -816,26 +660,14 @@ pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
             .or_else(|| object.get("subagentType"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let route_subagent_type = routing_subagent_type(
-            subagent_type.as_deref(),
-            auto_types.get(index).and_then(Option::as_deref),
-        );
-        let name = object
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string);
         if let Some(choice) = smart_model_for_fields(
             &context,
             parent_model,
-            route_subagent_type,
-            name.as_deref(),
+            subagent_type.as_deref(),
             &description,
             &prompt,
-            object.contains_key("schema"),
-            true,
             0,
             Some((index, total_agents)),
-            member_probes.get(index).and_then(Option::as_ref),
         ) {
             // Carry the resolved model only when it is a genuine override; carry
             // fallbacks separately so a parent-selected route can still escape a
@@ -874,17 +706,6 @@ pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
     }
 }
 
-pub(super) fn routing_subagent_type<'a>(
-    subagent_type: Option<&'a str>,
-    auto_type: Option<&str>,
-) -> Option<&'a str> {
-    if auto_type.is_some_and(|agent_type| agent_type.eq_ignore_ascii_case("general-purpose")) {
-        None
-    } else {
-        subagent_type
-    }
-}
-
 struct SmartRoutingIdentity {
     target: RoutingTarget,
     fallback_role: RouteRole,
@@ -903,22 +724,15 @@ fn smart_routing_identity(
     // acquire a read-only specialty role while asking for implementation.
     let custom_route_context =
         crate::misc_tools::agent_tools::custom_agent_route_context(subagent_type);
-    let has_custom_definition = custom_route_context.is_some();
-    let resolved_subagent_type = crate::misc_tools::agent_tools::resolve_subagent_type(
-        subagent_type,
-        description,
-        prompt,
-    );
-    let target_profile = subagent_type
-        .map(str::trim)
-        .filter(|subagent| !subagent.is_empty())
-        .and_then(|subagent| {
-            if has_custom_definition {
-                SubagentProfileId::custom(subagent)
-            } else {
-                SubagentProfileId::parse(&resolved_subagent_type)
-            }
-        });
+    // A call that names no type starts as `general-purpose` and is routed as
+    // it: the launch declines another provider's model for a helper that can
+    // edit files, so the task's words must not send the call to one.
+    let resolved_subagent_type = crate::misc_tools::agent_tools::normalize_subagent_type(subagent_type);
+    let target_profile = if custom_route_context.is_some() {
+        subagent_type.and_then(SubagentProfileId::custom)
+    } else {
+        SubagentProfileId::parse(&resolved_subagent_type)
+    };
     let custom_target = target_profile
         .as_ref()
         .is_some_and(|profile| profile.kind() == runtime::SubagentProfileKind::Custom);
@@ -1003,19 +817,14 @@ fn apply_configured_route_override(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn smart_model_for_fields(
     context: &SmartRouteContext,
     parent_model: &str,
     subagent_type: Option<&str>,
-    name: Option<&str>,
     description: &str,
     prompt: &str,
-    has_schema: bool,
-    workflow_member: bool,
     prior_failures: u32,
     fanout_position: Option<(usize, usize)>,
-    probe: Option<&runtime::ProbeAssessment>,
 ) -> Option<SmartRouteChoice> {
     let settings = &context.settings;
     let SmartRoutingIdentity {
@@ -1030,58 +839,12 @@ fn smart_model_for_fields(
         prompt,
     );
     let role_subagent_type = if custom_target { None } else { subagent_type };
-    let metadata_input = TaskMetadataInput::new(role_subagent_type, description, prompt)
-        .with_schema(has_schema)
-        .with_workflow_member(workflow_member);
-    let mut metadata = classify_task_metadata(&metadata_input, effective_role);
-    // Probed mode: one bounded Fast-tier self-assessment call, fused BEFORE
-    // anything downstream reads the metadata — need plans, shape evidence,
-    // the Default-role difficulty gate, and the policy context all see the
-    // fused complexity/risk, so a probe-raised verdict routes exactly like a
-    // keyword-raised one. Any probe failure leaves the deterministic verdict
-    // untouched (`route_probe_assessment` fails open to `None`).
-    let mut probe_informed = false;
-    // What the probe said about ITSELF, kept for every probe that ARRIVED —
-    // including the `low` verdicts `apply_probe_to_metadata` discards on its
-    // first line. `routeSource` already records whether a probe informed the
-    // route; without this, a declined `low` probe looks exactly like no probe
-    // at all, and `low` is the bucket a calibration read needs most: the whole
-    // question is whether a stated confidence predicts being right.
-    let mut probe_confidence = None;
-    if settings.auto_classifier == RouteAutoClassifierMode::Probed {
-        if let Some(probe) = probe {
-            probe_confidence = Some(probe.confidence.as_label().to_string());
-            probe_informed = apply_probe_to_metadata(&mut metadata, *probe);
-        }
-    }
+    let mut metadata =
+        classify_task_metadata(&TaskMetadataInput::new(role_subagent_type, description, prompt), effective_role);
     // Learned complexity calibration: a (role, complexity) class the outcome
-    // log shows keeps failing at its band is floored one band up — after the
-    // probe (so the promotion applies to the fused verdict) and before
-    // anything downstream reads the metadata. Confidence is recomputed over
-    // the promoted band inside the helper, mirroring probe fusion.
-    let calibration_promoted = apply_calibration_to_metadata(
-        &mut metadata,
-        &context.calibration,
-        role_key(effective_role),
-    );
-    let need_plans = plan_agent_needs(&metadata);
-    let mut evidence = infer_route_shape_evidence(&RouteEvidenceInput {
-        subagent_type,
-        name,
-        description,
-        prompt,
-        workflow_member,
-        fanout_position,
-        auto_classifier: settings.auto_classifier,
-    });
-    if calibration_promoted {
-        evidence.audit_notes.push(format!(
-            "smart-calibration:promoted-to-{}",
-            metadata.complexity.as_label()
-        ));
-    }
-    let shape_input = shape_input_with_evidence(&metadata, &need_plans, &evidence);
-    let shape_decision = select_route_shape(&shape_input);
+    // log shows keeps failing at its band is floored one band up — before
+    // anything downstream reads the metadata.
+    metadata.complexity = context.calibration.calibrated_complexity(role_key(effective_role), metadata.complexity);
     // Generic work (Default role — no specialty inferred) can still produce an
     // audit route based on task difficulty, but that route is not applied as a
     // sub-agent model override. Only a truly uninferable task (Unknown
@@ -1092,8 +855,7 @@ fn smart_model_for_fields(
     }
 
     // Outcome feedback is keyed by the resolved subagent type the spawn records its
-    // outcome under (so role-fallback routes learn too, not just explicit subagents
-    // — they record + look up under the same inferred type).
+    // outcome under (`general-purpose` for a call that names no type).
     let feedback = context.feedback_for(&resolved_subagent_type);
     // Phase 5 exploration gates on the EFFECTIVE role (the target's route
     // role hint when one exists, e.g. a `code-reviewer` subagent type is
@@ -1105,27 +867,24 @@ fn smart_model_for_fields(
     let route_key = format!("subagent:{resolved_subagent_type}");
     let (exploration_slot, exploration_decisive_counts) =
         context.exploration_slot_for(&route_key, effective_role, metadata.risk);
-    let injected_learned_specialty =
-        learned_specialty_for_real_request(settings.learned_specialty, &context.learned_specialty);
-    let mut request = RouteRequest::for_target(target, fallback_role, parent_model)
-        .with_context(route_policy_context(
-            &metadata,
-            prior_failures,
-            shape_decision.shape,
-            evidence.lane,
-            settings.allow_cross_provider_diversity,
-            settings.provider_allowlist.clone(),
-            feedback,
-            settings.auto_classifier,
-            route_audit_notes(&shape_decision, evidence.audit_notes),
-            context.cooldown_providers.clone(),
-            context.provider_headroom.clone(),
-            settings.headroom_penalty_threshold,
-            exploration_slot,
-            exploration_decisive_counts,
-            injected_learned_specialty,
-            settings.policy,
-        ));
+    let mut request = RouteRequest::for_target(target, fallback_role, parent_model).with_context(RoutePolicyContext {
+        risk: metadata.risk,
+        complexity: metadata.complexity,
+        prior_failures,
+        context_need: metadata.context_need,
+        tool_need: metadata.tool_need,
+        verification_need: metadata.verification_need,
+        lane: fanout_position,
+        allow_cross_provider_diversity: settings.allow_cross_provider_diversity,
+        provider_allowlist: settings.provider_allowlist.clone(),
+        feedback,
+        cooldown_providers: context.cooldown_providers.clone(),
+        provider_headroom: context.provider_headroom.clone(),
+        headroom_penalty_threshold: settings.headroom_penalty_threshold,
+        exploration_slot,
+        exploration_decisive_counts,
+        policy: settings.policy,
+    });
     // Actual write intent outranks a shell/network co-word for the execution
     // policy, including writing/design specialties that still edit files.
     let implementation_kind = if custom_target { "" } else { resolved_subagent_type.as_str() };
@@ -1140,13 +899,6 @@ fn smart_model_for_fields(
         &context.inventory,
         crate::misc_tools::agent_tools::supports_file_edits(implementation_kind),
     );
-    let decision = annotate_learned_shadow_delta(
-        decision,
-        &request,
-        &context.inventory,
-        settings.learned_specialty,
-        &context.learned_specialty,
-    );
     let fallback_models = route_model_fallback_candidates(
         &request,
         &context.inventory,
@@ -1160,7 +912,7 @@ fn smart_model_for_fields(
         && fallback_models.is_empty()
         && effort.is_none()
         && !matches!(effective_role, RouteRole::Coding | RouteRole::Debugging)
-        && repository_pin_not_applied(&decision).is_none()
+        && decision.audit.repository_pin_not_applied.is_none()
     {
         return None;
     }
@@ -1170,25 +922,7 @@ fn smart_model_for_fields(
         role: route_role_label(effective_role),
         complexity: metadata.complexity.as_label().to_string(),
         risk: metadata.risk.as_label().to_string(),
-        probe_confidence,
-        // "+probe" marks routes whose classification a live self-assessment
-        // informed, so the outcome store can compare probed vs deterministic
-        // route quality later. Appended to the two AUTO-family picks a probe
-        // actually shapes — "pin" is exact-matched by the Phase 6
-        // pin-suppression filter (`learned.rs`), and the remaining labels are
-        // availability signals a probe has no say in. `LearnedAdmission` is
-        // included because leaving it out would bias that comparison: an
-        // admitted pick would never be counted as probed, however the route was
-        // classified.
-        route_source: if probe_informed
-            && matches!(
-                decision.source,
-                RouteDecisionSource::AutoSelector | RouteDecisionSource::LearnedAdmission
-            ) {
-            format!("{}+probe", route_source_label(decision.source))
-        } else {
-            route_source_label_for(decision.source, &request).to_string()
-        },
+        route_source: route_source_label_for(decision.source, &request).to_string(),
     };
     Some(SmartRouteChoice {
         model: model_override,
@@ -1245,172 +979,25 @@ fn compose_route_reason(
         use std::fmt::Write as _;
         let _ = write!(reason, " · escalated after {prior_failures} failures");
     }
-    if decision
-        .audit
-        .guardrails
-        .iter()
-        .any(|line| line.starts_with("provider-allowlist-escape:"))
-    {
+    if decision.audit.outside_allowlist {
         reason.push_str(" · outside allowlist");
     }
-    if decision.audit.guardrails.iter().any(|line| line == "quota-degraded") {
+    if decision.audit.quota_degraded {
         reason.push_str(" · quota-degraded");
     }
-    if decision.audit.guardrails.iter().any(|line| line == "exploration") {
+    if decision.source == RouteDecisionSource::Exploration {
         reason.push_str(" · exploration");
     }
-    if let Some(model) = decision
-        .audit
-        .guardrails
-        .iter()
-        .find_map(|line| line.strip_prefix("learned-shadow-differs:"))
-    {
-        use std::fmt::Write as _;
-        let _ = write!(reason, " · learned-shadow-differs:{model}");
-    }
-    if let Some(why) = repository_pin_not_applied(decision) {
+    if let Some(why) = decision.audit.repository_pin_not_applied {
         use std::fmt::Write as _;
         let _ = write!(reason, " · repository pin not applied: {why}");
     }
     reason
 }
 
-/// Why a repository's committed pin or selector named for this route was
-/// not applied, in the words of the reason line — `None` where none was
-/// named or it was applied (`runtime::REPOSITORY_PIN_NOT_APPLIED`). A team
-/// that relied on it is told, rather than finding its helpers moved to
-/// automatic routing in silence (152, review t-107693).
-pub(super) fn repository_pin_not_applied(decision: &RouteDecision) -> Option<&'static str> {
-    decision.audit.guardrails.iter().find_map(|line| {
-        match line.strip_prefix(runtime::REPOSITORY_PIN_NOT_APPLIED)? {
-            "allowlist" => Some("outside your smart.providerAllowlist"),
-            "family" => Some("outside the session's provider family"),
-            _ => None,
-        }
-    })
-}
-
-/// Phase 6 shadow-mode wiring: `request` already carries whatever
-/// `injected_learned_specialty` (`smart_model_for_fields`) put into its
-/// context for the REAL decision — an empty hint in `off`/`shadow` mode, the
-/// live hint in `on` mode. In `Shadow` mode ONLY, additionally probe "what
-/// would routing have picked with the learned hint applied for real": a
-/// SECOND `route_model` call over the same in-memory inventory/request (no
-/// IO — cheap), run ONLY when there is a non-empty computed hint to inject
-/// at all (an empty hint can never change any pick, so the probe would be
-/// wasted work). When the two disagree, stamp a
-/// `learned-shadow-differs:<model>` note onto the REAL decision's audit
-/// guardrails — the same extension point `"exploration"`/`"quota-degraded"`
-/// already use — which `compose_route_reason` projects into the
-/// human-readable `routeReason` (persisted on the manifest) as the cheap
-/// read-back path for Phase 7's doctor delta table. `off`/`on` are no-ops:
-/// `off` never computes a hint (`computed_hint` is already empty, so this
-/// still no-ops even if called), and `on` already routed with the live hint
-/// for real, so there is nothing left to compare against.
-pub(super) fn annotate_learned_shadow_delta(
-    mut decision: RouteDecision,
-    request: &RouteRequest,
-    inventory: &ModelInventory,
-    mode: LearnedSpecialtyMode,
-    computed_hint: &LearnedSpecialtyHint,
-) -> RouteDecision {
-    if mode != LearnedSpecialtyMode::Shadow || computed_hint.is_empty() {
-        return decision;
-    }
-    let mut alt_request = request.clone();
-    alt_request.context.learned_specialty = computed_hint.clone();
-    let alt_decision = route_model(&alt_request, inventory);
-    if alt_decision.resolved_model != decision.resolved_model {
-        decision
-            .audit
-            .guardrails
-            .push(format!("learned-shadow-differs:{}", alt_decision.resolved_model));
-    }
-    decision
-}
-
-/// `on` injects the real computed hint into the REAL request so the live
-/// route actually blends it; `off`/`shadow` inject an EMPTY hint so the REAL
-/// route stays seed-only (byte-identical to pre-Phase-6) — shadow's "what
-/// would learned have picked" probe runs separately, AFTER the real
-/// decision, via [`annotate_learned_shadow_delta`].
-fn learned_specialty_for_real_request(
-    mode: LearnedSpecialtyMode,
-    computed_hint: &LearnedSpecialtyHint,
-) -> LearnedSpecialtyHint {
-    if mode == LearnedSpecialtyMode::On {
-        computed_hint.clone()
-    } else {
-        LearnedSpecialtyHint::disabled()
-    }
-}
-
 /// Whether `smart_model_for_fields` should surface the human-readable
-/// `routeReason` at all: a genuine model override, OR a Phase 6 shadow-mode
-/// delta to report. The latter can exist even when the REAL route stayed on
-/// the parent model (shadow mode never changes the real pick; it only ever
-/// reports what learned specialty WOULD have picked instead).
+/// `routeReason` at all: a genuine model override, OR a repository's pin that
+/// was not applied.
 fn route_reason_is_worth_reporting(model_override: Option<&String>, decision: &RouteDecision) -> bool {
-    model_override.is_some()
-        || decision
-            .audit
-            .guardrails
-            .iter()
-            .any(|line| line.starts_with("learned-shadow-differs:"))
-        || repository_pin_not_applied(decision).is_some()
-}
-
-fn route_audit_notes(
-    shape_decision: &super::shape::RouteShapeDecision,
-    mut evidence_notes: Vec<String>,
-) -> Vec<String> {
-    evidence_notes.push(format!("smart-route-shape:{}", shape_decision.shape.label()));
-    evidence_notes.push(format!("smart-route-shape-confidence:{:?}", shape_decision.confidence));
-    evidence_notes.push(format!("smart-route-shape-outcome:{:?}", shape_decision.outcome));
-    evidence_notes.push(format!("smart-route-shape-reason:{}", shape_decision.reason));
-    evidence_notes
-}
-
-#[allow(clippy::too_many_arguments)]
-fn route_policy_context(
-    metadata: &TaskRouteMetadata,
-    prior_failures: u32,
-    shape: RouteShape,
-    lane: Option<LaneRouteMetadata>,
-    allow_cross_provider_diversity: bool,
-    provider_allowlist: Vec<String>,
-    feedback: RouteFeedbackHint,
-    auto_classifier: RouteAutoClassifierMode,
-    mut audit_notes: Vec<String>,
-    cooldown_providers: Vec<String>,
-    provider_headroom: Vec<(String, u8)>,
-    headroom_penalty_threshold: u8,
-    exploration_slot: Option<u32>,
-    exploration_decisive_counts: Vec<(String, u32)>,
-    learned_specialty: LearnedSpecialtyHint,
-    policy: runtime::SmartPolicy,
-) -> RoutePolicyContext {
-    audit_notes.push(format!("smart-route-confidence:{:?}", metadata.confidence));
-    audit_notes.push(auto_classifier.audit_note().to_string());
-    RoutePolicyContext {
-        risk: metadata.risk,
-        complexity: metadata.complexity,
-        prior_failures,
-        context_need: metadata.context_need,
-        tool_need: metadata.tool_need,
-        verification_need: metadata.verification_need,
-        route_shape: Some(shape),
-        lane,
-        allow_cross_provider_diversity,
-        provider_allowlist,
-        feedback,
-        audit_notes,
-        cooldown_providers,
-        provider_headroom,
-        headroom_penalty_threshold,
-        exploration_slot,
-        exploration_decisive_counts,
-        learned_specialty,
-        policy,
-    }
+    model_override.is_some() || decision.audit.repository_pin_not_applied.is_some()
 }

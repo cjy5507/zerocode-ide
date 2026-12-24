@@ -906,7 +906,6 @@ fn configure_command(
         // and its recall a corpus the goldens never saw.
         .env_remove(runtime::second_brain::VAULT_ENV)
         .env_remove("ZO_AUTO_VERIFY")
-        .env_remove("ZO_AUTO_VERIFY_CMD")
         .env_remove("ZO_TUI_FOLD_MARKERS")
         .env_remove("ZEROCODE_HOOK_PORT")
         .env_remove("ZEROCODE_HOOK_TOKEN")

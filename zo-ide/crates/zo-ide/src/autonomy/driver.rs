@@ -20,7 +20,6 @@ use super::runner::{elapsed_millis, TurnReceipt};
 use super::scheduler::now_unix_ms;
 use super::wakeup;
 use super::TurnWrites;
-use crate::ide::reporter::HookReporter;
 use crate::session::plain_session::PlainSession;
 
 /// What one turn came back with, in the frontend's own terms.
@@ -63,7 +62,6 @@ pub(crate) trait AutonomyFrontend {
     /// Already leaving (the TUI's exit reason is set).
     fn leaving(&self) -> bool;
     fn note(&mut self, level: SystemLevel, text: &str);
-    fn reporter(&self) -> Option<&HookReporter>;
     /// Run `prompt` as one autonomous turn that may write what `writes` says;
     /// `None` when the frontend is leaving.
     async fn run_turn(&mut self, prompt: &str, writes: TurnWrites) -> Option<TurnOutcome>;
@@ -113,18 +111,6 @@ pub(crate) async fn wait_for_wakeup(at_unix_ms: Option<u64>) {
     tokio::time::sleep(Duration::from_millis(at_unix_ms.saturating_sub(now_unix_ms()))).await;
 }
 
-/// The hook event a goal notice announces, if any.
-#[must_use]
-pub fn goal_event(notice: &str) -> Option<&'static str> {
-    if notice.contains("completed") {
-        Some("GoalAchieved")
-    } else if notice.contains("(paused)") {
-        Some("GoalPaused")
-    } else {
-        None
-    }
-}
-
 /// The turns a `/goal <objective>` armed, until a gate succeeds (a goal with
 /// none never completes itself) or one of the limits / permission / no-change
 /// guards pauses it. There is no idle timer: when the goal is off this is
@@ -144,13 +130,10 @@ async fn drive_goal<F: AutonomyFrontend>(front: &mut F) -> Drive {
                 // A spent limit pauses the run at its dispatch, with no turn
                 // to report it: say once what stopped it (t-122771).
                 let stopped = (was_running && !session.goal_running())
-                    .then(|| session.goal_stop_line().map(|line| (line, session.handle.id.clone())))
+                    .then(|| session.goal_stop_line())
                     .flatten();
-                if let Some((line, session_id)) = stopped {
+                if let Some(line) = stopped {
                     front.note(SystemLevel::Info, &line);
-                    if let Some(reporter) = front.reporter() {
-                        reporter.autonomy_goal("GoalPaused", &session_id, &line);
-                    }
                 }
                 front.status_changed();
                 return Drive::Idle;
@@ -171,13 +154,9 @@ async fn drive_goal<F: AutonomyFrontend>(front: &mut F) -> Drive {
             return Drive::Leaving;
         };
         let report = started.receipt(session, expected_gate.as_deref(), outcome).into_goal_report();
-        let session_id = session.handle.id.clone();
         match session.record_goal_turn(&turn, report) {
             Ok(notice) => {
                 front.note(SystemLevel::Info, &notice);
-                if let (Some(reporter), Some(event)) = (front.reporter(), goal_event(&notice)) {
-                    reporter.autonomy_goal(event, &session_id, &notice);
-                }
                 front.status_changed();
             }
             Err(error) => {
@@ -249,7 +228,6 @@ async fn drive_loops<F: AutonomyFrontend>(front: &mut F) -> Drive {
             .loop_schedule
             .as_ref()
             .is_some_and(|schedule| schedule.noop);
-        let session_id = session.handle.id.clone();
         match session.record_loop_turn(&turn, receipt) {
             Ok(notice) => {
                 let quiet_streak = session.loop_quiet_streak(&turn.id).unwrap_or_default();
@@ -258,11 +236,6 @@ async fn drive_loops<F: AutonomyFrontend>(front: &mut F) -> Drive {
                     dynamic_iteration,
                     LoopTurnEnd::Recorded { noop, quiet_streak, notice: &notice },
                 );
-                if PlainSession::loop_turn_is_iteration(&turn) {
-                    if let Some(reporter) = front.reporter() {
-                        reporter.loop_iteration(&session_id, &turn.id, noop, &notice);
-                    }
-                }
                 let _ = flush_notices(front);
                 front.status_changed();
             }
@@ -360,17 +333,5 @@ impl TurnStart {
             outcome,
             &attempt,
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::goal_event;
-
-    #[test]
-    fn a_goal_notice_names_its_hook_event() {
-        assert_eq!(goal_event("goal completed: gate passed"), Some("GoalAchieved"));
-        assert_eq!(goal_event("approval needed (paused)"), Some("GoalPaused"));
-        assert_eq!(goal_event("action 2/8 recorded"), None);
     }
 }

@@ -294,11 +294,10 @@ fn parse_goal_start(words: &[String]) -> Result<GoalCommand, SlashCommandParseEr
 }
 
 /// The overnight-protocol footer appended to every recipe preset template: each
-/// iteration must leave a "what I did / what awaits your decision" record in the
-/// team inbox `digest` channel (the morning digest) and push any must-read
-/// finding to the user. Kept as a shared constant so the three presets stay in
-/// lockstep.
-const PRESET_OVERNIGHT_PROTOCOL: &str = "Overnight protocol: at the end of each iteration, record (a) what you did and (b) what is awaiting the user's decision via TeamInboxPost (channel: \"digest\", source: \"zo-loop\"). Push any finding the user must see verbatim to the user with send_to_user. These loops only propose: do not edit files — leave changes as proposals.";
+/// iteration ends with what it did and what awaits the user's decision, and
+/// pushes any must-read finding to the user. Kept as a shared constant so the
+/// three presets stay in lockstep.
+const PRESET_OVERNIGHT_PROTOCOL: &str = "Overnight protocol: end each iteration's answer with (a) what you did and (b) what is awaiting the user's decision. Push any finding the user must see verbatim to the user with send_to_user. These loops only propose: do not edit files — leave changes as proposals.";
 
 /// A `/loop` recipe preset: a curated recurring loop the user starts with a
 /// single alias (`/loop ci`, `/loop pr`, `/loop audit`). Each carries a default
@@ -337,9 +336,9 @@ impl LoopPreset {
     /// appended by [`Self::into_command`]).
     fn template_body(self) -> &'static str {
         match self {
-            Self::Ci => "Check the latest CI status with `gh run list` and `gh run view`. If a run failed, read the failing logs and diagnose the root cause. Do NOT write code fixes — write up the diagnosis and a proposed fix as a proposal and record it via TeamInboxPost (channel: \"digest\"). If CI is green, record a brief green note instead.",
-            Self::Pr => "Collect unanswered review comments on the open PRs with `gh api repos/{owner}/{repo}/pulls/<n>/comments` (resolve owner/repo from `gh repo view`). For each unresolved comment, draft a reply — do NOT post it. Record the drafts via TeamInboxPost (channel: \"digest\").",
-            Self::Audit => "Audit the workspace: gather cargo clippy/test signals, and scan for dead code, TODO/FIXME markers, and suspicious patterns. Record findings ordered by severity via TeamInboxPost (channel: \"digest\").",
+            Self::Ci => "Check the latest CI status with `gh run list` and `gh run view`. If a run failed, read the failing logs and diagnose the root cause. Do NOT write code fixes — write up the diagnosis and a proposed fix as a proposal. If CI is green, say so briefly instead.",
+            Self::Pr => "Collect unanswered review comments on the open PRs with `gh api repos/{owner}/{repo}/pulls/<n>/comments` (resolve owner/repo from `gh repo view`). For each unresolved comment, draft a reply — do NOT post it. Show the drafts.",
+            Self::Audit => "Audit the workspace: gather cargo clippy/test signals, and scan for dead code, TODO/FIXME markers, and suspicious patterns. List the findings by severity.",
         }
     }
 

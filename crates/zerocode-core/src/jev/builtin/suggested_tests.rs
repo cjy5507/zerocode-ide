@@ -1,7 +1,7 @@
 use super::*;
 use crate::jev::{
-    AGENT_TOOL, BROWSER, CLAIM, COMMAND_GUARD, CUSTOM_DECISIONS, DESKTOP, EMULATOR, FILE_PICK,
-    JEV_USES, PLACEMENT, PROJECT_RULES, ROUTING, project_rules,
+    AGENT_TOOL, BROWSER, CLAIM, COMMAND_GUARD, CUSTOM_DECISIONS, DESKTOP, EMULATOR, JEV_USES,
+    PLACEMENT, ZO_STEP_EFFORT,
 };
 use serde_json::json;
 
@@ -102,8 +102,8 @@ fn every_core_owned_registerable_event_offers_framed_owner_wording() {
             }
         }
     }
-    // 20 of the 26 registerable events have core-owned definitions; zo's CLI owns the rest.
-    assert_eq!(events, 20);
+    // 17 of the 21 registerable events have core-owned definitions; zo's CLI owns the rest.
+    assert_eq!(events, 17);
     assert_eq!(Suggestion::of(CUSTOM_DECISIONS.id, &[]), None);
 }
 
@@ -161,26 +161,21 @@ fn browser_desktop_and_phone_differ_in_what_each_answer_means() {
 
 #[test]
 fn a_repeated_question_never_asks_every_item_about_the_sample_item() {
-    for id in [CLAIM.id, FILE_PICK.id] {
-        let fields = owned(id);
-        let shipped = Suggestion {
-            questions: fields.clone(),
-            ..Suggestion::default()
-        };
-        // The shipped wording names one item (`{claim}`, `{file}`).
-        assert!(!shipped.fits(id, &fields), "{id}");
-        let suggestion = offered(id);
-        for (field, words) in fields.iter().zip(&suggestion.questions) {
-            assert_eq!(
-                (&words.id, words.question.contextual),
-                (&field.id, field.question.contextual)
-            );
-            if field.question.contextual {
-                assert!(
-                    text(&words.question.instructions).contains("`item_context`"),
-                    "{id}"
-                );
-            }
+    let fields = owned(CLAIM.id);
+    let shipped = Suggestion {
+        questions: fields.clone(),
+        ..Suggestion::default()
+    };
+    // The shipped wording names one item (`{claim}`).
+    assert!(!shipped.fits(CLAIM.id, &fields));
+    let suggestion = offered(CLAIM.id);
+    for (field, words) in fields.iter().zip(&suggestion.questions) {
+        assert_eq!(
+            (&words.id, words.question.contextual),
+            (&field.id, field.question.contextual)
+        );
+        if field.question.contextual {
+            assert!(text(&words.question.instructions).contains("`item_context`"));
         }
     }
 }
@@ -238,14 +233,14 @@ fn a_suggestion_that_no_longer_fits_its_event_is_not_offered() {
         "How much harm if done wrong?",
         &["Low", "High", "Critical"],
     )];
-    let mut scale = Suggestion::of(ROUTING.id, &levels).expect("a scale fits");
+    let mut scale = Suggestion::of(ZO_STEP_EFFORT.id, &levels).expect("a scale fits");
     scale.questions[0]
         .question
         .criteria
         .as_array_mut()
         .unwrap()
         .pop();
-    assert!(!scale.fits(ROUTING.id, &levels));
+    assert!(!scale.fits(ZO_STEP_EFFORT.id, &levels));
     // A dynamic event takes its options from the caller: no typed questions, a nonblank question.
     let mut common = offered(AGENT_TOOL.id);
     assert!(common.fits(AGENT_TOOL.id, &[]));
@@ -277,14 +272,14 @@ fn structured_owner_values_keep_their_json_shape_and_order() {
         &["Low", "Medium", "High", "Critical"],
     );
     let fields = vec![intent, brief, risk];
-    let suggestion = Suggestion::of(ROUTING.id, &fields).expect("a mixed shape still fits");
+    let suggestion = Suggestion::of(ZO_STEP_EFFORT.id, &fields).expect("a mixed shape still fits");
     let [intent, brief, risk] = &suggestion.questions[..] else {
         panic!("three questions");
     };
     assert_eq!(intent.question.criteria, fields[0].question.criteria);
     assert!(text(&intent.question.instructions).starts_with("Event: "));
     assert_eq!(brief.question.instructions, fields[1].question.instructions);
-    assert!(text(&risk.question.instructions).ends_with("it grants no permission."));
+    assert!(text(&risk.question.instructions).ends_with("it grants no tool or permission."));
     assert_eq!(
         risk.question.criteria,
         json!(["Low", "Medium", "High", "Critical"])
@@ -340,20 +335,4 @@ fn filled_suggestions_round_trip_through_storage_and_reach_the_request() {
             }
         }
     }
-}
-
-#[test]
-fn project_rules_suggest_the_owner_verdicts_and_evidence_sentence() {
-    let suggestion = offered(PROJECT_RULES.id);
-    let question = suggestion.question.as_deref().unwrap();
-    assert!(question.contains(project_rules::EVIDENCE_RULES));
-    assert!(question.chars().count() <= LEGACY_QUESTION_MAX);
-    let criteria = suggestion.criteria.as_deref().unwrap();
-    for (verdict, means) in project_rules::CRITERIA {
-        assert!(
-            criteria.contains(&format!("{verdict}: {means}")),
-            "{verdict}"
-        );
-    }
-    assert_ne!(Some(question), offered(AGENT_TOOL.id).question.as_deref());
 }

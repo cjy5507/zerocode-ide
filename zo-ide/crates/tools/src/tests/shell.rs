@@ -85,8 +85,8 @@ fn tool_context_built_inside_another_tests_cwd_window_leaves_the_window_alone() 
     let victim = thread::spawn(move || {
         let ctx = tool_context_outside_cwd_windows();
         built_tx.send(()).ok();
-        let task = ctx.tasks.create("probe", None);
-        let outcome = ctx.tasks.update(&task.task_id, "probe").map(|_| ());
+        let task = ctx.tasks.create_background_process("probe", None, None);
+        let outcome = ctx.tasks.append_output(&task.task_id, "probe");
         let _ = ctx.tasks.remove(&task.task_id);
         outcome
     });
@@ -255,125 +255,6 @@ fn bash_tool_surfaces_destructive_safety_warning() {
     let benign_output: serde_json::Value = serde_json::from_str(&benign).expect("json");
     assert!(benign_output.get("safetyWarning").is_none());
     let _ = fs::remove_dir_all(cwd);
-}
-
-#[test]
-fn audit_tool_summarizes_the_invocation_ledger() {
-    // WI-E2: the Audit tool turns the otherwise write-only shadow ledger into a
-    // readable rollup. Share one context so every dispatch lands in its ledger.
-    let ctx = crate::tests::tool_context_outside_cwd_windows();
-    // A succeeding read-only tool, then a dispatch that fails (unknown tool).
-    let _ = execute_tool(&ctx, "ToolSearch", &json!({ "query": "read" }));
-    let unknown = execute_tool(&ctx, "DefinitelyNotATool", &json!({}));
-    assert!(unknown.is_err(), "unknown tool should fail");
-
-    // run_audit reads the ledger before the current Audit call is recorded, so
-    // it sees the two prior invocations.
-    let out = execute_tool(&ctx, "Audit", &json!({})).expect("audit runs");
-    let summary: serde_json::Value = serde_json::from_str(&out).expect("audit json");
-
-    assert!(
-        summary["total"].as_u64().expect("total") >= 2,
-        "audit should count prior invocations, got {summary}"
-    );
-    assert!(
-        summary["failed"].as_u64().expect("failed") >= 1,
-        "the unknown-tool dispatch should show as failed, got {summary}"
-    );
-    assert!(
-        summary["succeeded"].as_u64().expect("succeeded") >= 1,
-        "the ToolSearch dispatch should show as succeeded, got {summary}"
-    );
-}
-
-#[test]
-fn bash_workspace_tests_are_blocked_when_branch_is_behind_main() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = temp_path("workspace-test-preflight");
-    let original_dir = std::env::current_dir().expect("cwd");
-    init_git_repo(&root);
-    run_git(&root, &["checkout", "-b", "feature/stale-tests"]);
-    run_git(&root, &["checkout", "main"]);
-    commit_file(
-        &root,
-        "hotfix.txt",
-        "fix from main\n",
-        "fix: unblock workspace tests",
-    );
-    run_git(&root, &["checkout", "feature/stale-tests"]);
-    std::env::set_current_dir(&root).expect("set cwd");
-
-    let output = run_tool(
-        "bash",
-        &json!({ "command": "cargo test --workspace --all-targets" }),
-    )
-    .expect("preflight should return structured output");
-    let output_json: serde_json::Value = serde_json::from_str(&output).expect("json");
-    assert_eq!(
-        output_json["returnCodeInterpretation"],
-        "preflight_blocked:branch_divergence"
-    );
-    assert!(output_json["stderr"]
-        .as_str()
-        .expect("stderr")
-        .contains("branch divergence detected before workspace tests"));
-    assert_eq!(
-        output_json["structuredContent"][0]["event"],
-        "branch.stale_against_main"
-    );
-    assert_eq!(
-        output_json["structuredContent"][0]["failureClass"],
-        "branch_divergence"
-    );
-    assert_eq!(
-        output_json["structuredContent"][0]["data"]["missingCommits"][0],
-        "fix: unblock workspace tests"
-    );
-
-    std::env::set_current_dir(&original_dir).expect("restore cwd");
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn bash_targeted_tests_skip_branch_preflight() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = temp_path("targeted-test-no-preflight");
-    let original_dir = std::env::current_dir().expect("cwd");
-    init_git_repo(&root);
-    run_git(&root, &["checkout", "-b", "feature/targeted-tests"]);
-    run_git(&root, &["checkout", "main"]);
-    commit_file(
-        &root,
-        "hotfix.txt",
-        "fix from main\n",
-        "fix: only broad tests should block",
-    );
-    run_git(&root, &["checkout", "feature/targeted-tests"]);
-
-    fs::create_dir_all(root.join(".zo")).expect("create sandbox config dir");
-    fs::write(
-        root.join(".zo").join("settings.json"),
-        r#"{"sandbox":{"enabled":false}}"#,
-    )
-    .expect("write sandbox settings");
-    let output = run_tool_in_cwd(
-        "bash",
-        &json!({ "command": "printf 'targeted ok'; cargo test -p runtime stale_branch" }),
-        &root,
-    )
-    .expect("targeted commands should still execute");
-    let output_json: serde_json::Value = serde_json::from_str(&output).expect("json");
-    assert_ne!(
-        output_json["returnCodeInterpretation"],
-        "preflight_blocked:branch_divergence"
-    );
-
-    std::env::set_current_dir(&original_dir).expect("restore cwd");
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

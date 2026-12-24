@@ -7,7 +7,7 @@
 use api::ProviderKind;
 
 use crate::model_router::{
-    EffortCeiling, ModelCapability, ModelDescriptor, ModelInventory, ModelSource, ModelStatus, ModelTier,
+    EffortCeiling, ModelCapability, ModelDescriptor, ModelInventory, ModelStatus, ModelTier,
     TiersProvenance,
 };
 
@@ -115,7 +115,6 @@ fn descriptor_for(id: &str, kind: ProviderKind) -> ModelDescriptor {
     let class = class_for_model(id);
     let (tiers, tiers_provenance) = tiers_for_model(id);
     let mut descriptor = ModelDescriptor::new(id, provider, family)
-        .source(ModelSource::EnabledBuiltinProvider)
         .class(class)
         .capabilities(capabilities_for_model(id))
         .tiers(tiers)
@@ -131,7 +130,6 @@ fn descriptor_for(id: &str, kind: ProviderKind) -> ModelDescriptor {
     }
     if id == "ollama" {
         descriptor = descriptor
-            .source(ModelSource::LocalProvider)
             .capabilities([ModelCapability::ToolUse]);
     }
     descriptor
@@ -141,7 +139,6 @@ fn descriptor_for_custom_model(provider: &str, id: &str) -> ModelDescriptor {
     let family = custom_family_for_model(provider, id);
     let (tiers, tiers_provenance) = custom_tiers_for_model(id);
     let mut descriptor = ModelDescriptor::new(id.to_string(), provider.to_string(), family)
-        .source(ModelSource::CustomProvider)
         .class(class_for_model(id))
         .capabilities(custom_capabilities_for_model(id))
         .tiers(tiers)
@@ -213,9 +210,9 @@ fn family_for_model(id: &str) -> &'static str {
 /// Deliberately left untouched by the Phase 8 provider-declared-class work:
 /// this string is a different axis from [`api::ModelClass`] (frontier/
 /// balanced/fast lineup POSITIONING, consumed by `tiers_for_model` via
-/// [`declared_tiers_for_model`]) — e.g. `claude-fable-5` gets `class_label()
-/// == "fable"` here regardless of whether its declared positioning is
-/// frontier or something else. Merging the two would conflate "which model
+/// [`declared_tiers_for_model`]) — e.g. `claude-fable-5` is `"fable"` here
+/// regardless of whether its declared positioning is frontier or something
+/// else. Merging the two would conflate "which model
 /// family/flavor is this" with "where did the provider rank it," which are
 /// orthogonal questions.
 fn class_for_model(id: &str) -> &'static str {
@@ -357,8 +354,8 @@ fn is_deep_flagship(id: &str, priors: &api::RouterPriors) -> bool {
 /// this keeps the capability axis in lockstep with [`declared_tiers_for_model`]'s
 /// tier axis: a model cannot end up with `ModelTier::Fast` but no
 /// `ModelCapability::Fast`, which would silently exclude it from the Fast
-/// role's `capability(Fast)+tier(Fast)` selector (the fan-out triage
-/// regression this fixes — see `tools::fanout::decompose_model`).
+/// role's `capability(Fast)+tier(Fast)` selector (the regression this fixes —
+/// see `tools::fast_model`).
 fn is_fast_capable(id: &str) -> bool {
     is_small_model(&id.to_ascii_lowercase())
         || matches!(api::declared_model_class(id), Some(api::ModelClass::Fast))
@@ -1016,7 +1013,7 @@ mod capability_table_tests {
         // but NOT `ModelCapability::Fast` (still gated on `is_small_model`) —
         // a split-brain that silently excluded it from the Fast role's
         // `capability(Fast)+tier(Fast)` selector (caught by
-        // `tools::fanout::decompose_model_follows_active_provider_not_hardcoded_haiku`,
+        // `tools::fast_model`'s `the_fast_tier_follows_the_sessions_provider_and_no_written_id`,
         // which regressed to `gpt-5.3-codex-spark` instead of picking the
         // newer, provider-declared-fast `gpt-5.6-luna`).
         assert!(capabilities_for_model("gpt-5.6-luna").contains(&ModelCapability::Fast));

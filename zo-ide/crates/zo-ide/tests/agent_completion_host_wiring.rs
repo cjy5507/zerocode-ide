@@ -2,8 +2,7 @@
 //!
 //! The behavioral delivery contract lives beside the pump. This test pins the
 //! deliberately tiny TUI integration separately so an idle completion cannot
-//! regress into a queue that nobody selects, and so future TUI refactors do not
-//! render the card without publishing it through the IDE turn frame.
+//! regress into a queue that nobody selects.
 
 #[test]
 fn interactive_tui_wakes_and_runs_agent_followups_through_a_normal_turn() {
@@ -29,9 +28,5 @@ fn interactive_tui_wakes_and_runs_agent_followups_through_a_normal_turn() {
     assert!(
         source.contains("followup.render_block(&turn_scaffold.ids)"),
         "the follow-up is not rendered with the existing AgentResult card"
-    );
-    assert!(
-        source.contains("turn_scaffold.publish(&agent_result)"),
-        "the AgentResult card bypasses the IDE turn-frame channel"
     );
 }

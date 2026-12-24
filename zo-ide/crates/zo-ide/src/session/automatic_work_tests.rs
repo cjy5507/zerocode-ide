@@ -46,7 +46,7 @@ impl World {
         let state = directory("state");
         let store = directory("workflows");
         let sessions = directory("sessions");
-        fs::write(home.join("settings.json"), r#"{"smart":{"autoClassifier":"off","orchestration":"model"}}"#).unwrap();
+        fs::write(home.join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#).unwrap();
         let values: Vec<(&str, OsString)> = vec![
             ("HOME", home.clone().into_os_string()),
             ("USERPROFILE", home.clone().into_os_string()),
@@ -59,7 +59,6 @@ impl World {
             ("ZO_TODO_STORE", state.join("todos.json").into_os_string()),
             ("ZO_SESSION_ROOT", sessions.into_os_string()),
             ("ZO_WORKFLOW_STORE", store.clone().into_os_string()),
-            ("ZO_TEAM_INBOX_STORE", state.join("inbox").into_os_string()),
             (tools::ARTIFACT_STORE_ENV, state.join("artifacts").into_os_string()),
             ("ANTHROPIC_BASE_URL", base_url.into()),
             ("ANTHROPIC_API_KEY", "test-dummy-key".into()),
@@ -78,7 +77,7 @@ impl World {
         keys.extend(values.iter().map(|(key, _)| OsString::from(key)));
         keys.extend([
             "ZO_HOME", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "XAI_API_KEY", "GOOGLE_API_KEY",
-            "GEMINI_API_KEY", "ZO_CUSTOM_PROVIDERS", "ZO_AUTO_VERIFY", "ZO_AUTO_VERIFY_CMD",
+            "GEMINI_API_KEY", "ZO_CUSTOM_PROVIDERS", "ZO_AUTO_VERIFY",
             "ZO_SUBAGENT_MODE", "TMUX", "TMUX_PANE",
         ].into_iter().map(OsString::from));
         let previous_env = keys.iter().map(|key| (key.clone(), std::env::var_os(key))).collect();
@@ -327,31 +326,69 @@ fn unknown_scheduled_outcome_blocks_future_automation_after_reload() {
     assert!(executor.block_on(provider.captured_requests()).is_empty());
 }
 
-fn session_with_recorded_edit(world: &World) -> (PlainSession, PathBuf) {
+/// `zo --resume <id> --loop-every 5m` on a conversation whose budget is spent
+/// starts a loop as `/loop 5m` does: its first run goes out.
+#[test]
+fn a_loop_from_the_command_line_renews_the_unattended_budget() {
+    if isolated_process("a_loop_from_the_command_line_renews_the_unattended_budget") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::ReadOnly);
+    session.autonomy.record_usage(u64::MAX, 1).unwrap();
+    assert!(session.autonomy.exhaustion().is_some());
+
+    let every = crate::autonomy::scheduler::Trigger::Every { seconds: 300 };
+    session.start_headless_loop(every, "look again".to_string(), Some(2), false).unwrap();
+    assert!(session.dispatch_loop_turn().unwrap().is_some(), "the loop ended before its first run");
+}
+
+/// The person's next message renews the budget unattended turns run on; a line
+/// the window opened a turn with does not.
+#[test]
+fn the_persons_next_message_renews_the_unattended_budget() {
+    if isolated_process("the_persons_next_message_renews_the_unattended_budget") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::ReadOnly);
+    session.autonomy.record_usage(u64::MAX, 1).unwrap();
+    assert!(session.autonomy.exhaustion().is_some());
+
+    session.mark_notice_turn();
+    executor.block_on(run_streaming_text_turn(&mut session)).unwrap();
+    assert!(session.autonomy.exhaustion().is_some(), "the window's line renewed the budget");
+
+    executor.block_on(run_streaming_text_turn(&mut session)).unwrap();
+    assert_eq!(session.autonomy.exhaustion(), None);
+}
+
+/// One turn of `messages` messages, recorded the way a turn is: the tools work
+/// inside an open checkpoint, which is then bound to the turn's messages.
+fn record_turn(session: &mut PlainSession, messages: u32, work: impl FnOnce(&tools::GlobalToolRegistry)) {
     use core_types::ContentBlock;
     use core_types::session::ConversationMessage;
+    let rt = session.runtime.try_runtime_mut().unwrap();
+    let from = u32::try_from(rt.session().messages.len()).unwrap();
+    rt.session_mut().push_message(ConversationMessage::user_text("change the file")).unwrap();
+    let registry = rt.tool_executor().tool_registry();
+    registry.context().begin_workspace_checkpoint(1);
+    work(registry);
+    registry.context().bind_workspace_checkpoint_message(from, from + messages);
+    registry.context().finish_workspace_checkpoint().unwrap();
+    rt.session_mut().push_message(ConversationMessage::assistant(vec![ContentBlock::Text { text: "changed".into() }])).unwrap();
+}
+
+/// A session whose first turn, of `messages` messages, changed one file.
+fn session_with_recorded_edit(world: &World, messages: u32) -> (PlainSession, PathBuf) {
     let mut session = world.open(PermissionMode::DangerFullAccess);
     let file = world.cwd.join("recovery.txt");
     fs::write(&file, "before").unwrap();
-    {
-        let rt = session.runtime.try_runtime_mut().unwrap();
-        rt.session_mut().push_message(ConversationMessage::user_text("change the file")).unwrap();
-        let context = rt.tool_executor().tool_registry().context();
-        let checkpoint_dir = world.cwd.join("recovery-checkpoints");
-        fs::create_dir_all(&checkpoint_dir).unwrap();
-        let checkpoint = tools::WorkspaceCheckpoint {
-            turn_index: 1, message_index: Some(0), message_end_index: Some(2),
-            files: vec![tools::WorkspaceCheckpointFile {
-                path: file.clone(),
-                before: tools::WorkspaceFileSnapshot { content: Some(b"before".to_vec()), skipped: None },
-                after: tools::WorkspaceFileSnapshot { content: Some(b"after".to_vec()), skipped: None },
-            }], ..Default::default()
-        };
-        fs::write(checkpoint_dir.join("checkpoint-00000000000000000001.json"), serde_json::to_vec(&checkpoint).unwrap()).unwrap();
-        fs::write(&file, "after").unwrap();
-        context.reset_workspace_checkpoint_session(Some(checkpoint_dir)).unwrap();
-        rt.session_mut().push_message(ConversationMessage::assistant(vec![ContentBlock::Text { text: "changed".into() }])).unwrap();
-    }
+    record_turn(&mut session, messages, |registry| {
+        registry.execute("edit_file", &json!({"path":file, "old_string":"before", "new_string":"after"})).unwrap();
+    });
     session.persist().unwrap();
     (session, file)
 }
@@ -363,7 +400,7 @@ fn conversation_recovery_uses_live_revision_and_guarded_files() {
     use zerocode_core::conversation_control::{Action, RestoreScope};
     let _lock = crate::test_env_lock();
     let world = World::new("http://127.0.0.1:1");
-    let (mut session, file) = session_with_recorded_edit(&world);
+    let (mut session, file) = session_with_recorded_edit(&world, 2);
     let id = session.handle.id.clone();
     let preview = session.conversation_action(&id, &Action::Preview { message_index: 0 }).unwrap().response;
     assert_eq!(preview["files_available"], true);
@@ -399,7 +436,7 @@ fn conversation_recovery_keeps_the_unselected_scope_and_retires_old_anchors() {
     let _lock = crate::test_env_lock();
     for scope in [RestoreScope::Conversation, RestoreScope::Files] {
         let world = World::new("http://127.0.0.1:1");
-        let (mut session, file) = session_with_recorded_edit(&world);
+        let (mut session, file) = session_with_recorded_edit(&world, 2);
         let id = session.handle.id.clone();
         let preview = session.conversation_action(&id, &Action::Preview { message_index: 0 }).unwrap().response;
         let action = Action::Restore { message_index: 0, revision: preview["revision"].as_str().unwrap().into(), scope };
@@ -410,8 +447,6 @@ fn conversation_recovery_keeps_the_unselected_scope_and_retires_old_anchors() {
         assert_eq!(saved.messages.iter().any(ConversationMessage::is_user_prompt), scope == RestoreScope::Files);
         assert!(session.conversation_action(&id, &action).is_err(), "the old preview cannot be replayed");
         if scope == RestoreScope::Conversation {
-            let retired: tools::WorkspaceCheckpoint = serde_json::from_slice(&fs::read(world.cwd.join("recovery-checkpoints/checkpoint-00000000000000000001.json")).unwrap()).unwrap();
-            assert_eq!(retired.message_index, None, "retired anchors stay retired after a restart");
             let rt = session.runtime.try_runtime_mut().unwrap();
             rt.session_mut().push_message(ConversationMessage::user_text("a new prompt at the reused index")).unwrap();
             assert!(rt.tool_executor().tool_registry().context().workspace_checkpoints().iter().all(|checkpoint| checkpoint.message_index.is_none()));
@@ -419,6 +454,47 @@ fn conversation_recovery_keeps_the_unselected_scope_and_retires_old_anchors() {
             assert_eq!(preview["files_available"], false, "discarded history must not be mistaken for this new prompt's edits");
         }
     }
+}
+
+#[test]
+fn conversation_recovery_offers_no_files_where_no_edit_was_recorded() {
+    use zerocode_core::conversation_control::{Action, RestoreScope};
+    let _lock = crate::test_env_lock();
+    let world = World::new("http://127.0.0.1:1");
+    let (mut session, file) = session_with_recorded_edit(&world, 2);
+    let id = session.handle.id.clone();
+    record_turn(&mut session, 2, |_| {});
+    let preview = session.conversation_action(&id, &Action::Preview { message_index: 2 }).unwrap().response;
+    assert_eq!(preview["conversation_available"], true);
+    assert_eq!(preview["files_available"], false);
+    assert_eq!(preview["file_problem"], "conversation-checkpoint-unmapped-no-edits");
+    let revision = preview["revision"].as_str().unwrap().to_string();
+    for scope in [RestoreScope::Files, RestoreScope::Both] {
+        let restore = Action::Restore { message_index: 2, revision: revision.clone(), scope };
+        assert!(session.conversation_action(&id, &restore).is_err(), "no file was put back, so nothing is \"restored\"");
+    }
+    assert_eq!(session.runtime.session().messages.len(), 4, "a refused restore keeps the conversation");
+    assert_eq!(fs::read_to_string(file).unwrap(), "after");
+}
+
+#[test]
+fn conversation_recovery_says_that_the_changes_of_a_shell_only_turn_stay() {
+    use zerocode_core::conversation_control::Action;
+    let _lock = crate::test_env_lock();
+    let world = World::new("http://127.0.0.1:1");
+    let (mut session, file) = session_with_recorded_edit(&world, 2);
+    let id = session.handle.id.clone();
+    let says_so = |session: &mut PlainSession, message_index| {
+        session.conversation_action(&id, &Action::Preview { message_index }).unwrap().response["files"]["incomplete_range"] == true
+    };
+    assert!(!says_so(&mut session, 0));
+    record_turn(&mut session, 2, |registry| registry.context().mark_workspace_checkpoint_incomplete());
+    assert!(says_so(&mut session, 0), "the range runs past the shell's turn");
+    record_turn(&mut session, 2, |registry| {
+        registry.execute("edit_file", &json!({"path":file, "old_string":"after", "new_string":"later"})).unwrap();
+    });
+    assert!(says_so(&mut session, 2), "the range starts at the shell's turn, which has no checkpoint");
+    assert!(!says_so(&mut session, 4), "the range starts after the shell's turn");
 }
 
 #[test]
@@ -449,16 +525,10 @@ fn conversation_recovery_does_not_split_a_steered_file_checkpoint() {
     use zerocode_core::conversation_control::{Action, RestoreScope};
     let _lock = crate::test_env_lock();
     let world = World::new("http://127.0.0.1:1");
-    let (mut session, file) = session_with_recorded_edit(&world);
+    let (mut session, file) = session_with_recorded_edit(&world, 3);
     let id = session.handle.id.clone();
-    let folder = world.cwd.join("recovery-checkpoints");
-    let path = folder.join("checkpoint-00000000000000000001.json");
-    let mut checkpoint: tools::WorkspaceCheckpoint = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    checkpoint.message_end_index = Some(3);
-    fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
-    let rt = session.runtime.try_runtime_mut().unwrap();
-    rt.session_mut().push_message(ConversationMessage::user_text("a steer inside the same model turn")).unwrap();
-    rt.tool_executor().tool_registry().context().reset_workspace_checkpoint_session(Some(folder)).unwrap();
+    session.runtime.try_runtime_mut().unwrap().session_mut()
+        .push_message(ConversationMessage::user_text("a steer inside the same model turn")).unwrap();
     let preview = session.conversation_action(&id, &Action::Preview { message_index: 2 }).unwrap().response;
     assert_eq!(preview["conversation_available"], true);
     assert_eq!(preview["files_available"], false);
@@ -469,8 +539,8 @@ fn conversation_recovery_does_not_split_a_steered_file_checkpoint() {
     assert_eq!(outcome.response["kind"], "restored");
     assert_eq!(session.runtime.session().messages.len(), 2);
     assert_eq!(fs::read_to_string(file).unwrap(), "after");
-    let retired: tools::WorkspaceCheckpoint = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!((retired.message_index, retired.message_end_index), (None, None));
+    let retired = session.runtime.tool_executor().tool_registry().context().workspace_checkpoints();
+    assert_eq!((retired[0].message_index, retired[0].message_end_index), (None, None));
 }
 
 #[test]
@@ -480,7 +550,7 @@ fn conversation_legacy_rewind_retires_the_same_message_anchors() {
     use zerocode_core::conversation_control::Action;
     let _lock = crate::test_env_lock();
     let world = World::new("http://127.0.0.1:1");
-    let (mut session, file) = session_with_recorded_edit(&world);
+    let (mut session, file) = session_with_recorded_edit(&world, 2);
     assert!(matches!(session.rewind_last_turn().unwrap(), RewindTurn::Removed(2)));
     session.runtime.try_runtime_mut().unwrap().session_mut()
         .push_message(ConversationMessage::user_text("new request at the old index")).unwrap();

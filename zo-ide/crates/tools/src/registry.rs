@@ -21,18 +21,15 @@ use serde_json::Value;
 use core_types::tool_names::CoreTool;
 
 use crate::aliases::{normalize_tool_name, permission_mode_from_plugin, TOOL_NAME_ALIASES};
-use crate::context::{disabled_tool_error, ToolContext, TOOL_TOGGLE_DENIAL_REASON};
+use crate::context::{disabled_tool_error, ToolContext};
 use crate::dispatch::{
-    enforce_permission_check, finish_successful_tool_output, from_value,
+    finish_successful_tool_output, from_value, maybe_enforce_permission_check,
     to_pretty_json,
 };
 use crate::error::ToolError;
-use crate::gateway::{
-    self, failed_result, successful_result, toggle_denied_decision, ToolFamily, ToolResultMetadata,
-};
 use crate::{
-    bash_tools, codegraph_tools, file_tools, mcp_tools, misc_tools, plan_mode_v2, task_tools,
-    team_tools, web_tools, workflow_tools, worktree_tools,
+    bash_tools, cron_tools, file_tools, misc_tools, plan_mode_v2, task_tools,
+    web_tools, workflow_tools, worktree_tools,
 };
 
 pub use misc_tools::ToolSearchOutput;
@@ -241,20 +238,19 @@ type ToolSpecFactory = fn() -> Vec<ToolSpec>;
 
 /// Builtin tool families advertised on the wire for every request — the core
 /// set that covers ordinary coding work (read/edit/run/search, delegation,
-/// planning, task tracking, web, MCP).
+/// planning, task tracking).
 const CORE_TOOL_SPEC_FACTORIES: &[ToolSpecFactory] = &[
     bash_tools::tool_specs,
     file_tools::tool_specs,
     task_tools::tool_specs,
-    mcp_tools::tool_specs,
     misc_tools::tool_specs,
     plan_mode_v2::tool_specs,
 ];
 
 /// Builtin tool families kept out of the per-request wire advertisement and
 /// surfaced on demand through `ToolSearch` instead — capabilities a typical
-/// turn does not need (codegraph, git worktrees, workflow runs, team ledger,
-/// cron, web, image generation). They stay registered and
+/// turn does not need (git worktrees, workflow runs, cron,
+/// web, image generation). They stay registered and
 /// fully executable (execution resolves by name, not by advertisement);
 /// deferral only drops their schemas from the cached prefix so a simple task
 /// does not pay for tools it will not use.
@@ -262,10 +258,9 @@ const DEFERRED_TOOL_SPEC_FACTORIES: &[ToolSpecFactory] = &[
     crate::image_tools::tool_specs,
     crate::computer_tools::tool_specs,
     crate::artifact_tools::tool_specs,
-    codegraph_tools::tool_specs,
     worktree_tools::tool_specs,
     workflow_tools::tool_specs,
-    team_tools::tool_specs,
+    cron_tools::tool_specs,
     web_tools::tool_specs,
 ];
 
@@ -295,14 +290,6 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     // 2.1.318's `AskUserQuestion`, codex-cli 0.166.0's `request_user_input`
     // (`tests/fixtures/wire-tools/`) — and a deferred question costs a
     // `ToolSearch` turn at the moment a person waits on it.
-    // A worktree-local SETTINGS pair, not the in-turn plan flow: the user
-    // enters plan mode with Shift+Tab or `/plan`, and the model submits a plan
-    // with `ExitPlanModeV2` (deferred below since t-2903, still reachable by
-    // name and through `CapabilityInvoke`). Deferring them also removed the
-    // last thing that moved the wire mid-session — both were dropped from the
-    // advertisement whenever plan mode was selected.
-    "EnterPlanMode",
-    "ExitPlanMode",
     // ── t-2903: `Agent` back on the wire, `ExitPlanModeV2` off it ──────────
     //
     // Axis K of `docs/analysis/zo-agent-parity-20260906.md`: with every
@@ -338,25 +325,20 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     //
     // Plan submission loses nothing: `execute` resolves the name whether or
     // not it is advertised, `CapabilityInvoke` carries it for strict
-    // providers, the manifest hook names it, the `ExitPlanMode` denial points
-    // at it, and the TUI's plan screen reads the effective name. Reversible in
+    // providers, the manifest hook names it, Claude Code's `ExitPlanMode` runs
+    // it, and the TUI's plan screen reads the effective name. Reversible in
     // one word: `ZO_WIRE_TOOLS=ExitPlanModeV2`.
     "ExitPlanModeV2",
     // task_tools: cross-session task ledger — TodoWrite stays.
-    "TaskGet",
     "TaskList",
     "TaskOutput",
     "TaskStop",
-    "TaskUpdate",
     // misc_tools: orchestration / scheduling / diagnostics a plain coding
     // turn does not need.
-    "Audit",
     "Brief",
     "Config",
-    "Council",
-    // The roster answer, deferred on the same trade as the two tools it sits
-    // beside: it is only reached once delegation is already in play, and the
-    // wire is FULL — twelve schemas is the r49 ceiling and all twelve are
+    // The roster answer is only reached once delegation is already in play, and
+    // the wire is FULL — twelve schemas is the r49 ceiling and all twelve are
     // pinned coding affordances. Its name says what it does, so the manifest
     // line below is the whole promise it needs; `ZO_WIRE_TOOLS=ListAgents`
     // advertises it for a session that would rather pay the tokens.
@@ -413,14 +395,12 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     //   send_to_user          165   pushes a file/message to the person
     //   read_image             70   reads an image file
     //
-    // None of them is pinned to the wire by a contract (checked against
-    // `selecting_plan_does_not_move_the_wire`, which is why `ExitPlanModeV2`
-    // is NOT here, and against the wire assertions in this file). Every place
-    // that names them names them in TEXT the model is already reading — a
-    // truncation notice, a compaction continuation, a prompt section — and
-    // `execute` resolves any registered spec by name whether or not it was
-    // advertised, so a blind call still runs; a name the model cannot place
-    // gets `unknown_tool_error`'s "load it with ToolSearch first".
+    // None of them is pinned to the wire by a contract (checked against the
+    // wire assertions in this file). Every place that names them names them in
+    // TEXT the model is already reading — a truncation notice, a compaction
+    // continuation, a prompt section — and `execute` resolves any registered
+    // spec by name whether or not it was advertised, so a blind call still
+    // runs; a name no tool has gets the nearest ones from `unknown_tool_error`.
     //
     // `retrieve_tool_output` and `session_recall` carry manifest hooks below,
     // because they are the two whose name alone does not say what they undo.
@@ -486,7 +466,7 @@ pub(crate) fn is_deferred_tool(name: &str) -> bool {
 /// it (t-146919 `v2-rest/real-run/`). Only such a session is sent it.
 pub const ADVISOR_HOOK: &str = "The person set an advisor model: before committing to a non-trivial or unfamiliar design, \
      touching hidden state transitions, finalizing risky/multi-file changes, or when stuck after an approach fails, \
-     run CapabilityInvoke({name:\"Advisor\",input:{}}) — a stronger model reads this whole conversation and advises on \
+     run CapabilityInvoke({name:\"Advisor\",input:{}}) — the advisor model reads this whole conversation and advises on \
      non-breaking UX/DX/AX tradeoffs and proven patterns. \
      Skip it for simple lookups, status checks, or single-command verifications.";
 
@@ -692,25 +672,13 @@ const DEFERRED_TOOL_HOOKS: &[(&str, &str)] = &[
         "Persist Python across calls/compaction; zo.spawn/result handles agents, zo.skill assets, \
          and zo.history transcript search.",
     ),
-    (
-        "Council",
-        "Compare anonymized answers for agreement or honest ties.",
-    ),
     // Twelve characters, because the tool bucket had five tokens of head
     // left under its r49 line when this seat landed (2,005 of 2,010) and the
     // manifest is billed there; the schema behind the door says the rest.
     ("Jev", "typed judge"),
     (
-        "find_symbol",
-        "find_symbol/find_references/file_outline: structure grep lacks.",
-    ),
-    (
         "WebSearch",
         "WebSearch/WebFetch: stale or external facts.",
-    ),
-    (
-        "TeamCreate",
-        "Track team tasks/inbox without launching agents.",
     ),
     (
         "SkillDistill",
@@ -1259,8 +1227,6 @@ impl GlobalToolRegistry {
     pub fn toggleable_tools(&self) -> Vec<ToggleableTool> {
         let builtin = mvp_tool_specs()
             .iter()
-            .filter(|spec| spec.name != "LSP" || !self.context.lsp.is_empty())
-            .filter(|spec| !is_agent_only_tool(spec.name))
             .map(|spec| ToggleableTool {
                 name: spec.name.to_string(),
                 description: Some(spec.description.to_string()),
@@ -1358,7 +1324,7 @@ impl GlobalToolRegistry {
 
     /// Full definition (description + input schema) for one registered tool,
     /// searched across builtin, runtime (MCP), and plugin tools. `None` for
-    /// unknown or agent-only names.
+    /// unknown names.
     fn definition_for_name(&self, name: &str) -> Option<api::ToolDefinition> {
         let handler = crate::aliases::canonical_tool_name(name);
         if let Some(spec) = self
@@ -1421,7 +1387,7 @@ impl GlobalToolRegistry {
     }
 
     /// Execute a registered graph for the session scheduler, preserving the
-    /// same gates and audit while returning machine-readable, undigested JSON.
+    /// same gates while returning machine-readable, undigested JSON.
     pub fn execute_workflow_for_host(&self, input: &Value) -> Result<String, ToolError> {
         let Some(enforcer) = &self.enforcer else {
             return Err(ToolError::Execution("scheduled workflow requires the live permission policy".to_string()));
@@ -1438,10 +1404,8 @@ impl GlobalToolRegistry {
         self.execute_result_inner(name, input, false)
     }
 
-    // The linear order of toggle, agent-only, plan-mode, builtin, and plugin
-    // gates is security-significant; splitting it would hide early-return
-    // precedence merely to meet a line-count heuristic.
-    #[allow(clippy::too_many_lines)]
+    // The linear order of toggle, builtin, and plugin gates is
+    // security-significant.
     fn execute_result_inner(&self, name: &str, input: &Value, host_raw: bool) -> Result<runtime::ToolExecutionResult, ToolError> {
         // Accept PascalCase (`Read`, `Write`, ...) and short forms (`read`)
         // by resolving to the canonical handler name before lookup/dispatch.
@@ -1458,68 +1422,10 @@ impl GlobalToolRegistry {
             return self.execute_result(&call.name, &inner_input);
         }
         if self.is_tool_disabled(canonical_ref) {
-            let invocation =
-                gateway::begin_tool_invocation(name, canonical_ref, input, self.enforcer.as_ref());
-            let error = disabled_tool_error(canonical_ref);
-            self.context.record_tool_invocation(
-                invocation
-                    .with_policy_decision(toggle_denied_decision(TOOL_TOGGLE_DENIAL_REASON))
-                    .finish(failed_result(&error), gateway::epoch_millis_now()),
-            );
-            return Err(error);
-        }
-        // Agent-only tools are never runnable through this registry (the main /
-        // headless / serve session). `InstrumentLog` is hidden from advertisement
-        // and search, but a model could still emit the name out-of-band; running
-        // it here would stage a probe in a context that has NO revert lifecycle —
-        // leaking the marker AND (via the auto-format guard) suppressing
-        // formatting session-wide. The debugger sub-agent reaches it through
-        // `execute_tool_with_context` directly, not this path, so it is unaffected.
-        if is_agent_only_tool(canonical_ref) {
-            return Err(ToolError::NotFound(name.to_owned()));
-        }
-        // Authoritative plan gate. When the user has explicitly selected Plan the
-        // toggle tools are dropped from advertisement (`builtin_tool_specs`), but a
-        // stale or in-flight tool call the model already emitted can still arrive.
-        // Intercept it here — ahead of the generic `WorkspaceWrite` dispatch — so
-        // the deterministic write denial cannot recur turn after turn:
-        //   * `EnterPlanMode`: already in Plan, so treat as an idempotent no-op
-        //     success. No file is written and no permission mode is touched.
-        //   * legacy `ExitPlanMode`: the model must not be able to restore write
-        //     access. Fail with a clear user-controlled-mode message; the user
-        //     leaves Plan only via Shift+Tab or `/plan off`. Settings are untouched.
-        // `ExitPlanModeV2` is intentionally excluded — it stays runnable (by
-        // name or through `CapabilityInvoke`; it left the wire in t-2903) so
-        // the model can submit a plan for approval.
-        if self.context.plan_selected() && is_plan_reentry_tool(canonical_ref) {
-            let invocation =
-                gateway::begin_tool_invocation(name, canonical_ref, input, self.enforcer.as_ref())
-                    .with_family(ToolFamily::PlanMode);
-            if canonical_ref == "EnterPlanMode" {
-                let metadata = ToolResultMetadata {
-                    output_chars: PLAN_ALREADY_ACTIVE_MESSAGE.chars().count(),
-                    returned_chars: PLAN_ALREADY_ACTIVE_MESSAGE.chars().count(),
-                    truncated: false,
-                    artifact: None,
-                };
-                self.context.record_tool_invocation(
-                    invocation.finish(successful_result(metadata), gateway::epoch_millis_now()),
-                );
-                return Ok(PLAN_ALREADY_ACTIVE_MESSAGE.to_owned().into());
-            }
-            let error = ToolError::PermissionDenied {
-                tool: canonical_ref.to_owned(),
-                reason: PLAN_EXIT_USER_CONTROLLED_MESSAGE.to_owned(),
-            };
-            self.context
-                .record_tool_invocation(invocation.finish(
-                    failed_result(&error),
-                    gateway::epoch_millis_now(),
-                ));
-            return Err(error);
+            return Err(disabled_tool_error(canonical_ref));
         }
         if canonical_ref == "ToolSearch" {
-            return self.execute_tool_search(name, input).map(runtime::ToolExecutionResult::from);
+            return self.execute_tool_search(input).map(runtime::ToolExecutionResult::from);
         }
         if mvp_tool_specs()
             .iter()
@@ -1550,77 +1456,23 @@ impl GlobalToolRegistry {
                 None,
             ));
         };
-        let invocation =
-            gateway::begin_tool_invocation(name, canonical_ref, input, self.enforcer.as_ref())
-                .with_family(ToolFamily::Plugin);
-        if let Some(enforcer) = self.enforcer.as_ref() {
-            if let Err(error) = enforce_permission_check(enforcer, canonical_ref, input) {
-                self.context.record_tool_invocation(
-                    invocation.finish(failed_result(&error), gateway::epoch_millis_now()),
-                );
-                return Err(error);
-            }
-        }
-        match plugin_tool.execute(input) {
-            Ok(output) => {
-                let metadata = ToolResultMetadata {
-                    output_chars: output.chars().count(),
-                    returned_chars: output.chars().count(),
-                    truncated: false,
-                    artifact: None,
-                };
-                self.context.record_tool_invocation(
-                    invocation.finish(successful_result(metadata), gateway::epoch_millis_now()),
-                );
-                Ok(output.into())
-            }
-            Err(error) => {
-                // This branch never enters `dispatch_tool_inner`, so it applies
-                // the error cap itself. A plugin's stderr rides this string up
-                // to `MAX_PLUGIN_OUTPUT_BYTES` (1 MiB), and an error result is
-                // exempt from historical wire compression, so uncapped it would
-                // sit at full size in every later request.
-                let error =
-                    crate::dispatch::bound_tool_error(ToolError::Execution(error.to_string()), None);
-                self.context.record_tool_invocation(
-                    invocation.finish(failed_result(&error), gateway::epoch_millis_now()),
-                );
-                Err(error)
-            }
-        }
+        maybe_enforce_permission_check(self.enforcer.as_ref(), canonical_ref, input)?;
+        plugin_tool.execute(input).map(runtime::ToolExecutionResult::from).map_err(|error| {
+            // This branch never enters `dispatch_tool_inner`, so it applies
+            // the error cap itself. A plugin's stderr rides this string up
+            // to `MAX_PLUGIN_OUTPUT_BYTES` (1 MiB), and an error result is
+            // exempt from historical wire compression, so uncapped it would
+            // sit at full size in every later request.
+            crate::dispatch::bound_tool_error(ToolError::Execution(error.to_string()), None)
+        })
     }
 
-    fn execute_tool_search(&self, name: &str, input: &Value) -> Result<String, ToolError> {
-        let invocation =
-            gateway::begin_tool_invocation(name, "ToolSearch", input, self.enforcer.as_ref());
-        if let Some(enforcer) = self.enforcer.as_ref() {
-            if let Err(error) = enforce_permission_check(enforcer, "ToolSearch", input) {
-                self.context.record_tool_invocation(
-                    invocation.finish(failed_result(&error), gateway::epoch_millis_now()),
-                );
-                return Err(error);
-            }
-        }
-        let raw = match from_value::<misc_tools::ToolSearchInput>(input).and_then(|input| {
-            to_pretty_json(self.search(&input.query, input.max_results.unwrap_or(5), None, None))
-        }) {
-            Ok(raw) => raw,
-            Err(error) => {
-                self.context.record_tool_invocation(
-                    invocation.finish(failed_result(&error), gateway::epoch_millis_now()),
-                );
-                return Err(error);
-            }
-        };
-
-        Ok(finish_successful_tool_output(
-            &self.context,
-            invocation,
-            "ToolSearch",
-            input,
-            raw,
-            None,
-        ))
+    fn execute_tool_search(&self, input: &Value) -> Result<String, ToolError> {
+        maybe_enforce_permission_check(self.enforcer.as_ref(), "ToolSearch", input)?;
+        let asked = from_value::<misc_tools::ToolSearchInput>(input)?;
+        let raw =
+            to_pretty_json(self.search(&asked.query, asked.max_results.unwrap_or(5), None, None))?;
+        Ok(finish_successful_tool_output(&self.context, "ToolSearch", input, raw, None))
     }
 
     pub(crate) fn searchable_tool_specs(&self) -> Vec<SearchableToolSpec> {
@@ -1681,25 +1533,14 @@ impl GlobalToolRegistry {
     }
 
     fn builtin_tool_specs(&self) -> Vec<ToolSpec> {
-        // While the user has explicitly selected Plan the session is read-only,
-        // so advertising the write-gated plan-toggle tools (`EnterPlanMode` /
-        // legacy `ExitPlanMode`) only lets the model re-request a mode it is
-        // already in and hit the deterministic WorkspaceWrite denial every turn.
-        // Drive their visibility from the authoritative plan flag, not a prompt
-        // hint. `ExitPlanModeV2` (ReadOnly plan submission) is deferred like
-        // everything else that is not the coding core, and stays reachable.
-        let plan_selected = self.context.plan_selected();
         let imagegen_available = self
             .context
             .active_model()
             .is_some_and(|model| crate::image_tools::supports_model(&model));
         mvp_tool_specs()
             .iter()
-            .filter(|spec| spec.name != "LSP" || !self.context.lsp.is_empty())
             .filter(|spec| spec.name != "imagegen" || imagegen_available)
-            .filter(|spec| !is_agent_only_tool(spec.name))
             .filter(|spec| !self.is_tool_disabled(spec.name))
-            .filter(|spec| !plan_selected || !is_plan_reentry_tool(spec.name))
             // Only a session built with an advisor model offers `Advisor`; a
             // call by name still runs, and answers that advice is off.
             .filter(|spec| spec.name != core_types::tool_names::ADVISOR || self.context.advisor_offered())
@@ -1728,11 +1569,12 @@ impl GlobalToolRegistry {
 
 /// Compose the human/model-readable body of an "unsupported tool" error:
 /// the offending name, up to two nearest registered names (only when close
-/// enough to be a real typo — never a noise guess), and the always-present
-/// deferred-tool hint. Rendered through [`ToolError::NotFound`]'s
+/// enough to be a real typo — never a noise guess), and, always, where a name
+/// that is in no prompt is found: a deferred tool runs by its name and never
+/// comes here. Rendered through [`ToolError::NotFound`]'s
 /// `"unsupported tool: {0}"` shell, so the full line reads e.g.
-/// `unsupported tool: reed — did you mean `Read`? If this is a deferred tool,
-/// load it with ToolSearch first (query "select:<Name>").`
+/// `unsupported tool: reed — did you mean `Read`? For an MCP or plugin tool,
+/// find its name with ToolSearch.`
 fn unknown_tool_message(name: &str, candidates: &[String]) -> String {
     use std::fmt::Write as _;
 
@@ -1756,9 +1598,7 @@ fn unknown_tool_message(name: &str, candidates: &[String]) -> String {
             let _ = write!(message, " — did you mean `{first}` or `{second}`?");
         }
     }
-    message.push_str(
-        " If this is a deferred tool, load it with ToolSearch first (query \"select:<Name>\").",
-    );
+    message.push_str(" For an MCP or plugin tool, find its name with ToolSearch.");
     message
 }
 
@@ -1793,29 +1633,6 @@ fn closest_tool_names(name: &str, candidates: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Tools that exist for sub-agents only and must never be surfaced to the
-/// main (interactive / headless / serve) session through this registry —
-/// neither advertised ([`GlobalToolRegistry::definitions`]) nor discoverable
-/// ([`GlobalToolRegistry::search`]).
-///
-/// `InstrumentLog` inserts auto-reverted debug probes whose cleanup is bound to
-/// a sub-agent's run lifecycle (`SubagentToolExecutor::revert_probes`, drained
-/// at completion). The main session has no such boundary, so offering it there
-/// would leak `/*ZO_PROBE*/` markers into the user's files. Sub-agents reach
-/// it via their own explicit allow-list path (`tool_specs_for_allowed_tools` +
-/// `execute_tool_with_context`), which does not go through `builtin_tool_specs`
-/// or this registry's [`GlobalToolRegistry::execute`], so the debugger is
-/// unaffected. [`GlobalToolRegistry::execute`] additionally REJECTS these names
-/// so an out-of-band call from the main session cannot run them.
-///
-/// `DebugHypothesis` is hidden for the same reason of scope, not safety: it is a
-/// debugger sub-agent's per-run hypothesis ledger (paired with `InstrumentLog`),
-/// meaningless to the main interactive session, which has no debugging run to
-/// track. Same policy as `InstrumentLog` keeps debug-mode tooling sub-agent-only.
-fn is_agent_only_tool(name: &str) -> bool {
-    matches!(name, "InstrumentLog" | "DebugHypothesis")
-}
-
 /// Legacy tool aliases kept registered and executable for backward
 /// compatibility (`execute`, `CapabilityInvoke`, `definition_for_name`,
 /// `--allowedTools`, permission rules) while advertising only canonical
@@ -1824,29 +1641,6 @@ fn is_agent_only_tool(name: &str) -> bool {
 pub fn is_hidden_legacy_alias(name: &str) -> bool {
     matches!(name, "SendUserMessage" | "Brief")
 }
-
-/// The write-gated plan-*toggle* tools. While the user has explicitly selected
-/// Plan the session is already read-only Plan, so these only let the model
-/// re-request the mode it is in — `EnterPlanMode` re-enters, legacy
-/// `ExitPlanMode` would try to leave. Both are dropped from the wire and
-/// handled specially in [`GlobalToolRegistry::execute`] under an active plan.
-/// `ExitPlanModeV2` (the read-only plan-submission tool) is deliberately not
-/// listed: it stays reachable so the model can present a plan for approval.
-fn is_plan_reentry_tool(name: &str) -> bool {
-    matches!(name, "EnterPlanMode" | "ExitPlanMode")
-}
-
-/// Returned for a stale `EnterPlanMode` call while the user has already selected
-/// Plan: an idempotent no-op success so the model observes the mode it asked for
-/// without triggering the write path.
-const PLAN_ALREADY_ACTIVE_MESSAGE: &str =
-    "Plan mode is already active (selected by the user). No change was made.";
-
-/// Denial reason for a stale legacy `ExitPlanMode` call under user-selected
-/// Plan: the model cannot restore write access; only the user leaves Plan.
-const PLAN_EXIT_USER_CONTROLLED_MESSAGE: &str =
-    "Plan mode is controlled by the user and cannot be exited by a tool call. \
-The user leaves plan mode with Shift+Tab or `/plan off`.";
 
 #[cfg(test)]
 mod tests {
@@ -1858,7 +1652,6 @@ mod tests {
         deferred_tool_manifest_section, deferred_tool_manifest_section_for, deferred_tool_names,
         prompt_names_advisor, GlobalToolRegistry, ToolReach, ADVISOR_HOOK, DEFERRED_TOOL_HOOKS,
     };
-    use crate::ToolPolicyDecision;
     use core_types::tool_names::CoreTool;
     use plugins::{PluginTool, PluginToolDefinition, PluginToolPermission};
     use runtime::{permission_enforcer::PermissionEnforcer, PermissionMode, PermissionPolicy};
@@ -2009,11 +1802,9 @@ mod tests {
             "WorkflowLibrary",
             "WorkflowRuns",
             "WorkflowSkillProject",
-            "TeamInboxPost",
             "CronCreate",
             "WebSearch",
             "TaskList",
-            "Council",
             "NotebookEdit",
             "MultiEdit",
         ] {
@@ -2028,8 +1819,8 @@ mod tests {
         }
 
         // The lean coding core stays advertised regardless. This is the full
-        // intended wire set (plus LSP when a server is registered) — if it
-        // grows, that is a deliberate prefix-cost decision, not drift.
+        // intended wire set — if it grows, that is a deliberate prefix-cost
+        // decision, not drift.
         // Under the names a model is shown (`core_types::tool_names`);
         // `MultiEdit`, which neither measured CLI offers, is deferred above.
         for tool in CoreTool::ALL.into_iter().filter(|tool| *tool != CoreTool::MultiEdit) {
@@ -2071,8 +1862,7 @@ mod tests {
         ] {
             assert!(wire.contains(core), "{core} must stay on the wire");
         }
-        // r49 closes the default wire at twelve schemas. Dynamic LSP schemas
-        // are registered separately; this builtin registry has none.
+        // r49 closes the default wire at twelve schemas.
         assert!(
             wire.len() <= 12,
             "wire advertisement crept past the lean core ({} tools): {wire:?}",
@@ -2099,7 +1889,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = wire(&registry);
-        for query in ["select:Workflow", "select:REPL,LSP", "worktree", "cron schedule"] {
+        for query in ["select:Workflow", "select:REPL", "worktree", "cron schedule"] {
             let found = registry.search(query, 10, None, None);
             assert!(
                 !found.schemas.is_empty(),
@@ -2153,13 +1943,7 @@ mod tests {
         let hooks: std::collections::BTreeMap<&str, &str> =
             DEFERRED_TOOL_HOOKS.iter().copied().collect();
         for (anchor, clues) in [
-            ("Council", &["anonymized", "tie"][..]),
-            (
-                "find_symbol",
-                &["find_references", "file_outline", "grep"][..],
-            ),
             ("WebSearch", &["WebFetch", "stale"][..]),
-            ("TeamCreate", &["team tasks", "inbox", "without launching"][..]),
             ("SkillDistill", &["repeatable", "proposed", "skill"][..]),
             ("SkillReview", &["approve", "discard", "active"][..]),
         ] {
@@ -2337,8 +2121,21 @@ mod tests {
             .expect("empty registry");
         let resolvable = registry.resolvable_tool_names();
         for name in [
+            "Audit",
+            "Council",
+            "CronRunDue",
+            "DebugHypothesis",
+            "EnterPlanMode",
+            "file_outline",
+            "find_references",
+            "find_symbol",
+            "impact",
+            "InstrumentLog",
+            "LSP",
             "MCPTool",
             "TaskCreate",
+            "TaskGet",
+            "TaskUpdate",
             "RunTaskPacket",
             "Monitor",
             "SyntheticOutput",
@@ -2436,45 +2233,6 @@ mod tests {
     }
 
     #[test]
-    fn instrument_log_is_hidden_from_the_main_session() {
-        // Agent-only: it exists as a builtin spec (so dispatch and sub-agents
-        // can resolve it) but must never be advertised to or discoverable by the
-        // main session — there is no run boundary to auto-revert its probes.
-        assert!(
-            super::mvp_tool_specs()
-                .iter()
-                .any(|s| s.name == "InstrumentLog"),
-            "InstrumentLog must exist as a builtin spec",
-        );
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-        assert!(
-            !registry
-                .definitions(None)
-                .iter()
-                .any(|t| t.name == "InstrumentLog"),
-            "InstrumentLog must not be advertised to the main session",
-        );
-        assert!(
-            !registry
-                .searchable_tool_specs()
-                .iter()
-                .any(|t| t.name == "InstrumentLog"),
-            "InstrumentLog must not be discoverable via search",
-        );
-        // And it is not RUNNABLE through the registry: an out-of-band call (a
-        // hallucinated name) is rejected before dispatch, so the main session can
-        // never stage a probe it has no lifecycle to revert.
-        let result = registry.execute(
-            "InstrumentLog",
-            &json!({ "path": "x.rs", "anchor": "a", "statement": "b" }),
-        );
-        assert!(
-            matches!(result, Err(super::ToolError::NotFound(_))),
-            "main-session InstrumentLog must be rejected, got: {result:?}",
-        );
-    }
-
-    #[test]
     fn normalize_allowed_tools_accepts_claude_code_permission_specs() {
         // A custom command's `allowed-tools: Bash(git status:*), Read` frontmatter
         // reaches the parser as the spec `Bash(git status:*)` plus `Read`. The
@@ -2490,42 +2248,6 @@ mod tests {
             allowed,
             BTreeSet::from(["bash".to_string(), "read_file".to_string()]),
             "Bash(git status:*) must reduce to the bare bash tool offer",
-        );
-    }
-
-    #[test]
-    fn debug_hypothesis_is_hidden_from_the_main_session() {
-        // Like InstrumentLog, the debugger's hypothesis ledger is a sub-agent-only
-        // tool: it exists as a builtin spec (so the debugger can resolve it) but is
-        // never advertised, discoverable, or runnable through the main session.
-        assert!(
-            super::mvp_tool_specs()
-                .iter()
-                .any(|s| s.name == "DebugHypothesis"),
-            "DebugHypothesis must exist as a builtin spec",
-        );
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-        assert!(
-            !registry
-                .definitions(None)
-                .iter()
-                .any(|t| t.name == "DebugHypothesis"),
-            "DebugHypothesis must not be advertised to the main session",
-        );
-        assert!(
-            !registry
-                .searchable_tool_specs()
-                .iter()
-                .any(|t| t.name == "DebugHypothesis"),
-            "DebugHypothesis must not be discoverable via search",
-        );
-        let result = registry.execute(
-            "DebugHypothesis",
-            &json!({ "hypothesis": "x", "status": "open" }),
-        );
-        assert!(
-            matches!(result, Err(super::ToolError::NotFound(_))),
-            "main-session DebugHypothesis must be rejected, got: {result:?}",
         );
     }
 
@@ -2548,17 +2270,17 @@ mod tests {
             "expected a suggestion, got: {close}"
         );
         assert!(
-            close.contains("If this is a deferred tool, load it with ToolSearch first"),
+            close.contains("For an MCP or plugin tool, find its name with ToolSearch."),
             "hint must always be present, got: {close}"
         );
 
         // A name far from everything gets NO suggestion (no wild guesses) but
-        // still the deferred-tool ToolSearch hint.
+        // still the ToolSearch hint.
         let far = super::unknown_tool_message("frobnicate", &candidates);
         assert!(far.starts_with("frobnicate"), "got: {far}");
         assert!(!far.contains("did you mean"), "no wild guess, got: {far}");
         assert!(
-            far.contains("If this is a deferred tool, load it with ToolSearch first"),
+            far.contains("For an MCP or plugin tool, find its name with ToolSearch."),
             "hint must still be present, got: {far}"
         );
 
@@ -2607,7 +2329,7 @@ mod tests {
             "rendered: {rendered}"
         );
         assert!(
-            rendered.contains("load it with ToolSearch first"),
+            rendered.contains("find its name with ToolSearch"),
             "rendered: {rendered}"
         );
     }
@@ -2764,13 +2486,6 @@ mod tests {
             .execute("ToolSearch", &json!({ "query": "read", "max_results": 5 }))
             .expect_err("ToolSearch should be denied by the active permission policy");
         assert!(error.to_string().contains("permission denied"));
-        let invocations = registry.context().tool_invocations();
-        assert_eq!(invocations.len(), 1);
-        assert_eq!(invocations[0].request.tool_name, "ToolSearch");
-        assert!(matches!(
-            invocations[0].policy_decision,
-            ToolPolicyDecision::Denied { .. }
-        ));
     }
 
     #[test]
@@ -2985,145 +2700,6 @@ mod tests {
             .map(|def| def.name)
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["mcp_a".to_string(), "mcp_b".to_string()]);
-    }
-
-    fn wire_names(registry: &GlobalToolRegistry) -> BTreeSet<String> {
-        registry
-            .definitions(None)
-            .into_iter()
-            .map(|def| def.name)
-            .collect()
-    }
-
-    /// Selecting Plan no longer moves the wire at all.
-    ///
-    /// The write-gated toggle pair used to be advertised and then dropped when
-    /// the user selected Plan — a mid-session change to the tool block at the
-    /// head of the cached prefix, i.e. a re-billing of the whole conversation
-    /// for a keystroke. Both are deferred now (they are worktree SETTINGS, and
-    /// the user enters Plan with Shift+Tab). Plan submission, `ExitPlanModeV2`,
-    /// is deferred too since t-2903 (its seat went to `Agent`; the arithmetic
-    /// is at its entry in `DEFERRED_TOOL_NAMES_EXTRA`) — what a turn in Plan
-    /// needs is that it stays REACHABLE, by name and through
-    /// `CapabilityInvoke`, in both states, and that the wire is the same
-    /// bytes in both.
-    #[test]
-    fn selecting_plan_does_not_move_the_wire() {
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-        let reachable = |registry: &GlobalToolRegistry| {
-            let found = registry.search("select:ExitPlanModeV2", 1, None, None);
-            found
-                .schemas
-                .iter()
-                .any(|schema| schema.name == "ExitPlanModeV2")
-                && !matches!(
-                    registry.execute("ExitPlanModeV2", &json!({})),
-                    Err(crate::ToolError::NotFound(_))
-                )
-        };
-
-        let normal = wire_names(&registry);
-        assert!(!normal.contains("EnterPlanMode"));
-        assert!(!normal.contains("ExitPlanMode"));
-        assert!(
-            !normal.contains("ExitPlanModeV2"),
-            "plan submission is deferred; its wire seat belongs to `Agent`"
-        );
-        assert!(reachable(&registry), "plan submission reachable normally");
-
-        registry.context().set_plan_selected(true);
-        let planned = wire_names(&registry);
-        assert_eq!(
-            planned, normal,
-            "entering Plan must not rewrite the advertised tool block"
-        );
-        assert!(
-            reachable(&registry),
-            "ExitPlanModeV2 must remain reachable under Plan"
-        );
-
-        registry.context().set_plan_selected(false);
-        assert_eq!(
-            wire_names(&registry),
-            normal,
-            "exiting Plan restores the normal wire surface"
-        );
-    }
-
-    #[test]
-    fn stale_enter_plan_mode_is_idempotent_success_under_selected_plan() {
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-        registry.context().set_plan_selected(true);
-
-        // A stale/in-flight EnterPlanMode call still arrives even though it is
-        // off the wire. It must resolve as an idempotent already-active success,
-        // never the deterministic WorkspaceWrite denial, and must not write.
-        let output = registry
-            .execute("EnterPlanMode", &json!({}))
-            .expect("stale EnterPlanMode is a no-op success under selected Plan");
-        assert_eq!(output, super::PLAN_ALREADY_ACTIVE_MESSAGE);
-    }
-
-    #[test]
-    fn stale_legacy_exit_plan_mode_is_denied_as_user_controlled_under_plan() {
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-        registry.context().set_plan_selected(true);
-
-        // The model must not be able to restore write access by calling the
-        // legacy exit tool; it fails with a clear user-controlled-mode message.
-        let error = registry
-            .execute("ExitPlanMode", &json!({}))
-            .expect_err("legacy ExitPlanMode is denied under user-selected Plan");
-        match error {
-            crate::ToolError::PermissionDenied { tool, reason } => {
-                assert_eq!(tool, "ExitPlanMode");
-                assert_eq!(reason, super::PLAN_EXIT_USER_CONTROLLED_MESSAGE);
-            }
-            other => panic!("expected PermissionDenied, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tool_search_cannot_re_advertise_plan_reentry_tools_under_selected_plan() {
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-
-        // ToolSearch surfaces builtins via `searchable_tool_specs`, which is
-        // built from `builtin_tool_specs`. Confirm the plan filter carries
-        // through so an exact-name search cannot re-advertise the write-gated
-        // toggle tools under Plan and reopen the WorkspaceWrite path. This is a
-        // pure spec inspection — it never executes a tool against the repo.
-        let searchable_names = |reg: &GlobalToolRegistry| -> BTreeSet<String> {
-            reg.searchable_tool_specs()
-                .into_iter()
-                .map(|spec| spec.name)
-                .collect()
-        };
-
-        let normal = searchable_names(&registry);
-        assert!(normal.contains("EnterPlanMode"));
-        assert!(normal.contains("ExitPlanMode"));
-
-        registry.context().set_plan_selected(true);
-        let planned = searchable_names(&registry);
-        assert!(
-            !planned.contains("EnterPlanMode"),
-            "ToolSearch must not surface EnterPlanMode under user-selected Plan"
-        );
-        assert!(
-            !planned.contains("ExitPlanMode"),
-            "ToolSearch must not surface legacy ExitPlanMode under user-selected Plan"
-        );
-        assert!(
-            planned.contains("ExitPlanModeV2"),
-            "ExitPlanModeV2 stays searchable under Plan"
-        );
-
-        registry.context().set_plan_selected(false);
-        assert_eq!(
-            searchable_names(&registry),
-            normal,
-            "exiting Plan restores the searchable surface exactly"
-        );
     }
 
     #[test]

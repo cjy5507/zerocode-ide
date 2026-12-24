@@ -8,7 +8,6 @@ fn inventory() -> ModelInventory {
         "claude-sonnet-main",
         vec![
             ModelDescriptor::new("claude-sonnet-main", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .class("sonnet")
                 .capabilities([
                     ModelCapability::Default,
@@ -18,19 +17,16 @@ fn inventory() -> ModelInventory {
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("gpt-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .class("strong")
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(2),
             ModelDescriptor::new("claude-opus-analysis", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .class("opus")
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Deep])
                 .release_rank(3),
             ModelDescriptor::new("gpt-preview", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .class("strong")
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
@@ -173,7 +169,7 @@ fn builtin_codex_spark_and_sonnet_are_classified_by_role_fit() {
         .expect("codex spark");
     assert_eq!(spark.provider(), "openai");
     assert_eq!(spark.family(), "gpt");
-    assert_eq!(spark.class_label(), Some("fast"));
+    assert!(spark.class_matches("fast"));
     assert!(spark.has_capability(ModelCapability::Fast));
     assert!(spark.has_capability(ModelCapability::Coding));
     assert!(spark.has_tier(ModelTier::Fast));
@@ -184,7 +180,7 @@ fn builtin_codex_spark_and_sonnet_are_classified_by_role_fit() {
     let sonnet = inventory.find("claude-sonnet-5").expect("sonnet");
     assert_eq!(sonnet.provider(), "anthropic");
     assert_eq!(sonnet.family(), "claude");
-    assert_eq!(sonnet.class_label(), Some("sonnet"));
+    assert!(sonnet.class_matches("sonnet"));
     assert!(sonnet.has_capability(ModelCapability::Coding));
     assert!(sonnet.has_capability(ModelCapability::Analysis));
     assert!(sonnet.has_tier(ModelTier::Strong));
@@ -249,11 +245,11 @@ fn custom_deepseek_models_keep_provider_family_and_capabilities() {
     let chat = inventory.find("DeepSeek-Chat").expect("deepseek chat");
     assert_eq!(chat.provider(), "DeepSeek");
     assert_eq!(chat.family(), "deepseek");
-    assert_eq!(chat.class_label(), Some("chat"));
+    assert!(chat.class_matches("chat"));
 
     let reasoner = inventory.find("DeepSeek-Reasoner").expect("deepseek reasoner");
     assert_eq!(reasoner.family(), "deepseek");
-    assert_eq!(reasoner.class_label(), Some("reasoner"));
+    assert!(reasoner.class_matches("reasoner"));
 
     let coding = route_model(&RouteRequest::new(RouteRole::Coding, "main"), &inventory);
     assert_ne!(coding.resolved_model, "main", "DeepSeek should be usable for coding routes");
@@ -272,7 +268,6 @@ fn default_model_does_not_authorize_its_builtin_provider_catalog() {
     let descriptor = inventory.find("gpt-5.5-fast").expect("fallback descriptor");
     assert_eq!(descriptor.provider(), "unknown");
     assert_eq!(descriptor.family(), "custom");
-    assert_eq!(descriptor.source_value(), ModelSource::CurrentMainModel);
 }
 
 #[test]
@@ -291,7 +286,6 @@ fn dated_and_suffixed_main_model_ids_inherit_known_family() {
     // ids) but the inventory fallback did not.
     let known_models = || {
         vec![ModelDescriptor::new("gpt-5.6-sol", "openai", "gpt")
-            .source(ModelSource::EnabledBuiltinProvider)
             .class("strong")
             .capabilities([ModelCapability::Default, ModelCapability::Coding])
             .tiers([ModelTier::Deep, ModelTier::Strong])
@@ -308,7 +302,6 @@ fn dated_and_suffixed_main_model_ids_inherit_known_family() {
         assert!(main.has_tier(ModelTier::Deep), "{dated_id} should inherit the Deep tier");
         assert_eq!(main.effort_ceiling_value(), EffortCeiling::Ultra, "{dated_id}");
         assert_eq!(main.context_window_value(), Some(258_000), "{dated_id}");
-        assert_eq!(main.source_value(), ModelSource::CurrentMainModel, "{dated_id} is still the main model");
     }
 }
 
@@ -319,7 +312,6 @@ fn genuinely_unknown_main_model_id_still_degrades_to_unknown() {
     let inventory = ModelInventory::new(
         "totally-unrecognized-model-xyz",
         vec![ModelDescriptor::new("gpt-5.6-sol", "openai", "gpt")
-            .source(ModelSource::EnabledBuiltinProvider)
             .tiers([ModelTier::Deep, ModelTier::Strong])
             .release_rank(56)],
     );
@@ -328,31 +320,6 @@ fn genuinely_unknown_main_model_id_still_degrades_to_unknown() {
     assert_eq!(main.family(), "custom");
     assert!(!main.has_tier(ModelTier::Deep));
     assert!(!main.has_tier(ModelTier::Strong));
-}
-
-#[test]
-fn route_auto_classifier_mode_is_provider_free_and_fail_closed() {
-    assert_eq!(RouteAutoClassifierMode::from_settings_value(None), RouteAutoClassifierMode::Deterministic);
-    assert_eq!(
-        RouteAutoClassifierMode::from_settings_value(Some(&serde_json::json!(" surprise "))),
-        RouteAutoClassifierMode::Deterministic,
-    );
-    assert_eq!(
-        RouteAutoClassifierMode::from_settings_value(Some(&serde_json::json!(" off "))),
-        RouteAutoClassifierMode::Off,
-    );
-    assert_eq!(
-        RouteAutoClassifierMode::from_settings_value(Some(&serde_json::json!("assisted"))),
-        RouteAutoClassifierMode::Assisted,
-    );
-    assert_eq!(
-        RouteAutoClassifierMode::Assisted.audit_note(),
-        "smart-auto-classifier:assisted-provider-free-deterministic",
-    );
-    assert_eq!(
-        RouteAutoClassifierMode::Assisted.status_label(),
-        "assisted (provider-free deterministic)",
-    );
 }
 
 #[test]
@@ -371,29 +338,35 @@ fn builtin_subagent_profiles_have_route_roles() {
     assert_eq!(BuiltinSubagentProfile::Verification.route_role(), RouteRole::Verifier);
     assert_eq!(BuiltinSubagentProfile::CodeReviewer.route_role(), RouteRole::Reviewer);
     assert_eq!(BuiltinSubagentProfile::Plan.route_role(), RouteRole::Analysis);
+    assert_eq!(BuiltinSubagentProfile::StatuslineSetup.route_role(), RouteRole::Fast);
 }
 
 #[test]
 fn phase0_route_model_auto_selector_baseline_by_role() {
     let cases = [
-        (RouteRole::Coding, "gpt-coder", RouteDecisionSource::AutoSelector, "auto role selector"),
+        (
+            RouteRole::Coding,
+            "gpt-coder",
+            RouteDecisionSource::AutoSelector,
+            "auto role selector with route context",
+        ),
         (
             RouteRole::Verifier,
             "claude-sonnet-main",
             RouteDecisionSource::AutoSelector,
-            "auto role selector",
+            "auto role selector with route context",
         ),
         (
             RouteRole::Reviewer,
             "claude-sonnet-main",
             RouteDecisionSource::AutoSelector,
-            "auto role selector",
+            "auto role selector with route context",
         ),
         (
             RouteRole::Research,
             "claude-opus-analysis",
             RouteDecisionSource::AutoSelector,
-            "auto role selector",
+            "auto role selector with route context",
         ),
         (
             RouteRole::Design,
@@ -465,12 +438,10 @@ fn coding_family_selector_respects_premium_gate_but_exact_pin_remains_explicit()
         "claude-sonnet-5",
         vec![
             ModelDescriptor::new("claude-sonnet-5", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("claude-fable-5-1", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong, ModelTier::Deep])
                 .release_rank(100),
@@ -536,35 +507,6 @@ fn latest_selector_can_choose_preview_when_it_scores_highest() {
 }
 
 #[test]
-fn manual_mode_does_not_run_auto_selector() {
-    let mut request = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main");
-    request.mode = RouterMode::Manual;
-    let decision = route_model(&request, &inventory());
-    assert_eq!(decision.resolved_model, "claude-sonnet-main");
-    assert_eq!(decision.source, RouteDecisionSource::MainModelFallback);
-}
-
-#[test]
-fn fallback_disabled_fails_closed_to_main_model() {
-    let mut request = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main");
-    request.allow_fallback = false;
-    request.override_rule = Some(RoleOverride::Family(RoleSelector::new().provider("missing").family("none")));
-    let decision = route_model(&request, &inventory());
-    assert_eq!(decision.resolved_model, "claude-sonnet-main");
-    assert_eq!(decision.source, RouteDecisionSource::FallbackDisabled);
-}
-
-#[test]
-fn fallback_disabled_also_applies_when_auto_selector_has_no_match() {
-    let sparse_inventory = ModelInventory::new("main-custom", vec![ModelDescriptor::new("main-custom", "custom", "custom")]);
-    let mut request = RouteRequest::new(RouteRole::Coding, "main-custom");
-    request.allow_fallback = false;
-    let decision = route_model(&request, &sparse_inventory);
-    assert_eq!(decision.resolved_model, "main-custom");
-    assert_eq!(decision.source, RouteDecisionSource::FallbackDisabled);
-}
-
-#[test]
 fn subagent_target_drives_effective_auto_role() {
     let target = RoutingTarget::Subagent(SubagentProfileId::builtin(BuiltinSubagentProfile::Plan));
     let request = RouteRequest::for_target(target, RouteRole::Coding, "claude-sonnet-main");
@@ -582,7 +524,6 @@ fn session_fast_state_propagates_to_router_picked_terra() {
         ModelInventory::new(
             main,
             vec![ModelDescriptor::new("gpt-5.6-terra", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(56)],
@@ -627,12 +568,10 @@ fn coding_premium_models_require_large_or_repeated_failure_escalation() {
             main,
             vec![
                 ModelDescriptor::new(premium, provider, family)
-                    .source(ModelSource::CurrentMainModel)
                     .capabilities([ModelCapability::Coding])
                     .tiers([ModelTier::Deep, ModelTier::Strong])
                     .release_rank(100),
                 ModelDescriptor::new(standard, provider, family)
-                    .source(ModelSource::EnabledBuiltinProvider)
                     .capabilities([ModelCapability::Coding])
                     .tiers([ModelTier::Strong])
                     .release_rank(50),
@@ -694,12 +633,10 @@ fn debugging_is_an_implementation_route_for_premium_gating() {
         "claude-fable-5-1",
         vec![
             ModelDescriptor::new("claude-fable-5-1", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Debugging])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .release_rank(100),
             ModelDescriptor::new("claude-sonnet-5", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Debugging])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
@@ -742,22 +679,23 @@ fn debugging_is_an_implementation_route_for_premium_gating() {
 }
 
 /// A family alias in the tier keeps every release of that family: the day the
-/// head moves to Fable 5.1, a session pinned to Fable 5 is still deep-tier and
-/// still premium-gated. A release-bearing entry stays the release it names.
+/// head moves to Fable 5.1, a session pinned to Fable 5 is still
+/// premium-gated. A release-bearing entry stays the release it names.
 #[test]
 fn a_family_alias_in_the_deep_tier_keeps_every_release_of_the_family() {
-    let fable = vec!["fable".to_string()];
-    for release in ["claude-fable-5", "claude-fable-5-1", "anthropic/claude-fable-5[1m]"] {
-        assert!(is_deep_tier_model(release, &fable), "{release}");
-    }
-    assert!(!is_deep_tier_model("claude-sonnet-5", &fable));
-    // Another generation is not the family head's: Opus 4.8 is not Opus 5.
-    assert!(!is_deep_tier_model("claude-opus-4-8", &["opus".to_string()]));
-    assert!(!is_deep_tier_model("claude-fable-4-5", &fable));
+    use super::policy::deep_tier_model_matches;
 
-    let pinned = vec!["claude-fable-5-1".to_string()];
-    assert!(is_deep_tier_model("claude-fable-5-1", &pinned));
-    assert!(!is_deep_tier_model("claude-fable-5", &pinned), "a release pin is not its family");
+    for release in ["claude-fable-5", "claude-fable-5-1", "anthropic/claude-fable-5[1m]"] {
+        assert!(deep_tier_model_matches(release, "fable"), "{release}");
+    }
+    assert!(!deep_tier_model_matches("claude-sonnet-5", "fable"));
+    // Another generation is not the family head's: Opus 4.8 is not Opus 5.
+    assert!(!deep_tier_model_matches("claude-opus-4-8", "opus"));
+    assert!(!deep_tier_model_matches("claude-fable-4-5", "fable"));
+
+    let pinned = "claude-fable-5-1";
+    assert!(deep_tier_model_matches("claude-fable-5-1", pinned));
+    assert!(!deep_tier_model_matches("claude-fable-5", pinned), "a release pin is not its family");
     // (`claude-fable-5` configured does cover `claude-fable-5-1`: on the wire a
     // point release is indistinguishable from a dated variant of the release,
     // and the tier has always covered those. Only the head-side pin is exact.)
@@ -801,18 +739,15 @@ fn premium_implementation_model_matching_respects_family_boundaries_and_qualifie
     }
 }
 
-/// Reserved membership AND PLAN/VERIFY preference are one fact declared on the
+/// Reserved membership AND its preference order are one fact declared on the
 /// catalog row; policy repeats no list. The order must come from the declared
 /// rank, not from where a row happens to sit in the registry.
 #[test]
-fn default_deep_tier_pool_comes_from_the_catalog_in_rank_order() {
+fn the_reserved_set_comes_from_the_catalog_in_rank_order() {
     assert_eq!(
-        default_deep_tier_models(),
-        vec![
-            api::ANTHROPIC_FABLE_MODEL_ALIAS.to_string(),
-            api::OPENAI_LATEST_MODEL_ALIAS.to_string(),
-        ],
-        "declared rank, not registry layout, decides which model verifies first"
+        api::orchestration_reserved_models(),
+        [api::ANTHROPIC_FABLE_MODEL_ALIAS, api::OPENAI_LATEST_MODEL_ALIAS],
+        "declared rank, not registry layout, decides the order"
     );
     assert!(is_reserved_orchestrator_model(
         api::ANTHROPIC_FABLE_MODEL_ALIAS
@@ -823,16 +758,16 @@ fn default_deep_tier_pool_comes_from_the_catalog_in_rank_order() {
 }
 
 #[test]
-fn configured_deep_tier_pool_replaces_default_membership() {
-    let defaults = default_deep_tier_models();
-    assert!(is_deep_tier_model("fable", &defaults));
-    assert!(is_deep_tier_model("sol", &defaults));
-    assert!(!is_deep_tier_model("gpt-5.6-terra", &defaults));
+fn a_deep_tier_name_is_matched_by_its_aliases_and_provider_prefix() {
+    use super::policy::deep_tier_model_matches;
 
-    let custom = vec!["claude-opus-5".to_string()];
-    assert!(is_deep_tier_model("opus-5", &custom));
-    assert!(is_deep_tier_model("anthropic/claude-opus-5[1m]", &custom));
-    assert!(!is_deep_tier_model("claude-fable-5-1", &custom));
+    assert!(is_reserved_orchestrator_model("fable"));
+    assert!(is_reserved_orchestrator_model("sol"));
+    assert!(!is_reserved_orchestrator_model("gpt-5.6-terra"));
+
+    assert!(deep_tier_model_matches("opus-5", "claude-opus-5"));
+    assert!(deep_tier_model_matches("anthropic/claude-opus-5[1m]", "claude-opus-5"));
+    assert!(!deep_tier_model_matches("claude-fable-5-1", "claude-opus-5"));
 }
 
 #[test]
@@ -881,32 +816,19 @@ fn architect_policy_drops_the_large_complexity_escape_but_keeps_failure_escalati
 }
 
 #[test]
-fn main_only_mode_always_uses_main_model() {
-    let mut request = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main");
-    request.mode = RouterMode::MainOnly;
-    request.override_rule = Some(RoleOverride::Pin("gpt-coder".to_string()));
-    let decision = route_model(&request, &inventory());
-    assert_eq!(decision.resolved_model, "claude-sonnet-main");
-    assert_eq!(decision.source, RouteDecisionSource::MainOnly);
-}
-
-#[test]
 fn fallback_candidates_return_second_best_route_without_selected_model() {
     let inv = ModelInventory::new(
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("coder-a", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(10),
             ModelDescriptor::new("coder-b", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(12),
@@ -931,22 +853,18 @@ fn fallback_candidates_include_lower_auto_selector_tiers_for_retry() {
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("deep-a", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Deep])
                 .release_rank(10),
             ModelDescriptor::new("strong-a", "acme-litellm", "qwen")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Strong])
                 .release_rank(99),
             ModelDescriptor::new("balanced-a", "local", "custom")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Balanced])
                 .release_rank(100),
@@ -966,14 +884,10 @@ fn fallback_candidates_include_lower_auto_selector_tiers_for_retry() {
 }
 
 #[test]
-fn fallback_candidates_respect_limit_main_only_and_exact_pins() {
+fn fallback_candidates_respect_limit_and_exact_pins() {
     let inv = inventory();
     let request = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main");
     assert!(route_model_fallback_candidates(&request, &inv, "gpt-coder", 0).is_empty());
-
-    let mut main_only = request.clone();
-    main_only.mode = RouterMode::MainOnly;
-    assert!(route_model_fallback_candidates(&main_only, &inv, "claude-sonnet-main", 2).is_empty());
 
     let mut pin = RouteRequest::new(RouteRole::Verifier, "claude-sonnet-main");
     pin.override_rule = Some(RoleOverride::Pin("gpt-coder".to_string()));
@@ -991,26 +905,18 @@ fn provider_allowlist_constrains_auto_route_and_falls_back_to_main() {
     assert_eq!(route_model(&open, &inventory()).resolved_model, "gpt-coder");
 
     // Allowlisting anthropic keeps the auto route off OpenAI entirely —
-    // matching is case-insensitive, and the audit names the active allowlist.
+    // matching is case-insensitive.
     let mut anthropic_only = neutral_route_context(true);
     anthropic_only.provider_allowlist = vec!["Anthropic".to_string()];
     let anchored = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main")
         .with_context(anthropic_only);
     let decision = route_model(&anchored, &inventory());
     assert_eq!(
-        decision.audit.selected_provider.as_deref(),
-        Some("anthropic"),
+        decision.audit.cross_provider,
+        Some(false),
         "a disallowed provider must never win on score: {decision:?}"
     );
-    assert!(
-        decision
-            .audit
-            .guardrails
-            .iter()
-            .any(|line| line.contains("provider allowlist")),
-        "the active allowlist must be audited: {:?}",
-        decision.audit.guardrails
-    );
+    assert!(!decision.audit.outside_allowlist, "{decision:?}");
 
     // An allowlist matching no connected provider degrades to the main model
     // (the parent is the user's explicit choice, so it stays reachable).
@@ -1025,27 +931,13 @@ fn provider_allowlist_constrains_auto_route_and_falls_back_to_main() {
 }
 
 #[test]
-fn phase4_route_context_is_audited_without_overriding_hard_policy() {
+fn an_explicit_model_wins_over_every_signal_of_the_task() {
     let mut request = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main").with_context(RoutePolicyContext {
         risk: RouteTaskRisk::High,
         complexity: RouteTaskComplexity::Large,
-        prior_failures: 0,
-        context_need: RouteContextNeed::Unknown,
-        tool_need: RouteToolNeed::Unknown,
-        verification_need: RouteVerificationNeed::Unknown,
-        route_shape: Some(RouteShapeKind::ParallelLanes),
-        lane: Some(LaneRouteMetadata::new("backend").with_position(0, 2)),
-        allow_cross_provider_diversity: false,
-        provider_allowlist: Vec::new(),
+        lane: Some((0, 2)),
         feedback: RouteFeedbackHint::enabled(999),
-        audit_notes: vec!["unit-test-context".to_string()],
-        cooldown_providers: Vec::new(),
-        provider_headroom: Vec::new(),
-        headroom_penalty_threshold: 0,
-        exploration_slot: None,
-        exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
-        policy: SmartPolicy::Classic,
+        ..RoutePolicyContext::default()
     });
     request.explicit_model = Some("gpt-coder".to_string());
 
@@ -1053,11 +945,7 @@ fn phase4_route_context_is_audited_without_overriding_hard_policy() {
 
     assert_eq!(decision.resolved_model, "gpt-coder");
     assert_eq!(decision.source, RouteDecisionSource::Explicit);
-    assert_eq!(decision.audit.route_shape.as_deref(), Some("parallel-lanes"));
-    assert_eq!(decision.audit.lane_domain.as_deref(), Some("backend"));
     assert_eq!(decision.audit.feedback_adjustment, 120);
-    assert!(decision.audit.guardrails.iter().any(|line| line.contains("bounded")));
-    assert!(decision.audit.guardrails.iter().any(|line| line == "unit-test-context"));
 }
 
 #[test]
@@ -1068,7 +956,6 @@ fn phase4_whole_repo_context_escalates_to_deep_tier() {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -1076,12 +963,10 @@ fn phase4_whole_repo_context_escalates_to_deep_tier() {
             // escalation, so the candidates must clear the diversity-off hard anchor
             // (a cross-provider coder would be excluded before scoring).
             ModelDescriptor::new("coder-plain", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("coder-deep", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong, ModelTier::Deep])
                 .release_rank(40),
@@ -1094,18 +979,15 @@ fn phase4_whole_repo_context_escalates_to_deep_tier() {
         context_need,
         tool_need: RouteToolNeed::Unknown,
         verification_need: RouteVerificationNeed::Unknown,
-        route_shape: None,
         lane: None,
         allow_cross_provider_diversity: false,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::disabled(),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     };
 
@@ -1134,12 +1016,10 @@ fn phase1_whole_repo_context_bonus_also_fires_on_large_context_window_without_de
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("coder-plain", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50)
@@ -1148,7 +1028,6 @@ fn phase1_whole_repo_context_bonus_also_fires_on_large_context_window_without_de
             // window >= 300k — isolates the new context_window path from the
             // pre-existing Deep-tier path.
             ModelDescriptor::new("coder-huge-context", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(40)
@@ -1162,18 +1041,15 @@ fn phase1_whole_repo_context_bonus_also_fires_on_large_context_window_without_de
         context_need,
         tool_need: RouteToolNeed::Unknown,
         verification_need: RouteVerificationNeed::Unknown,
-        route_shape: None,
         lane: None,
         allow_cross_provider_diversity: false,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::disabled(),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     };
 
@@ -1202,12 +1078,10 @@ fn deep_tier_promoted_ultra_model_wins_analysis_role() {
         "gpt-5.5",
         vec![
             ModelDescriptor::new("gpt-5.5", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default, ModelCapability::Analysis])
                 .tiers([ModelTier::Balanced, ModelTier::Strong])
                 .release_rank(55),
             ModelDescriptor::new("gpt-5.6-sol", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .effort_ceiling(EffortCeiling::Ultra)
@@ -1227,7 +1101,6 @@ fn phase4_write_plus_full_verification_prefers_verification_capable() {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -1235,12 +1108,10 @@ fn phase4_write_plus_full_verification_prefers_verification_capable() {
             // escalation from the diversity-off hard anchor (a cross-provider coder
             // would be excluded before the context bonus could promote it).
             ModelDescriptor::new("coder-plain", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("coder-verify", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding, ModelCapability::Verification])
                 .tiers([ModelTier::Strong])
                 .release_rank(40),
@@ -1253,18 +1124,15 @@ fn phase4_write_plus_full_verification_prefers_verification_capable() {
         context_need: RouteContextNeed::LocalFiles,
         tool_need,
         verification_need,
-        route_shape: None,
         lane: None,
         allow_cross_provider_diversity: false,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::disabled(),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     };
 
@@ -1296,7 +1164,6 @@ fn phase5_live_route_diversity_toggle_flips_selected_verifier() {
         vec![
             // Reference (parent) model: not a verifier candidate.
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -1304,12 +1171,10 @@ fn phase5_live_route_diversity_toggle_flips_selected_verifier() {
             // picks it on rank alone; the diversity reward (on) must overcome that
             // rank gap to flip the verifier cross-provider.
             ModelDescriptor::new("anthropic-verifier", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(3),
             ModelDescriptor::new("openai-verifier", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(2),
@@ -1323,18 +1188,15 @@ fn phase5_live_route_diversity_toggle_flips_selected_verifier() {
         context_need: RouteContextNeed::Unknown,
         tool_need: RouteToolNeed::Unknown,
         verification_need: RouteVerificationNeed::Unknown,
-        route_shape: None,
         lane: None,
         allow_cross_provider_diversity,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::disabled(),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     };
 
@@ -1362,17 +1224,14 @@ fn worker_role_picks_best_of_breed_coder_across_providers() {
         "main-gpt",
         vec![
             ModelDescriptor::new("main-gpt", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("gpt-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(40),
             ModelDescriptor::new("claude-coder", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
@@ -1402,18 +1261,15 @@ fn neutral_route_context(allow_cross_provider_diversity: bool) -> RoutePolicyCon
         context_need: RouteContextNeed::Unknown,
         tool_need: RouteToolNeed::Unknown,
         verification_need: RouteVerificationNeed::Unknown,
-        route_shape: Some(RouteShapeKind::Solo),
         lane: None,
         allow_cross_provider_diversity,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::disabled(),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     }
 }
@@ -1430,19 +1286,16 @@ fn default_role_routes_generic_work_by_difficulty() {
         "claude-main",
         vec![
             ModelDescriptor::new("claude-main", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .class("sonnet")
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(5),
             ModelDescriptor::new("claude-cheap", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .class("haiku")
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Fast])
                 .release_rank(1),
             ModelDescriptor::new("claude-heavy", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .class("opus")
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Strong])
@@ -1488,17 +1341,14 @@ fn fast_role_picks_best_of_breed_fast_model_across_providers() {
         "main-claude",
         vec![
             ModelDescriptor::new("main-claude", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("claude-haiku", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Fast])
                 .tiers([ModelTier::Fast, ModelTier::Balanced])
                 .release_rank(5),
             ModelDescriptor::new("gpt-fast", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Fast])
                 .tiers([ModelTier::Fast, ModelTier::Balanced])
                 .release_rank(9),
@@ -1525,12 +1375,10 @@ fn analysis_crosses_to_best_deep_model_when_main_provider_lacks_one() {
         "gpt-main",
         vec![
             ModelDescriptor::new("gpt-main", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default, ModelCapability::Coding])
                 .tiers([ModelTier::Balanced, ModelTier::Strong])
                 .release_rank(55),
             ModelDescriptor::new("claude-deep", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Deep])
                 .release_rank(40),
@@ -1554,17 +1402,14 @@ fn analysis_role_falls_back_to_strong_then_balanced_when_no_deep_exists() {
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("balanced-analyst", "local", "custom")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Balanced])
                 .release_rank(90),
             ModelDescriptor::new("qwen-strong-analyst", "acme-litellm", "qwen")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Strong])
                 .release_rank(10),
@@ -1583,12 +1428,10 @@ fn analysis_role_falls_back_to_strong_then_balanced_when_no_deep_exists() {
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("balanced-analyst", "local", "custom")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Balanced])
                 .release_rank(90),
@@ -1635,18 +1478,15 @@ fn phase6_feedback_hint_is_bounded_and_opt_in() {
         context_need: RouteContextNeed::Unknown,
         tool_need: RouteToolNeed::Unknown,
         verification_need: RouteVerificationNeed::Unknown,
-        route_shape: Some(RouteShapeKind::RepairLoop),
         lane: None,
         allow_cross_provider_diversity: false,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::enabled(999),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
         exploration_slot: None,
         exploration_decisive_counts: Vec::new(),
-        learned_specialty: LearnedSpecialtyHint::disabled(),
         policy: SmartPolicy::Classic,
     });
     let decision = route_model(&request, &inventory());
@@ -1718,17 +1558,14 @@ fn outcome_feedback_reaches_full_weight_and_overrides_recency() {
         "main-x",
         vec![
             ModelDescriptor::new("main-x", "x", "x")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("newer-untested", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(100),
             ModelDescriptor::new("proven-model", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -1787,17 +1624,14 @@ fn phase3_route_decision_is_byte_identical_on_a_fixed_fixture() {
         "main-x",
         vec![
             ModelDescriptor::new("main-x", "x", "x")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("newer-untested", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(100),
             ModelDescriptor::new("proven-model", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -1825,17 +1659,14 @@ fn outcome_feedback_is_model_specific_bounded_and_cannot_override_explicit_pin()
             // the coders in play — this test isolates the feedback adjustment, not
             // provider anchoring.
             ModelDescriptor::new("main-model", "local", "main")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("steady-coder", "local", "steady")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("flaky-coder", "local", "flaky")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(51),
@@ -1991,12 +1822,10 @@ fn architect_policy_routes_large_implementation_away_from_reserved_models() {
         "claude-fable-5-1",
         vec![
             ModelDescriptor::new("claude-fable-5-1", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default, ModelCapability::Coding, ModelCapability::Analysis])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("gpt-5.6-terra", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Default, ModelCapability::Coding])
                 .tiers([ModelTier::Balanced, ModelTier::Strong])
                 .release_rank(56),
@@ -2037,17 +1866,14 @@ fn architect_policy_verifier_route_lands_on_a_cross_provider_deep_checker() {
         "claude-fable-5-1",
         vec![
             ModelDescriptor::new("claude-fable-5-1", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default, ModelCapability::Verification, ModelCapability::Analysis])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("gpt-5.6-sol", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Default, ModelCapability::Verification, ModelCapability::Analysis])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .release_rank(56),
             ModelDescriptor::new("gpt-5.6-terra", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Default, ModelCapability::Verification])
                 .tiers([ModelTier::Balanced, ModelTier::Strong])
                 .release_rank(56),
@@ -2093,17 +1919,14 @@ fn high_risk_or_large_complexity_verifier_route_escalates_to_a_strong_tier_check
         "main-x",
         vec![
             ModelDescriptor::new("main-x", "x", "x")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("balanced-checker", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Balanced])
                 .release_rank(10),
             ModelDescriptor::new("strong-checker", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Verification])
                 .tiers([ModelTier::Strong])
                 .release_rank(10),
@@ -2147,820 +1970,101 @@ fn high_risk_or_large_complexity_verifier_route_escalates_to_a_strong_tier_check
 }
 
 #[test]
-fn learned_specialty_absent_entry_leaves_the_seed_score_unchanged() {
-    // Phase 6 zero-data-identity contract, at the shared-blend-fn level: no
-    // learned entry for this EXACT (role, model) pair must return the
-    // cold-start seed UNCHANGED — not "close to" it — whether the hint is
-    // fully empty or merely has no entry relevant to this pair.
-    use super::policy::{cold_start_specialty_seed, effective_specialty_adjustment};
-
-    let gpt = ModelDescriptor::new("x", "openai", "gpt");
-    let seed_only = cold_start_specialty_seed(RouteRole::Coding, &gpt);
-
-    let empty_hint = LearnedSpecialtyHint::disabled();
-    assert_eq!(effective_specialty_adjustment(RouteRole::Coding, &gpt, &empty_hint), seed_only);
-
-    // A hint that carries data, but none for THIS (role, model) pair, must
-    // not leak in either — proves `entry_for`'s exact-match lookup, not just
-    // "the whole hint object happened to be default".
-    let unrelated_hint = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Analysis, "x", 90, 1000)
-        .with_entry(RouteRole::Coding, "some-other-model", -90, 1000);
-    assert_eq!(effective_specialty_adjustment(RouteRole::Coding, &gpt, &unrelated_hint), seed_only);
-}
-
-#[test]
-fn learned_specialty_zero_data_route_is_byte_identical_to_seed_only_routing() {
-    // End-to-end (through `route_model`, not just the scorer fn directly):
-    // a route request carrying the DEFAULT (empty) learned-specialty hint
-    // must resolve identically to one that never mentions the field at all.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("gpt-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(50),
-            ModelDescriptor::new("deepseek-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(51),
-        ],
-    );
-    let bare_default = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(neutral_route_context(false)),
-        &inventory,
-    );
-    let explicit_empty_hint = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: LearnedSpecialtyHint::disabled(),
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(bare_default, explicit_empty_hint);
-}
-
-#[test]
-fn learned_scores_stay_under_both_gates_and_admission_enters_at_par() {
-    use super::learned::{CONFIDENCE_RAMP_SAMPLE_COUNT, LEARNED_SPECIALTY_BOUND};
+fn a_prior_and_full_feedback_together_never_buy_a_tier_or_a_capability() {
     use super::policy::{
-        tier_match_bonus_for, TiersProvenance, CAPABILITY_MATCH_BONUS, MAX_FEEDBACK_ADJUSTMENT,
-        RUNG_ADMISSION_MIN_ADJUSTMENT, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE, TIER_MATCH_BONUS,
+        CAPABILITY_MATCH_BONUS, MAX_FEEDBACK_ADJUSTMENT, SPECIALTY_SEED_MAGNITUDE, TIER_MATCH_BONUS,
     };
 
-    // The par-admission contract, as build-time invariants:
-    //
-    // 1. ONE model's full score lift (its blend at the bound plus its full
-    //    feedback swing) never buys a missing tier or capability match —
-    //    so within a tierless selector pool, a difficulty-tier or
-    //    capability fit still outranks any evidence-boosted misfit. (The
-    //    TWO-sided case — rival fully demoted too — is deliberately NOT a
-    //    score claim: models missing a selector's tier/capability are kept
-    //    out by the MEMBERSHIP filter, which even the learned admission
-    //    re-checks capability-and-all; the earlier stacked-score "proof"
-    //    asserted an inequality the scorer never actually enforced.)
-    //    Overturning a tier label is rung membership's job
-    //    (`learned_tier_exempt_from_selector`), never score escalation — a
-    //    score bonus big enough to outbid the tier gate would also drown
-    //    every legitimate in-rung signal (release rank ≤100, seeds ±60,
-    //    context fits ≤40, quota ≤30, provenance discounts ≤80).
-    // 2. The admission gates are reachable: the magnitude floor within the
-    //    blend bound, the confidence floor within the ramp — and the
-    //    confidence floor leaves exactly one sample's worth of decay
-    //    headroom below the ramp maximum, so ordinary between-run staleness
-    //    does not flip rung membership by time of day.
+    // One model's whole score lift — the family prior plus its full feedback
+    // swing — stays below a missing tier or capability match, so within a
+    // tierless selector pool a difficulty-tier or capability fit still
+    // outranks a boosted misfit. Models missing a selector's tier or
+    // capability are kept out by the membership filter, not by this number.
     const {
         assert!(
-            (LEARNED_SPECIALTY_BOUND as i32) + (MAX_FEEDBACK_ADJUSTMENT as i32)
-                < TIER_MATCH_BONUS,
-            "one model's learned blend + feedback may never buy a tier match by score"
+            SPECIALTY_SEED_MAGNITUDE + (MAX_FEEDBACK_ADJUSTMENT as i32) < TIER_MATCH_BONUS,
+            "a prior and feedback together may never buy a tier match by score"
         );
         assert!(
-            (LEARNED_SPECIALTY_BOUND as i32) + (MAX_FEEDBACK_ADJUSTMENT as i32)
-                < CAPABILITY_MATCH_BONUS,
+            SPECIALTY_SEED_MAGNITUDE + (MAX_FEEDBACK_ADJUSTMENT as i32) < CAPABILITY_MATCH_BONUS,
             "a fortiori: never a capability match"
         );
-        assert!(
-            (RUNG_ADMISSION_MIN_ADJUSTMENT as i32) <= (LEARNED_SPECIALTY_BOUND as i32),
-            "the admission magnitude floor must be reachable within the blend bound"
-        );
-        assert!(
-            RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE
-                == (CONFIDENCE_RAMP_SAMPLE_COUNT - 1) * 1000 / CONFIDENCE_RAMP_SAMPLE_COUNT,
-            "the confidence floor is the ramp minus one sample's decay headroom, derived"
-        );
-        assert!(
-            RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE < 1000,
-            "the floor must sit strictly below the ramp maximum or time decay makes a cliff"
-        );
-    }
-    // An admitted model enters AT PAR: `Learned` tier provenance scores
-    // exactly the full tier-match bonus — evidence ties a provider
-    // declaration and outranks every discounted guess.
-    assert_eq!(tier_match_bonus_for(TiersProvenance::Learned), TIER_MATCH_BONUS);
-    assert!(tier_match_bonus_for(TiersProvenance::Fallback) < TIER_MATCH_BONUS);
-    assert!(tier_match_bonus_for(TiersProvenance::ColdStartPrior) < TIER_MATCH_BONUS);
-}
-
-/// Two Coding models one rung apart, with every other separator neutralised.
-///
-/// Families are deliberately un-seeded for Coding, release ranks are equal, and
-/// the incumbent's tier is PROVIDER-DECLARED (full 300, no provenance discount)
-/// — so a learned admission enters at exactly par and the ONLY thing left to
-/// separate the two is the evidence blend itself.
-fn par_admission_inventory() -> ModelInventory {
-    use super::policy::TiersProvenance;
-    ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("balanced-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Balanced])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-        ],
-    )
-}
-
-#[test]
-fn full_confidence_landslide_promotes_a_lower_tier_model_into_the_strong_rung() {
-    use super::policy::{RUNG_ADMISSION_MIN_ADJUSTMENT, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE};
-    // The rung ladder is where the tier hierarchy actually binds (a lower rung
-    // sits AUTO_SELECTOR_FALLBACK_PENALTY below), so the flip must be proven
-    // END TO END through route_model, not at the scorer. The landslide wins on
-    // its +90 evidence, not on a bonus that would also drown release-rank /
-    // seed / quota signals for every other contest in the rung.
-    let inventory = par_admission_inventory();
-
-    // Baseline: the Strong-rung selector admits only strong-coder.
-    let baseline = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic")
-            .with_context(neutral_route_context(false)),
-        &inventory,
-    );
-    assert_eq!(baseline.resolved_model, "strong-coder");
-
-    // A full-confidence landslide for the Balanced model overturns the tier
-    // label: admitted into the Strong rung AT PAR (Learned provenance ties
-    // the incumbent's declared 300), it wins by its evidence blend (+90 vs
-    // 0) — nothing else separates the two.
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
-    let flipped = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        flipped.resolved_model, "balanced-coder",
-        "a full-confidence win-rate landslide must overturn the tier label"
-    );
-
-    // Just below EITHER admission gate the tier label holds: the model is
-    // not admitted into the rung at all, and the lower rung sits a full
-    // fallback penalty below. Boundaries are expressed off the gate
-    // constants, not as re-hardcoded numbers.
-    for (adjustment, confidence) in [
-        (90, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE - 1),
-        (RUNG_ADMISSION_MIN_ADJUSTMENT - 1, 1000),
-    ] {
-        let sub_gate = LearnedSpecialtyHint::default().with_entry(
-            RouteRole::Coding,
-            "balanced-coder",
-            adjustment,
-            confidence,
-        );
-        let held = route_model(
-            &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(
-                RoutePolicyContext {
-                    learned_specialty: sub_gate,
-                    ..neutral_route_context(false)
-                },
-            ),
-            &inventory,
-        );
-        assert_eq!(
-            held.resolved_model, "strong-coder",
-            "sub-gate evidence (adj {adjustment}, conf {confidence}) must not rerank tiers"
-        );
-    }
-}
-
-/// An admitted pick must be *recorded* as an admission.
-///
-/// The outcome store feeds the very learning that granted the admission, so
-/// filing "we let this one in" as "this one won on its own standing" closes a
-/// loop in which a promotion becomes its own evidence. Exploration is kept
-/// apart from plain AUTO for the same reason.
-#[test]
-fn an_admitted_winner_is_recorded_apart_from_an_unforced_auto_win() {
-    use super::policy::{RUNG_ADMISSION_MIN_ADJUSTMENT, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE};
-    let inventory = par_admission_inventory();
-
-    let baseline = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic")
-            .with_context(neutral_route_context(false)),
-        &inventory,
-    );
-    assert_ne!(
-        baseline.source,
-        RouteDecisionSource::LearnedAdmission,
-        "a natively-eligible winner is not an admission"
-    );
-
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
-    let admitted = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(admitted.resolved_model, "balanced-coder");
-    assert_eq!(
-        admitted.source,
-        RouteDecisionSource::LearnedAdmission,
-        "an admitted winner must not be recorded as an unforced best-of-breed pick"
-    );
-
-    // Below either gate nobody is admitted, so nothing may carry the label.
-    for (adjustment, confidence) in [
-        (90, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE - 1),
-        (RUNG_ADMISSION_MIN_ADJUSTMENT - 1, 1000),
-    ] {
-        let sub_gate = LearnedSpecialtyHint::default().with_entry(
-            RouteRole::Coding,
-            "balanced-coder",
-            adjustment,
-            confidence,
-        );
-        let held = route_model(
-            &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(
-                RoutePolicyContext {
-                    learned_specialty: sub_gate,
-                    ..neutral_route_context(false)
-                },
-            ),
-            &inventory,
-        );
-        assert_ne!(
-            held.source,
-            RouteDecisionSource::LearnedAdmission,
-            "sub-gate evidence (adj {adjustment}, conf {confidence}) admits nobody"
-        );
     }
 }
 
 #[test]
-fn learned_landslide_never_admits_a_model_missing_the_role_capability() {
-    // The waiver is tier-only: a model missing the selector's CAPABILITY is
-    // not admitted no matter how extreme its learned record — capability
-    // names something the role functionally requires. The fixture's
-    // pretender is Balanced (one rung below Strong, so the adjacency rule
-    // ALONE would let it through) — isolating the capability clause as the
-    // thing that blocks it.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(50),
-            ModelDescriptor::new("balanced-generalist", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Fast])
-                .tiers([ModelTier::Balanced])
-                .release_rank(50),
-        ],
-    );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-generalist", 90, 1000);
-    let decision = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        decision.resolved_model, "strong-coder",
-        "no learned evidence may waive the capability requirement"
-    );
-}
-
-#[test]
-fn learned_promotion_climbs_exactly_one_rung_and_never_downward() {
-    use super::policy::TiersProvenance;
-    // Two admission-shape failures the adjacency rule pins, both proven end
-    // to end:
-    //
-    // 1. NO LEAPFROG: a Fast-only coder with a landslide does not jump two
-    //    rungs into Strong — its evidence was earned against same-role
-    //    peers, not against a rung two levels distant.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("tiny-fast-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Fast])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-        ],
-    );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "tiny-fast-coder", 90, 1000);
-    let decision = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        decision.resolved_model, "strong-coder",
-        "a Fast-only model must not leapfrog the Balanced rung into Strong"
-    );
-
-    // 2. NO DOWNWARD RAID: the Fast rung is a latency/cost profile the
-    //    win-rate signal knows nothing about — an expensive Deep model with
-    //    a landslide must not displace the rung's genuine Fast member. (A
-    //    Deep model's promotion target is `None`: there is nothing above,
-    //    and "promoting" downward is a contradiction.)
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("tiny-fast", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Fast])
-                .tiers([ModelTier::Fast])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("expensive-deep", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Fast, ModelCapability::Analysis])
-                .tiers([ModelTier::Deep])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(100),
-        ],
-    );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Fast, "expensive-deep", 90, 1000);
-    let decision = route_model(
-        &RouteRequest::new(RouteRole::Fast, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        decision.resolved_model, "tiny-fast",
-        "a higher-tier model must never 'promote' downward into the Fast rung"
-    );
-}
-
-#[test]
-fn learned_admission_never_arms_for_checking_roles_or_high_risk_work() {
-    use super::policy::TiersProvenance;
-    // The non-negotiable gate, shared verbatim with exploration: the roles
-    // that verify work (Verifier/Reviewer/Judge) and High/Critical-risk
-    // routes take no membership experiments — the same evidence that
-    // promotes a coder must not demote the checker examining that coder's
-    // work onto an unproven rung.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("proper-verifier", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Verification])
-                .tiers([ModelTier::Balanced])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("fast-upstart", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Verification, ModelCapability::Coding])
-                .tiers([ModelTier::Fast])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(100),
-        ],
-    );
-    // Verifier role: the landslide-armed Fast model is adjacent to the
-    // Balanced verifier rung and carries the capability — ONLY the
-    // non-negotiable role gate stands between it and admission.
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Verifier, "fast-upstart", 90, 1000);
-    let decision = route_model(
-        &RouteRequest::new(RouteRole::Verifier, "main-anthropic").with_context(
-            RoutePolicyContext {
-                learned_specialty: landslide,
-                ..neutral_route_context(false)
-            },
-        ),
-        &inventory,
-    );
-    assert_eq!(
-        decision.resolved_model, "proper-verifier",
-        "checking roles must never route through a learned membership waiver"
-    );
-
-    // High-risk Coding: same shape, risk axis. The Strong rung's incumbent
-    // holds against an otherwise-admissible Balanced landslide.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("balanced-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Balanced])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-        ],
-    );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
-    let decision = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            risk: RouteTaskRisk::High,
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        decision.resolved_model, "strong-coder",
-        "High/Critical-risk work gets the declared ladder, no membership experiments"
-    );
-}
-
-#[test]
-fn full_confidence_losing_streak_demotes_a_tier_matched_model_within_its_rung() {
-    // The symmetric direction: a tier-matched model that LOSES every recorded
-    // outcome at near-certain confidence is demoted below its rung sibling —
-    // the negative override cancels its tier-match bonus.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("losing-strong", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(90),
-            ModelDescriptor::new("steady-strong", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(50),
-        ],
-    );
-    // Baseline: release rank favors losing-strong.
-    let baseline = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic")
-            .with_context(neutral_route_context(false)),
-        &inventory,
-    );
-    assert_eq!(baseline.resolved_model, "losing-strong");
-
-    let losing_streak = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "losing-strong", -90, 1000);
-    let demoted = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: losing_streak,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        demoted.resolved_model, "steady-strong",
-        "a near-certain losing streak must demote the model within its rung"
-    );
-}
-
-#[test]
-fn rung_admission_survives_one_sample_of_confidence_decay() {
-    use super::policy::{TiersProvenance, RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE};
-    // The confidence floor sits one sample's worth of headroom under the
-    // ramp maximum, so the between-run staleness that drops 1000‰ to (say)
-    // 998‰ must NOT flip the route back — the cliff-at-the-maximum failure
-    // a threshold of exactly 1000 had (route flipped on six hours of pure
-    // time decay, zero new evidence).
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("balanced-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Balanced])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-        ],
-    );
-    let slightly_stale = LearnedSpecialtyHint::default().with_entry(
-        RouteRole::Coding,
-        "balanced-coder",
-        90,
-        RUNG_ADMISSION_MIN_CONFIDENCE_PERMILLE,
-    );
-    let held_through_decay = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: slightly_stale,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        held_through_decay.resolved_model, "balanced-coder",
-        "one sample's worth of confidence decay must not flip rung membership"
-    );
-}
-
-#[test]
-fn a_guessed_tier_earns_less_than_learned_evidence_in_the_same_rung() {
+fn a_guessed_tier_earns_less_than_a_declared_one_in_the_same_rung() {
     use super::policy::TiersProvenance;
     // A tier that was only guessed from the model's name is discounted
     // (`tier_match_bonus_for`). The release ranks are set so that the discount
-    // decides: at full weight the guessed Strong model would stand five points
-    // above the one its record admits into the rung.
+    // decides: at full weight the guessed model would stand 75 points above
+    // the declared one.
     let inventory = ModelInventory::new(
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("guessed-strong", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::Fallback)
                 .release_rank(100),
-            ModelDescriptor::new("balanced-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
+            ModelDescriptor::new("declared-strong", "deepseek", "deepseek")
                 .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Balanced])
+                .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(5),
+                .release_rank(25),
         ],
     );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
     let live = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            ..neutral_route_context(false)
-        }),
+        &RouteRequest::new(RouteRole::Coding, "main-anthropic")
+            .with_context(neutral_route_context(false)),
         &inventory,
     );
-    assert_eq!(live.resolved_model, "balanced-coder");
+    assert_eq!(live.resolved_model, "declared-strong");
 }
 
 #[test]
 fn quota_cooldown_only_breaks_near_ties_never_an_evidence_gap() {
     // COOLDOWN_DEPRIORITIZE_PENALTY's documented contract: "quota only ever
-    // breaks a near-tie, it never re-picks a worse-fit role model." Under
-    // par admission the admitted model's edge IS its evidence blend (+90
-    // here), which exceeds the quota penalty (30) — so a cooldown on the
-    // admitted model's provider must degrade, not disqualify, the pick.
-    // (Under the old score-override design the margin over the incumbent
-    // was a hand-me-down 40, and this exact scenario flipped the route —
-    // the confirmed contract violation this test pins closed.)
+    // breaks a near-tie, it never re-picks a worse-fit role model." The
+    // proven model's edge is its outcome feedback (+90 here), which exceeds
+    // the quota penalty (30) — so a cooldown on its provider must degrade,
+    // not disqualify, the pick.
     use super::policy::TiersProvenance;
     let inventory = ModelInventory::new(
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
-            ModelDescriptor::new("strong-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
+            ModelDescriptor::new("other-coder", "xai", "grok")
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .release_rank(50),
-            ModelDescriptor::new("balanced-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
+            ModelDescriptor::new("proven-coder", "deepseek", "deepseek")
                 .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Balanced])
+                .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .release_rank(50),
         ],
     );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
     let cooled = route_model(
         &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
+            feedback: RouteFeedbackHint::for_model("proven-coder", 90),
             cooldown_providers: vec!["deepseek".to_string()],
             ..neutral_route_context(false)
         }),
         &inventory,
     );
     assert_eq!(
-        cooled.resolved_model, "balanced-coder",
-        "an operational quota fact must not overturn a full-ramp evidence gap"
+        cooled.resolved_model, "proven-coder",
+        "an operational quota fact must not overturn an evidence gap"
     );
-}
-
-#[test]
-fn exploration_survives_a_full_ramp_landslide_on_the_incumbent() {
-    use super::policy::TiersProvenance;
-    // Regression: the score-override design put +250 on a landslide
-    // incumbent, pushing every zero-history challenger 340 points behind —
-    // outside EXPLORATION_SCORE_WINDOW (200) — so the moment a model earned
-    // a landslide, exploration stopped dead and the under-sampled rival
-    // stayed under-sampled forever (the exact stuck-incumbent state P5
-    // exists to fix, with the escape hatch welded shut). At par the
-    // incumbent's edge is its blend (≤90): well inside the window, so the
-    // rotation still reaches the challenger.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("incumbent-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-            ModelDescriptor::new("challenger-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
-        ],
-    );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "incumbent-coder", 90, 1000);
-    let explored = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            exploration_slot: Some(0),
-            exploration_decisive_counts: vec![
-                ("incumbent-coder".to_string(), 12),
-                ("challenger-coder".to_string(), 0),
-            ],
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(
-        explored.resolved_model, "challenger-coder",
-        "a landslide incumbent must not push the under-sampled rival out of the exploration window"
-    );
-}
-
-#[test]
-fn learned_specialty_ramp_blends_seed_and_learned_at_half_confidence() {
-    use super::policy::effective_specialty_adjustment;
-
-    // At the eligibility floor (4 weighted decisive samples out of an
-    // 8-sample ramp denominator), confidence lands at exactly 500 permille
-    // (c=0.5) — the natural boundary case `LearnedSpecialtyHint::compute`
-    // produces. deepseek has no Coding seed (seed=0); a learned entry that
-    // fully favors it (learned=+90) at c=0.5 must land HALFWAY between the
-    // two: round(0 * 0.5 + 90 * 0.5) = 45.
-    let deepseek = ModelDescriptor::new("z", "deepseek", "deepseek");
-    let hint = LearnedSpecialtyHint::default().with_entry(RouteRole::Coding, "z", 90, 500);
-    assert_eq!(effective_specialty_adjustment(RouteRole::Coding, &deepseek, &hint), 45);
-
-    // claude DOES carry the Coding seed (60); a learned entry pulling it
-    // toward -90 at c=0.5 must land at round(60*0.5 + (-90)*0.5) = -15.
-    let claude = ModelDescriptor::new("y", "anthropic", "claude");
-    let pulling_down = LearnedSpecialtyHint::default().with_entry(RouteRole::Coding, "y", -90, 500);
-    assert_eq!(effective_specialty_adjustment(RouteRole::Coding, &claude, &pulling_down), -15);
-}
-
-#[test]
-fn a_full_confidence_learned_entry_flips_the_live_route() {
-    // A learned entry at full confidence outweighs a gap in release rank
-    // between two models of one rung.
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            // Neither family is Coding-seeded (`cold_start_specialty_seed`'s
-            // Coding preference list is `gpt`/`claude` only) — deliberately,
-            // so the ONLY thing separating them at baseline is release_rank,
-            // isolating the learned-entry effect asserted below.
-            ModelDescriptor::new("model-a", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(50),
-            ModelDescriptor::new("model-b", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(10),
-        ],
-    );
-
-    // Sanity: without learned data, model-a's release_rank (50) beats
-    // model-b's (10) — this isolates the effect of the learned entry added
-    // below.
-    let baseline = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(neutral_route_context(false)),
-        &inventory,
-    );
-    assert_eq!(baseline.resolved_model, "model-a");
-
-    let learned = LearnedSpecialtyHint::default().with_entry(RouteRole::Coding, "model-b", 90, 1000);
-    let live = route_model(
-        &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: learned,
-            ..neutral_route_context(false)
-        }),
-        &inventory,
-    );
-    assert_eq!(live.resolved_model, "model-b", "full-confidence learned entry must flip the live route");
 }
 
 #[test]
@@ -2968,47 +2072,39 @@ fn parallel_lanes_spread_across_near_best_models() {
     // Three Coding-capable models with near-enough scores (same tier/capability,
     // cold-start seed/release-rank gaps within LANE_SPREAD_SCORE_WINDOW): a
     // 4-lane fan-out must spread while still excluding the first model outside
-    // the near-best window. The window derives from LEARNED_SPECIALTY_BOUND
-    // (90), so "outside" needs a seed gap (60) plus a release-rank gap that
-    // together exceed it — the Coding role applies no anchor adjustment, so
-    // the arithmetic here is exactly seed + min(rank, 100).
+    // the near-best window (90): "outside" needs a seed gap (60) plus a
+    // release-rank gap that together exceed it — the Coding role applies no
+    // anchor adjustment, so the arithmetic here is exactly
+    // seed + min(rank, 100).
     let inventory = ModelInventory::new(
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             // seed 60 + rank 98 = 158.
             ModelDescriptor::new("coder-a", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(98),
             // seed 60 + rank 100 = 160 — the lane-0 best.
             ModelDescriptor::new("coder-b", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(100),
             // Qwen has no Coding cold-start family seed: 0 + 80 = 80, gap 80
-            // ≤ window — a comparable Strong coder that gets a sibling lane
-            // (under the pre-derivation 65 window a mere seed gap like this
-            // was already enough to exclude it).
+            // ≤ window — a comparable Strong coder that gets a sibling lane.
             ModelDescriptor::new("coder-qwen", "acme-litellm", "qwen")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(80),
             ModelDescriptor::new("too-weak-balanced", "local", "custom")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Balanced])
                 .release_rank(100),
             // 0 + 40 = 40, gap 120 > window — genuinely not near-best.
             ModelDescriptor::new("outside-window", "local", "custom")
-                .source(ModelSource::CustomProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(40),
@@ -3016,7 +2112,7 @@ fn parallel_lanes_spread_across_near_best_models() {
     );
     let lane_request = |index: usize| {
         let mut context = neutral_route_context(true);
-        context.lane = Some(LaneRouteMetadata::new("backend").with_position(index, 4));
+        context.lane = Some((index, 4));
         RouteRequest::new(RouteRole::Coding, "main-model").with_context(context)
     };
 
@@ -3063,15 +2159,7 @@ fn pinned_model_outside_provider_allowlist_is_flagged_not_blocked() {
         "reason must surface the escape: {}",
         decision.reason
     );
-    assert!(
-        decision
-            .audit
-            .guardrails
-            .iter()
-            .any(|line| line.contains("provider-allowlist-escape:openai")),
-        "audit must record the escape: {:?}",
-        decision.audit.guardrails
-    );
+    assert!(decision.audit.outside_allowlist, "audit must record the escape: {:?}", decision.audit);
 
     // An in-list pin stays unflagged.
     let mut context = neutral_route_context(true);
@@ -3106,7 +2194,7 @@ fn a_repositorys_pin_and_selector_route_only_inside_the_persons_allowlist() {
         ))
     };
     let said_not_applied = |decision: &RouteDecision| {
-        decision.audit.guardrails.iter().any(|line| line.contains("the repository's pin") && line.contains("not applied"))
+        decision.audit.repository_pin_not_applied == Some("outside your smart.providerAllowlist")
     };
 
     // Outside the list: as if nothing were named, and the audit says why.
@@ -3114,7 +2202,7 @@ fn a_repositorys_pin_and_selector_route_only_inside_the_persons_allowlist() {
     assert_ne!(unnamed.resolved_model, "gpt-coder", "fixture: the list keeps the route off OpenAI");
     let pinned = routed(&["anthropic"], pin(), true);
     assert_eq!((pinned.resolved_model.as_str(), pinned.source), (unnamed.resolved_model.as_str(), unnamed.source));
-    assert!(said_not_applied(&pinned), "{:?}", pinned.audit.guardrails);
+    assert!(said_not_applied(&pinned), "{:?}", pinned.audit);
     let selected = routed(&["anthropic"], selector(), true);
     assert_ne!(selected.resolved_model, "gpt-coder");
     assert_ne!(selected.source, RouteDecisionSource::ManualSelector);
@@ -3147,7 +2235,6 @@ fn cooldown_test_inventory() -> ModelInventory {
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "local", "main")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -3155,12 +2242,10 @@ fn cooldown_test_inventory() -> ModelInventory {
             // that can distinguish them is inventory order (no cooldown) vs.
             // the cooldown penalty.
             ModelDescriptor::new("healthy-coder", "healthy-provider", "healthy")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
             ModelDescriptor::new("cooled-coder", "cooled-provider", "cooled")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
@@ -3177,9 +2262,9 @@ fn cooldown_provider_loses_a_tie_to_a_healthy_rival_and_stamps_quota_degraded() 
     let baseline = route_model(&RouteRequest::new(RouteRole::Coding, "main-model"), &inventory);
     assert_eq!(baseline.resolved_model, "cooled-coder");
     assert!(
-        !baseline.audit.guardrails.iter().any(|g| g == "quota-degraded"),
+        !baseline.audit.quota_degraded,
         "no cooldown set → no quota-degraded stamp: {:?}",
-        baseline.audit.guardrails
+        baseline.audit
     );
 
     // With `cooled-provider` in cooldown, the soft deprioritization flips the
@@ -3194,9 +2279,9 @@ fn cooldown_provider_loses_a_tie_to_a_healthy_rival_and_stamps_quota_degraded() 
     );
     assert_eq!(degraded.resolved_model, "healthy-coder");
     assert!(
-        degraded.audit.guardrails.iter().any(|g| g == "quota-degraded"),
+        degraded.audit.quota_degraded,
         "cooldown-changed pick must be stamped: {:?}",
-        degraded.audit.guardrails
+        degraded.audit
     );
 }
 
@@ -3316,12 +2401,10 @@ fn cooldown_never_hard_filters_the_only_qualifying_provider() {
         "main-model",
         vec![
             ModelDescriptor::new("main-model", "local", "main")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("only-coder", "only-provider", "only")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(50),
@@ -3380,12 +2463,10 @@ fn route_decision_carries_recommended_effort_for_a_deep_ultra_ceiling_pick() {
         "claude-sonnet-main",
         vec![
             ModelDescriptor::new("claude-sonnet-main", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("gpt-5.6-sol", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Analysis])
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .effort_ceiling(EffortCeiling::Ultra)
@@ -3422,17 +2503,14 @@ fn coding_exploration_inventory() -> ModelInventory {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("incumbent-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(90),
             ModelDescriptor::new("challenger-coder", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(80),
@@ -3536,61 +2614,47 @@ fn exploration_score_window_cannot_reach_a_lower_selector_rung() {
             "exploration window must stay far below the selector-rung gap"
         );
     }
-    // And the window must clear BOTH learned-signal swings an incumbent can
-    // carry TOGETHER — the outcome feedback (±MAX_FEEDBACK_ADJUSTMENT) and
-    // the learned specialty blend (±LEARNED_SPECIALTY_BOUND). They are
-    // computed from the same outcome log, so a genuinely-winning incumbent
-    // maxes both simultaneously as its normal steady state; a window that
-    // cleared only the feedback swing (the pre-Phase-6 sizing) went dark
-    // exactly for the models doing well, and the under-sampled rival stayed
-    // under-sampled forever.
+    // And the window must clear what an established winner of a preferred
+    // family carries: its full outcome feedback and the family prior. A
+    // window that cleared less went dark exactly for the models doing well,
+    // and the under-sampled rival stayed under-sampled forever.
     const {
         assert!(
-            (super::learned::LEARNED_SPECIALTY_BOUND as i32) + (MAX_FEEDBACK_ADJUSTMENT as i32)
+            super::policy::SPECIALTY_SEED_MAGNITUDE + (MAX_FEEDBACK_ADJUSTMENT as i32)
                 <= EXPLORATION_SCORE_WINDOW,
-            "exploration window must clear the combined learned-signal swing"
+            "exploration window must clear a winner's feedback and prior together"
         );
     }
 }
 
-/// verify-learned 실측 반박(R10) 회귀 핀: blend와 feedback은 같은 JSONL의
-/// 산출물이라 확립된 승자는 둘을 **동시에** 최대로 갖는 게 기본 상태다.
-/// 그 상태(90+120=210)에서도 무이력 라이벌이 탐색 창 안에 남아야 한다.
+/// An established winner of a preferred family carries its full feedback (120)
+/// and the family prior (60) at once; a rival with no history must still stand
+/// inside the exploration window.
 #[test]
-fn exploration_survives_an_incumbent_maxing_both_learned_signals() {
+fn exploration_survives_an_incumbent_with_full_feedback_and_the_family_prior() {
     use super::policy::TiersProvenance;
     let inventory = ModelInventory::new(
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
-            ModelDescriptor::new("incumbent-coder", "xai", "grok")
-                .source(ModelSource::EnabledBuiltinProvider)
+            ModelDescriptor::new("incumbent-coder", "openai", "gpt")
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .release_rank(50),
             ModelDescriptor::new("challenger-coder", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .release_rank(50),
         ],
     );
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "incumbent-coder", 90, 1000);
     let explored = route_model(
         &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide,
-            feedback: RouteFeedbackHint {
-                enabled: true,
-                score_adjustment: 0,
-                model_adjustments: vec![("incumbent-coder".to_string(), 120)],
-            },
+            feedback: RouteFeedbackHint::for_model("incumbent-coder", 120),
             exploration_slot: Some(0),
             exploration_decisive_counts: vec![
                 ("incumbent-coder".to_string(), 12),
@@ -3602,7 +2666,7 @@ fn exploration_survives_an_incumbent_maxing_both_learned_signals() {
     );
     assert_eq!(
         explored.resolved_model, "challenger-coder",
-        "both learned signals maxed together must not push the rival out of the window"
+        "a winner's feedback and prior must not push the rival out of the window"
     );
 }
 
@@ -3627,12 +2691,6 @@ fn exploration_rotates_into_an_undersampled_same_rung_candidate() {
     let decision = route_model(&request, &inventory);
     assert_eq!(decision.resolved_model, "challenger-coder");
     assert_eq!(decision.source, RouteDecisionSource::Exploration);
-    assert!(
-        decision.audit.guardrails.iter().any(|line| line == "exploration"),
-        "audit must record the exploration guardrail — `smart_router::apply::compose_route_reason` \
-         (tools crate) turns this into the human-readable routeReason's `· exploration` suffix: {:?}",
-        decision.audit.guardrails
-    );
 }
 
 #[test]
@@ -3652,7 +2710,6 @@ fn exploration_falls_through_to_the_normal_winner_when_nothing_qualifies() {
     let decision = route_model(&request, &inventory);
     assert_eq!(decision.resolved_model, "incumbent-coder");
     assert_eq!(decision.source, RouteDecisionSource::AutoSelector);
-    assert!(!decision.audit.guardrails.iter().any(|line| line == "exploration"));
 }
 
 #[test]
@@ -3719,7 +2776,6 @@ fn exploration_never_reaches_a_lower_selector_rung() {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
@@ -3727,7 +2783,6 @@ fn exploration_never_reaches_a_lower_selector_rung() {
             // the weakest possible in-rung score (deepseek has no Coding
             // specialty seed; release_rank 1).
             ModelDescriptor::new("weak-strong-tier", "deepseek", "deepseek")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(1),
@@ -3735,7 +2790,6 @@ fn exploration_never_reaches_a_lower_selector_rung() {
             // Coding specialty seed; release_rank 100) — deliberately more
             // attractive than the top-rung winner by every non-rung signal.
             ModelDescriptor::new("strong-balanced-tier", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Balanced])
                 .release_rank(100),
@@ -3768,22 +2822,18 @@ fn exploration_rotates_deterministically_across_multiple_eligible_rivals() {
         "main-anthropic",
         vec![
             ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
                 .capabilities([ModelCapability::Default])
                 .tiers([ModelTier::Balanced])
                 .release_rank(1),
             ModelDescriptor::new("incumbent-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(90),
             ModelDescriptor::new("rival-a", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(80),
             ModelDescriptor::new("rival-b", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Strong])
                 .release_rank(70),
@@ -3861,12 +2911,10 @@ fn guessed_tiers_lose_ties_to_declared_ones_without_crossing_a_rung() {
     use super::policy::{AUTO_SELECTOR_FALLBACK_PENALTY, TIER_MATCH_BONUS, tier_match_bonus_for};
 
     let declared = tier_match_bonus_for(TiersProvenance::ProviderDeclared);
-    let learned = tier_match_bonus_for(TiersProvenance::Learned);
     let prior = tier_match_bonus_for(TiersProvenance::ColdStartPrior);
     let guessed = tier_match_bonus_for(TiersProvenance::Fallback);
 
     assert_eq!(declared, TIER_MATCH_BONUS);
-    assert_eq!(learned, TIER_MATCH_BONUS, "real outcomes rank with evidence");
     assert!(
         declared > prior && prior > guessed,
         "evidence must outrank inference, which must outrank a name guess: \
@@ -3950,7 +2998,6 @@ fn top_tier_probe_inventory(main: &str) -> ModelInventory {
     ];
     let row = |id: &str, provider: &str, family: &str, tiers: [ModelTier; 2], provenance, ceiling, rank| {
         ModelDescriptor::new(id, provider, family)
-            .source(if id == main { ModelSource::CurrentMainModel } else { ModelSource::EnabledBuiltinProvider })
             .capabilities(caps)
             .tiers(tiers)
             .tiers_provenance(provenance)
@@ -3967,8 +3014,7 @@ fn top_tier_probe_inventory(main: &str) -> ModelInventory {
             row("gpt-6-astra", "openai", "astra", deep, P::ColdStartPrior, C::Ultra, 60),
             row("claude-haiku-4-5-20251001", "anthropic", "haiku", fast, P::ProviderDeclared, C::Xhigh, 45)
                 .list_price_micro_usd(1_000_000, 5_000_000),
-            row("deepseek-v4-pro", "deepseek", "deepseek", deep, P::Fallback, C::High, 40)
-                .source(ModelSource::CustomProvider),
+            row("deepseek-v4-pro", "deepseek", "deepseek", deep, P::Fallback, C::High, 40),
             row("gpt-5.6-sol", "openai", "sol", deep, P::ProviderDeclared, C::Ultra, 56)
                 .list_price_micro_usd(5_000_000, 30_000_000),
             row("gemini-3.8-flash", "google", "gemini", fast, P::Fallback, C::High, 38),
@@ -4027,7 +3073,7 @@ fn the_tier_classifier_bands_each_provider_by_its_own_signals_not_by_a_list() {
             ("deepseek-v4-pro", ModelBand::Top),
         ]
     );
-    // Rungs: hard is the second band; medium the best of the rest on the
+    // Rungs: hard is the best that costs less than the top; medium the next on the
     // current release; easy the cheapest on the current release. An older
     // release (haiku 4.5, spark 5.3, flash-lite 3.1) serves no rung. A
     // provider whose one current implementer would serve every rung (Google
@@ -4055,7 +3101,6 @@ fn a_newly_discovered_flagship_takes_the_top_band_and_the_old_top_falls_to_secon
     let caps = [ModelCapability::Default, ModelCapability::Coding];
     let sol = || {
         ModelDescriptor::new("gpt-5.6-sol", "openai", "sol")
-            .source(ModelSource::EnabledBuiltinProvider)
             .capabilities(caps)
             .tiers([ModelTier::Deep, ModelTier::Strong])
             .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -4064,7 +3109,6 @@ fn a_newly_discovered_flagship_takes_the_top_band_and_the_old_top_falls_to_secon
     };
     let terra = || {
         ModelDescriptor::new("gpt-5.6-terra", "openai", "terra")
-            .source(ModelSource::CurrentMainModel)
             .capabilities(caps)
             .tiers([ModelTier::Balanced, ModelTier::Strong])
             .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -4092,7 +3136,6 @@ fn a_newly_discovered_flagship_takes_the_top_band_and_the_old_top_falls_to_secon
     assert_eq!(route_model(&large, &before).resolved_model, "gpt-5.6-terra");
 
     let astra = ModelDescriptor::new("gpt-6-astra", "openai", "astra")
-        .source(ModelSource::EnabledBuiltinProvider)
         .capabilities(caps)
         .tiers([ModelTier::Deep, ModelTier::Strong])
         .tiers_provenance(TiersProvenance::ColdStartPrior)
@@ -4112,7 +3155,7 @@ fn implementation_walks_the_provider_ladder_by_the_tasks_complexity() {
     use RouteTaskRisk as R;
     // Architect, implementation lane (same provider as the parent, never the
     // top band): easy work lands on the cheapest current model, ordinary
-    // work on the ordinary one, large work on the second band; high risk
+    // work on the ordinary one, large work on the hard one; high risk
     // never starts easy; one failure lifts a band.
     let route = |main: &str, complexity, risk, prior_failures| {
         let inventory = top_tier_probe_inventory(main);
@@ -4180,11 +3223,9 @@ fn dynamic_deep_tier_pool_uses_a_guessed_deep_tier_only_when_nothing_better_is_c
         "gemini-3.8-flash",
         vec![
             ModelDescriptor::new("gemini-3.8-flash", "google", "gemini")
-                .source(ModelSource::CurrentMainModel)
                 .tiers([ModelTier::Fast, ModelTier::Balanced])
                 .release_rank(38),
             ModelDescriptor::new("gemini-3.1-pro-preview", "google", "gemini")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::Fallback)
                 .release_rank(31),
@@ -4194,7 +3235,6 @@ fn dynamic_deep_tier_pool_uses_a_guessed_deep_tier_only_when_nothing_better_is_c
     let none = ModelInventory::new(
         "gemini-3.8-flash",
         vec![ModelDescriptor::new("gemini-3.8-flash", "google", "gemini")
-            .source(ModelSource::CurrentMainModel)
             .tiers([ModelTier::Fast, ModelTier::Balanced])],
     );
     assert!(dynamic_deep_tier_models(&none).is_empty(), "no Deep model connected → empty, the caller falls back");
@@ -4206,10 +3246,8 @@ fn dynamic_deep_tier_pool_skips_retired_models() {
         "gpt-5.6-terra",
         vec![
             ModelDescriptor::new("gpt-5.6-terra", "openai", "terra")
-                .source(ModelSource::CurrentMainModel)
                 .tiers([ModelTier::Balanced, ModelTier::Strong]),
             ModelDescriptor::new("gpt-5-old-frontier", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
                 .tiers([ModelTier::Deep, ModelTier::Strong])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
                 .status(ModelStatus::Retired),
@@ -4227,7 +3265,6 @@ fn an_older_release_of_a_connected_lineage_is_superseded_and_never_implements() 
     let caps = [ModelCapability::Default, ModelCapability::Coding];
     let row = |id: &str, tiers: [ModelTier; 2], ceiling, rank| {
         ModelDescriptor::new(id, "anthropic", "claude")
-            .source(ModelSource::EnabledBuiltinProvider)
             .capabilities(caps)
             .tiers(tiers)
             .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -4287,7 +3324,6 @@ fn superseded_lineup(main: &str) -> ModelInventory {
     ];
     let row = |id: &str, tiers: [ModelTier; 2], rank| {
         ModelDescriptor::new(id, "p", id.split('-').next().unwrap_or(id))
-            .source(if id == main { ModelSource::CurrentMainModel } else { ModelSource::EnabledBuiltinProvider })
             .capabilities(caps)
             .tiers(tiers)
             .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -4319,15 +3355,14 @@ fn the_router_never_picks_a_superseded_release_by_itself() {
     assert_eq!(band_of(&inventory, "a-5-1"), ModelBand::Top);
     let mut picks: Vec<String> = Vec::new();
     for role in RouteRole::all().iter().copied() {
-        // The older release's record is the better one, for every role.
-        let learned = LearnedSpecialtyHint::default().with_entry(role, "a-5", 90, 1000);
         for policy in [SmartPolicy::Architect, SmartPolicy::Classic] {
             for (risk, complexity) in [(R::High, X::Large), (R::Unknown, X::Unknown), (R::Low, X::Small)] {
                 let request = RouteRequest::new(role, "c-5").with_context(RoutePolicyContext {
                     risk,
                     complexity,
                     policy,
-                    learned_specialty: learned.clone(),
+                    // The older release's record is the better one.
+                    feedback: RouteFeedbackHint::for_model("a-5", 120),
                     ..neutral_route_context(false)
                 });
                 let chosen = route_model(&request, &inventory).resolved_model;
@@ -4346,18 +3381,17 @@ fn the_router_never_picks_a_superseded_release_by_itself() {
         risk: R::High,
         complexity: X::Large,
         policy: SmartPolicy::Architect,
-        learned_specialty: LearnedSpecialtyHint::default().with_entry(RouteRole::Reviewer, "a-5", 90, 1000),
+        feedback: RouteFeedbackHint::for_model("a-5", 120),
         ..neutral_route_context(false)
     });
     assert_eq!(route_model(&reviewer, &inventory).resolved_model, "a-5-1", "the shared tier goes to the newest release");
 }
 
 /// t-45961: what a person names runs as named. An older release written as
-/// the explicit model or as a role's pin is what launches, and a session the
-/// person runs on it stays on it — the router never moves a person's choice
-/// to the newest release (ZO, 10-11: pointing an old id's alias at its
-/// successor would have run a person's `claude-fable-5` as 5.1 without a
-/// word).
+/// the explicit model or as a role's pin is what launches — the router never
+/// moves a person's choice to the newest release (ZO, 10-11: pointing an old
+/// id's alias at its successor would have run a person's `claude-fable-5` as
+/// 5.1 without a word).
 #[test]
 fn a_superseded_release_the_person_names_runs_as_named() {
     let inventory = superseded_lineup("c-5");
@@ -4370,9 +3404,4 @@ fn a_superseded_release_the_person_names_runs_as_named() {
     pinned.override_rule = Some(RoleOverride::Pin("a-5".to_string()));
     let decision = route_model(&pinned, &inventory);
     assert_eq!((decision.resolved_model.as_str(), decision.source), ("a-5", RouteDecisionSource::Pinned));
-
-    let on_it = superseded_lineup("a-5");
-    let mut main_only = RouteRequest::new(RouteRole::Reviewer, "a-5");
-    main_only.mode = RouterMode::MainOnly;
-    assert_eq!(route_model(&main_only, &on_it).resolved_model, "a-5");
 }

@@ -627,6 +627,12 @@ async fn run_frontend(
     let options = render_options(flags, &session);
     let input_source = options.input;
     let mut renderer = Renderer::new(std::io::stdout(), options);
+    if flags.json {
+        // Ahead of every notice below: a reader finds the name on the first
+        // line, however the run goes on. Not through `status()`, which asks
+        // the provider for the account's usage on the side.
+        renderer.session(&session.handle.id, &session.cwd.to_string_lossy(), &session.model, session.resumed());
+    }
     // What the catalog layer learned before there was a renderer to say it
     // on — an alias that moved, a settings pin. Once each.
     for text in crate::runtime_support::drain_catalog_notices() {
@@ -718,7 +724,9 @@ async fn run_frontend(
             channel.shells_left(session.background_shells().load());
         }
         let next_wakeup = session.next_autonomy_wakeup();
-        match next_idle_event(
+        // The turn this event asks for, if any. What only speaks to the person
+        // goes straight back to waiting.
+        let turn = match next_idle_event(
             ctrl_c.wait(),
             &mut input_rx,
             input_open,
@@ -738,9 +746,13 @@ async fn run_frontend(
                 last_interrupt = Some(now);
                 note(&mut renderer, "Ctrl-C 한 번 더 누르면 종료합니다 (또는 /exit)");
                 renderer.idle_marker();
+                continue;
             }
             IdleEvent::Input(event) => match consume_stale_prompt_input(event, &mut stale_prompt) {
-                ControlFlow::Break(()) => renderer.idle_marker(),
+                ControlFlow::Break(()) => {
+                    renderer.idle_marker();
+                    continue;
+                }
                 ControlFlow::Continue(Some(InputEvent::Submit {
                     text: line,
                     continue_reading,
@@ -773,57 +785,35 @@ async fn run_frontend(
                             spec.config.allow_writes,
                         )?);
                         allow_continue(continue_reading);
+                        None
                     } else if headless_loop.is_some() {
                         allow_continue(continue_reading);
                         note(&mut renderer, "headless loop ignores stdin after its first prompt");
+                        None
                     } else if let Some(command) = trimmed.strip_prefix('/').filter(|_| !literal_prompt) {
                         match handle_slash(&mut session, command, &mut renderer, reporter.as_ref()) {
-                            SlashOutcome::Continue => allow_continue(continue_reading),
+                            SlashOutcome::Continue => {
+                                allow_continue(continue_reading);
+                                None
+                            }
                             SlashOutcome::Exit => {
                                 drop(continue_reading);
                                 break ExitReason::UserExit;
                             }
                             SlashOutcome::Turn(prompt) => {
                                 allow_continue(continue_reading);
-                                last_interrupt = None;
-                                let completion = run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
-                                if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
-                                    break reason;
-                                }
-                                stale_prompt = completion.stale_prompt;
+                                Some(prompt)
                             }
                             SlashOutcome::Compact(focus) => {
                                 allow_continue(continue_reading);
                                 run_compaction(&mut session, focus, &mut renderer, &mut ctrl_c).await;
+                                None
                             }
                         }
                     } else {
                         allow_continue(continue_reading);
-                        last_interrupt = None;
-                        let completion = run_one_turn(&mut session, trimmed, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
-                        if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
-                            break reason;
-                        }
-                        stale_prompt = completion.stale_prompt;
+                        Some(trimmed.to_string())
                     }
-                    if drive_autonomy(
-                        &mut session,
-                        &mut renderer,
-                        &mut input_rx,
-                        &mut ctrl_c,
-                        reporter.as_ref(),
-                        headless_loop.as_ref().and_then(HeadlessLoopRun::id),
-                    )
-                    .await
-                        == Drive::Leaving
-                    {
-                        break ExitReason::UserExit;
-                    }
-                    if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
-                        break reason;
-                    }
-                    // 턴이든 슬래시든 여기가 유휴 복귀 지점이다.
-                    renderer.idle_marker();
                 }
                 ControlFlow::Continue(Some(InputEvent::Eof) | None) => {
                     input_open = false;
@@ -837,91 +827,58 @@ async fn run_frontend(
                             ExitReason::UserExit
                         };
                     }
+                    continue;
                 }
             },
-            IdleEvent::Wakeup => {
-                if drive_autonomy(
-                    &mut session,
-                    &mut renderer,
-                    &mut input_rx,
-                    &mut ctrl_c,
-                    reporter.as_ref(),
-                    headless_loop.as_ref().and_then(HeadlessLoopRun::id),
-                )
-                .await
-                    == Drive::Leaving
-                {
-                    break ExitReason::UserExit;
-                }
-                if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
-                    break reason;
-                }
-                renderer.idle_marker();
-            }
+            IdleEvent::Wakeup => None,
             IdleEvent::Command(command) => match command {
-                Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
-                    Command::AccountSwitch { label } => {
+                Command::ConversationAction { ticket, .. } => {
+                    crate::ide::events::refuse_conversation_action(ticket);
+                    continue;
+                }
+                Command::AccountSwitch { label } => {
                     note(
                         &mut renderer,
                         &crate::status_format::account_switch_notice(&label),
                     );
                     renderer.idle_marker();
+                    continue;
                 }
                 // The window's mail notice opens the next turn (t-75726).
                 Command::Notice { text } => {
                     session.mark_notice_turn();
-                    last_interrupt = None;
-                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
-                    if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
-                        break reason;
-                    }
-                    stale_prompt = completion.stale_prompt;
-                    if drive_autonomy(
-                        &mut session,
-                        &mut renderer,
-                        &mut input_rx,
-                        &mut ctrl_c,
-                        reporter.as_ref(),
-                        headless_loop.as_ref().and_then(HeadlessLoopRun::id),
-                    )
-                    .await
-                        == Drive::Leaving
-                    {
-                        break ExitReason::UserExit;
-                    }
-                    if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
-                        break reason;
-                    }
-                    renderer.idle_marker();
+                    Some(text)
                 }
-                Command::Steer { text } => {
-                    last_interrupt = None;
-                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
-                    if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
-                        break reason;
-                    }
-                    stale_prompt = completion.stale_prompt;
-                    if drive_autonomy(
-                        &mut session,
-                        &mut renderer,
-                        &mut input_rx,
-                        &mut ctrl_c,
-                        reporter.as_ref(),
-                        headless_loop.as_ref().and_then(HeadlessLoopRun::id),
-                    )
-                    .await
-                        == Drive::Leaving
-                    {
-                        break ExitReason::UserExit;
-                    }
-                    if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
-                        break reason;
-                    }
-                    renderer.idle_marker();
-                }
-                _ => {}
+                Command::Steer { text } => Some(text),
+                _ => continue,
             },
+        };
+        if let Some(prompt) = turn {
+            last_interrupt = None;
+            let completion = run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
+            if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
+                break reason;
+            }
+            stale_prompt = completion.stale_prompt;
         }
+        if drive_autonomy(
+            &mut session,
+            &mut renderer,
+            &mut input_rx,
+            &mut ctrl_c,
+            reporter.as_ref(),
+            headless_loop.as_ref().and_then(HeadlessLoopRun::id),
+        )
+        .await
+            == Drive::Leaving
+        {
+            break ExitReason::UserExit;
+        }
+        if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
+            break reason;
+        }
+        // 턴이든 슬래시든 여기가 유휴 복귀 지점이다.
+        renderer.idle_marker();
     };
 
     session.fire_session_end(reason.hook_reason());
@@ -1237,22 +1194,6 @@ fn handle_slash<W: Write>(
             match session.goal_command(arg) {
                 Ok(result) => {
                     note(renderer, &result.notice);
-                    if let Some(reporter) = reporter {
-                        let event = if result.notice.starts_with("goal: running") {
-                            Some("GoalStarted")
-                        } else if result.notice.contains("paused")
-                            || result.notice.contains("stopped")
-                        {
-                            Some("GoalPaused")
-                        } else if result.notice.contains("completed") {
-                            Some("GoalAchieved")
-                        } else {
-                            None
-                        };
-                        if let Some(event) = event {
-                            reporter.autonomy_goal(event, &session.handle.id, &result.notice);
-                        }
-                    }
                     if let Some(channel) = events::channel() {
                         channel.publish_status(&session.status(), &session.cwd);
                     }
@@ -1273,7 +1214,7 @@ fn handle_slash<W: Write>(
             }
             SlashOutcome::Continue
         }
-        // 파이프가 들지 않는 여섯 — 이유는 [`Slash::handled_in_pipe`] 에 적혀
+        // 파이프가 들지 않는 명령들 — 이유는 [`Slash::handled_in_pipe`] 에 적혀
         // 있고, `/help` 목록도 그 술어를 읽는다(아래 테스트가 묶어 둔다).
         // 여기를 `_` 로 두지 않는 것은 명령이 늘 때 컴파일러가 답을 받아 내게
         // 하기 위해서다.
@@ -1371,12 +1312,14 @@ fn unlisted_command<W: Write>(
     }
 }
 
-/// zo 가 들지 않는 슬래시 — 한 문구로만 답한다.
+/// 이 화면이 들지 않는 슬래시 — zo 의 명령이면 어디서 되는지, 아니면 없다고 답한다.
 fn unknown_command<W: Write>(renderer: &mut Renderer<W>, name: &str) -> SlashOutcome {
-    note(
-        renderer,
-        &format!("/{name} 는 zo 에 없습니다 — zerocode IDE 에서 하세요 (/help)"),
-    );
+    let answer = if Slash::from_word(name).is_some() {
+        format!("/{name} 는 대화형 화면에서만 됩니다 — 터미널에서 zo 를 열어 쓰세요 (/help)")
+    } else {
+        format!("/{name} 라는 명령은 없습니다 (/help)")
+    };
+    note(renderer, &answer);
     SlashOutcome::Continue
 }
 
@@ -2114,10 +2057,6 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
         let _ = self.renderer.push(system_note(level, text));
     }
 
-    fn reporter(&self) -> Option<&HookReporter> {
-        self.reporter
-    }
-
     async fn run_turn(
         &mut self,
         prompt: &str,
@@ -2782,6 +2721,25 @@ mod tests {
                 command.name()
             );
         }
+    }
+
+    /// `/plan`, `/new` and the others that need the interactive screen were
+    /// answered "not in zo", as a typo is.
+    #[test]
+    fn a_command_of_the_interactive_screen_is_not_called_missing() {
+        let answer = |word: &str| -> String {
+            let mut written = Vec::new();
+            {
+                let mut renderer = super::Renderer::new(&mut written, super::RenderOptions::default());
+                let _ = super::unknown_command(&mut renderer, word);
+            }
+            String::from_utf8_lossy(&written).into_owned()
+        };
+        for command in Slash::CATALOG.iter().filter(|command| !command.handled_in_pipe()) {
+            let said = answer(command.word());
+            assert!(said.contains("대화형 화면에서만"), "{said:?}");
+        }
+        assert!(answer("plann").contains("라는 명령은 없습니다"));
     }
 
     /// Criterion 9: on the plain screen `/theme` prints the theme a start

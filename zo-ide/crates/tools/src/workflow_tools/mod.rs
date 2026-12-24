@@ -207,9 +207,9 @@ fn workflow_phase_schema() -> Value {
             "subagent_type": { "type": "string" },
             "agent": { "type": "string", "description": "Exact ZeroCode catalog id for this phase." },
             "effort": { "type": "string", "description": "Exact worker CLI effort inside ZeroCode." },
-            "worktree": { "type": "boolean", "description": "Ledger: true cuts a worktree. False sends --shared for the team leader's checkout. Defaults to false for code-reviewer and true otherwise." },
+            "worktree": { "type": "boolean", "description": "Ledger: true cuts a worktree. False sends --shared for the team leader's checkout. Defaults to false for read-only roles and outside a git repository, true otherwise." },
             "model": { "type": "string",
-                "description": "Optional semantic model alias or explicit provider/model pin for this phase; prefer versionless aliases and never infer a concrete release id from stale knowledge. Keeps `subagent_type` as the harness/role selector. Outside ZeroCode, `ZO_AGENT_MODEL` forces native sub-agents if set; ledger launch pins stay exact." },
+                "description": "Only one the user named, as a semantic alias or explicit provider/model pin; omitted, the person's helper model runs, else one is picked for the phase. Prefer versionless aliases and never infer a concrete release id from stale knowledge. Keeps `subagent_type` as the harness/role selector. Outside ZeroCode, `ZO_AGENT_MODEL` forces native sub-agents if set; ledger launch pins stay exact." },
             "schema": { "type": "object",
                 "description": "JSON schema → each agent replies JSON, extracted into `structured`." },
             "repeat": { "type": "object",
@@ -1156,11 +1156,8 @@ fn apply_smart_model_to_workflow_agent(
         return;
     }
     if let Some(helper) = helper_model {
-        let explicit_type = input.subagent_type.clone();
-        if crate::misc_tools::apply_helper_model_to_agent_input(input, explicit_type.as_deref(), helper)
-            || crate::misc_tools::custom_agent_declares_model(
-                explicit_type.as_deref(), &input.description, &input.prompt,
-            )
+        if crate::misc_tools::apply_helper_model_to_agent_input(input, helper)
+            || crate::misc_tools::custom_agent_declares_model(input.subagent_type.as_deref())
         {
             return;
         }
@@ -1190,12 +1187,9 @@ impl AgentBackend for LiveBackend {
             self.helper_model.as_ref(),
             &mut input,
         );
-        // Workflow agents don't inherit the parent LSP (out of scope for the
-        // debugger-evidence wiring, and they are frequently worktree-isolated).
         crate::misc_tools::execute_agent_with_parent_model_and_hooks(
             input,
             self.parent_model.as_deref(),
-            None,
             Some(&self.hook_config),
         )
         .map(|output| {
@@ -1669,7 +1663,6 @@ mod tests {
     #[test]
     fn workflow_smart_resolver_does_not_override_explicit_model() {
         let mut input = AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -1684,8 +1677,6 @@ mod tests {
             background: Some(false),
             workflow_member: true,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             api_concurrency: None,
             parent_session_id: None,
             registry: None,
@@ -1773,7 +1764,6 @@ mod tests {
         api::refresh_custom_providers_from_env();
 
         let mut input = AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -1788,8 +1778,6 @@ mod tests {
             background: Some(false),
             workflow_member: true,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             api_concurrency: None,
             parent_session_id: None,
             registry: None,

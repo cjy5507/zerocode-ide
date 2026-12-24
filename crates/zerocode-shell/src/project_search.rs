@@ -3,6 +3,7 @@ use std::path::Path;
 use ignore::{DirEntry, WalkBuilder};
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
+use zerocode_core::file_find::{self, FindAsk};
 
 use crate::explorer_policy::ExplorerPolicy;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -165,12 +166,7 @@ fn answered(
 /// until it has named every term, never counted by its lines: one file that
 /// names a term on every line does not crowd out the rest. Under the
 /// search's own deadline, past which it answers what it found.
-pub(crate) fn files_naming(
-    root: &Path,
-    terms: &[String],
-    cap: usize,
-    policy: &ExplorerPolicy,
-) -> Vec<String> {
+fn files_naming(root: &Path, terms: &[String], cap: usize, policy: &ExplorerPolicy) -> Vec<String> {
     let alternatives: Vec<String> = terms
         .iter()
         .filter(|term| !term.is_empty())
@@ -228,6 +224,28 @@ pub(crate) fn files_naming(
     // A stable sort keeps the walk's order among files that name as many.
     found.sort_by_key(|(named, _)| std::cmp::Reverse(*named));
     found.into_iter().take(cap).map(|(_, path)| path).collect()
+}
+
+/// The window's answer to `zerocode-find`, installed on the bridge
+/// (t-14869): the files that name the most of the agent's words, looked for
+/// in the checkout its shell stands in — or in that folder, where no
+/// checkout holds it.
+pub(crate) struct ProjectFind;
+
+impl zerocode_hookd::FileFind for ProjectFind {
+    fn find(&self, ask: FindAsk) -> Result<String, String> {
+        let folder = Path::new(&ask.cwd.ok_or(file_find::USAGE)?)
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let root = zerocode_core::git_dir::checkout_holding(&folder).unwrap_or(folder);
+        let files = files_naming(
+            &root,
+            &file_find::search_terms(&ask.request),
+            file_find::LISTED_FILES,
+            &ExplorerPolicy::default(),
+        );
+        Ok(file_find::listing(&root, &files))
+    }
 }
 
 fn check_deadline(deadline: Option<Instant>) -> Result<(), String> {
@@ -296,7 +314,7 @@ fn searchable_entry(entry: &DirEntry) -> bool {
         || !PRUNED_DIRECTORIES.contains(&entry.file_name().to_string_lossy().as_ref())
 }
 
-/// A hit's path as the page, the file pick and the serialized pin all read
+/// A hit's path as the page, `zerocode-find` and the serialized pin all read
 /// it: project-relative with `/` between folders on every platform, where
 /// Windows' own spelling would put a backslash.
 const HIT_SEPARATOR: char = '/';
@@ -537,6 +555,56 @@ mod tests {
             find_text(temp.path(), "a+b").expect("literal search").len(),
             1
         );
+    }
+
+    /// The search ranks a file by how many of the words it names — in its
+    /// text or its path — and never by its lines: one file that names a word
+    /// on every line does not crowd out the one that names two.
+    #[test]
+    fn files_are_ranked_by_how_many_of_the_words_they_name() {
+        let temp = tempfile::tempdir().expect("temp project");
+        let everywhere = "pub fn parser() {}\n".repeat(50);
+        for (path, text) in [
+            ("src/crash_on_empty.rs", "pub fn parser() {}\n"),
+            ("src/engine.rs", everywhere.as_str()),
+            ("src/tabs.rs", "pub fn tabs() {}\n"),
+        ] {
+            write(temp.path(), path, text);
+        }
+        let terms = file_find::search_terms("fix the parser crash on an empty line");
+        assert_eq!(
+            files_naming(temp.path(), &terms, 30, &ExplorerPolicy::default()),
+            ["src/crash_on_empty.rs", "src/engine.rs"]
+        );
+    }
+
+    /// `zerocode-find` looks through the whole checkout its shell stands in,
+    /// lists what it found with each file's first line, and says what it
+    /// needs when no folder came with the words.
+    #[test]
+    fn a_find_searches_the_checkout_its_shell_stands_in() {
+        use zerocode_hookd::FileFind as _;
+        let temp = tempfile::tempdir().expect("temp project");
+        std::fs::create_dir_all(temp.path().join(".git")).expect("a checkout");
+        std::fs::create_dir_all(temp.path().join("tools/deep")).expect("a folder inside it");
+        write(
+            temp.path(),
+            "src/parser.rs",
+            "//! Reads one line.\npub fn parser() {}\n",
+        );
+        let ask = |cwd: Option<String>| FindAsk {
+            request: "fix the parser crash".to_string(),
+            cwd,
+        };
+        let inside = temp.path().join("tools/deep");
+        let said = ProjectFind
+            .find(ask(Some(inside.to_string_lossy().into_owned())))
+            .expect("a listing");
+        assert!(
+            said.contains("src/parser.rs") && said.contains("Reads one line."),
+            "{said}"
+        );
+        assert_eq!(ProjectFind.find(ask(None)), Err(file_find::USAGE.into()));
     }
 
     /// The viewer opens a file up to 4 MiB (`MAX_VIEW_BYTES`), so a search

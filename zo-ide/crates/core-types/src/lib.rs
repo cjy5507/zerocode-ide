@@ -6,7 +6,6 @@
 //! resolution shared by every layer (see [`paths`]).
 
 pub mod card;
-pub mod council;
 pub mod date;
 pub mod ended_process_folders;
 pub mod helper_run;
@@ -26,10 +25,9 @@ pub mod tool_names;
 pub mod usage;
 
 pub use card::{CardElement, CardModel, CardTone};
-pub use council::CouncilOutcome;
 pub use json::{JsonError, JsonValue};
 pub use lane_events::{
-    LaneEvent, LaneEventBlocker, LaneEventName, LaneEventStatus, LaneFailureClass,
+    LaneEvent, LaneEventName, LaneEventStatus, LaneFailureClass,
 };
 pub use memory::{MemoryEntry, MemoryHit, MemoryRetriever};
 pub use oauth::{

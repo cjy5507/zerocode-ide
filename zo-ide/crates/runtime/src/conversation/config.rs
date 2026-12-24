@@ -18,10 +18,11 @@ use super::{
     AgentNotification,
     AgentNotificationInbox, ApiClient, AsyncApiClient, CompactionConfig, CompactionResult, ConcurrentDispatchFn, ContextPolicy, ConversationRuntime,
     HookAbortSignal, HookEvent, HookProgressReporter, HookRunResult,
-    MemoryRetriever, PermissionMode, PermissionPolicy, RuntimeError, Session, SteeringQueue,
+    MemoryRetriever, PermissionPolicy, RuntimeError, Session, SteeringQueue,
     TemporaryAllowGrant, ToolExecutor, UsageTracker,
 };
 use super::tool::ToldCall;
+use crate::permissions::PermissionMode;
 use crate::tool_cancel::ToolCancelSignal;
 
 impl<C, T> ConversationRuntime<C, T>
@@ -70,17 +71,6 @@ where
     pub fn with_steering_observer(mut self, observer: super::SteeringObserver) -> Self {
         self.steering_observer = Some(observer);
         self
-    }
-
-    /// Install (or clear with `None`) the observer told each model switch —
-    /// the quota and refusal fallbacks, the overload demotion, a deep-gate
-    /// leg's client swap (see [`super::ModelSwitch`]). The host sets-or-clears
-    /// it on every turn entry, like the deep clients, so an observer built
-    /// for one turn's shadow inputs cannot outlive them. The observer runs on
-    /// the turn's thread at the moment of the switch; it must be cheap and
-    /// must never fail the turn.
-    pub fn set_switch_observer(&mut self, observer: Option<super::SwitchObserver>) {
-        self.switch_observer = observer;
     }
 
     /// Take all pending steering messages, leaving the queue empty (FIFO). A
@@ -178,17 +168,7 @@ where
     /// A failed write does not stop the turn — the model already has the words
     /// in memory — and it leaves the transcript marked dirty, so the host's
     /// turn-end persist tries again and reports it.
-    ///
-    /// An isolated VERIFY leg's transcript is not the session's: written
-    /// whole, it was the file, with the main conversation gone from it, and
-    /// after a cleaned retry a tool's result without its call at its head. A
-    /// fold there is only marked; the next persist writes the transcript the
-    /// leg is put back into (t-167947).
     pub(super) fn publish_folded_tail(&self) {
-        if self.turn_notices_withheld {
-            self.session.mark_transcript_dirty();
-            return;
-        }
         let _ = self.session.publish_transcript_rewrite();
     }
 
@@ -210,13 +190,6 @@ where
     /// Take all pending mid-turn agent notifications, leaving the inbox empty
     /// (FIFO). A poisoned lock degrades to "no notifications this step" rather
     /// than panicking the turn.
-    ///
-    /// An isolated VERIFY leg takes them like any turn and folds them into its
-    /// tool result, and it keeps what it folded ([`Self::leg_notifications`]):
-    /// a leg that joins carries them into the transcript, and one that joins
-    /// nothing — its cleaned retry discarded it, or its transcript was put
-    /// back to empty whole — puts them back at the head of the inbox, for the
-    /// main turn's next boundary or the host as above (t-167947).
     pub(super) fn drain_agent_notifications(&self) -> Vec<AgentNotification> {
         self.agent_notifications
             .lock()
@@ -243,100 +216,6 @@ where
     pub fn set_async_api_client(&mut self, client: Arc<dyn AsyncApiClient>) {
         self.async_api_client = Some(client);
     }
-
-    /// Install (or clear with `None`) one cross-model verifier client used by
-    /// the deep gate's VERIFY sub-turns. This compatibility setter installs a
-    /// single-entry ranked list; new hosts should use
-    /// [`Self::set_deep_verify_candidates`].
-    pub fn set_deep_verify_client(&mut self, client: Option<(Arc<dyn AsyncApiClient>, String)>) {
-        self.deep_verify_candidates = client.into_iter().collect();
-    }
-
-    /// The first cross-model VERIFY client model currently installed by the
-    /// host, or `None` when VERIFY remains native.
-    #[must_use]
-    pub fn deep_verify_model(&self) -> Option<&str> {
-        self.deep_verify_candidates
-            .first()
-            .map(|(_, model)| model.as_str())
-    }
-
-    /// Install (or clear with an empty list) the ordered cross-model VERIFY
-    /// candidate clients used by the deep gate, top-ranked first. The deep
-    /// gate walks this list so a hard-rate-limited candidate can fail over to
-    /// the next different-provider candidate. The host rebuilds the list from
-    /// Smart Router ranking on every turn entry, so no fallback model is
-    /// hardcoded and stale rankings cannot survive a model switch. An empty
-    /// list runs VERIFY on the native main client, the pre-feature behavior.
-    pub fn set_deep_verify_candidates(
-        &mut self,
-        candidates: Vec<(Arc<dyn AsyncApiClient>, String)>,
-    ) {
-        self.deep_verify_candidates = candidates;
-    }
-
-    /// Enforce the Architect invariant that PLAN and VERIFY never fall back to
-    /// a non-deep native session model. Set-or-cleared on every turn entry.
-    pub fn set_deep_tier_only(&mut self, required: bool) {
-        self.deep_tier_only = required;
-    }
-
-    /// Whether PLAN/VERIFY are currently restricted to the deep-tier pool.
-    #[must_use]
-    pub fn deep_tier_only(&self) -> bool {
-        self.deep_tier_only
-    }
-
-    /// Install the ordered Architect PLAN/VERIFY membership pool resolved by
-    /// the host from merged smart settings. Set on every turn entry alongside
-    /// [`Self::set_deep_tier_only`].
-    pub fn set_deep_tier_models(&mut self, models: Vec<String>) {
-        self.deep_tier_models = models;
-    }
-
-    /// The ordered PLAN/VERIFY membership pool installed by the host.
-    #[must_use]
-    pub fn deep_tier_models(&self) -> &[String] {
-        &self.deep_tier_models
-    }
-
-    /// Install (or clear with `None`) the per-turn Architect execution
-    /// contract for a `smart.policy=architect` implementation-shaped turn
-    /// whose session main model is reserved for plan/verify duty. Its optional
-    /// implementer client records whether the implementer swap armed for this
-    /// turn; plan-first promotion and edit-gate metadata remain installed when
-    /// EXEC stays native. The host
-    /// sets-or-clears this on every turn entry (like
-    /// [`Self::set_deep_verify_candidates`]) so a contract can never outlive
-    /// its turn. `None` keeps every leg on the native client.
-    pub fn set_exec_contract(&mut self, contract: Option<super::deep_gate::ExecContract>) {
-        self.exec_contract = contract;
-    }
-
-    /// The installed per-turn Architect execution contract, if any.
-    #[must_use]
-    pub fn exec_contract(&self) -> Option<&super::deep_gate::ExecContract> {
-        self.exec_contract.as_ref()
-    }
-
-    /// Arm (or clear) the per-turn Architect edit gate. The host arms it only
-    /// when [`Self::set_exec_contract`] installs a live implementer swap; the
-    /// deep gate clears it mid-turn when failure escalation hands
-    /// implementation back to the native model.
-    pub fn set_reserved_edit_gate(&mut self, armed: bool) {
-        self.reserved_edit_gate = armed;
-    }
-
-
-    /// Set (or clear with `None`) the reasoning-effort floor applied to outgoing
-    /// requests via `ApiRequest::effort_override`. A floor, not an override:
-    /// the client uses `max(this, its configured budget)`, so it can only raise
-    /// effort. The deep-gate uses this to power up a stalled hard task and
-    /// clears it when the deep turn ends. See `Self::effort_override`.
-    pub fn set_effort_override(&mut self, budget_tokens: Option<u32>) {
-        self.effort_override = budget_tokens;
-    }
-
 
     pub fn set_memory_retriever(
         &mut self,
@@ -369,13 +248,6 @@ where
         self.recall_seat = seat;
     }
 
-    /// Seat something beside full compaction that is asked which tool
-    /// results the summary still needs — and, in the modes that act,
-    /// answered by taking the rest out of the summary's input.
-    pub fn set_compaction_seat(&mut self, seat: Option<Arc<dyn crate::CompactionSeat>>) {
-        self.compaction_seat = seat;
-    }
-
     /// Seat the two tool guards (t-6348): handed every shell command before it
     /// runs and every text a file read, a web tool, the window's browser or an
     /// MCP tool hands back before the model reads it. They record in shadow;
@@ -383,12 +255,6 @@ where
     /// order to the agent — joins the result the model reads.
     pub fn set_tool_guard_seat(&mut self, seat: Option<Arc<dyn crate::ToolGuardSeat>>) {
         self.tool_guard_seat = seat;
-    }
-
-    /// Seat a file-pick judgment beside each public user turn. It records in
-    /// shadow and gives the agent a hint only when the mode acts.
-    pub fn set_file_pick_seat(&mut self, seat: Option<Arc<dyn crate::FilePickSeat>>) {
-        self.file_pick_seat = seat;
     }
 
     pub fn set_skill_suggestion_seat(
@@ -452,16 +318,16 @@ where
         self.deadline_extension = policy;
     }
 
-    /// Install the host's remaining foreground invocation account. Nested
-    /// deep subturns consume this same account; helpers/compaction are separate.
+    /// Install the host's remaining foreground invocation account. Every leg of
+    /// a turn consumes this same account; helpers/compaction are separate.
     pub fn set_invocation_limits(&mut self, iterations: Option<usize>, output_tokens: Option<u32>) {
         self.invocation_iterations_remaining = iterations;
         self.invocation_initial_iterations = iterations;
         self.invocation_output_budget = output_tokens.map(|max| (self.usage_tracker.cumulative_usage().output_tokens, max));
     }
 
-    /// Usage consumed by every nested foreground subturn since the host armed
-    /// its invocation account, independent of which summary a deep leg returns.
+    /// Usage consumed by every leg of a turn since the host armed its
+    /// invocation account, independent of which leg's summary the turn returns.
     #[must_use]
     pub fn invocation_usage(&self) -> (Option<usize>, Option<u32>) {
         (self.invocation_initial_iterations.zip(self.invocation_iterations_remaining).map(|(initial, left)| initial.saturating_sub(left)),
@@ -1004,7 +870,13 @@ where
     /// after a live model switch. This is deliberately separate from
     /// [`Self::set_context_window`]: a bare number cannot safely identify the
     /// model family, so callers that know the model name must use this seam.
+    ///
+    /// The name is kept resolved: a new conversation opens on a `latest` alias,
+    /// whose spelling names no family, and the tiers, the prices and the
+    /// refusal fallbacks are all read from the name of the model itself.
     pub fn set_context_model(&mut self, model: &str) {
+        let resolved = ::api::resolve_model_alias(model);
+        let model = resolved.as_str();
         // Hosts may re-apply the selected model at every turn entry. Only a
         // value change is a new model world; an unchanged value must preserve
         // the session-scoped refusal cooldown and its one-shot notice state.
@@ -1049,7 +921,7 @@ where
     /// Swap the permission policy in place (live `/permission` or Shift+Tab
     /// cycle). The policy is the only runtime component that depends on the
     /// permission mode, so hosts can switch modes without rebuilding the
-    /// runtime — a full rebuild re-spawns LSP/MCP subsystems synchronously and
+    /// runtime — a full rebuild re-spawns MCP subsystems synchronously and
     /// freezes the TUI event loop for seconds.
     /// Add a rule set to the policy in place — a teammate pane applying the
     /// permission rules its parent's harness carried (t-2513 §2.1), on top
@@ -1085,8 +957,7 @@ where
     }
 
     /// Swap the active permission mode in place, returning the previous one, so a
-    /// host can install a one-turn override and restore it after. Mirrors the
-    /// internal `DeepSubturnPermissionGuard` PLAN/VERIFY downgrade.
+    /// host can install a one-turn override and restore it after.
     /// `authorize_with_context` reads the active mode live on every tool call,
     /// so the override takes effect immediately.
     pub fn set_active_permission_mode(&mut self, mode: PermissionMode) -> PermissionMode {
@@ -1141,8 +1012,8 @@ where
     /// Refresh tool→required-mode requirements on the live permission policy
     /// after MCP tools are discovered mid-session, without rebuilding the policy
     /// (which would drop session grants). A read-only MCP tool then keeps its
-    /// `ReadOnly` requirement and stays usable inside `ReadOnly` PLAN/VERIFY
-    /// sub-turns, while a write-capable MCP tool still requires the higher mode.
+    /// `ReadOnly` requirement and stays usable inside a `ReadOnly` turn, while
+    /// a write-capable MCP tool still requires the higher mode.
     pub fn refresh_tool_requirements(
         &mut self,
         requirements: impl IntoIterator<Item = (String, PermissionMode)>,

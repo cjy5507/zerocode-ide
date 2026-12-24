@@ -1,8 +1,6 @@
 //! The wire projection of render blocks: [`SerializableRenderBlock`] is
 //! the JSON frame the IDE event channel (`ide::events`) streams for each
-//! `runtime::RenderBlock`.
-
-mod text;
+//! `runtime::RenderBlock` a window reads.
 
 /// Decode a wire permission-decision tag (`allow_once` / … / `deny_always`)
 /// into a render-block [`runtime::message_stream::PermissionDecision`], for the
@@ -20,10 +18,7 @@ pub use serializable::SerializableRenderBlock;
 /// mirrors the Claude Code `stream-json` contract: one object per line
 /// with a `type` tag and variant-specific fields.
 pub(crate) mod serializable {
-    use runtime::message_stream::{
-        AgentResultStatus, PermissionDecision, ProjectedRenderBlock, RenderBlock, SystemLevel,
-        ToolCallStatus, project_render_block,
-    };
+    use runtime::message_stream::{PermissionDecision, RenderBlock, SystemLevel};
     use serde::Serialize;
 
     /// Owned, serializable snapshot of a [`RenderBlock`].
@@ -53,30 +48,6 @@ pub(crate) mod serializable {
             /// Whether the block has finished streaming.
             done: bool,
         },
-        /// Tool call lifecycle event.
-        ToolCall {
-            /// Stable block id.
-            id: u64,
-            /// Provider-neutral tool call id.
-            tool_call_id: String,
-            /// Canonical tool name.
-            name: String,
-            /// One-line summary of the tool input.
-            summary: String,
-            /// Lifecycle status tag (`pending`/`running`/`ok`/`errored`/`cancelled`).
-            status: String,
-        },
-        /// Tool result event.
-        ToolResult {
-            /// Stable block id.
-            id: u64,
-            /// Provider-neutral tool call id.
-            tool_call_id: String,
-            /// Whether the tool returned an error.
-            is_error: bool,
-            /// Best-effort textual preview of the result body.
-            content: String,
-        },
         /// System notice (banner, divider, error).
         System {
             /// Stable block id.
@@ -100,23 +71,6 @@ pub(crate) mod serializable {
             level: String,
             /// The road word: `window` or `terminal` (a skip is never sent).
             road: String,
-        },
-        /// Finished background sub-agent result — a first-class wire frame so a
-        /// window can draw the same collapsible agent-result card as the local
-        /// TUI, instead of a raw system wall.
-        AgentResult {
-            /// Stable block id.
-            id: u64,
-            /// Sub-agent display label.
-            label: String,
-            /// Completion status tag (`completed` | `failed`).
-            status: String,
-            /// What the run cost (`12 tool uses · 45.3k tokens · 1m 20s`).
-            /// Absent on a run nothing was measured for.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            summary: Option<String>,
-            /// The agent's raw result markdown (shown when expanded).
-            body: String,
         },
         /// Inline image attachment.
         Image {
@@ -219,24 +173,6 @@ pub(crate) mod serializable {
             /// 7-day rolling window utilization, `0.0..=1.0`, if present.
             seven_day_utilization: Option<f64>,
         },
-        /// Where the model request stands: `request_sent` (nothing back yet)
-        /// or `retrying` (a retryable failure, next attempt after `delay_secs`).
-        StreamPhase {
-            /// `request_sent` | `retrying`.
-            phase: String,
-            /// 1-based attempt number.
-            attempt: u32,
-            /// Seconds until the next attempt; only with `retrying`.
-            delay_secs: Option<u64>,
-        },
-        /// Which model the request goes out on and why (`session`,
-        /// `refusal_fallback`, `quota_fallback`, …): the footer's model field.
-        WireModel {
-            /// The model id on the wire.
-            model: String,
-            /// The reason tag (`WireModelSource::as_tag`).
-            source: String,
-        },
     }
 
     /// One selectable option on a [`SerializableRenderBlock::PermissionPrompt`].
@@ -283,61 +219,25 @@ pub(crate) mod serializable {
 
     impl SerializableRenderBlock {
         /// Project a borrowed [`RenderBlock`] into an owned serializable
-        /// form.
+        /// form, or `None` for a block no window reads: it has the tools, the
+        /// helpers' results and the state of the request from the hook posts,
+        /// the transcript and the status frame.
         // A flat 1:1 exhaustive match over every variant; splitting it would
         // scatter the projection across helpers and hurt readability.
         #[allow(clippy::too_many_lines)] // flat RenderBlock to serializable mapping, one arm per block
         #[must_use]
-        pub fn from_block(block: &RenderBlock) -> Self {
-            match project_render_block(block) {
-                ProjectedRenderBlock::TextDelta {
-                    id,
-                    text,
-                    done,
-                } => {
-                    return Self::TextDelta {
-                        id,
-                        text: text.to_string(),
-                        done,
-                    };
-                }
-                ProjectedRenderBlock::ToolCall {
-                    id,
-                    tool_call_id,
-                    name,
-                    summary,
-                    status,
-                } => {
-                    return Self::ToolCall {
-                        id,
-                        tool_call_id: tool_call_id.to_string(),
-                        name: name.to_string(),
-                        summary: summary.to_string(),
-                        status: status_tag(status).to_string(),
-                    };
-                }
-                ProjectedRenderBlock::ToolResult {
-                    id,
-                    tool_call_id,
-                    is_error,
-                    body,
-                } => {
-                    return Self::ToolResult {
-                        id,
-                        tool_call_id: tool_call_id.to_string(),
-                        is_error,
-                        content: super::text::tool_result_preview(body),
-                    };
-                }
-                ProjectedRenderBlock::Other => {}
-            }
-
-            match block {
-                RenderBlock::TextDelta { .. }
-                | RenderBlock::ToolCall { .. }
-                | RenderBlock::ToolResult { .. } => {
-                    unreachable!("projected render block must return above")
-                }
+        pub fn from_block(block: &RenderBlock) -> Option<Self> {
+            Some(match block {
+                RenderBlock::ToolCall { .. }
+                | RenderBlock::ToolResult { .. }
+                | RenderBlock::AgentResult { .. }
+                | RenderBlock::WireModel(_)
+                | RenderBlock::StreamPhase(_) => return None,
+                RenderBlock::TextDelta { id, text, done } => Self::TextDelta {
+                    id: id.0,
+                    text: text.clone(),
+                    done: *done,
+                },
                 RenderBlock::Reasoning {
                     id,
                     text,
@@ -370,19 +270,6 @@ pub(crate) mod serializable {
                     id: id.0,
                     level: "info".to_string(),
                     text: message.clone(),
-                },
-                RenderBlock::AgentResult {
-                    id,
-                    label,
-                    status,
-                    summary,
-                    body,
-                } => Self::AgentResult {
-                    id: id.0,
-                    label: label.clone(),
-                    status: agent_status_tag(*status).to_string(),
-                    summary: summary.clone(),
-                    body: body.clone(),
                 },
                 RenderBlock::System { id, level, text } => Self::System {
                     id: id.0,
@@ -462,68 +349,11 @@ pub(crate) mod serializable {
                     cache_creation_tokens: cumulative.cache_creation_input_tokens,
                     context_window: None,
                 },
-                RenderBlock::WireModel(wire) => Self::WireModel {
-                    model: wire.model.clone(),
-                    source: wire.source.as_tag().to_string(),
-                },
                 RenderBlock::RateLimit(rl) => Self::RateLimit {
                     five_hour_utilization: rl.five_hour.map(|w| w.utilization),
                     seven_day_utilization: rl.seven_day.map(|w| w.utilization),
                 },
-                RenderBlock::StreamPhase(phase) => match phase {
-                    runtime::message_stream::types::StreamPhase::RequestSent { attempt } => {
-                        Self::StreamPhase {
-                            phase: "request_sent".to_string(),
-                            attempt: *attempt,
-                            delay_secs: None,
-                        }
-                    }
-                    runtime::message_stream::types::StreamPhase::Retrying {
-                        attempt,
-                        delay_secs,
-                    } => Self::StreamPhase {
-                        phase: "retrying".to_string(),
-                        attempt: *attempt,
-                        delay_secs: Some(*delay_secs),
-                    },
-                    runtime::message_stream::types::StreamPhase::QuietReasoning { since_secs } => {
-                        Self::StreamPhase {
-                            phase: "quiet_reasoning".to_string(),
-                            attempt: 0,
-                            delay_secs: Some(*since_secs),
-                        }
-                    }
-                    runtime::message_stream::types::StreamPhase::QuietWaiting { since_secs } => {
-                        Self::StreamPhase {
-                            phase: "quiet_waiting".to_string(),
-                            attempt: 0,
-                            delay_secs: Some(*since_secs),
-                        }
-                    }
-                    runtime::message_stream::types::StreamPhase::Compacting => Self::StreamPhase {
-                        phase: "compacting".to_string(),
-                        attempt: 0,
-                        delay_secs: None,
-                    },
-                    runtime::message_stream::types::StreamPhase::CompactionEnded => {
-                        Self::StreamPhase {
-                            phase: "compaction_ended".to_string(),
-                            attempt: 0,
-                            delay_secs: None,
-                        }
-                    }
-                },
-            }
-        }
-    }
-
-    const fn status_tag(status: ToolCallStatus) -> &'static str {
-        match status {
-            ToolCallStatus::Pending => "pending",
-            ToolCallStatus::Running => "running",
-            ToolCallStatus::Ok => "ok",
-            ToolCallStatus::Errored => "errored",
-            ToolCallStatus::Cancelled => "cancelled",
+            })
         }
     }
 
@@ -536,23 +366,12 @@ pub(crate) mod serializable {
             SystemLevel::Housekeeping => "housekeeping",
         }
     }
-
-    /// Wire tag for an [`AgentResultStatus`].
-    const fn agent_status_tag(status: AgentResultStatus) -> &'static str {
-        match status {
-            AgentResultStatus::Completed => "completed",
-            AgentResultStatus::Failed => "failed",
-            AgentResultStatus::Running => "running",
-        }
-    }
 }
 
 #[cfg(test)]
-mod agent_result_wire_tests {
+mod notice_wire_tests {
     use super::serializable::SerializableRenderBlock;
-    use runtime::message_stream::{
-        AgentResultStatus, BlockId, NotificationRoad, RenderBlock, SystemLevel,
-    };
+    use runtime::message_stream::{BlockId, NotificationRoad, RenderBlock, SystemLevel};
 
     /// A housekeeping notice keeps its level over the wire, so a window can
     /// keep it off its transcript the way zo's own screen does; the older tags
@@ -584,34 +403,6 @@ mod agent_result_wire_tests {
                 .expect("serialize");
             assert_eq!(older["level"], tag, "an older tag moved");
         }
-    }
-
-    /// An agent-result card must reach the window as a first-class
-    /// `AgentResult` frame — NOT be downcast to a raw System wall — so it can
-    /// draw the same collapsible card. This is the regression the cross-model
-    /// review caught.
-    #[test]
-    fn an_agent_result_is_a_frame_of_its_own_on_the_wire() {
-        let block = RenderBlock::AgentResult {
-            id: BlockId(42),
-            label: "runtime-scout".to_string(),
-            status: AgentResultStatus::Failed,
-            summary: Some("2 tool uses · 1.2k tokens · 8s".to_string()),
-            body: "line one\nline two".to_string(),
-        };
-        let json = serde_json::to_value(SerializableRenderBlock::from_block(&block))
-            .expect("serialize");
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "type": "agent_result",
-                "id": 42,
-                "label": "runtime-scout",
-                "status": "failed",
-                "summary": "2 tool uses · 1.2k tokens · 8s",
-                "body": "line one\nline two",
-            })
-        );
     }
 
     /// A `send_to_user` push has no live payload, so — like a `Card` — it folds

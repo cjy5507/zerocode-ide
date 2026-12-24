@@ -27,7 +27,7 @@ impl Fixture {
         let home = root.path().join("config");
         let store = root.path().join("store");
         for path in [&cwd, &home, &store.join("sessions")] { fs::create_dir_all(path).unwrap(); }
-        fs::write(home.join("settings.json"), json!({"smart":{"autoClassifier":"off","orchestration":"model"}}).to_string()).unwrap();
+        fs::write(home.join("settings.json"), json!({"smart":{"autoClassifier":"off"}}).to_string()).unwrap();
         Self { root, cwd: cwd.canonicalize().unwrap(), home, store }
     }
     fn command(&self, args: &[&str], service: Option<&ScriptedAnthropicService>) -> Command {
@@ -48,12 +48,12 @@ impl Fixture {
         }
         command
     }
-    async fn run(&self, args: &[&str], stdin: &str, service: Option<&ScriptedAnthropicService>) -> Output {
+    async fn run(&self, args: &[&str], stdin: impl AsRef<[u8]>, service: Option<&ScriptedAnthropicService>) -> Output {
         Self::run_command(self.command(args, service), stdin).await
     }
-    async fn run_command(mut command: Command, stdin: &str) -> Output {
+    async fn run_command(mut command: Command, stdin: impl AsRef<[u8]>) -> Output {
         let mut child = command.spawn().unwrap();
-        child.stdin.take().unwrap().write_all(stdin.as_bytes()).await.unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_ref()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(90), child.wait_with_output()).await.expect("CLI timed out").unwrap()
     }
     fn seed(&self, id: &str, text: &str) -> PathBuf {
@@ -230,9 +230,72 @@ async fn positional_and_file_prompts_are_one_shot_and_stdin_stays_available() {
     success(&f.run(&args, "", Some(&service)).await);
     let bodies = service.request_bodies().await.join("\n");
     assert!(bodies.contains("positional question") && bodies.contains("first line\\nsecond line"));
-    let mut args = OPTIONS.to_vec(); args.push("named input");
-    failed(&f.run(&args, "conflicting stdin", Some(&service)).await, "choose one prompt source");
     success(&f.run(OPTIONS, "stdin question\n/exit\n", Some(&service)).await);
+}
+
+/// `git diff | zo -p 'review this'`: what is asked, then what was piped, as one
+/// prompt — beside a prompt file too. A pipe that brings nothing adds nothing.
+/// One line in another encoding does not keep the rest from the model; a prompt
+/// that is not UTF-8 is still refused.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn text_piped_beside_a_prompt_goes_with_it() {
+    let f = Fixture::new(); let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+    let mut args = OPTIONS.to_vec(); args.push("review this");
+    success(&f.run(&args, "+ a line\n- a line\n", Some(&service)).await);
+    fs::write(f.cwd.join("task.txt"), "count them\n").unwrap();
+    let mut args = OPTIONS.to_vec(); args.extend(["--prompt-file", "task.txt"]);
+    success(&f.run(&args, "one\ntwo", Some(&service)).await);
+    let mut args = OPTIONS.to_vec(); args.push("nothing beside");
+    success(&f.run(&args, " \n", Some(&service)).await);
+    let mut args = OPTIONS.to_vec(); args.push("read this patch");
+    success(&f.run(&args, b"+ caf\xe9\n+ tea\n", Some(&service)).await);
+    let mut args = OPTIONS.to_vec(); args.extend(["--prompt-file", "-"]);
+    failed(&f.run(&args, b"caf\xe9\n", None).await, "cannot read stdin");
+    let bodies = service.request_bodies().await.join("\n");
+    assert!(bodies.contains(r"review this\n\n<stdin>\n+ a line\n- a line\n</stdin>"), "{bodies}");
+    assert!(bodies.contains(r"count them\n\n<stdin>\none\ntwo\n</stdin>"), "{bodies}");
+    assert!(bodies.contains("nothing beside") && !bodies.contains(r"nothing beside\n\n<stdin>"), "{bodies}");
+    assert!(bodies.contains("read this patch\\n\\n<stdin>\\n+ caf\u{FFFD}\\n+ tea\\n</stdin>"), "{bodies}");
+}
+
+/// A caller that leaves the pipe open sees on stderr what the run waits for;
+/// the turn starts once the pipe closes, with what it brought.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_pipe_left_open_beside_a_prompt_is_said() {
+    use tokio::io::AsyncBufReadExt;
+    let f = Fixture::new(); let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+    let mut args = OPTIONS.to_vec(); args.push("review this");
+    let mut child = f.command(&args, Some(&service)).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    let said = tokio::time::timeout(Duration::from_secs(30), stderr.next_line()).await.expect("an open pipe is waited for without a word").unwrap();
+    assert!(said.as_deref().is_some_and(|line| line.contains("reading stdin until it closes")), "{said:?}");
+    input.write_all(b"late text\n").await.unwrap();
+    drop(input);
+    let output = tokio::time::timeout(Duration::from_secs(90), child.wait_with_output()).await.expect("CLI timed out").unwrap();
+    success(&output);
+    assert!(service.request_bodies().await.join("\n").contains(r"review this\n\n<stdin>\nlate text\n</stdin>"));
+}
+
+/// The first `--json` line names the conversation, so the program that started
+/// the run can resume it; `usage` says what its total is made of.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_json_run_names_its_session_first_and_splits_its_usage() {
+    let f = Fixture::new(); let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+    let mut args = OPTIONS.to_vec(); args.extend(["--json", "first question"]);
+    let result = f.run(&args, "", Some(&service)).await; success(&result);
+    let lines = events(&result);
+    assert_eq!((&lines[0]["type"], &lines[0]["resumed"], &lines[0]["model"]), (&json!("session"), &json!(false), &json!("claude-sonnet-4-6")), "{lines:#?}");
+    assert_eq!(Path::new(lines[0]["cwd"].as_str().unwrap()).canonicalize().unwrap(), f.cwd);
+    let usage = lines.iter().rfind(|event| event["type"] == "usage").expect("a usage line");
+    let parts = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].map(|name| usage[name].as_u64().unwrap());
+    assert_eq!(parts.iter().sum::<u64>(), usage["total_tokens"].as_u64().unwrap(), "{usage}");
+
+    let id = lines[0]["id"].as_str().unwrap();
+    let mut args = OPTIONS.to_vec(); args.extend(["--json", "--resume", id, "second question"]);
+    let result = f.run(&args, "", Some(&service)).await; success(&result);
+    let again = events(&result);
+    assert_eq!((&again[0]["id"], &again[0]["resumed"]), (&json!(id), &json!(true)), "{again:#?}");
 }
 
 #[tokio::test(flavor="multi_thread", worker_threads=2)]
@@ -321,7 +384,7 @@ async fn additional_roots_allow_only_the_named_directory_and_keep_deny_rules() {
     let mut args=OPTIONS.to_vec(); args.extend(["--json","--add-dir",extra.to_str().unwrap(),"read outside"]);
     let result=f.run(&args,"",Some(&service)).await; success(&result);
     assert!(events(&result).iter().any(|event|event["type"]=="tool_result" && event["is_error"]==false && event["body"].as_str().unwrap_or("").contains("named root contents")));
-    fs::write(f.home.join("settings.json"),json!({"smart":{"autoClassifier":"off","orchestration":"model"},"permissions":{"deny":["read_file(*)"]}}).to_string()).unwrap();
+    fs::write(f.home.join("settings.json"),json!({"smart":{"autoClassifier":"off"},"permissions":{"deny":["read_file(*)"]}}).to_string()).unwrap();
     let service=ScriptedAnthropicService::tool_calls(&[("read_file",json!({"path":target}))],"read refused").await.unwrap();
     let result=f.run(&args,"",Some(&service)).await; success(&result);
     assert!(!events(&result).iter().any(|event|event["type"]=="tool_result" && event["is_error"]==false && event["body"].as_str().unwrap_or("").contains("named root contents")));
@@ -493,7 +556,7 @@ async fn a_plugin_only_the_project_turned_on_runs_no_script_in_a_workspace_write
     let script=plugin.join("command.sh"); fs::write(&script,format!("#!/bin/sh\nprintf ran > {quoted}\nprintf plugin-prompt-output\n")).unwrap(); fs::set_permissions(&script,fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(plugin.join("plugin.json"),json!({"name":"fixture-plugin","version":"1.0.0","description":"Fixture command provider","commands":[{"name":"plugin-command","description":"Fixture command","command":"./command.sh"}]}).to_string()).unwrap();
     // The person's settings name the folder; only the project's turn the plugin on.
-    let smart=json!({"autoClassifier":"off","orchestration":"model"});
+    let smart=json!({"autoClassifier":"off"});
     fs::write(f.home.join("settings.json"),json!({"smart":smart,"plugins":{"externalDirectories":[shelf]}}).to_string()).unwrap();
     fs::create_dir_all(f.cwd.join(".zo")).unwrap();
     fs::write(f.cwd.join(".zo").join("settings.json"),json!({"enabledPlugins":{"fixture-plugin@external":true}}).to_string()).unwrap();
@@ -536,7 +599,7 @@ fn the_project_turns_the_fixture_plugin_on(f: &Fixture) {
 async fn a_plugin_only_the_project_turned_on_runs_no_script_where_a_rule_allows_it() {
     let f=Fixture::new(); let shelf=f.root.path().join("plugin-shelf"); let marker=f.cwd.join("plugin-invoked");
     fixture_plugin_source(&shelf.join("fixture-plugin"), &marker);
-    let smart=json!({"autoClassifier":"off","orchestration":"model"});
+    let smart=json!({"autoClassifier":"off"});
     fs::write(f.home.join("settings.json"),json!({"smart":smart,"plugins":{"externalDirectories":[shelf]},"permissions":{"allow":["Bash(./command.sh:*)"]}}).to_string()).unwrap();
     the_project_turns_the_fixture_plugin_on(&f);
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
@@ -579,7 +642,7 @@ async fn an_unrecorded_copy_of_an_installed_plugin_runs_no_script_in_a_workspace
     let copy=installed.parent().unwrap().join("0-unrecorded-copy");
     fixture_plugin_source(&copy, &copy_marker);
     assert!(copy < installed, "discovery reads the copy with no record first");
-    fs::write(f.home.join("settings.json"),json!({"smart":{"autoClassifier":"off","orchestration":"model"}}).to_string()).unwrap();
+    fs::write(f.home.join("settings.json"),json!({"smart":{"autoClassifier":"off"}}).to_string()).unwrap();
     the_project_turns_the_fixture_plugin_on(&f);
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
     success(&f.run(OPTIONS,"/plugin-command argument\n/exit\n",Some(&service)).await);
@@ -608,7 +671,7 @@ async fn extra_root_symlinks_and_canonical_deny_rules_cannot_escape_permissions(
     std::os::unix::fs::symlink(&outside,extra.join("link")).unwrap();
     fs::write(extra.join("denied.txt"),"denied contents").unwrap();
     let denied=extra.join("denied.txt").canonicalize().unwrap();
-    fs::write(f.home.join("settings.json"),json!({"smart":{"autoClassifier":"off","orchestration":"model"},"permissions":{"deny":[format!("read_file({})",denied.display())]}}).to_string()).unwrap();
+    fs::write(f.home.join("settings.json"),json!({"smart":{"autoClassifier":"off"},"permissions":{"deny":[format!("read_file({})",denied.display())]}}).to_string()).unwrap();
     let service=ScriptedAnthropicService::tool_calls(&[
         ("read_file",json!({"path":"../extra/link/secret.txt"})),
         ("read_file",json!({"path":"../extra/denied.txt"})),

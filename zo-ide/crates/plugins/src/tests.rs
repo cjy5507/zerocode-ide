@@ -609,7 +609,7 @@ fn load_plugin_from_directory_accumulates_multiple_validation_errors() {
 fn a_new_home_has_no_plugins() {
     let config_home = temp_dir("new-home");
     let manager = PluginManager::new(PluginManagerConfig::new(&config_home));
-    assert!(manager.list_plugins().expect("plugins should list").is_empty());
+    assert!(manager.plugin_registry().expect("plugins should list").plugins().is_empty());
     assert!(!config_home.exists());
 }
 
@@ -625,12 +625,16 @@ fn installs_enables_updates_and_uninstalls_external_plugins() {
         .expect("install should succeed");
     assert_eq!(install.plugin_id, "demo@external");
     assert!(manager
-        .list_plugins()
+        .plugin_registry()
         .expect("list plugins")
+        .summaries()
         .iter()
         .any(|plugin| plugin.metadata.id == "demo@external" && plugin.enabled));
 
-    let hooks = manager.aggregated_hooks().expect("hooks should aggregate");
+    let hooks = manager
+        .plugin_registry()
+        .and_then(|registry| registry.aggregated_hooks())
+        .expect("hooks should aggregate");
     assert_eq!(hooks.pre_tool_use.len(), 1);
     assert!(hooks.pre_tool_use[0].contains("pre.sh"));
 
@@ -638,7 +642,8 @@ fn installs_enables_updates_and_uninstalls_external_plugins() {
         .disable("demo@external")
         .expect("disable should work");
     assert!(manager
-        .aggregated_hooks()
+        .plugin_registry()
+        .and_then(|registry| registry.aggregated_hooks())
         .expect("hooks after disable")
         .is_empty());
     manager.enable("demo@external").expect("enable should work");
@@ -652,8 +657,9 @@ fn installs_enables_updates_and_uninstalls_external_plugins() {
         .uninstall("demo@external")
         .expect("uninstall should work");
     assert!(!manager
-        .list_plugins()
+        .plugin_registry()
         .expect("list plugins")
+        .summaries()
         .iter()
         .any(|plugin| plugin.metadata.id == "demo@external"));
 
@@ -685,8 +691,9 @@ fn install_records_checksum_and_rejects_on_disk_tampering() {
 
     // A healthy installed tree loads normally.
     assert!(manager
-        .list_installed_plugins()
+        .plugin_registry()
         .expect("list installed")
+        .summaries()
         .iter()
         .any(|plugin| plugin.metadata.id == "guard@external"));
 
@@ -699,7 +706,7 @@ fn install_records_checksum_and_rejects_on_disk_tampering() {
     );
     let fresh = PluginManager::new(PluginManagerConfig::new(&config_home));
     let report = fresh
-        .installed_plugin_registry_report()
+        .plugin_registry_report()
         .expect("report tolerates a tampered plugin");
     assert!(
         !report.registry().contains("guard@external"),
@@ -806,7 +813,7 @@ fn install_invalidates_cached_plugin_registry() {
     write_external_plugin(&source_root, "cache-demo", "1.0.0");
 
     let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
-    let baseline = manager.list_plugins().expect("baseline plugin list");
+    let baseline = manager.plugin_registry().expect("baseline plugin list").summaries();
     assert!(!baseline
         .iter()
         .any(|plugin| plugin.metadata.id == "cache-demo@external"));
@@ -815,7 +822,7 @@ fn install_invalidates_cached_plugin_registry() {
         .install(source_root.to_str().expect("utf8 path"))
         .expect("install should succeed");
 
-    let refreshed = manager.list_plugins().expect("refreshed plugin list");
+    let refreshed = manager.plugin_registry().expect("refreshed plugin list").summaries();
     assert!(refreshed
         .iter()
         .any(|plugin| plugin.metadata.id == "cache-demo@external" && plugin.enabled));
@@ -876,7 +883,7 @@ fn the_records_of_an_older_zo_load_without_its_samples() {
     records["plugins"]["mine@external"]["kind"] = "external".into();
     write_file(&manager.registry_path(), &records.to_string());
 
-    let listed = manager.list_plugins().expect("an older file loads");
+    let listed = manager.plugin_registry().expect("an older file loads").summaries();
     let ids: Vec<_> = listed.iter().map(|plugin| plugin.metadata.id.as_str()).collect();
     assert_eq!(ids, ["mine@external"]);
     assert!(!read().contains("sample-hooks"), "{}", read());
@@ -928,7 +935,7 @@ fn installed_plugin_discovery_rejects_registry_entries_outside_install_root() {
         .expect("seed stale external enabled state");
 
     let report = manager
-        .installed_plugin_registry_report()
+        .plugin_registry_report()
         .expect("outside registry entry should be reported, not loaded");
     assert!(!report.registry().contains("registry-fallback@external"));
     assert!(report.failures().iter().any(|failure| {
@@ -973,8 +980,9 @@ fn installed_plugin_discovery_prunes_stale_registry_entries() {
     manager.store_registry(&registry).expect("store registry");
 
     let installed = manager
-        .list_installed_plugins()
-        .expect("stale registry entries should be pruned");
+        .plugin_registry()
+        .expect("stale registry entries should be pruned")
+        .summaries();
     assert!(!installed
         .iter()
         .any(|plugin| plugin.metadata.id == "stale-external@external"));
@@ -1002,8 +1010,9 @@ fn an_enabled_state_outlives_the_manager_that_wrote_it() {
         let mut config = PluginManagerConfig::new(&config_home);
         config.enabled_plugins = load_enabled_plugins(&manager.settings_path());
         let reloaded = PluginManager::new(config)
-            .list_installed_plugins()
-            .expect("the plugin should still be listed");
+            .plugin_registry()
+            .expect("the plugin should still be listed")
+            .summaries();
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].enabled, enabled);
     }
@@ -1097,7 +1106,7 @@ fn plugin_registry_report_collects_load_failures_without_dropping_valid_plugins(
 }
 
 #[test]
-fn installed_plugin_registry_report_collects_load_failures_from_install_root() {
+fn plugin_registry_report_collects_load_failures_from_install_root() {
     // given
     let config_home = temp_dir("installed-report-home");
     let install_root = config_home.join("plugins").join("installed");
@@ -1110,7 +1119,7 @@ fn installed_plugin_registry_report_collects_load_failures_from_install_root() {
 
     // when
     let report = manager
-        .installed_plugin_registry_report()
+        .plugin_registry_report()
         .expect("installed report should tolerate invalid installed plugins");
 
     // then
@@ -1254,7 +1263,10 @@ fn aggregates_and_executes_plugin_tools() {
         .install(source_root.to_str().expect("utf8 path"))
         .expect("install should succeed");
 
-    let tools = manager.aggregated_tools().expect("tools should aggregate");
+    let tools = manager
+        .plugin_registry()
+        .and_then(|registry| registry.aggregated_tools())
+        .expect("tools should aggregate");
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].definition().name, "plugin_echo");
     assert_eq!(tools[0].required_permission(), "workspace-write");
@@ -1272,7 +1284,7 @@ fn aggregates_and_executes_plugin_tools() {
 }
 
 #[test]
-fn list_installed_plugins_scans_install_root_without_registry_entries() {
+fn the_registry_scans_install_root_without_registry_entries() {
     let config_home = temp_dir("installed-scan-home");
     let install_root = config_home.join("plugins").join("installed");
     let installed_plugin_root = install_root.join("scan-demo");
@@ -1290,8 +1302,9 @@ fn list_installed_plugins_scans_install_root_without_registry_entries() {
     let manager = PluginManager::new(config);
 
     let installed = manager
-        .list_installed_plugins()
-        .expect("installed plugins should scan directories");
+        .plugin_registry()
+        .expect("installed plugins should scan directories")
+        .summaries();
     assert!(installed
         .iter()
         .any(|plugin| plugin.metadata.id == "scan-demo@external"));
@@ -1300,7 +1313,7 @@ fn list_installed_plugins_scans_install_root_without_registry_entries() {
 }
 
 #[test]
-fn list_installed_plugins_scans_packaged_manifests_in_install_root() {
+fn the_registry_scans_packaged_manifests_in_install_root() {
     let config_home = temp_dir("installed-packaged-scan-home");
     let install_root = config_home.join("plugins").join("installed");
     let installed_plugin_root = install_root.join("scan-packaged");
@@ -1318,8 +1331,9 @@ fn list_installed_plugins_scans_packaged_manifests_in_install_root() {
     let manager = PluginManager::new(config);
 
     let installed = manager
-        .list_installed_plugins()
-        .expect("installed plugins should scan packaged manifests");
+        .plugin_registry()
+        .expect("installed plugins should scan packaged manifests")
+        .summaries();
     assert!(installed
         .iter()
         .any(|plugin| plugin.metadata.id == "scan-packaged@external"));
@@ -1343,8 +1357,9 @@ fn installed_plugin_discovery_merges_lower_canonical_roots() {
     let manager = PluginManager::new(config);
 
     let installed = manager
-        .list_installed_plugins()
-        .expect("lower canonical root plugin should load");
+        .plugin_registry()
+        .expect("lower canonical root plugin should load")
+        .summaries();
     let record = installed
         .iter()
         .find(|plugin| plugin.metadata.id == "lower-demo@external")
@@ -1376,7 +1391,7 @@ fn installed_plugin_discovery_rejects_tampered_registered_lower_plugin() {
     let manager = PluginManager::new(config);
 
     let report = manager
-        .installed_plugin_registry_report()
+        .plugin_registry_report()
         .expect("tampered lower plugin should be reported, not loaded");
     assert!(!report.registry().contains("tampered-lower@external"));
     assert!(report
@@ -1416,7 +1431,7 @@ fn tampered_primary_registered_plugin_reserves_id_against_lower_root() {
     let manager = PluginManager::new(config);
 
     let report = manager
-        .installed_plugin_registry_report()
+        .plugin_registry_report()
         .expect("tampered primary plugin should be reported");
     assert!(
         !report.registry().contains("shadowed@external"),
@@ -1450,7 +1465,7 @@ fn installed_plugin_discovery_rejects_symlinked_plugin_directory() {
     let manager = PluginManager::new(config);
 
     let report = manager
-        .installed_plugin_registry_report()
+        .plugin_registry_report()
         .expect("symlinked plugin should be reported, not loaded");
     assert!(!report.registry().contains("symlink-escape@external"));
     assert!(report.failures().iter().any(|failure| {
@@ -1481,8 +1496,9 @@ fn installed_plugin_discovery_prefers_higher_root_on_id_collision() {
     let manager = PluginManager::new(config);
 
     let installed = manager
-        .list_installed_plugins()
-        .expect("colliding plugin ids should load");
+        .plugin_registry()
+        .expect("colliding plugin ids should load")
+        .summaries();
     let matches: Vec<_> = installed
         .iter()
         .filter(|plugin| plugin.metadata.id == "dup-demo@external")

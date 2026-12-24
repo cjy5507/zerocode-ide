@@ -1,6 +1,5 @@
 //! Whether a path reads as a test file — the one rule every caller of the
-//! index asks (the file-links query, the neighbour list, the impact answer),
-//! so "a test" means one thing everywhere.
+//! index asks (the file-links query), so "a test" means one thing everywhere.
 
 use std::path::{Component, Path};
 

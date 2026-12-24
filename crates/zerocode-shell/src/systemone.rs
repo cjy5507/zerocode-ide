@@ -371,25 +371,17 @@ pub fn answered_by(body: &str) -> Option<String> {
 /// in and the folder the door counts in cannot drift apart per seat.
 #[must_use]
 pub fn ledger_of(wire: &Wire, row: &JevUse) -> Option<PathBuf> {
-    requests_file(wire, row.ledger)
-}
-
-/// A file `name` in the folder the door counts the day in, beside the seats'
-/// ledgers — where a count that is no seat's (a pane turn's ruler, t-14869)
-/// is kept.
-#[must_use]
-pub fn requests_file(wire: &Wire, name: &str) -> Option<PathBuf> {
     Some(
         wire.provider()
             .ok()?
             .evidence_dir(&wire.config_home()?.join(count::REQUESTS_DIR))
-            .join(name),
+            .join(row.ledger),
     )
 }
 
 /// Where zo keeps one project's rows of a seat it keeps per project — the
-/// completion claim and file pick seats (t-11349): under zo's config home,
-/// the project's own state folder by the name zo gives `workspace`
+/// completion claim seat (t-11349): under zo's config home, the project's
+/// own state folder by the name zo gives `workspace`
 /// ([`zerocode_core::zo_project::project_slug`]), in the folder every zo
 /// seat appends its ledger in. `workspace` is the folder as zo's own
 /// process sees it — its physical path, symlinks resolved — so a pane's
@@ -422,8 +414,8 @@ pub fn memo_path(wire: &Wire) -> Option<PathBuf> {
 /// judgment is due (§4): every twenty requests, or at once for an acting seat
 /// that has fallen back three times running. A rise or a fall is written
 /// beside the rows it was decided on, so the seat's standing and the rows it
-/// was earned on cannot be found apart — the same road zo's routing seat
-/// walks (`decision_shadow::judge_ledger`).
+/// was earned on cannot be found apart — the same road zo's own seats walk
+/// (`shadow_ledger::judge_seat_ledger`).
 ///
 /// This is the one road a window seat's rows take: the writer that appended
 /// is the one that judges, so a seat that only ever recorded could not have
@@ -448,7 +440,7 @@ pub(crate) fn record_bounded_rows(seat: &JevUse, ledger: &Path, rows: &[Value], 
 }
 
 fn record(seat: &JevUse, ledger: &Path, rows: &[Value], now_ms: i64, bound: Option<u64>) {
-    if let Err(why) = append_rows_inner(ledger, rows, false, bound) {
+    if let Err(why) = append_rows_inner(ledger, rows, bound) {
         said_unwritten(ledger, &why);
     }
     if !seat.promotes {
@@ -489,25 +481,7 @@ pub fn act_line(wire: &Wire, seat: &JevUse) -> Option<u16> {
 /// uses, so a judgment here and a number on the screen read one file one way.
 #[must_use]
 pub fn read_rows(ledger: &Path) -> Vec<Value> {
-    observed(
-        ledger,
-        zerocode_core::jev::journal::read(ledger).unwrap_or_default(),
-    )
-}
-
-/// `rows` of `ledger` as every counter reads them: the project rules seat's
-/// one logical request per delivered advisory
-/// ([`zerocode_core::jev::project_rules::observed_rows`]), any other seat's
-/// as written.
-fn observed(ledger: &Path, rows: Vec<Value>) -> Vec<Value> {
-    if ledger
-        .file_name()
-        .is_some_and(|name| name == zerocode_core::jev::PROJECT_RULES.ledger)
-    {
-        zerocode_core::jev::project_rules::observed_rows(rows)
-    } else {
-        rows
-    }
+    zerocode_core::jev::journal::read(ledger).unwrap_or_default()
 }
 
 /// Whether a seat acts right now: a person's `on`, or `auto` raised by the
@@ -554,39 +528,13 @@ pub fn standing_in(
     seat: &JevUse,
     run: zerocode_core::jev::Run,
 ) -> (zerocode_core::jev::JevMode, bool) {
-    standing_at(wire, seat, run, ledger_of(wire, seat).as_deref())
-}
-
-/// [`standing_in`], for a seat zo keeps per project ([`project_ledger_of`]):
-/// the mode the person set, and whether the seat acts for `workspace` — a
-/// person's `on`, or `auto` its project's own ledger raised (t-14869).
-#[must_use]
-pub fn applies_in_project(wire: &Wire, seat: &JevUse, workspace: &Path) -> bool {
-    wire.permits_workspace_now(Some(workspace))
-        && standing_at(
-            wire,
-            seat,
-            zerocode_core::jev::Run::Fresh,
-            project_ledger_of(wire, seat, workspace).as_deref(),
-        )
-        .1
-}
-
-/// The mode `seat` is read under in `run`, and whether it acts given the
-/// standing the rows of `ledger` record.
-fn standing_at(
-    wire: &Wire,
-    seat: &JevUse,
-    run: zerocode_core::jev::Run,
-    ledger: Option<&Path>,
-) -> (zerocode_core::jev::JevMode, bool) {
     let root = wire.settings_root();
     let mode = seat.mode_in_run(&root, run);
     if !JevSettings::from_root(&root).enabled {
         return (mode, false);
     }
-    let raised = ledger.is_some_and(|ledger| {
-        standing::standing_of(seat, ledger) == zerocode_core::jev::promote::Stand::Applying
+    let raised = ledger_of(wire, seat).is_some_and(|ledger| {
+        standing::standing_of(seat, &ledger) == zerocode_core::jev::promote::Stand::Applying
     });
     (mode, mode.applies_with(raised))
 }
@@ -598,7 +546,7 @@ fn standing_at(
 /// named by the ledger file's own stem, so the sentence cannot name one use
 /// while the bytes go to another.
 pub fn append_rows(ledger: &Path, rows: &[Value]) {
-    if let Err(why) = append_rows_inner(ledger, rows, false, None) {
+    if let Err(why) = append_rows_inner(ledger, rows, None) {
         said_unwritten(ledger, &why);
     }
 }
@@ -612,22 +560,9 @@ fn said_unwritten(ledger: &Path, why: &std::io::Error) {
     eprintln!("orchestration: the {what} record was not written: {why}");
 }
 
-/// Append a receipt whose successful write is part of acknowledging an effect.
-///
-/// # Errors
-/// The ledger could not be created or written.
-pub fn append_rows_checked(ledger: &Path, rows: &[Value]) -> std::io::Result<()> {
-    append_rows_inner(ledger, rows, true, None)
-}
-
 /// Append `rows` under the ledger's lock — past `bound`, when one is kept,
 /// cutting it to its newer half first.
-fn append_rows_inner(
-    ledger: &Path,
-    rows: &[Value],
-    durable: bool,
-    bound: Option<u64>,
-) -> std::io::Result<()> {
+fn append_rows_inner(ledger: &Path, rows: &[Value], bound: Option<u64>) -> std::io::Result<()> {
     if rows.is_empty() || !zerocode_core::jev::erase::may_write(ledger) {
         return Ok(());
     }
@@ -653,8 +588,7 @@ fn append_rows_inner(
         .create(true)
         .append(true)
         .open(ledger)?;
-    std::io::Write::write_all(&mut file, said.as_bytes())?;
-    if durable { file.sync_all() } else { Ok(()) }
+    std::io::Write::write_all(&mut file, said.as_bytes())
 }
 
 /// The origin to ask, honouring the test override — also the pane guard's

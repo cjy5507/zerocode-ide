@@ -28,10 +28,12 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
+    /// The model a launch names: for zo the route's, and else the call's own.
+    /// Both stand only where the person named a model in this turn, and theirs
+    /// is the one that runs, as it is off the ledger.
     pub(crate) fn model(&self, input: &AgentInput) -> Option<String> {
-        input.model.clone().or_else(|| {
-            if self.agent.as_deref().unwrap_or("zo") == "zo" { input.route_model.clone() } else { None }
-        })
+        let zo_agent = self.agent.as_deref().unwrap_or("zo") == "zo";
+        input.route_model.clone().filter(|_| zo_agent).or_else(|| input.model.clone())
     }
 
     pub(crate) fn effective_effort(&self, input: &AgentInput, model: Option<&str>) -> Option<String> {
@@ -302,14 +304,13 @@ fn is_not_in_git_repo_error(message: &str) -> bool {
 
 fn default_worktree_if_unset(
     launch: &mut Launch,
-    explicitly_typed: bool,
     subagent_type: Option<&str>,
     work_dir: Option<&std::path::Path>,
 ) {
     if launch.worktree.is_some() {
         return;
     }
-    let read_only = explicitly_typed && is_read_only_ledger_role(subagent_type);
+    let read_only = is_read_only_ledger_role(subagent_type);
     let non_git = work_dir.is_some_and(|dir| !is_inside_git_repo(dir));
     if read_only || non_git {
         launch.worktree = Some(false);
@@ -351,7 +352,6 @@ fn receipt_honours(receipt: &Value, agent: &str, model: Option<&str>, effort: Op
 pub(crate) fn execute(
     input: AgentInput,
     parent: Option<&str>,
-    lsp: Option<&runtime::lsp_client::LspRegistry>,
     hooks: Option<&runtime::RuntimeHookConfig>,
 ) -> Result<AgentOutput, ToolError> {
     if super::is_fork_type(input.subagent_type.as_deref()) {
@@ -365,14 +365,13 @@ pub(crate) fn execute(
     }
     let door = availability::current().map_err(|why| error(format!("ledger launch unavailable: {why}")))?;
     let client = Client { program: door.program, run: None };
-    execute_with_client(input, client, parent, lsp, hooks)
+    execute_with_client(input, client, parent, hooks)
 }
 
 fn execute_with_client(
     mut input: AgentInput,
     client: Client,
     parent: Option<&str>,
-    lsp: Option<&runtime::lsp_client::LspRegistry>,
     hooks: Option<&runtime::RuntimeHookConfig>,
 ) -> Result<AgentOutput, ToolError> {
     input.launch.selected = true;
@@ -380,27 +379,21 @@ fn execute_with_client(
     let model = launch.model(&input);
     launch.effort = launch.effective_effort(&input, model.as_deref());
     validate_catalog(&client, &launch, model.as_deref())?;
-    let explicitly_typed = input
-        .subagent_type
-        .as_deref()
-        .is_some_and(|role| !role.trim().is_empty());
     let worktree_explicit = launch.worktree.is_some();
     let default_dir = std::env::current_dir().ok();
     super::execute_agent_with_spawn_and_parent_model_and_hooks(
         input,
         move |job| {
-            // The manifest holds the resolved role, including roles inferred from the task.
+            // The manifest holds the resolved role: `general-purpose` where the call named none.
             let check_dir = job.cwd.as_deref().or(default_dir.as_deref());
             default_worktree_if_unset(
                 &mut launch,
-                explicitly_typed,
                 job.manifest.subagent_type.as_deref(),
                 check_dir,
             );
             spawn_with_worktree_policy(&client, &launch, model, job, worktree_explicit)
         },
         parent,
-        lsp,
         hooks,
     )
 }
@@ -429,8 +422,10 @@ fn spawn_with_worktree_policy(
     let launch = launch.clone();
     let id = job.manifest.agent_id.clone();
     let mut prompt = job.prompt.clone();
+    // The work stands first: the judge that picks the worker's model reads the head of this text only, and a role
+    // before it hid all of the work (the roles are 548 to 741 characters, the head is 400).
     if !job.system_prompt.is_empty() {
-        prompt = format!("{}\n\nTask:\n{prompt}", job.system_prompt.join("\n"));
+        let _ = write!(prompt, "\n\nYour role:\n{}", job.system_prompt.join("\n"));
     }
     if read_only_role && launch.worktree == Some(false) {
         if reviewer {

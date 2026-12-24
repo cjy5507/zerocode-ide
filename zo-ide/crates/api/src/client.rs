@@ -5,7 +5,7 @@ use crate::providers::anthropic::{self, AnthropicClient, AnthropicRetryNotice, A
 use crate::providers::chatgpt_backend::{self, ChatGptBackendClient};
 use crate::providers::antigravity::Antigravity;
 use crate::providers::openai_compat::{self, OpenAiCompatClient, OpenAiCompatConfig};
-use crate::providers::{self, NON_CLAUDE_ADAPTERS_ENV, ProviderKind};
+use crate::providers::{self, EXPERIMENTAL_PROVIDERS_ENV, ProviderKind};
 use crate::sync_bridge::run_blocking;
 use crate::types::{MessageRequest, MessageResponse, StreamEvent};
 use core_types::OpenAiOAuthTokens;
@@ -161,7 +161,7 @@ impl ProviderClient {
                 if !providers::provider_enabled(provider_kind) {
                     return Err(ApiError::unsupported_provider(
                         provider_name(provider_kind),
-                        NON_CLAUDE_ADAPTERS_ENV,
+                        EXPERIMENTAL_PROVIDERS_ENV,
                     ));
                 }
             }
@@ -237,7 +237,7 @@ impl ProviderClient {
         if auth_route == AuthRoute::Auto && !providers::provider_enabled(provider_kind) {
             return Err(ApiError::unsupported_provider(
                 provider_name(provider_kind),
-                NON_CLAUDE_ADAPTERS_ENV,
+                EXPERIMENTAL_PROVIDERS_ENV,
             ));
         }
 
@@ -303,24 +303,6 @@ impl ProviderClient {
                 )),
             },
         }
-    }
-
-    /// Test/diagnostic seam: a ChatGPT-backend (Codex Responses) client aimed
-    /// at `base_url` with `access_token` supplied verbatim, bypassing every
-    /// credential resolver.
-    ///
-    /// This exists so the *live request path* can be exercised against a local
-    /// endpoint that speaks the real Responses SSE contract. The routing
-    /// probe's wire call failed 100% of the time for weeks — first because a
-    /// `stream: false` body is rejected outright, then because the terminal
-    /// frame carries `"output": []` under `store: false` — and neither failure
-    /// is reachable from a parse-level test. Credential resolution is the only
-    /// reason that path could not be tested, so this constructor removes
-    /// exactly that obstacle and nothing else: no wire behavior differs from a
-    /// normally-built [`Self::ChatGpt`] client.
-    #[must_use]
-    pub fn chatgpt_backend_at(base_url: &str, access_token: &str) -> Self {
-        Self::ChatGpt(ChatGptBackendClient::new(access_token, None).with_base_url(base_url))
     }
 
     #[must_use]
@@ -958,7 +940,7 @@ mod tests {
             "the OAuth route speaks as the Grok login"
         );
 
-        let _gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, Some("1"));
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, Some("1"));
         let auto = super::ProviderClient::from_provider_kind_with_auth_route(
             ProviderKind::Xai,
             super::AuthRoute::Auto,
@@ -984,7 +966,7 @@ mod tests {
     }
 
     use crate::providers::{
-        EXPERIMENTAL_PROVIDERS_ENV, NON_CLAUDE_ADAPTERS_ENV, ProviderKind, detect_provider_kind,
+        EXPERIMENTAL_PROVIDERS_ENV, ProviderKind, detect_provider_kind,
         non_claude_adapters_enabled, resolve_model_alias,
     };
 
@@ -1068,8 +1050,7 @@ mod tests {
     #[test]
     fn non_claude_adapters_default_to_disabled() {
         let _lock = crate::test_env_lock();
-        let _legacy_gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
-        let _adapter_gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         // Implicit activation now also keys off provider base URLs, so a clean
         // default requires every provider credential/endpoint env to be unset.
         let _guards: Vec<EnvVarGuard> = [
@@ -1399,8 +1380,7 @@ mod tests {
     #[test]
     fn custom_grok_model_uses_custom_provider_before_xai_gate() {
         let _lock = crate::test_env_lock();
-        let _legacy_gate = EnvVarGuard::set(crate::providers::EXPERIMENTAL_PROVIDERS_ENV, None);
-        let _adapter_gate = EnvVarGuard::set(NON_CLAUDE_ADAPTERS_ENV, None);
+        let _gate = EnvVarGuard::set(EXPERIMENTAL_PROVIDERS_ENV, None);
         let _xai_key = EnvVarGuard::set("XAI_API_KEY", None);
         let _xai_base = EnvVarGuard::set("XAI_BASE_URL", None);
         crate::providers::refresh_custom_providers_from_json(

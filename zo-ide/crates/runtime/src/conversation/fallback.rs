@@ -13,10 +13,9 @@ use crate::session::{ContentBlock, ConversationMessage, DeclineKind};
 
 use super::{
     ApiClient, ApiRequest, AssistantEvent, AsyncApiClient, Attendance, ClassifierFallback,
-    ConversationRuntime, ModelSwitch, RuntimeError, ToolExecutor,
+    ConversationRuntime, RuntimeError, ToolExecutor,
     DEFAULT_STREAMING_CHANNEL_CAPACITY,
 };
-use crate::model_router::SwitchTrigger;
 
 /// The SAME-provider model the catalog routes a refusal on `model` in
 /// `category` to — the first candidate on `model`'s own provider that is not
@@ -219,9 +218,8 @@ impl std::fmt::Debug for RequestDestination {
 /// The loop a turn runs on, which decides the client its requests go out on
 /// (t-57512, m-59387): the sync loop sends on the cross-provider fallback when
 /// the turn swapped to one, else on the runtime's own client
-/// ([`ConversationRuntime::sync_stream_events`]); the streaming dispatcher,
-/// deep legs included, on [`ConversationRuntime::active_async_client`], else
-/// on that own client.
+/// ([`ConversationRuntime::sync_stream_events`]); the streaming dispatcher
+/// on [`ConversationRuntime::active_async_client`], else on that own client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnLoop {
     Sync,
@@ -586,7 +584,7 @@ where
     /// so a model switch, a `/smart quota-fallback off`, or a change in
     /// connected providers never leaves a stale fallback installed. `None`
     /// disables the feature for the turn (a quota-exhausted turn then fails as
-    /// it did before this feature existed). Mirrors [`Self::set_deep_verify_client`].
+    /// it did before this feature existed).
     pub fn set_quota_fallback_client(
         &mut self,
         client: Option<(Arc<dyn AsyncApiClient>, String)>,
@@ -624,42 +622,13 @@ where
         self.quota_fallback_client.as_ref().map(|(_, model)| model.as_str())
     }
 
-    /// Install (or clear) the per-turn confidence-cascade model escalation:
-    /// the wire model this turn's requests run on instead of the session
-    /// model. Host-managed set-or-clear at every turn entry (mirrors
-    /// [`Self::set_quota_fallback_client`]) so an escalation is scoped to
-    /// exactly the one armed turn. Same-provider only — this changes the wire
-    /// model id on the bound client, never the client itself; the host
-    /// resolver enforces the provider match.
-    pub fn set_escalation_model_override(&mut self, model: Option<String>) {
-        self.escalation_model_override = model.filter(|model| !model.trim().is_empty());
-        // Freshness latch: the NEXT turn begin consumes this install; any
-        // later begin without a fresh install clears the override (see the
-        // field doc on `escalation_armed_fresh`).
-        self.escalation_armed_fresh = self.escalation_model_override.is_some();
-    }
-
-    /// The per-turn wire-model escalation currently installed by the host.
-    #[must_use]
-    pub fn escalation_model_override(&self) -> Option<&str> {
-        self.escalation_model_override.as_deref()
-    }
-
-    /// Escalation freshness at a turn begin (see `escalation_armed_fresh`):
-    /// the first PUBLIC turn begin after the host installed an escalation
-    /// keeps it — that IS the escalated turn; any later public begin without
-    /// a fresh install drops the stale override, so a slash-command or
-    /// queued-text turn on the same runtime never silently runs on a
-    /// previous turn's Deep model. Internal deep-lane subturns are exempt:
-    /// they run INSIDE the escalated turn (unlike the per-leg refusal reset,
-    /// which deliberately gives each leg its own fallback budget).
-    pub(super) fn begin_turn_escalation(&mut self, internal_subturn: bool) {
-        if internal_subturn {
-            return;
-        }
-        if self.escalation_armed_fresh {
-            self.escalation_armed_fresh = false;
-        } else {
+    /// A turn starts on the session's model: the rung the step governor moved
+    /// an earlier turn to (`step_effort.rs`, `apply_step_move`) ended with that
+    /// turn. A Stop-hook continuation is a leg of the same turn and keeps it
+    /// (unlike the per-leg refusal reset, which deliberately gives each leg
+    /// its own fallback budget).
+    pub(super) fn begin_turn_escalation(&mut self, continuation: bool) {
+        if !continuation {
             self.escalation_model_override = None;
         }
     }
@@ -705,50 +674,23 @@ where
     /// turn with no client installed (impossible today — arming requires the
     /// client) degrades to the native client rather than panicking.
     pub(super) fn active_async_client(&self) -> Option<&Arc<dyn AsyncApiClient>> {
-        // A deep-gate leg's swapped client (cross-model verifier or the
-        // Architect implementer) wins over the cross-provider fallback.
-        if !self.deep_verify_leg_active && !self.exec_impl_leg_active {
-            if let Some((client, _)) = self.active_cross_fallback_client() {
-                return Some(client);
-            }
+        if let Some((client, _)) = self.active_cross_fallback_client() {
+            return Some(client);
         }
         self.async_api_client.as_ref()
     }
     /// The model the current request goes out on and the decision that put it
     /// there — the ONE answer to "which model is on the wire", most specific
-    /// first: an Architect EXEC leg (the implementer), a deep VERIFY leg (its
-    /// swapped client), the cross-provider quota fallback, then the
-    /// same-provider overrides on the bound client in recency order (overload
+    /// first: the cross-provider fallback, then the same-provider overrides on
+    /// the bound client in recency order (overload
     /// demotion, refusal fallback, escalation), and finally the session model.
     /// `None` when the host never reported a model (bare test harness).
     ///
     /// Announced to the render stream before every request (`RenderBlock::WireModel`)
     /// so an attended surface shows the wire truth, not the setting.
     pub(super) fn wire_model(&self) -> Option<(&str, WireModelSource)> {
-        self.leg_wire_model()
-            .or_else(|| self.cross_wire_model())
+        self.cross_wire_model()
             .or_else(|| self.ordinary_wire_model())
-    }
-
-    /// A deep-gate or Architect leg's swapped model while that leg is active.
-    fn leg_wire_model(&self) -> Option<(&str, WireModelSource)> {
-        if self.exec_impl_leg_active {
-            if let Some(contract) = &self.exec_contract {
-                return Some((
-                    contract.impl_model.as_str(),
-                    WireModelSource::ExecImplementer,
-                ));
-            }
-        }
-        if self.deep_verify_leg_active {
-            if let Some((_, model)) = self
-                .deep_verify_candidates
-                .get(self.deep_verify_candidate_idx)
-            {
-                return Some((model.as_str(), WireModelSource::DeepVerify));
-            }
-        }
-        None
     }
 
     /// The active cross-provider fallback (quota or refusal) while this turn
@@ -757,9 +699,6 @@ where
     /// when a cooldown pre-armed it, else `RefusalFallback`); a quota swap wears
     /// the quota badge.
     fn cross_wire_model(&self) -> Option<(&str, WireModelSource)> {
-        if self.deep_verify_leg_active || self.exec_impl_leg_active {
-            return None;
-        }
         let source = match self.active_cross_fallback? {
             CrossFallback::Quota => WireModelSource::QuotaFallback,
             CrossFallback::NoAnswer => WireModelSource::NoAnswerFallback,
@@ -806,38 +745,17 @@ where
             .map(|(model, _)| model.to_string())
     }
 
-    /// The model id the current request runs on for REFUSAL judgement —
-    /// `wire_model`, except that a deep-gate VERIFY leg's verifier is a
-    /// temporary client swap the refusal path deliberately ignores: refusal
-    /// routing still belongs to the ordinary turn model (unchanged
-    /// pre-quota-fallback behavior), and the quota fallback is not on that wire
-    /// either. `None` when the host never reported a model (bare test harness).
+    /// The model id the current request runs on ([`Self::wire_model`]): the
+    /// one a refusal is judged against and whose provider owns the active
+    /// stream's capacity errors. `None` when the host never reported a model
+    /// (bare test harness).
     ///
     /// Judging the *active* model is the consistency the two fallbacks need to
     /// coexist: a fallback on a non-Anthropic provider makes
     /// `is_anthropic_claude_model` false, so a spurious `refusal` from that
     /// provider yields `Proceed` instead of arming the Opus override (which
-    /// would force an Anthropic model id onto a non-Anthropic client). Likewise
-    /// during an Architect EXEC leg a GPT implementer's spurious `refusal` is
-    /// judged against the GPT model on the wire.
+    /// would force an Anthropic model id onto a non-Anthropic client).
     pub(super) fn effective_request_model(&self) -> Option<&str> {
-        match self.leg_wire_model() {
-            Some((_, WireModelSource::DeepVerify)) => {
-                self.ordinary_wire_model().map(|(model, _)| model)
-            }
-            Some((model, _)) => Some(model),
-            None => self
-                .cross_wire_model()
-                .or_else(|| self.ordinary_wire_model())
-                .map(|(model, _)| model),
-        }
-    }
-
-    /// Model whose provider owns capacity errors from the active stream: the
-    /// wire model. Deep VERIFY swaps only the client, so the leg model must
-    /// override the ordinary turn model for quota accounting — the verifier
-    /// included, unlike `effective_request_model`.
-    pub(super) fn rate_limit_model_for_active_stream(&self) -> Option<&str> {
         self.wire_model().map(|(model, _)| model)
     }
 
@@ -917,7 +835,6 @@ where
                         SwitchGate::Ask => return RefusalDecision::Ask { to },
                         SwitchGate::Go => {}
                     }
-                    self.note_model_switch_for(SwitchTrigger::Refusal, &model, &to, category);
                     self.refusal_fallback_model = Some(to);
                     self.mark_refusal_turn_hit(category);
                     return RefusalDecision::Retry;
@@ -948,7 +865,6 @@ where
                     // never ride the cross-provider client (it has its own model).
                     self.refusal_fallback_model = None;
                     self.escalation_model_override = None;
-                    self.note_model_switch_for(SwitchTrigger::Refusal, &model, &to, category);
                     self.mark_refusal_turn_hit(category);
                     return RefusalDecision::CrossProvider;
                 }
@@ -1003,7 +919,7 @@ where
         if !stop_reason.is_some_and(super::is_malformed_tool_call_stop_reason) {
             return None;
         }
-        if self.deep_leg_owns_the_wire() || self.cross_fallback_active() {
+        if self.cross_fallback_active() {
             return None;
         }
         if !matches!(self.refusal_switch_gate(), SwitchGate::Go) {
@@ -1016,7 +932,6 @@ where
         // ride the other provider's client.
         self.refusal_fallback_model = None;
         self.escalation_model_override = None;
-        self.note_model_switch(SwitchTrigger::NoAnswer, &from, &to);
         Some((from, to))
     }
 
@@ -1393,8 +1308,8 @@ where
     }
 
     /// Fold the just-finished PUBLIC turn into the consecutive-refusal streak.
-    /// Callers deliberately skip this for internal subturns/continuations so
-    /// multiple deep-lane legs cannot count as multiple user turns. The hit
+    /// The sync loop skips this for its Stop-hook continuations so they cannot
+    /// count as further user turns. The hit
     /// flag is cleared only at this public boundary; each successful
     /// [`RefusalDecision::Retry`] within the new turn can set it once.
     pub(super) fn fold_finished_refusal_turn(&mut self) {
@@ -1422,7 +1337,7 @@ where
     /// - the first such pre-arm latches one warning, while later dry turns stay
     ///   silent.
     ///
-    /// This still runs for internal subturns because each leg resets its
+    /// This still runs for a continuation because each leg resets its
     /// one-shot override. Only the streak fold above is public-turn-only.
     pub(super) fn begin_turn_refusal_fallback(&mut self) {
         if self
@@ -1513,9 +1428,6 @@ where
     ///   the wall is still up (a short notice is latched for the turn loop);
     /// - otherwise the turn starts on the main model (a live mid-turn
     ///   exhaustion can still arm the fallback within the turn).
-    ///
-    /// Applies uniformly to internal deep-lane subturns too: a quota-dry session
-    /// applies to every leg.
     pub(super) fn begin_turn_quota_fallback(&mut self) {
         self.begin_turn_quota_fallback_with_gate(::api::quota::quota_fallback_permitted);
     }
@@ -1623,15 +1535,6 @@ where
         self.decide_quota_escape_with_gate(error, ::api::quota::quota_fallback_permitted)
     }
 
-    /// Whether a deep-gate VERIFY / EXEC-implementer leg owns the client
-    /// this turn is streaming on. A capacity wall there belongs to that leg's
-    /// provider, not the main model's window, so both the escape decider and the
-    /// retry cap in front of it stand aside — from one reading, so they cannot
-    /// come to disagree about which legs count.
-    pub(super) fn deep_leg_owns_the_wire(&self) -> bool {
-        self.deep_verify_leg_active || self.exec_impl_leg_active
-    }
-
     /// How many capacity retries the MAIN turn's stream may spend before the
     /// error propagates so [`Self::decide_quota_escape`] can run. `None` keeps
     /// the full `RATE_LIMIT_MAX_ELAPSED` wall-clock budget — the right patience
@@ -1646,9 +1549,9 @@ where
     ///   ([`QuotaEscape::Fallback`]), or
     /// * the model on the wire has a lighter rung left on its own provider's
     ///   ladder ([`QuotaEscape::Lighter`]);
-    /// * and neither a deep-gate leg nor a turn already running on the fallback
-    ///   is in the way — `decide_quota_escape` returns [`QuotaEscape::None`]
-    ///   there whatever the error says, so there is nothing to hand over to.
+    /// * and the turn is not already running on the fallback —
+    ///   `decide_quota_escape` returns [`QuotaEscape::None`] there whatever the
+    ///   error says, so there is nothing to hand over to.
     ///
     /// [`QuotaEscape::Wait`] is deliberately not counted. Whether the window
     /// resets inside the band is a fact about the refusal itself, unknowable
@@ -1664,9 +1567,6 @@ where
         &self,
         fallback_permitted: impl FnOnce(::api::ProviderKind) -> bool,
     ) -> Option<u32> {
-        if self.deep_leg_owns_the_wire() {
-            return None;
-        }
         if self.cross_fallback_active() {
             return None;
         }
@@ -1697,17 +1597,6 @@ where
         error: &RuntimeError,
         fallback_permitted: impl FnOnce(::api::ProviderKind) -> bool,
     ) -> QuotaEscape {
-        // A deep-gate PLAN/VERIFY/EXEC-implementer leg runs on a swapped deep
-        // client, so a hard `RateLimit` here belongs to that provider, not the
-        // main model's quota window. Never arm the main-turn quota fallback
-        // from one of these legs: that would poison
-        // `quota_fallback_active`/`quota_dry_until` and force later main turns
-        // onto a fallback chosen for the wrong provider. PLAN/VERIFY have
-        // their own candidate handling; EXEC transport failures return to the
-        // deep driver's bounded attempt loop.
-        if self.deep_leg_owns_the_wire() {
-            return QuotaEscape::None;
-        }
         if self.cross_fallback_active() {
             return QuotaEscape::None;
         }
@@ -1783,7 +1672,6 @@ where
                 let lighter = ::api::resolve_model_alias(&lighter);
                 self.overload_demoted_this_turn = true;
                 self.overload_demotion_model = Some(lighter.clone());
-                self.note_model_switch(SwitchTrigger::Starvation, &shed, &lighter);
                 return QuotaEscape::Lighter(lighter);
             }
         }
@@ -1806,8 +1694,6 @@ where
         self.escalation_model_override = None;
         let cooldown = quota_fallback_cooldown(retry_after);
         self.quota_dry_until = Some(std::time::Instant::now() + cooldown);
-        let walled = self.context_model.clone().unwrap_or_default();
-        self.note_model_switch(SwitchTrigger::Quota, &walled, &model);
         QuotaEscape::Fallback(model)
     }
 
@@ -1831,46 +1717,6 @@ where
             return block_on_async_client(client, request);
         }
         self.api_client.stream(request)
-    }
-}
-
-/// Bound-free so a deep-gate guard, which holds the runtime behind no
-/// trait bounds, can report a leg's client swap.
-impl<C, T> ConversationRuntime<C, T> {
-    /// Tell the installed [`super::SwitchObserver`] that the wire is moving
-    /// from `from` to `to` through `trigger` — with the context the new
-    /// model has to read as the runtime estimates it now, and the attempt
-    /// the switched requests bill to. Silent with no observer, and silent
-    /// when the two are the same model (a leg client bound to the main
-    /// model rewrites nothing). The observer must not fail the turn, so
-    /// nothing here returns an error.
-    pub(super) fn note_model_switch(&self, trigger: SwitchTrigger, from: &str, to: &str) {
-        self.note_model_switch_for(trigger, from, to, None);
-    }
-
-    /// [`Self::note_model_switch`], naming the refusal category that moved the
-    /// turn (t-6747) — the ledger row a classifier's switch leaves.
-    pub(super) fn note_model_switch_for(
-        &self,
-        trigger: SwitchTrigger,
-        from: &str,
-        to: &str,
-        category: Option<&str>,
-    ) {
-        let Some(observer) = self.switch_observer.as_ref() else {
-            return;
-        };
-        if from == to {
-            return;
-        }
-        observer(&ModelSwitch {
-            trigger,
-            from: from.to_string(),
-            to: to.to_string(),
-            context_tokens: u64::try_from(crate::estimate_session_tokens(&self.session)).unwrap_or(u64::MAX),
-            attempt: self.attempt.clone(),
-            category: category.map(str::to_string),
-        });
     }
 }
 

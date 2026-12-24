@@ -352,10 +352,8 @@ fn run_fix_until_verified(
                     attribution::record_verdict_outcome_for_attempt(
                         fixer_attempt.as_ref(),
                         true,
-                        attribution::VerdictKind::PassFail,
+                        runtime::VerdictSubject::Work,
                         runtime::VerdictBasis::Model,
-                        // The reverify's tree is not one this road names.
-                        None,
                     );
                     if let Some(sink) = opts.progress {
                         sink.emit(ProgressEvent::ItemCarried {
@@ -379,10 +377,8 @@ fn run_fix_until_verified(
                         attribution::record_verdict_outcome_for_attempt(
                             fixer_attempt.as_ref(),
                             false,
-                            attribution::VerdictKind::PassFail,
+                            runtime::VerdictSubject::Work,
                             runtime::VerdictBasis::Model,
-                            // The reverify's tree is not one this road names.
-                            None,
                         );
                     }
                     let reason = if repeated {
@@ -422,7 +418,7 @@ fn run_fix_until_verified(
                         backend.agent_registry().as_deref(),
                         &reverify_agent_id,
                         false,
-                        attribution::VerdictKind::ValidatorFault,
+                        runtime::VerdictSubject::Validator,
                     runtime::VerdictBasis::Model,
                     );
                     attribution::record_verification_unavailable_for_attempt(fixer_attempt.as_ref());
@@ -521,7 +517,7 @@ fn classify_validator_items(
                     registry,
                     &item.agent_id,
                     false,
-                    attribution::VerdictKind::ValidatorFault,
+                    runtime::VerdictSubject::Validator,
                 runtime::VerdictBasis::Model,
                 );
                 findings.push(Finding {
@@ -752,7 +748,6 @@ fn repair_agent_input(
 ) -> AgentInput {
     let model = step.model.clone().or_else(|| phase.model.clone());
     AgentInput {
-        route_probe_confidence: None,
         launch: step.launch.inherit(&phase.launch),
         fork_source: None,
         allow_cross_provider: model.is_some(),
@@ -769,8 +764,6 @@ fn repair_agent_input(
         schema: step.schema.clone(),
         workflow_member: true,
         one_shot: false,
-        plan_shape: None,
-        route_tax: None,
         background: Some(false),
         // Stamped by the backend spawn seam (`LiveBackend::spawn`); the
         // engine-side literal stays neutral.
@@ -1282,7 +1275,7 @@ fn command_green_after_round(
                     registry,
                     &item.agent_id,
                     passed,
-                    attribution::VerdictKind::PassFail,
+                    runtime::VerdictSubject::Work,
                     runtime::VerdictBasis::Objective,
                 );
             }

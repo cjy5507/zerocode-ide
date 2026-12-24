@@ -54,22 +54,13 @@ pub struct ApiRequest {
     /// final structured-output turn (workflow 8c), so a schema phase is
     /// guaranteed to emit the captured tool call.
     pub tool_choice: Option<::api::ToolChoice>,
-    /// Per-request reasoning-effort **floor** as a thinking budget (tokens),
-    /// or `None` for the client's configured default. Treated as a floor, not
-    /// an override: the client uses `max(this, its own budget)`, so it can only
-    /// *raise* effort, never lower it. The deep-gate sets this on a stalled
-    /// retry (`auto_effort_for_prompt` starts low — `Off` for fixes — and the
-    /// gate's doc delegates "step up to Xhigh on a stalled retry" to runtime
-    /// escalation; this is that seam). `None` on every ordinary turn, so the
-    /// configured effort is unchanged unless escalation explicitly engages.
-    pub effort_override: Option<u32>,
     /// The step effort governor's effort for THIS request
     /// (`conversation/step_effort.rs`), or `None` for the client's own. When
     /// set, a client puts it on the wire request as `effort` and
     /// `effort_band_ceiling` in place of the turn's — the same two fields
     /// every backend already reads — and sizes any legacy thinking budget
-    /// from the same level. Unlike `effort_override` it may LOWER effort: a
-    /// routine step spends less on purpose.
+    /// from the same level. It may LOWER effort: a routine step spends less on
+    /// purpose.
     pub effort_step: Option<super::EffortStep>,
     /// Per-request reasoning-effort **ceiling**, or `None` for no upper bound.
     /// Unlike `effort_step`, a ceiling never raises an already-lower level,
@@ -434,9 +425,10 @@ pub fn record_non_anthropic_prompt_cache_usage(
         return;
     };
     let record = api::PromptCache::new(session_id).record_usage(request, &usage);
-    // A server that read nothing back all session keeps no cache, or does not
-    // say so: there is none to call degraded.
-    if record.stats.total_cache_read_input_tokens == 0 {
+    // A server that read nothing back for this model all session keeps no
+    // cache, or does not say so: there is none to call degraded. What another
+    // model of the session read says nothing about it.
+    if !record.stats.cache_read_models.contains(&request.model) {
         return;
     }
     if let Some(event) = prompt_cache_record_to_event(record) {
@@ -459,7 +451,8 @@ pub fn record_non_anthropic_usage_beside_turn(
 }
 
 /// What the closing usage of an answer says it cost. `None` for an answer
-/// without one, and for Anthropic's, whose client keeps its own ledger.
+/// without one (a server that sends none is read as four zeros), and for
+/// Anthropic's, whose client keeps its own ledger.
 fn billed_usage(provider: api::ProviderKind, events: &[AssistantEvent]) -> Option<api::Usage> {
     if provider == api::ProviderKind::Anthropic {
         return None;
@@ -468,6 +461,9 @@ fn billed_usage(provider: api::ProviderKind, events: &[AssistantEvent]) -> Optio
         AssistantEvent::Usage(usage) => Some(*usage),
         _ => None,
     })?;
+    if usage.total_tokens() == 0 {
+        return None;
+    }
     Some(api::Usage {
         input_tokens: usage.input_tokens,
         cache_creation_input_tokens: usage.cache_creation_input_tokens,
@@ -807,9 +803,9 @@ mod helper_tests {
     }
 
     // --- prompt_cache_record_to_event: the seam shared by both the
-    // Anthropic client path (response_events.rs's `push_prompt_cache_record`)
-    // and the non-Anthropic path (`record_non_anthropic_prompt_cache_usage`
-    // below) — both hand a `PromptCacheRecord` here and get an
+    // Anthropic client path (a helper's `push_prompt_cache_record`) and the
+    // non-Anthropic path (`record_non_anthropic_prompt_cache_usage` below)
+    // — both hand a `PromptCacheRecord` here and get an
     // `Option<PromptCacheEvent>` back. ---
 
     #[test]
@@ -913,7 +909,8 @@ mod helper_tests {
             effort: None,
             effort_band_ceiling: None,
         };
-        let warnings = |session_id: &str, cache_read_input_tokens: u32| {
+        let warnings = |session_id: &str, model: &str, cache_read_input_tokens: u32| {
+            let request = ::api::MessageRequest { model: model.to_string(), ..request.clone() };
             [(); 3].map(|()| {
                 let mut events = vec![AssistantEvent::Usage(TokenUsage {
                     input_tokens: 60_000,
@@ -934,8 +931,11 @@ mod helper_tests {
                 ))
             })
         };
-        assert_eq!(warnings("runtime-non-anthropic-low-hit", 100), [false, false, true]);
-        assert_eq!(warnings("runtime-non-anthropic-no-cache", 0), [false, false, false]);
+        assert_eq!(warnings("runtime-non-anthropic-low-hit", "gpt-5.5", 100), [false, false, true]);
+        assert_eq!(warnings("runtime-non-anthropic-no-cache", "gpt-5.5", 0), [false, false, false]);
+        // Nor does a server without one, in a session that read from another's.
+        assert_eq!(warnings("runtime-non-anthropic-moved", "gpt-5.5", 100_000), [false, false, false]);
+        assert_eq!(warnings("runtime-non-anthropic-moved", "acme-model", 0), [false, false, false]);
 
         std::fs::remove_dir_all(&temp_root).ok();
         std::env::remove_var("ZO_CONFIG_HOME");

@@ -2,11 +2,12 @@
 //! connected inventory, never written down.
 //!
 //! The rule it serves: the most capable model of each provider plans,
-//! verifies and takes the hard escalation; the next-best model of each
-//! provider does the hard implementation; everything below does ordinary and
-//! easy work, easy work on the least capable model that is still current. A
-//! provider with one current implementer below its top leaves the hard work
-//! to the top, so no provider's hard work lands on its only light model.
+//! verifies and takes the hard escalation; the next-best model that costs
+//! less does the hard implementation; the models below it do ordinary and
+//! easy work, easy work on the least capable one that is still current. Each
+//! step down costs less than the one above it, where both prices are known.
+//! The top does the hard work itself where only light models, or one model for
+//! every rung, stand below it.
 //! Nothing here names a model. A model's place comes from one rule over the
 //! catalog's own facts ([`FactRule`]): the provider's declared class, then
 //! the list price, then the context window, then the release order, then the
@@ -19,7 +20,7 @@
 
 use std::collections::BTreeSet;
 
-use super::inventory::{ModelDescriptor, RELEASE_RANKS_PER_MAJOR};
+use super::inventory::{ListPrice, ModelDescriptor, RELEASE_RANKS_PER_MAJOR};
 use super::policy::{ModelCapability, ModelStatus, ModelTier};
 
 #[cfg(test)]
@@ -33,9 +34,9 @@ pub enum ModelBand {
     /// implementation — and the hard rung as well when one implementer below
     /// it would serve every rung.
     Top,
-    /// The next-best model of the provider: hard implementation.
+    /// The next-best model of the provider: hard implementation, unless it costs what the top one does.
     Second,
-    /// Everything else: ordinary and easy implementation.
+    /// Everything else. Which implementation work a model serves its rungs say.
     #[default]
     Rest,
     /// An older release of a lineage whose newer release is connected
@@ -63,10 +64,10 @@ impl ModelBand {
 pub enum ImplRung {
     /// Trivial and small work: the cheapest model of the current release.
     Easy,
-    /// Ordinary work: the best model below the second band, current release.
+    /// Ordinary work: the best current model that costs less than the hard one.
     Medium,
-    /// Large work: the provider's second band, or its top model when the
-    /// second band is its one current implementer.
+    /// Large work: the best model that costs less than the top one, or the top
+    /// model itself when one current implementer would serve every rung.
     Hard,
 }
 
@@ -187,9 +188,14 @@ impl FactRule {
             model
                 .list_price_value()
                 .filter(|_| self.priced.contains(&class))
-                .map(|price| price.input_micro_usd.saturating_add(price.output_micro_usd)),
+                .map(input_and_output),
         )
     }
+}
+
+/// A list price as the one number two prices are compared by.
+fn input_and_output(price: ListPrice) -> u64 {
+    price.input_micro_usd.saturating_add(price.output_micro_usd)
 }
 
 /// Whether the facts that speak to strength place `model` above `than`
@@ -231,6 +237,18 @@ fn lineage(model: &ModelDescriptor) -> String {
 /// pair the classifier keeps one place for, the newest release standing.
 pub(super) fn same_line(left: &ModelDescriptor, right: &ModelDescriptor) -> bool {
     left.provider() == right.provider() && lineage(left) == lineage(right)
+}
+
+/// `model` as the ladder orders it: a release nobody has priced yet stands at
+/// its line's last price (`elders`, newest first). A provider lists a release
+/// before any price table names it, and until then the whole class lost its
+/// price ([`FactRule`]) and its cheaper lines their rungs.
+fn at_its_lines_price(model: &ModelDescriptor, elders: &[&ModelDescriptor]) -> ModelDescriptor {
+    let last = elders.iter().filter(|older| same_line(older, model)).find_map(|older| older.list_price_value());
+    match (model.list_price_value(), last) {
+        (None, Some(price)) => model.clone().list_price_micro_usd(price.input_micro_usd, price.output_micro_usd),
+        _ => model.clone(),
+    }
 }
 
 /// Classify every usable model of `models` by provider, by the fact rule.
@@ -281,6 +299,9 @@ pub fn classify_model_tiers(models: &[ModelDescriptor]) -> Vec<ModelTierAssignme
         // twin folded into its line's place takes no part in the order, so it
         // does not take a fact away from it either (t-165465: Google's
         // unpriced `-tiered` twin of Hydrogen hid every Gemini 4 list price).
+        let standing: Vec<ModelDescriptor> =
+            ordered.into_iter().map(|model| at_its_lines_price(model, &superseded)).collect();
+        let mut ordered: Vec<&ModelDescriptor> = standing.iter().collect();
         let rule = FactRule::of(&ordered);
         ordered.sort_by_key(|model| std::cmp::Reverse(rule.key(model)));
         let top_is_deep = ordered.first().is_some_and(|best| best.has_tier(ModelTier::Deep));
@@ -333,18 +354,22 @@ pub fn classify_model_tiers(models: &[ModelDescriptor]) -> Vec<ModelTierAssignme
 }
 
 /// Rungs for one provider's ladder (`ordered` most capable first, `bands`
-/// aligned): hard is the second band; medium is the best current model of
-/// the rest band, easy the least capable current implementer. A model is
-/// current unless an implementer of its own class is a newer release, or one
-/// of a stronger class is a newer generation (major version) — so an older
-/// line (`haiku-4-5` beside `sonnet-5`, `flash-lite` 3.1 beside `flash` 3.8)
-/// serves no rung, a point release of a stronger line (6.1 beside 6) ages
-/// nobody, and a newer release of a weaker class never pushes a stronger
-/// class off the ladder. A rung with no distinct model falls onto the rung
+/// aligned): hard is the best model below the top, medium the best current
+/// one below hard, easy the least capable current one below medium. A step
+/// down costs less: a weaker model at the same list price is passed over for
+/// the next one, and a price nobody published passes nobody over. A model is
+/// current unless an implementer of its own class is a newer release that
+/// costs no more (among fast models any newer release: an older light model
+/// is no cheaper step, only a weaker one), or one of a stronger class is a
+/// newer generation (major version) — so an older line (`haiku-4-5` beside
+/// `sonnet-5`, `flash-lite` 3.1 beside `flash` 3.8) serves no rung, a point
+/// release of a stronger line (6.1 beside 6) and a dearer release of its own
+/// class age nobody, and a newer release of a weaker class never pushes a
+/// stronger class off the ladder. A rung with no distinct model falls onto the rung
 /// above it, so a provider with one implementer would serve every rung with
-/// it — and there the top band, when it can code, takes the hard rung, so a
-/// provider's hard work never falls to its one light model (t-45961, the
-/// person and ZO, 10-11: Google's Pro became the top band once a size word
+/// it. The top band, when it can code, takes the hard rung there, and from
+/// any fast model: a provider's hard work never falls to a light one (t-45961,
+/// the person and ZO, 10-11: Google's Pro became the top band once a size word
 /// stopped matching inside `gemini`, and its one current Flash took hard
 /// work from it).
 fn implementation_rungs(ordered: &[&ModelDescriptor], bands: &[ModelBand]) -> Vec<BTreeSet<ImplRung>> {
@@ -355,30 +380,31 @@ fn implementation_rungs(ordered: &[&ModelDescriptor], bands: &[ModelBand]) -> Ve
         .map(|(index, _)| index)
         .collect();
     let mut rungs: Vec<BTreeSet<ImplRung>> = vec![BTreeSet::new(); ordered.len()];
-    let Some(&hard) = implementers.first() else {
+    let Some(&best) = implementers.first() else {
         return rungs;
     };
+    let price = |index: usize| ordered[index].list_price_value().map(input_and_output);
+    let costs_less = |index: usize, than: usize| price(index).zip(price(than)).is_none_or(|(mine, theirs)| mine < theirs);
+    let costs_more = |index: usize, than: usize| price(index).zip(price(than)).is_some_and(|(mine, theirs)| mine > theirs);
+    let top = bands.iter().position(|band| *band == ModelBand::Top);
+    let coding_top = top.filter(|&top| ordered[top].has_capability(ModelCapability::Coding));
+    let hard = implementers.iter().copied().find(|&index| top.is_none_or(|top| costs_less(index, top))).unwrap_or(best);
+    let hard = coding_top.filter(|_| class_rank(ordered[hard]) == CLASS_FAST).unwrap_or(hard);
     let generation = |model: &ModelDescriptor| model.release_rank_value() / RELEASE_RANKS_PER_MAJOR;
     let current = |index: &&usize| {
         let model = ordered[**index];
-        !implementers.iter().map(|&other| ordered[other]).any(|other| {
+        !implementers.iter().any(|&newer| {
+            let other = ordered[newer];
             let (theirs, mine) = (class_rank(other), class_rank(model));
-            (theirs == mine && other.release_rank_value() > model.release_rank_value())
+            let later = other.release_rank_value() > model.release_rank_value();
+            (theirs == mine && later && (mine == CLASS_FAST || !costs_more(newer, **index)))
                 || (theirs > mine && generation(other) > generation(model))
         })
     };
-    let medium = implementers
-        .iter()
-        .filter(|index| bands[**index] == ModelBand::Rest)
-        .find(current)
-        .copied()
-        .unwrap_or(hard);
-    let easy = implementers.iter().rev().find(current).copied().unwrap_or(hard);
-    let hard = bands
-        .iter()
-        .position(|band| *band == ModelBand::Top)
-        .filter(|&top| ordered[top].has_capability(ModelCapability::Coding) && hard == medium && medium == easy)
-        .unwrap_or(hard);
+    let below = |index: &&usize, above: usize| **index > above && costs_less(**index, above);
+    let medium = implementers.iter().filter(|index| below(index, hard)).find(current).copied().unwrap_or(hard);
+    let easy = implementers.iter().rev().filter(|index| below(index, medium)).find(current).copied().unwrap_or(medium);
+    let hard = coding_top.filter(|_| hard == medium && medium == easy).unwrap_or(hard);
     rungs[hard].insert(ImplRung::Hard);
     rungs[medium].insert(ImplRung::Medium);
     rungs[easy].insert(ImplRung::Easy);

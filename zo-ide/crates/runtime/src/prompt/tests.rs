@@ -45,7 +45,7 @@ fn own_root() -> Option<PathBuf> {
 }
 
 /// The homes a skill test points away from the person's own, so none of their
-/// global or provider skills reaches the index.
+/// global or common skills reaches the index.
 fn no_global_homes(root: &Path) -> Vec<(&'static str, PathBuf)> {
     vec![
         ("HOME", root.join("home")),
@@ -1499,7 +1499,7 @@ fn active_project_skills_are_discovered_after_review() {
 /// reads now: such a skill still loads, with the invocation it names.
 #[test]
 fn a_skill_with_trigger_keys_still_loads_with_its_invocation() {
-    use super::{discover_skills, SkillInvocationMode};
+    use super::{discover_all_skills, SkillInvocationMode};
 
     let root = own_root().unwrap_or_else(temp_dir);
     let homes = no_global_homes(&root);
@@ -1517,7 +1517,7 @@ fn a_skill_with_trigger_keys_still_loads_with_its_invocation() {
             )
             .expect("write skill");
 
-            let skills = discover_skills(root);
+            let skills = discover_all_skills(root);
             let entry = skills
                 .iter()
                 .find(|entry| entry.name == "render-perf")
@@ -1531,7 +1531,7 @@ fn a_skill_with_trigger_keys_still_loads_with_its_invocation() {
 /// names a person types do not. A proposed draft is in neither.
 #[test]
 fn every_active_skill_is_callable_past_the_prompt_index_cap() {
-    use super::{discover_all_skills, discover_skills, MAX_SKILL_INDEX_ENTRIES};
+    use super::{discover_all_skills, discover_skills_index, MAX_SKILL_INDEX_ENTRIES};
 
     let root = own_root().unwrap_or_else(temp_dir);
     let homes = no_global_homes(&root);
@@ -1554,7 +1554,7 @@ fn every_active_skill_is_callable_past_the_prompt_index_cap() {
             fs::write(draft.join("SKILL.md"), "---\ndescription: a draft\nstate: proposed\n---\nDraft\n")
                 .expect("write draft");
 
-            assert_eq!(discover_skills(root).len(), MAX_SKILL_INDEX_ENTRIES);
+            assert_eq!(discover_skills_index(root).len(), MAX_SKILL_INDEX_ENTRIES);
             let all = discover_all_skills(root);
             assert_eq!(all.len(), past_the_cap);
             assert!(all.iter().any(|entry| entry.name == format!("skill-{:02}", past_the_cap - 1)));

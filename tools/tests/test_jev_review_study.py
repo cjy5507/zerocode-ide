@@ -32,6 +32,32 @@ def fixture(count=40):
     return {"schemaVersion": 1, "invalid": 0, "cases": cases, "outcomes": outcomes}
 
 
+class Splits(unittest.TestCase):
+    def rows(self, groups):
+        return [review.Row(f"r{i}", i, group) for i, group in enumerate(groups)]
+
+    def test_the_split_is_by_time_and_never_cuts_a_bundle(self):
+        rows = self.rows(["a", "a", "b", "b", "b", "b", "c", "c", "d", "d"])
+        dev, held, purged = review.split(list(reversed(rows)), 0.5)
+        self.assertEqual([r.group for r in dev], ["a", "a", "b", "b", "b", "b"], "the cut moved forward past bundle b")
+        self.assertEqual([r.group for r in held], ["c", "c", "d", "d"])
+        self.assertTrue(all(r.at < held[0].at for r in dev), "dev is older than held")
+        self.assertEqual(purged, 0)
+
+    def test_a_bundle_seen_in_dev_never_sits_in_held(self):
+        # a session works on both days: its later cases must not be judged after its earlier ones were learned from
+        dev, held, purged = review.split(self.rows(["a", "b", "a", "c", "b", "d", "e", "a", "f", "g"]), 0.6)
+        self.assertEqual([r.group for r in held], ["e", "f", "g"], "the later a is purged, not moved")
+        self.assertEqual(purged, 1, "one later case of a; b recurred inside the development set")
+
+    def test_identical_state_in_another_session_is_purged_from_the_holdout(self):
+        rows = [review.Row(f"r{i}", i, f"session{i}", "same-state" if i in (1, 8) else f"state{i}") for i in range(10)]
+        dev, held, purged = review.split(rows, 0.7)
+        self.assertIn("r1", [row.id for row in dev])
+        self.assertNotIn("r8", [row.id for row in held], "a retry with the same content cannot become holdout")
+        self.assertEqual(purged, 1)
+
+
 class ReviewStudyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

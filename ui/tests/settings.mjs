@@ -62,7 +62,7 @@ const FIXTURE_LINEUP = {
   ],
   zo: [
     { id: FIXTURE_AUTO.claude.low.model, fresh: false, provider: "claude", connection: false, efforts: FIXTURE_EFFORTS, effortsKnown: true, fits: ["low", "mid", "high"] },
-    { id: "fixture-router/model-x", fresh: false, provider: "fixture-router", connection: true, efforts: ["medium", "high", "max"], effortsKnown: false, fits: ["low"] },
+    { id: "fixture-router/model-x", fresh: false, provider: "fixture-router", connection: true, efforts: ["medium", "high", "max"], effortsKnown: false, fits: [] },
   ],
 };
 /* The rows each agent runs when nobody wrote one: the lineup's model, and for
@@ -153,8 +153,8 @@ const GENERATOR_LOGINS = Object.freeze([
   { road: "claude_login", row: TYPE_VALUE_TABLE.claudeLogin },
   { road: "codex_login", row: TYPE_VALUE_TABLE.codexLogin },
 ]);
-/* The routing row of the Jev use table (`zerocode_core::jev::ROUTING`), as
- * `typesafe_settings` answers it: each mode's word and what it does. The Rust
+/* The four modes of the Jev use table (`zerocode_core::jev::JevMode`), as
+ * `typesafe_settings` answers them: each one's word and what it does. The Rust
  * contract `the_pane_offers_the_rows_modes_and_asks_registered_commands`
  * holds this fixture to the table. */
 const TYPESAFE_DECISION_MODES = Object.freeze([
@@ -165,7 +165,6 @@ const TYPESAFE_DECISION_MODES = Object.freeze([
 ]);
 /* Event shapes only. Registration comes from the test's personal settings. */
 const JEV_SEATS = Object.freeze([
-  Object.freeze({ id: "routing", setting: "decisionShadow", modes: "off shadow on auto" }),
   Object.freeze({ id: "recall", setting: "rerankShadow", modes: "off shadow on auto" }),
   Object.freeze({ id: "skills", setting: "skillSearch", modes: "off shadow on auto" }),
   Object.freeze({ id: "skill_suggestion", setting: "skillSuggestion", modes: "off shadow on auto" }),
@@ -180,15 +179,11 @@ const JEV_SEATS = Object.freeze([
   Object.freeze({ id: "summon_model", setting: "summonModel", modes: "off shadow on auto" }),
   Object.freeze({ id: "effort", setting: "stepEffort", modes: "off shadow on auto" }),
   Object.freeze({ id: "step_effort", setting: "zoStepEffort", modes: "off shadow on auto" }),
-  Object.freeze({ id: "compaction", setting: "jevCompaction", modes: "off shadow on auto" }),
   Object.freeze({ id: "agent_tool", setting: "agentTool", modes: "off shadow on" }),
-  Object.freeze({ id: "project_rules", setting: "projectRules", modes: "off shadow on" }),
   Object.freeze({ id: "custom", setting: "customDecisions", modes: "off shadow on" }),
   Object.freeze({ id: "notify", setting: "jevNotify", modes: "off shadow on auto" }),
   Object.freeze({ id: "branching", setting: "jevBranching", modes: "off shadow on auto" }),
-  Object.freeze({ id: "challenger", setting: "jevChallenger", modes: "off shadow on auto" }),
   Object.freeze({ id: "claim", setting: "jevClaimCheck", modes: "off shadow on auto" }),
-  Object.freeze({ id: "file_pick", setting: "jevFilePick", modes: "off shadow on auto" }),
   Object.freeze({ id: "command_guard", setting: "jevCommandGuard", modes: "off shadow on auto" }),
   Object.freeze({ id: "tool_text_guard", setting: "jevToolTextGuard", modes: "off shadow on auto" }),
   Object.freeze({ id: "reflex_decide", setting: "jevReflexDecide", modes: "off shadow on auto" }),
@@ -215,25 +210,6 @@ const JEV_MODEL_ALIAS = "jev-latest";
 const jevModelPin = (given) => {
   const word = String(given ?? "").trim();
   return word && !/[\s\p{Cc}]/u.test(word) ? word : null;
-};
-/* The routing classifier's four words (`zerocode_core::jev::ClassifierMode`)
-   and what each one does. Only the probing word calls a probe; the routing
-   seat is asked under every word but `off` (t-6346) — `typesafe_settings.rs`
-   holds this fixture to the table and to zo's own source. */
-const CLASSIFIER_SETTING = "autoClassifier";
-const CLASSIFIER_MODES = Object.freeze([
-  Object.freeze({ mode: "off", runs: false, markers: false, probes: false, reaches: false }),
-  Object.freeze({ mode: "deterministic", runs: true, markers: false, probes: false, reaches: true }),
-  Object.freeze({ mode: "assisted", runs: true, markers: true, probes: false, reaches: true }),
-  Object.freeze({ mode: "probed", runs: true, markers: false, probes: true, reaches: true }),
-]);
-/* An absent key is the probing word; anything zo does not route on — another
-   case, no string at all — is the provider-free one, read the way zo reads it
-   (`ClassifierMode::of` over `RouteAutoClassifierMode::from_settings_value`). */
-const classifierMode = (given) => {
-  if (given === undefined) return CLASSIFIER_MODES[3];
-  if (typeof given !== "string") return CLASSIFIER_MODES[1];
-  return CLASSIFIER_MODES.find((choice) => choice.mode === given.trim()) ?? CLASSIFIER_MODES[1];
 };
 const jevSeatModes = (seat) =>
   seat.modes.split(" ").map((word) =>
@@ -960,7 +936,7 @@ class StatefulBackend {
     // A machine with no keychain for router keys (every build but macOS):
     // `save_router` refuses a key there instead of dropping it on the floor.
     this.routerKeychainUnavailable = false;
-    // What `zo decision-shadow check --json` answers next — a test swaps it.
+    // What Jev answers the next key check — a test swaps it.
     this.typesafeCheck = { answered: true, model: "jev-1.13.0", elapsedMs: 612 };
     // What `zo jev summary --json` answers next. `null` is a zo too old to
     // know the verb: the switches must still stand, without numbers.
@@ -3841,19 +3817,6 @@ class StatefulBackend {
         this.zoSettings.smart = smart;
         return this.typesafeSettings();
       }
-      case "set_route_classifier": {
-        if (this.typesafeSetFailure) {
-          throw { kind: "failed", message: "fixture refused the classifier" };
-        }
-        if (!CLASSIFIER_MODES.some((choice) => choice.mode === args.mode)) {
-          throw { kind: "failed", message: `not a classifier mode: ${args.mode}` };
-        }
-        this.zoSettings.smart = {
-          ...(this.zoSettings.smart ?? {}),
-          [CLASSIFIER_SETTING]: args.mode,
-        };
-        return this.typesafeSettings();
-      }
       case "set_summon_profile": {
         // Mirrors `typesafe_settings::set_summon_profile` over this harness's
         // lineup: a model it does not offer, or an effort the row's model does
@@ -4313,14 +4276,6 @@ class StatefulBackend {
         alias: JEV_MODEL_ALIAS,
       },
       switches,
-      classifier: {
-        setting: CLASSIFIER_SETTING,
-        mode: classifierMode(this.zoSettings.smart?.[CLASSIFIER_SETTING]).mode,
-        probes: classifierMode(this.zoSettings.smart?.[CLASSIFIER_SETTING]).probes,
-        reaches: classifierMode(this.zoSettings.smart?.[CLASSIFIER_SETTING]).reaches,
-        gates: JEV_SEATS[0].id,
-        modes: clone(CLASSIFIER_MODES),
-      },
     };
   }
 }
@@ -9247,13 +9202,12 @@ await test("TypeSafe 키는 키체인에만 가고, Jev는 스위치 하나로 �
   // The library's own filter left with its cards (2026-11-11): the page
   // carries no chooser of its own beside the provider's.
   assertEqual(await pageA.locator("#managed-judgment-filter").count(), 0, "the old library's filter is still on the page");
-  // The worker rows and the classifier moved to the orchestration pane
-  // (t-75762 v2, decision 4), each on a card of its own since the person
-  // passed the before/after draft (2026-10-27) — nothing to unfold.
-  for (const card of ["#worker-models-card", "#route-classifier-card"]) {
-    assertEqual(await pageA.locator(card).evaluate((one) => one.closest(".settings-pane").dataset.pane), "orchestration");
-    assertEqual(await pageA.locator(card).evaluate((one) => Boolean(one.closest("details"))), false, `${card} is folded`);
-  }
+  // The worker rows moved to the orchestration pane (t-75762 v2, decision 4),
+  // on a card of their own since the person passed the before/after draft
+  // (2026-10-27) — nothing to unfold.
+  const workerModels = pageA.locator("#worker-models-card");
+  assertEqual(await workerModels.evaluate((one) => one.closest(".settings-pane").dataset.pane), "orchestration");
+  assertEqual(await workerModels.evaluate((one) => Boolean(one.closest("details"))), false, "the worker models' card is folded");
 
   // A save sends the trimmed key once, clears the field, and paints the answer.
   await pageA.fill("#typesafe-key-input", "  apikey_fixture  ");
@@ -10831,7 +10785,7 @@ await test("Jev를 켜면 카드가 기능마다 적용 중인지, 기록 중이
   });
   const judged = (rows, wanted) => ({ window: tally(rows), windowWanted: wanted, agreement: { compared: 0, agreed: 0 } });
   const refusedForConsent = tally(4, 0, [{ token: "not_consented", rows: 4 }]);
-  const activeSeats = ["routing", "placement", "summon", "summon_difficulty", "notify"].map((id) =>
+  const activeSeats = ["recall", "placement", "summon", "summon_difficulty", "notify"].map((id) =>
     JEV_SEATS.find((seat) => seat.id === id),
   );
   const previousSmart = backend.zoSettings.smart === undefined ? undefined : clone(backend.zoSettings.smart);
@@ -10849,7 +10803,7 @@ await test("Jev를 켜면 카드가 기능마다 적용 중인지, 기록 중이
     backend.jevSummary = {
       scope: { scope: "workspace", workspace: "/Users/dev/project", workspaceName: "project", recorded: true, projects: [], windowDays: 7 },
       seats: [
-        numbers("routing", { verdict: { verdict: "hold", line: "too_few_rows" }, rowsToNextJudgment: 40, judged: judged(13, 53), week: tally(13) }),
+        numbers("recall", { verdict: { verdict: "hold", line: "too_few_rows" }, rowsToNextJudgment: 40, judged: judged(13, 53), week: tally(13) }),
         numbers("placement", { verdict: { verdict: "hold", line: "agreement" }, rowsToNextJudgment: 5, judged: judged(25, 25), week: tally(25) }),
         // Acting, and its week changed something (2026-11-08: a feature left to
         // act that changed nothing records).
@@ -10889,10 +10843,10 @@ await test("Jev를 켜면 카드가 기능마다 적용 중인지, 기록 중이
       ["summon", applying, "applying"],
       ["summon_difficulty", applying, "applying"],
       ["notify", await said("jev.status.needsConsent", "동의 필요"), "blocked"],
-      ["routing", await counted("13/53"), "recording"],
+      ["recall", await counted("13/53"), "recording"],
       ["placement", await counted(await said("jev.status.under", "기준 미달")), "recording"],
     ], "the card's standings");
-    assertEqual(rows.find((row) => row.id === "routing").tip,
+    assertEqual(rows.find((row) => row.id === "recall").tip,
       await said("jev.window", "판정 표본 {{rows}}/{{wanted}}건", { rows: "13", wanted: "53" }),
       "the counted sample's tip is the table's sentence");
     const names = await pageA.evaluate(() => Object.fromEntries(["summon", "summon_difficulty"].map((id) => {
@@ -10968,7 +10922,7 @@ await test("zo가 아무것도 묻지 않는다고 읽는 기능은 카드에 �
     id, stand: "recording", applies: false, verdict: null, rowsToNextJudgment: null, judged: null,
     today: tally(0), week: tally(2), days: [], recent: [], askersWeek: {}, ...extra,
   });
-  const routing = JEV_SEATS.find((seat) => seat.id === "routing");
+  const recall = JEV_SEATS.find((seat) => seat.id === "recall");
   const customSeat = JEV_SEATS.find((seat) => seat.id === "custom");
   const customRules = {
     feature: customSeat.id,
@@ -11019,8 +10973,8 @@ await test("zo가 아무것도 묻지 않는다고 읽는 기능은 카드에 �
     const savedDecision = savedStore.decisions[0];
     backend.keychain.set(TYPESAFE_SERVICE, "apikey_fixture");
     backend.zoSettings.smart = {
-      [routing.setting]: "auto",
-      builtinDecisions: { [routing.id]: { name: "Routing", mode: "auto" } },
+      [recall.setting]: "auto",
+      builtinDecisions: { [recall.id]: { name: "Recall", mode: "auto" } },
       [JEV_SETTINGS_KEY]: { enabled: true, workspaces: [JEV_EVERY_WORKSPACE] },
     };
     if (!(await details.evaluate((element) => element.open))) {
@@ -11031,7 +10985,7 @@ await test("zo가 아무것도 묻지 않는다고 읽는 기능은 카드에 �
       backend.jevSummary = {
         scope: { scope: "workspace", workspace: "/Users/dev/project", workspaceName: "project", recorded: true, projects: [], windowDays: 7 },
         seats: [
-          numbers(routing.id, { mode: "auto" }),
+          numbers(recall.id, { mode: "auto" }),
           numbers(customSeat.id, { mode, applies, week: { ...tally(2), applied } }),
         ],
         decisions: [{
@@ -11049,7 +11003,7 @@ await test("zo가 아무것도 묻지 않는다고 읽는 기능은 카드에 �
         await jevNumbersAsking;
       });
       await pageA.waitForFunction(
-        () => document.querySelector('#typesafe-card [data-jev-standing="routing"]') !== null,
+        () => document.querySelector('#typesafe-card [data-jev-standing="recall"]') !== null,
         null, { timeout: UI_TIMEOUT },
       );
       return pageA.evaluate(() => {
@@ -11341,187 +11295,6 @@ await test("분리 전에 손으로 끈 스킬 검색은 업데이트 뒤에도 
   }
   await pageA.evaluate(() => refreshApiRouters());
   return `${suggestion.id} is independent of ${search.setting}`;
-});
-
-await test("카드가 제시하는 판단은 실제로 불릴 수 있어야 한다 — 분류기가 라우팅 자리 앞에 선다", async () => {
-  const previousSmart = backend.zoSettings.smart === undefined ? undefined : clone(backend.zoSettings.smart);
-  const previousKey = backend.keychain.get(TYPESAFE_SERVICE);
-  const routing = JEV_SEATS.find((seat) => seat.id === "routing");
-  try {
-    await openJudgmentSettings(pageA);
-    backend.keychain.set(TYPESAFE_SERVICE, "apikey_fixture");
-    delete backend.zoSettings.smart;
-    await pageA.evaluate(() => refreshApiRouters());
-    await renderSettled(pageA);
-    const said = (key, fallback) => pageA.evaluate(([one, words]) => t(one, words), [key, fallback]);
-    const unreachable = pageA.locator("[data-jev-unreachable]");
-    // The classifier stands on a card of its own on the orchestration pane
-    // (t-75762 v2, decision 4; the draft passed 2026-10-27).
-    await openSettings(pageA, "orchestration");
-    const choices = pageA.locator('#route-classifier-choices input[type="radio"]');
-    const choose = async (mode) => {
-      await pageA.locator(`#route-classifier-choices input[value="${mode}"]`).click();
-    };
-    const chosen = () => pageA.evaluate(() => document.querySelector("#route-classifier-choices input:checked")?.value ?? null);
-
-    // The gate is on the card, and it offers the four words the classifier has —
-    // named by what each does, never by the word it writes.
-    assertEqual(
-      await choices.evaluateAll((all) => all.map((input) => input.value)),
-      CLASSIFIER_MODES.map((choice) => choice.mode),
-      "the card does not offer the classifier's own words",
-    );
-    assertEqual(
-      await pageA.locator("#route-classifier-choices .route-classifier-name").evaluateAll((all) => all.map((name) => name.textContent)),
-      [
-        await said("settings.classifier.modeOff", "끔"),
-        await said("settings.classifier.modeWords", "키워드만"),
-        await said("settings.classifier.modeMarkers", "키워드 + 과업 표시"),
-        await said("settings.classifier.modeProbed", "키워드 + 빠른 모델 확인"),
-      ],
-      "a classifier choice is not named by what it does",
-    );
-    // Nothing written means the probing word, which is zo's own reading of an
-    // absent key — so an untouched machine reaches the seat.
-    assertEqual(await chosen(), CLASSIFIER_MODES.at(-1).mode, "an untouched settings file did not read as the probing word");
-    // A word that reaches the seat says whether the seat is asked, as it stands:
-    // Jev was never switched on here, so it is not.
-    const seatLine = pageA.locator("#route-classifier-seat");
-    const seatSays = (key, fallback) => pageA.waitForFunction(
-      ([one, words]) => {
-        const line = document.getElementById("route-classifier-seat");
-        return Boolean(line) && !line.hidden && line.textContent === t(one, words);
-      },
-      [key, fallback],
-      { timeout: UI_TIMEOUT },
-    );
-    await seatSays("settings.classifier.seatQuiet", "「모델 선택 판단」은 꺼져 있어 묻지 않습니다.");
-
-    // A word zo does not route on reads as zo reads it: zo routes `"Probed"` as
-    // the provider-free word and asks no model, so the card stands on
-    // 「키워드만」 rather than promising a fast model nobody asks.
-    const keywordsOnly = CLASSIFIER_MODES.find((choice) => choice.runs && !choice.markers && !choice.probes).mode;
-    backend.zoSettings.smart = { [CLASSIFIER_SETTING]: "Probed" };
-    await pageA.evaluate(() => refreshApiRouters());
-    await pageA.waitForFunction(
-      (word) => document.querySelector("#route-classifier-choices input:checked")?.value === word,
-      keywordsOnly,
-      { timeout: UI_TIMEOUT },
-    );
-    assertEqual(
-      await pageA.evaluate(() => document.querySelector("#route-classifier-choices input:checked")
-        ?.closest(".route-classifier-choice")?.querySelector(".route-classifier-name")?.textContent ?? null),
-      await said("settings.classifier.modeWords", "키워드만"),
-      "a word in another case drew a choice zo does not run",
-    );
-    delete backend.zoSettings.smart;
-    await pageA.evaluate(() => refreshApiRouters());
-    await pageA.waitForFunction(
-      (word) => document.querySelector("#route-classifier-choices input:checked")?.value === word,
-      CLASSIFIER_MODES.at(-1).mode,
-      { timeout: UI_TIMEOUT },
-    );
-
-    // A word that calls no probe still reaches the routing seat (t-6346): the
-    // change says only that no Fast-tier model is asked, and no warning stands.
-    const quiet = CLASSIFIER_MODES.find((choice) => choice.runs && !choice.probes).mode;
-    const chosenAt = backend.calls.length;
-    await choose(quiet);
-    assertEqual((await backend.waitForCall("A", "set_route_classifier", chosenAt)).args.mode, quiet);
-    await pageA.waitForFunction(
-      (words) => document.querySelector("#route-classifier-status .settings-status-said")?.textContent === words,
-      await said("settings.classifier.nowQuiet", "바꿨습니다 — 이 방식은 빠른 등급 모델에게 묻지 않습니다."),
-      { timeout: UI_TIMEOUT },
-    );
-    assertEqual(backend.zoSettings.smart.autoClassifier, quiet, "the choice was not written to zo's settings");
-    assert(await unreachable.count() === 1, "exactly one warning stands beside the classifier");
-    assert(
-      await unreachable.isHidden(),
-      "a feature that asks nothing yet was warned about a mode it is not in",
-    );
-
-    // Turning Jev on alone leaves unregistered routing off until explicitly registered.
-    const onAt = backend.calls.length;
-    await openJudgmentSettings(pageA);
-    await pageA.locator("#jev-enabled").click();
-    await backend.waitForCall("A", "set_jev_enabled", onAt);
-    await openSettings(pageA, "orchestration");
-    await renderSettled(pageA);
-    assert(
-      await unreachable.isHidden(),
-      "an unregistered routing seat was warned while still off",
-    );
-    await seatSays("settings.classifier.seatQuiet", "「모델 선택 판단」은 꺼져 있어 묻지 않습니다.");
-
-    // Explicitly register routing and set its mode so it asks under the active classifier.
-    backend.zoSettings.smart = {
-      ...backend.zoSettings.smart,
-      [routing.setting]: "auto",
-      builtinDecisions: { [routing.id]: { name: "Routing", mode: "auto" } },
-    };
-    await pageA.evaluate(() => refreshApiRouters());
-    await renderSettled(pageA);
-    assert(
-      await unreachable.isHidden(),
-      "the card warned that a word which reaches the feature cannot reach it",
-    );
-    await seatSays("settings.classifier.seatAsks", "「모델 선택 판단」이 꺼져 있지 않아, 그 판단에도 묻습니다.");
-
-    // Automatic routing off is the one word nothing reaches the feature under:
-    // the change says so, and the card says why the feature asks nothing.
-    const off = CLASSIFIER_MODES.find((choice) => !choice.reaches).mode;
-    const offAt = backend.calls.length;
-    await choose(off);
-    await backend.waitForCall("A", "set_route_classifier", offAt);
-    await pageA.waitForFunction(() => !document.querySelector("[data-jev-unreachable]").hidden, null, { timeout: UI_TIMEOUT });
-    assertEqual(
-      await statusSaid(pageA, "route-classifier-status"),
-      await said("settings.classifier.nowOff", "바꿨습니다 — 키워드 판정만 쓰고, 「모델 선택 판단」도 판단을 요청하지 않습니다."),
-    );
-    assertEqual(
-      (await unreachable.textContent()).trim(),
-      await said("settings.typesafe.routingUnreachable", "판정 방식이 「끔」이라 「모델 선택 판단」은 판단을 요청하지 않습니다. 「끔」이 아닌 방식을 고르면 요청합니다."),
-      "the classifier does not say why the feature it gates cannot be reached",
-    );
-    assert(await seatLine.isHidden(), "the off word, which asks nobody, still says what the seat does under it");
-
-    // Put the probing word back and the warning goes with it.
-    const probing = CLASSIFIER_MODES.at(-1).mode;
-    const backAt = backend.calls.length;
-    await choose(probing);
-    await backend.waitForCall("A", "set_route_classifier", backAt);
-    await pageA.waitForFunction(() => document.querySelector("[data-jev-unreachable]").hidden, null, { timeout: UI_TIMEOUT });
-    assertEqual(
-      await statusSaid(pageA, "route-classifier-status"),
-      await said("settings.classifier.nowProbes", "이제 빠른 등급 모델에게도 묻습니다."),
-    );
-    await seatSays("settings.classifier.seatAsks", "「모델 선택 판단」이 꺼져 있지 않아, 그 판단에도 묻습니다.");
-
-    // A refused change keeps the card as it stood.
-    backend.typesafeSetFailure = true;
-    try {
-      const refusedAt = backend.calls.length;
-      await choose(quiet);
-      await backend.waitForCall("A", "set_route_classifier", refusedAt);
-      await pageA.waitForFunction(
-        (word) => document.querySelector("#route-classifier-choices input:checked")?.value === word,
-        probing,
-        { timeout: UI_TIMEOUT },
-      );
-      assertEqual(backend.zoSettings.smart.autoClassifier, probing, "a refused change mutated the backend");
-    } finally {
-      delete backend.typesafeSetFailure;
-    }
-
-    return `${CLASSIFIER_MODES.length} words · gate on ${JEV_SEATS[0].id}`;
-  } finally {
-    delete backend.typesafeSetFailure;
-    if (previousSmart === undefined) delete backend.zoSettings.smart;
-    else backend.zoSettings.smart = previousSmart;
-    if (previousKey === undefined) backend.keychain.delete(TYPESAFE_SERVICE);
-    else backend.keychain.set(TYPESAFE_SERVICE, previousKey);
-    await pageA.evaluate(() => refreshApiRouters());
-  }
 });
 
 await test("SSH targets are added by parsing what was typed, edited back, and removed on confirmation", async () => {

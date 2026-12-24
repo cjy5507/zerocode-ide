@@ -28,8 +28,8 @@ def core_const(name: str) -> int:
 class ConstantsMatchTheirSource(unittest.TestCase):
     def test_the_text_cap_is_the_tables_own(self):
         source = CORE_TABLE.read_text(encoding='utf-8')
-        self.assertIn('pub const AGENT_TOOL_TEXT_CHAR_CAP: usize = ROUTING_TASK_CHAR_CAP;', source)
-        self.assertEqual(seed.TEXT_CHAR_CAP, core_const('ROUTING_TASK_CHAR_CAP'))
+        self.assertIn('pub const AGENT_TOOL_TEXT_CHAR_CAP: usize = TASK_CHAR_CAP;', source)
+        self.assertEqual(seed.TEXT_CHAR_CAP, core_const('TASK_CHAR_CAP'))
 
     def test_the_option_cap_is_the_tables_own_and_the_topics_fit_it(self):
         self.assertEqual(seed.OPTION_CAP, core_const('AGENT_TOOL_OPTION_CAP'))

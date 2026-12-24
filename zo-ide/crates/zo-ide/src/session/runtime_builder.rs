@@ -5,8 +5,8 @@ use runtime::ConfigLoader;
 use tools::{GlobalToolRegistry, ToolContext};
 
 use super::{
-    build_runtime_lsp_state, build_runtime_mcp_state, tool_toggles::load_disabled_tool_names,
-    BuiltRuntime, RuntimePluginState,
+    build_runtime_mcp_state, tool_toggles::load_disabled_tool_names, BuiltRuntime,
+    RuntimePluginState,
 };
 use crate::cli_args::AllowedToolSet;
 use crate::runtime_support::RuntimeConfigLoad;
@@ -52,19 +52,16 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
     crate::runtime_support::log_boot_stage("plugin-state/mcp", stage);
     let disabled_tools = load_disabled_tool_names(cwd)?;
     crate::runtime_support::log_boot_stage("plugin-state/tool-toggles", stage);
-    let (lsp_state, lsp_registry) = build_runtime_lsp_state(cwd, runtime_config)?;
-    crate::runtime_support::log_boot_stage("plugin-state/lsp", stage);
     let hook_config = feature_config
         .hooks()
         .clone()
         .with_env(feature_config.env().clone());
-    let mut tool_context = tasks.map_or_else(ToolContext::new, |tasks| {
+    let tool_context = tasks.map_or_else(ToolContext::new, |tasks| {
         ToolContext::new().with_tasks(tasks)
     })
         .with_workspace_root(cwd.to_path_buf())
         .with_disabled_tools(disabled_tools)
         .with_hook_config(hook_config);
-    tool_context.lsp = lsp_registry;
     // Bridge background bash task completion into the agent push-notification
     // path: when a `run_in_background` task reaches a terminal status, re-inject
     // its result as a follow-up turn (parity with background agents). The
@@ -104,19 +101,12 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
         // Seated whenever there is a retriever to sit beside; what it may do
         // per recall — record, or settle the order — is `smart.rerankShadow`.
         recall_seat: Some(recall_seat),
-        // Seated always; what it may do per compaction — record, or drop —
-        // is `smart.jevCompaction`, read at the boundary.
-        compaction_seat: Some(Arc::new(tools::CompactionJudge::at(cwd))),
         // Seated always; what the two guards may do per call — record, or add
         // a line and a fence — is `smart.jevCommandGuard` and
         // `smart.jevToolTextGuard`, read at the call.
         tool_guard_seat: Some(Arc::new(tools::ToolGuardJudge::at(cwd))),
-        // Seated at every public prompt boundary; its default mode records
-        // candidate rankings until the same turn's edited files label them.
-        file_pick_seat: Some(Arc::new(tools::FilePickJudge::at(cwd))),
         skill_suggestion_seat: Some(Arc::new(tools::SkillSuggestionJudge::at(cwd).with_session_source(skill_session))),
         mcp_state,
-        lsp_state,
     })
 }
 
@@ -141,7 +131,7 @@ pub(crate) fn person_attached_tools(cwd: &Path, mcp_config: Option<&Path>) -> bo
     if !plugin_tools.is_ok_and(|tools| tools.is_empty()) {
         return true;
     }
-    !runtime::discover_skills(cwd).is_empty()
+    !runtime::discover_all_skills(cwd).is_empty()
 }
 
 /// The settings a session opened in `cwd` loads, with the launch's
@@ -215,8 +205,6 @@ pub(crate) fn build_smart_live_client(
     session_id: &str,
     allowed_tools: Option<AllowedToolSet>,
     model: &str,
-    named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
 ) -> Option<Arc<dyn runtime::AsyncApiClient>> {
     let main = runtime.api_client();
     let (provider, auth_route) = turn_client(main, model)?;
@@ -228,8 +216,8 @@ pub(crate) fn build_smart_live_client(
         allowed_tools,
         main.tool_registry(),
         None,
-        named_effort,
-        effort_band_ceiling,
+        None,
+        None,
     );
     Some(Arc::new(client.with_cost_session(session_id)))
 }
@@ -300,9 +288,6 @@ fn shell_quote_plugin_path(command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
-    use std::time::Duration;
-    
 
     use super::{build_runtime_plugin_state_with_loader, runtime_hook_config_from_plugin_hooks};
     use crate::runtime_support::RuntimeConfigLoad;
@@ -311,73 +296,6 @@ mod tests {
     use runtime::ConfigLoader;
     use runtime::HookRule;
     use serde_json::json;
-    use tokio::time::timeout;
-
-    fn mark_test_script_executable(path: &std::path::Path) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-
-            let mut permissions = fs::metadata(path).expect("metadata").permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(path, permissions).expect("chmod");
-        }
-        #[cfg(windows)]
-        {
-            // Windows has no executable mode bit. Assert the generated script
-            // exists as a regular file; its interpreter/wrapper determines
-            // launchability rather than Unix 0755.
-            assert!(fs::metadata(path).expect("metadata").is_file());
-        }
-    }
-
-    fn write_lsp_server_script() -> PathBuf {
-        let root = crate::support::temp_dir("lsp-script");
-        fs::create_dir_all(&root).expect("temp dir");
-        let script_path = root.join("fake-lsp-server.py");
-        let script = [
-            "#!/usr/bin/env python3",
-            "import json, sys",
-            "",
-            "def read_message():",
-            "    header = b''",
-            r"    while not header.endswith(b'\r\n\r\n'):",
-            "        chunk = sys.stdin.buffer.read(1)",
-            "        if not chunk:",
-            "            return None",
-            "        header += chunk",
-            "    length = 0",
-            r"    for line in header.decode().split('\r\n'):",
-            r"        if line.lower().startswith('content-length:'):",
-            r"            length = int(line.split(':', 1)[1].strip())",
-            "    payload = sys.stdin.buffer.read(length)",
-            "    return json.loads(payload.decode())",
-            "",
-            "def send_message(message):",
-            "    payload = json.dumps(message).encode()",
-            r"    sys.stdout.buffer.write(f'Content-Length: {len(payload)}\r\n\r\n'.encode() + payload)",
-            "    sys.stdout.buffer.flush()",
-            "",
-            "while True:",
-            "    request = read_message()",
-            "    if request is None:",
-            "        break",
-            "    method = request['method']",
-            "    if 'id' not in request:",
-            "        continue",
-            "    if method == 'initialize':",
-            "        send_message({'jsonrpc': '2.0', 'id': request['id'], 'result': {'capabilities': {}}})",
-            "    elif method == 'textDocument/hover':",
-            "        send_message({'jsonrpc': '2.0', 'id': request['id'], 'result': {'contents': {'kind': 'plaintext', 'value': 'builder hover'}}})",
-            "    else:",
-            "        send_message({'jsonrpc': '2.0', 'id': request['id'], 'error': {'code': -32601, 'message': method}})",
-            "",
-        ]
-        .join("\n");
-        fs::write(&script_path, script).expect("write script");
-        mark_test_script_executable(&script_path);
-        script_path
-    }
 
     #[test]
     fn runtime_hook_config_preserves_all_hook_vectors() {
@@ -410,105 +328,45 @@ mod tests {
         );
     }
 
-    // Regression: this test previously built a standalone current-thread
-    // runtime to drive dispatch, which accidentally hid the fact that
-    // `build_runtime_plugin_state_with_loader` panicked when called from an
-    // ambient tokio runtime. It now runs inside a multi-thread `tokio::test`
-    // and calls the sync builder through `spawn_blocking`, which is what real
-    // callers do.
+    // Both calls are sync, and `/model` makes them while the session's tokio
+    // runtime runs: neither may start a runtime of its own on the calling thread.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn build_runtime_plugin_state_registers_configured_lsp_servers() {
-        let root = crate::support::temp_dir("config");
+    async fn plugin_state_builds_and_its_mcp_state_shuts_down_inside_a_running_runtime() {
+        // Auto memory's preferences live in the config home the env names: no
+        // other test may move it, or delete the folder it names, while the
+        // builder opens it.
+        let _lock = crate::test_env_lock();
+        let root = crate::support::temp_dir("ambient");
         let cwd = root.join("project");
         let home = root.join("home").join(".zo");
-        fs::create_dir_all(cwd.join(".zo")).expect("project config dir");
+        fs::create_dir_all(&cwd).expect("project dir");
         fs::create_dir_all(&home).expect("home config dir");
-
-        let script_path = write_lsp_server_script();
-        // A JSON encoder, not `format!`: a Windows path's backslashes are
-        // escapes in hand-written JSON text (`C:\Users` reads as `\U`). And
-        // Windows runs no `#!` line — spawning the `.py` itself fails with os
-        // error 193 — so there the command is `python3` with the script as its
-        // argument, the way a Windows user configures a script server.
-        let script = script_path.display().to_string();
-        let (command, args) = if cfg!(windows) {
-            ("python3".to_string(), vec![script])
-        } else {
-            (script, Vec::new())
-        };
         fs::write(
             home.join("settings.json"),
-            json!({
-                "lspServers": {
-                    "fake-rust": {
-                        "language": "rust",
-                        "command": command,
-                        "args": args,
-                        "capabilities": ["hover"]
-                    }
-                }
-            })
-            .to_string(),
+            r#"{"mcpServers": {"fixture": {"command": "never-started"}}}"#,
         )
-        .expect("write lsp settings");
+        .expect("write settings");
 
-        let cwd_task = cwd.clone();
-        let home_task = home.clone();
-        let RuntimePluginState {
-            tool_registry,
-            lsp_state,
-                ..
-        } = tokio::task::spawn_blocking(move || {
-            // Auto memory's preferences live in the config home the env names:
-            // no other test may move it, or delete the folder it names, while
-            // the builder opens it. Taken here, not across the awaits.
-            let _lock = crate::test_env_lock();
-            let loader = ConfigLoader::new(&cwd_task, &home_task);
-            let runtime_config = loader.load().expect("config should load");
-            build_runtime_plugin_state_with_loader(
-                &cwd_task,
-                &loader,
-                &runtime_config,
-                None,
-                None,
-                RuntimeConfigLoad::Session,
-            )
-            .expect("runtime state should build")
-        })
-        .await
-        .expect("spawn_blocking join");
-
-        let hover = timeout(
-            Duration::from_secs(1),
-            tool_registry.context().lsp.dispatch(
-                "hover",
-                Some("src/main.rs"),
-                Some(1),
-                Some(0),
-                None,
-            ),
+        let loader = ConfigLoader::new(&cwd, &home);
+        let runtime_config = loader.load().expect("config should load");
+        let RuntimePluginState { mcp_state, .. } = build_runtime_plugin_state_with_loader(
+            &cwd,
+            &loader,
+            &runtime_config,
+            None,
+            None,
+            RuntimeConfigLoad::Session,
         )
-        .await
-        .expect("hover dispatch should not hang")
-        .expect("hover should dispatch through configured lsp server");
-        // hover is now normalized to {content, language} (raw `contents` gone).
-        assert_eq!(hover["content"], json!("builder hover"));
-
-        if let Some(state) = lsp_state {
-            tokio::task::spawn_blocking(move || {
-                state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .shutdown()
-                    .expect("lsp shutdown");
-            })
-            .await
-            .expect("shutdown join");
-        }
+        .expect("runtime state should build");
+        mcp_state
+            .expect("a configured server has a state")
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutdown()
+            .expect("mcp shutdown");
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
     }
-
 
     #[test]
     fn build_runtime_plugin_state_loads_project_tool_toggles() {

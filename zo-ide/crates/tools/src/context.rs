@@ -1,6 +1,6 @@
 //! `ToolContext` — shared registries threaded through tool dispatch.
 //!
-//! Everything a tool handler needs at runtime (LSP, MCP, task/team/cron
+//! Everything a tool handler needs at runtime (MCP, task/team/cron
 //! registries, the optional user-question channel, the active model) is
 //! bundled in one struct so each `_tools.rs` submodule can take a
 //! single `&ToolContext` parameter instead of an ever-growing list.
@@ -15,39 +15,16 @@ use zerocode_core::computer_use_protocol::frame::ShotFrame;
 
 use crate::aliases::canonical_tool_name;
 use crate::error::ToolError;
-use crate::gateway::{AuditSummary, RouteDecisionRecord, ToolInvocation, summarize_invocations};
 use crate::workspace_checkpoint::{
     WorkspaceCheckpoint, WorkspaceCheckpointStore, WorkspaceRestorePlan, WorkspaceRestoreSummary,
 };
 
 use runtime::{
-    lsp_client::LspRegistry,
     task_registry::TaskRegistry,
-    team_cron_registry::{CronRegistry, TeamRegistry},
+    team_cron_registry::CronRegistry,
 };
 
-pub(crate) const TOOL_TOGGLE_DENIAL_REASON: &str = "tool disabled by .zo/tool-toggles.json";
-
-/// Co-locate turn evidence behind the existing handle: `ToolContext` is carried
-/// inside futures whose stack-size budget leaves no room for another handle.
-#[derive(Default)]
-struct ToolTurnEvidence {
-    id: Option<String>,
-    artifact_skill_reads: BTreeSet<String>,
-}
-
-/// Upper bound on each shadow audit ledger ([`ToolContext::tool_invocations`]
-/// and [`ToolContext::route_decisions`]). The ledgers are append-only and the
-/// `ToolContext` lives for the whole session, so without a bound a long-running
-/// interactive session or `serve` daemon executing many thousands of tool calls
-/// would grow them without limit (each entry is a metadata-heavy envelope).
-///
-/// The cap is deliberately generous: interactive sessions and ordinary workflow
-/// runs stay far below it, so [`ToolContext::audit_summary`] reflects every call
-/// in practice. Only a pathological long-lived session is windowed, in which
-/// case the audit reflects the most recent `MAX_AUDIT_LEDGER_ENTRIES` calls —
-/// the same recent-window tradeoff the task registry and LSP diagnostics use.
-pub(crate) const MAX_AUDIT_LEDGER_ENTRIES: usize = 10_000;
+const TOOL_TOGGLE_DENIAL_REASON: &str = "tool disabled by .zo/tool-toggles.json";
 
 /// Channel for delivering user questions from tool execution back to the UI.
 ///
@@ -119,58 +96,6 @@ pub trait UserQuestionChannel: Send + Sync {
     }
 }
 
-/// A single instrumentation probe recorded by `InstrumentLog` (debug mode).
-///
-/// `snippet` is the exact text inserted into `path` (a `/*ZO_PROBE:<id>*/`
-/// marker plus the caller's statement, on its own line). Recording it verbatim
-/// lets [`ToolContext::revert_probes`] strip it with a literal replace,
-/// restoring the file byte-for-byte so debug instrumentation never leaks into
-/// the final diff.
-#[derive(Clone, Debug)]
-pub struct Probe {
-    pub path: PathBuf,
-    pub snippet: String,
-}
-
-/// Verdict for a [`DebugHypothesis`] in debug mode.
-///
-/// A debugger sub-agent records a root-cause guess as `Open`, then flips it to
-/// `Confirmed` or `Refuted` as evidence arrives. The wire form is the lowercase
-/// variant name, matching the `DebugHypothesis` tool's input-schema enum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HypothesisStatus {
-    Open,
-    Confirmed,
-    Refuted,
-}
-
-impl HypothesisStatus {
-    /// Lowercase label used both on the wire and in the rendered ledger.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Confirmed => "confirmed",
-            Self::Refuted => "refuted",
-        }
-    }
-}
-
-/// One root-cause hypothesis tracked by `DebugHypothesis` (debug mode).
-///
-/// A debugger sub-agent records guesses with a stable `id` and updates their
-/// `status`/`evidence` as it gathers proof. The whole ledger is rendered back
-/// into the agent's context on every call (so its reasoning persists across
-/// iterations) and mirrored to a scratch file for post-run inspection.
-#[derive(Clone, Debug)]
-pub struct DebugHypothesis {
-    pub id: String,
-    pub statement: String,
-    pub status: HypothesisStatus,
-    pub evidence: Option<String>,
-}
-
 /// Per-turn agent-delegation policy signals, computed from the USER's turn by
 /// the host's classifiers and threaded to tool dispatch so the `Agent` spawn
 /// can honor the model the person named. Set fresh at the start of every
@@ -179,8 +104,8 @@ pub struct DebugHypothesis {
 #[derive(Clone, Copy, Debug)]
 pub struct TurnAgentPolicy {
     /// The one model the user named in the turn text, canonical
-    /// (`TurnOrchestrationHint::user_named_model`). A person pin: the spawn
-    /// runs on it whatever `model` the assistant's call asked for.
+    /// ([`crate::user_named_model`]). A person pin: the spawn runs on it
+    /// whatever `model` the assistant's call asked for.
     pub user_named_model: Option<&'static str>,
 }
 
@@ -233,9 +158,8 @@ pub struct HelperModel {
 pub struct ForkSource {
     /// The session's persisted transcript.
     pub transcript: PathBuf,
-    /// The system prompt as the runtime holds it — CLI overrides and model
-    /// retargets included, which the stored sidecar beside the transcript
-    /// does not carry.
+    /// The system prompt as the runtime holds it — model retargets included,
+    /// which the stored sidecar beside the transcript does not carry.
     pub system_prompt: Vec<String>,
     /// The tool definitions the session's requests carry — what an
     /// `Advisor` call hands the advisor model with the conversation, so it
@@ -328,8 +252,6 @@ pub struct ToolContext {
     /// The conversation a `fork` inherits, published by the session host
     /// (shared cell: every registry clone sees the latest build's value).
     fork_source: Arc<Mutex<Option<ForkSource>>>,
-    pub lsp: LspRegistry,
-    pub teams: TeamRegistry,
     pub crons: CronRegistry,
     pub tasks: TaskRegistry,
     inspection_shell: Arc<Mutex<bool>>,
@@ -442,23 +364,6 @@ pub struct ToolContext {
     /// no runtime rebuild. `None` leaves the boundary keyed off the enforcer
     /// alone (tests, harness runs, sub-agents that carry an explicit enforcer).
     pub session_permission_mode: Arc<Mutex<Option<runtime::PermissionMode>>>,
-    /// `true` when the user has explicitly selected Plan (Shift+Tab plan stop
-    /// or `/plan on`). Plan enforces runtime [`runtime::PermissionMode::ReadOnly`],
-    /// so `session_permission_mode` alone cannot tell user-selected Plan apart
-    /// from plain read-only — this authoritative flag carries the distinction
-    /// into the registry so the tool surface can be mode-driven, not
-    /// prompt-inferred: while set, [`crate::registry::GlobalToolRegistry`] drops
-    /// the write-gated `EnterPlanMode` / legacy `ExitPlanMode` from the wire
-    /// advertisement and handles any stale in-flight call to them idempotently,
-    /// instead of letting the generic `WorkspaceWrite` denial recur.
-    ///
-    /// `Arc<Mutex<…>>` (like [`Self::session_permission_mode`]) so a live
-    /// Shift+Tab / `/plan` toggle propagates to **every** registry clone —
-    /// including the concurrent-dispatch closure and the request builder — with
-    /// no runtime rebuild. Set only by the user-driven seam
-    /// (`LiveCli::set_plan_selected`); the model never toggles it and can never
-    /// use it to restore write access.
-    plan_selected: Arc<Mutex<bool>>,
     /// Canonical workspace root used to validate file-tool paths.
     ///
     /// `None` disables boundary enforcement (e.g. unit tests, harness
@@ -506,29 +411,15 @@ pub struct ToolContext {
     /// and shared across registry clones. Names are stored canonicalized, so
     /// aliases like `web_search` disable the same handler as `WebSearch`.
     pub disabled_tools: Arc<Mutex<BTreeSet<String>>>,
-    /// Phase-1 `ToolGateway` shadow ledger. Each dispatched tool appends one
-    /// normalized invocation envelope with policy decision and result metadata.
-    /// Shared across registry/context clones so the foreground session can audit
-    /// calls made through cloned executors without changing tool outputs.
-    tool_invocations: Arc<Mutex<Vec<ToolInvocation>>>,
-    /// Active workflow run id, set by the engine at run start and cleared at the
-    /// end. `record_tool_invocation` stamps it onto each invocation so the audit
-    /// can join tool calls to the run's event stream (WI-C). `Arc<Mutex<…>>` so
-    /// every cloned context observes the same active run.
-    active_run_id: Arc<Mutex<Option<String>>>,
-    /// Active foreground turn id, set by the turn loop at turn start. Stamped onto
-    /// each invocation alongside `active_run_id`.
-    turn_evidence: Arc<Mutex<ToolTurnEvidence>>,
+    /// The design skills this turn has read ([`Self::artifact_design_read`]);
+    /// [`Self::begin_skill_turn`] starts the list again.
+    artifact_skill_reads: Arc<Mutex<BTreeSet<String>>>,
     /// Per-turn agent-delegation policy ([`TurnAgentPolicy`]), set fresh at the
-    /// start of every model-led turn (like [`Self::active_turn_id`]) and read by
-    /// the `Agent` dispatch. `Arc<Mutex<…>>` so the value reaches every
-    /// registry clone, including the concurrent-dispatch closure. `None` =
-    /// unknown. Overwritten each turn (never accumulates).
+    /// start of every model-led turn and read by the `Agent` dispatch.
+    /// `Arc<Mutex<…>>` so the value reaches every registry clone, including
+    /// the concurrent-dispatch closure. `None` = unknown. Overwritten each
+    /// turn (never accumulates).
     turn_agent_policy: Arc<Mutex<Option<TurnAgentPolicy>>>,
-    /// Structured route-decision ledger (WI-C), shared across clones like
-    /// `tool_invocations`. The turn controller records one per routing decision,
-    /// replacing the prior `ZO_ROUTE_DEBUG` eprintln; `audit_summary` folds it in.
-    route_decisions: Arc<Mutex<Vec<RouteDecisionRecord>>>,
     /// Out-of-band image staging for multimodal tool results. `read_image`
     /// pushes `(media_type, base64)` here; the conversation loop drains it right
     /// after the tool runs (via `ToolExecutor::take_pending_images`) and attaches
@@ -536,23 +427,6 @@ pub struct ToolContext {
     /// the same sink; single-threaded in practice — image tools stay off the
     /// concurrency-safe path.
     pub image_sink: Arc<Mutex<Vec<(String, String)>>>,
-    /// Out-of-band ledger of instrumentation probes staged by `InstrumentLog`
-    /// (debug mode). Each entry records the file and the exact snippet inserted;
-    /// a debugger sub-agent's run drains this via [`Self::revert_probes`] at
-    /// completion so markers never survive into the working tree. Shared
-    /// (`Arc`) so a cloned context drains the same ledger; single-threaded in
-    /// practice — `InstrumentLog` stays off the concurrency-safe path.
-    pub probe_sink: Arc<Mutex<Vec<Probe>>>,
-    /// Out-of-band ledger of debugging hypotheses recorded by `DebugHypothesis`
-    /// (debug mode). Each entry is a root-cause guess with a status
-    /// (open/confirmed/refuted) and optional evidence; the tool upserts by id
-    /// and renders the whole ledger back into the sub-agent's context so its
-    /// reasoning persists across iterations. Shared (`Arc`) so a cloned context
-    /// reads the same ledger; single-threaded in practice — like `probe_sink`,
-    /// debug tools stay off the concurrency-safe path. Unlike probes there is
-    /// nothing to revert: the ledger is pure bookkeeping and never touches the
-    /// working tree (it mirrors to an OS-temp scratch file instead).
-    pub hypothesis_sink: Arc<Mutex<Vec<DebugHypothesis>>>,
     /// Parent-session MCP passthrough for spawned sub-agents (see
     /// `crate::registry::McpPassthrough`). Shared `Arc<Mutex<…>>` like the
     /// model fields so the session host's one-time install (after MCP
@@ -598,19 +472,11 @@ pub struct ToolContext {
     /// 상태를 공유하기 위함이다.
     pub file_reads: Arc<Mutex<runtime::FileReadRegistry>>,
     workspace_checkpoints: Arc<Mutex<WorkspaceCheckpointStore>>,
-    workspace_hunk_attribution: Arc<Mutex<crate::HunkAttributionLedger>>,
-    /// Lazily initialized code-symbol graph for this session's workspace.
-    ///
-    /// The cell is shared across registry clones, while a fresh
-    /// [`ToolContext::new`] gives a sub-agent its own index handle.
-    pub(crate) codegraph: Arc<Mutex<Option<codegraph::CodeGraph>>>,
 }
 
 impl fmt::Debug for ToolContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ToolContext")
-            .field("lsp", &self.lsp)
-            .field("teams", &self.teams)
             .field("crons", &self.crons)
             .field("tasks", &self.tasks)
             .field("hook_config", &"..")
@@ -638,11 +504,8 @@ impl fmt::Debug for ToolContext {
                 &self.background_agent_default(),
             )
             .field("image_sink", &"..")
-            .field("probe_sink", &"..")
-            .field("hypothesis_sink", &"..")
             .field("file_reads", &"..")
             .field("workspace_checkpoints", &"..")
-            .field("codegraph", &"..")
             .finish_non_exhaustive()
     }
 }
@@ -796,8 +659,6 @@ impl ToolContext {
     pub fn new() -> Self {
         Self {
             fork_source: Arc::new(Mutex::new(None)),
-            lsp: LspRegistry::new(),
-            teams: TeamRegistry::new(),
             crons: CronRegistry::new(),
             tasks: default_task_registry(),
             inspection_shell: Arc::default(),
@@ -816,7 +677,6 @@ impl ToolContext {
             session_id: Arc::new(Mutex::new(None)),
             agent_registry: Arc::new(Mutex::new(None)),
             session_permission_mode: Arc::new(Mutex::new(None)),
-            plan_selected: Arc::new(Mutex::new(false)),
             workspace_root: None,
             cwd: None,
             worktree_confinement: None,
@@ -824,23 +684,14 @@ impl ToolContext {
             subagent_identity: None,
             plan_owner: None,
             disabled_tools: Arc::new(Mutex::new(BTreeSet::new())),
-            tool_invocations: Arc::new(Mutex::new(Vec::new())),
-            active_run_id: Arc::new(Mutex::new(None)),
-            turn_evidence: Arc::default(),
+            artifact_skill_reads: Arc::default(),
             turn_agent_policy: Arc::new(Mutex::new(None)),
-            route_decisions: Arc::new(Mutex::new(Vec::new())),
             image_sink: Arc::new(Mutex::new(Vec::new())),
-            probe_sink: Arc::new(Mutex::new(Vec::new())),
-            hypothesis_sink: Arc::new(Mutex::new(Vec::new())),
             mcp_passthrough: Arc::new(Mutex::new(None)),
             background_agent_default: Arc::new(Mutex::new(false)),
             turn_stop: Arc::new(Mutex::new(None)),
             file_reads: Arc::new(Mutex::new(runtime::FileReadRegistry::new())),
             workspace_checkpoints: Arc::new(Mutex::new(WorkspaceCheckpointStore::default())),
-            workspace_hunk_attribution: Arc::new(Mutex::new(
-                crate::HunkAttributionLedger::default(),
-            )),
-            codegraph: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -869,17 +720,15 @@ impl ToolContext {
     }
 
     /// Retire prompt anchors before their message indices can be reused.
-    ///
-    /// # Errors
-    /// Returns a persistence error if a retired anchor could not be saved.
-    pub fn retire_workspace_checkpoint_messages(&self, from: u32) -> std::io::Result<()> {
+    pub fn retire_workspace_checkpoint_messages(&self, from: u32) {
         self.workspace_checkpoints
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retire_messages(from)
+            .retire_messages(from);
     }
 
-    /// Mark the active checkpoint incomplete because a shell command may write.
+    /// Mark the active checkpoint incomplete because a shell command or REPL
+    /// code may write.
     pub fn mark_workspace_checkpoint_incomplete(&self) {
         self.workspace_checkpoints
             .lock()
@@ -893,19 +742,6 @@ impl ToolContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .checkpoints()
-    }
-
-    /// Rebuild the session's hunk attribution view from checkpoints and the
-    /// live worktree while preserving prior accept/reject/stale decisions.
-    pub fn workspace_hunk_attribution(&self) -> std::io::Result<crate::HunkAttributionLedger> {
-        let mut rebuilt = crate::HunkAttributionLedger::build(&self.workspace_checkpoints())?;
-        let mut ledger = self
-            .workspace_hunk_attribution
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        rebuilt.reconcile(&ledger);
-        *ledger = rebuilt.clone();
-        Ok(rebuilt)
     }
 
     pub fn restore_workspace_to_before(
@@ -926,37 +762,6 @@ impl ToolContext {
         crate::file_tools::restore_workspace_checkpoint_mode(self, None, target, false, true)
     }
 
-    /// Rebind the read-before-edit registry to a session's sidecar
-    /// (`<session>.file-reads.json`) and restore whatever it recorded —
-    /// [`runtime::FileReadRegistry::rebind_sidecar`]. Every session
-    /// create/swap/resume must pass through here (mirror of
-    /// [`Self::reset_workspace_checkpoint_session`]): a resumed conversation
-    /// keeps the freshness baseline it actually observed, while a swap can
-    /// never leak the previous conversation's read history into the new
-    /// guard. `None` unbinds (in-memory only — subagent contexts).
-    pub fn reset_file_reads_session(&self, sidecar: Option<std::path::PathBuf>) {
-        self.file_reads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .rebind_sidecar(sidecar);
-    }
-
-    pub fn reset_workspace_checkpoint_session(
-        &self,
-        durable_dir: Option<std::path::PathBuf>,
-    ) -> std::io::Result<()> {
-        self.workspace_checkpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reset_session(durable_dir)?;
-        *self
-            .workspace_hunk_attribution
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            crate::HunkAttributionLedger::default();
-        Ok(())
-    }
-
     pub fn copy_workspace_checkpoint_state_from(&self, source: &Self) {
         let state = source
             .workspace_checkpoints
@@ -967,15 +772,6 @@ impl ToolContext {
             .workspace_checkpoints
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
-        let attribution = source
-            .workspace_hunk_attribution
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        *self
-            .workspace_hunk_attribution
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = attribution;
     }
 
     pub(crate) fn workspace_restore_plan(
@@ -1048,20 +844,6 @@ impl ToolContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-    }
-
-    /// Drain every staged instrumentation probe and remove its marker snippet
-    /// from the file it was inserted into, restoring the file byte-for-byte
-    /// (the snippet was recorded verbatim, so a literal strip is exact and
-    /// idempotent — the unique `/*ZO_PROBE:<id>*/` marker means it matches
-    /// nothing else). Any unrelated edits the agent made around the probe are
-    /// preserved; only the probe line vanishes. Called when a debugger
-    /// sub-agent's run ends so instrumentation never leaks into the diff.
-    /// Best-effort per file (a read/write error skips that probe); returns the
-    /// number of probes actually reverted.
-    #[must_use]
-    pub fn revert_probes(&self) -> usize {
-        revert_probe_sink(&self.probe_sink)
     }
 
     /// Bind the workspace root used for file-tool boundary enforcement.
@@ -1440,28 +1222,6 @@ impl ToolContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Record whether the user has explicitly selected Plan (shared cell, like
-    /// [`Self::set_permission_mode`]) so the registry can drive its plan-mode
-    /// tool surface from authoritative state rather than prompt inference.
-    /// Propagates to every registry clone, so a live Shift+Tab / `/plan` toggle
-    /// takes effect without a runtime rebuild. Set only by the user-driven seam.
-    pub fn set_plan_selected(&self, selected: bool) {
-        *self
-            .plan_selected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = selected;
-    }
-
-    /// `true` when the user has explicitly selected Plan (see the field doc on
-    /// [`Self::plan_selected`]).
-    #[must_use]
-    pub fn plan_selected(&self) -> bool {
-        *self
-            .plan_selected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// The model a freshly spawned `Agent` / `SpawnMultiAgent` should inherit as
     /// its `parent_model`. This is intentionally only the active foreground
     /// model: role-specific or cross-provider selection belongs to `/smart`
@@ -1563,101 +1323,26 @@ impl ToolContext {
             .clone()
     }
 
-    /// Snapshot the phase-1 `ToolGateway` shadow ledger.
-    #[must_use]
-    pub fn tool_invocations(&self) -> Vec<ToolInvocation> {
-        self.tool_invocations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Roll the shadow ledger up into an [`AuditSummary`] — the read consumer
-    /// of the otherwise write-only ledger (WI-E2). Backs the `Audit` tool and
-    /// any headless / slash audit surface. The structured route decisions
-    /// (WI-C) are folded in here since they live beside the invocation ledger.
-    #[must_use]
-    pub fn audit_summary(&self) -> AuditSummary {
-        let mut summary = summarize_invocations(&self.tool_invocations());
-        summary.route_decisions = self.route_decisions();
-        summary
-    }
-
-    /// Clone the value behind a poison-tolerant id slot. Centralizes the stamp
-    /// read so callers assign an owned value instead of `place = guard.clone()`.
-    fn snapshot_slot(slot: &Mutex<Option<String>>) -> Option<String> {
-        slot.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    pub(crate) fn record_tool_invocation(&self, mut invocation: ToolInvocation) {
-        // Stamp the active run/turn so the audit can join this call to the
-        // workflow run and the foreground turn that issued it (WI-C). Only set
-        // when actually active, so non-workflow / pre-turn calls stay unstamped.
-        invocation.run_id = Self::snapshot_slot(&self.active_run_id);
-        invocation.turn_id = self.active_turn_id();
-        let mut ledger = self
-            .tool_invocations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ledger.push(invocation);
-        Self::trim_ledger(&mut ledger);
-    }
-
-    /// Drop the oldest entries once a shadow audit ledger exceeds
-    /// [`MAX_AUDIT_LEDGER_ENTRIES`], keeping the bound on this append-only,
-    /// session-lifetime collection. Shared by both `record_*` paths so the two
-    /// ledgers can never diverge on the eviction rule.
-    fn trim_ledger<T>(ledger: &mut Vec<T>) {
-        if ledger.len() > MAX_AUDIT_LEDGER_ENTRIES {
-            let excess = ledger.len() - MAX_AUDIT_LEDGER_ENTRIES;
-            ledger.drain(0..excess);
-        }
-    }
-
-    /// Set (or clear, with `None`) the active workflow run id stamped onto
-    /// subsequent tool invocations. Shared across clones (WI-C).
-    pub fn set_active_run_id(&self, run_id: Option<String>) {
-        *self
-            .active_run_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = run_id;
-    }
-
     /// A new user turn needs fresh design reading, including in headless sessions.
     pub fn begin_skill_turn(&self) {
-        self.turn_evidence.lock().unwrap_or_else(std::sync::PoisonError::into_inner).artifact_skill_reads.clear();
+        self.artifact_skill_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     pub(crate) fn note_artifact_skill_read(&self, path: &std::path::Path) {
         if let Some(name) = path.parent().and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str) {
             if crate::artifact_tools::DESIGN_SKILLS.contains(&name) {
-                self.turn_evidence.lock().unwrap_or_else(std::sync::PoisonError::into_inner).artifact_skill_reads.insert(name.to_string());
+                self.artifact_skill_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_string());
             }
         }
     }
 
     pub(crate) fn artifact_design_read(&self) -> bool {
-        !self.turn_evidence.lock().unwrap_or_else(std::sync::PoisonError::into_inner).artifact_skill_reads.is_empty()
-    }
-
-    /// Set (or clear, with `None`) the active foreground turn id stamped onto
-    /// subsequent tool invocations.
-    pub fn set_active_turn_id(&self, turn_id: Option<String>) {
-        let mut evidence = self.turn_evidence.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if evidence.id != turn_id { evidence.artifact_skill_reads.clear(); }
-        evidence.id = turn_id;
-    }
-
-    fn active_turn_id(&self) -> Option<String> {
-        self.turn_evidence.lock().unwrap_or_else(std::sync::PoisonError::into_inner).id.clone()
+        !self.artifact_skill_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
 
     /// Install this turn's [`TurnAgentPolicy`] (or clear it with `None`). Set by
     /// the host at every model-led turn start; the `Agent` dispatch reads
-    /// it via [`Self::turn_agent_policy`]. Overwritten per turn, like
-    /// [`Self::set_active_turn_id`].
+    /// it via [`Self::turn_agent_policy`]. Overwritten per turn.
     pub fn set_turn_agent_policy(&self, policy: Option<TurnAgentPolicy>) {
         *self
             .turn_agent_policy
@@ -1675,29 +1360,6 @@ impl ToolContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Record one structured route decision (WI-C). Stamps the active turn id so
-    /// the decision joins the turn it routed. Mirrors `record_tool_invocation`.
-    pub fn record_route_decision(&self, mut decision: RouteDecisionRecord) {
-        if decision.turn_id.is_none() {
-            decision.turn_id = self.active_turn_id();
-        }
-        let mut ledger = self
-            .route_decisions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ledger.push(decision);
-        Self::trim_ledger(&mut ledger);
-    }
-
-    /// Snapshot the structured route-decision ledger.
-    #[must_use]
-    pub fn route_decisions(&self) -> Vec<RouteDecisionRecord> {
-        self.route_decisions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
     /// True when `name` maps to a disabled canonical tool.
     #[must_use]
     pub fn is_tool_disabled(&self, name: &str) -> bool {
@@ -1706,20 +1368,6 @@ impl ToolContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(canonical.as_str())
-    }
-
-    /// Share an LSP registry into this context (a cheap `Arc`-clone of the
-    /// parent's live servers).
-    ///
-    /// Wired so a non-isolated sub-agent inherits the parent session's LSP
-    /// servers, letting the edit/write diagnostics enrichment
-    /// (`crate::dispatch`) surface diagnostics to e.g. a debugger sub-agent.
-    /// An empty registry is harmless — the enrich path is gated on
-    /// `!lsp.is_empty()`.
-    #[must_use]
-    pub fn with_lsp(mut self, lsp: LspRegistry) -> Self {
-        self.lsp = lsp;
-        self
     }
 }
 
@@ -1746,255 +1394,8 @@ impl Default for ToolContext {
     }
 }
 
-/// Drain `sink` and strip each probe's marker snippet from the file it was
-/// inserted into, restoring it byte-for-byte. Shared by
-/// [`ToolContext::revert_probes`] and [`ProbeRevertGuard`] so cleanup is
-/// identical whether it runs explicitly at run end or via the guard's `Drop`
-/// during a panic unwind. Best-effort per file; returns the count reverted.
-pub fn revert_probe_sink(sink: &Mutex<Vec<Probe>>) -> usize {
-    let probes = std::mem::take(
-        &mut *sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    let mut reverted = 0;
-    for probe in probes {
-        let Ok(content) = std::fs::read_to_string(&probe.path) else {
-            continue;
-        };
-        if !content.contains(&probe.snippet) {
-            continue;
-        }
-        let restored = content.replace(&probe.snippet, "");
-        if std::fs::write(&probe.path, restored).is_ok() {
-            reverted += 1;
-        }
-    }
-    reverted
-}
-
-/// RAII guard that reverts staged instrumentation probes when dropped.
-///
-/// Holds a clone of the shared probe-sink `Arc`, so it reverts the same ledger
-/// the tools wrote to. Its `Drop` runs on every exit path — normal return, an
-/// error `?`, and a **panic unwind** — which a plain `revert_probes()` call does
-/// not cover: a panic inside the turn jumps past that call, and the runtime
-/// (owning the sink) is then dropped with the markers still on disk. On the
-/// normal path the explicit `revert_probes()` drains the sink first, so the
-/// guard's `Drop` is a harmless no-op (the ledger is already empty).
-pub struct ProbeRevertGuard {
-    sink: Arc<Mutex<Vec<Probe>>>,
-}
-
-impl ProbeRevertGuard {
-    /// Build a guard from a clone of the executor's probe-sink `Arc`.
-    #[must_use]
-    pub fn new(sink: Arc<Mutex<Vec<Probe>>>) -> Self {
-        Self { sink }
-    }
-}
-
-impl Drop for ProbeRevertGuard {
-    fn drop(&mut self) {
-        revert_probe_sink(&self.sink);
-    }
-}
-
 #[cfg(test)]
-mod probe_guard_tests {
-    use super::{Probe, ProbeRevertGuard, revert_probe_sink};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_with_probe(body: &str, snippet: &str) -> (std::path::PathBuf, Arc<Mutex<Vec<Probe>>>) {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("zo-g23-guard-{unique}-{counter}.rs"));
-        std::fs::write(&path, format!("{body}{snippet}")).expect("write fixture");
-        let sink = Arc::new(Mutex::new(vec![Probe {
-            path: path.clone(),
-            snippet: snippet.to_string(),
-        }]));
-        (path, sink)
-    }
-
-    #[test]
-    fn guard_reverts_probes_on_panic_unwind() {
-        // The exact gap a bare `revert_probes()` call misses: a panic while the
-        // guard is alive must still strip the probe during the unwind, so a
-        // sub-agent that panics mid-turn never leaks a marker into the tree.
-        let original = "fn f() {}\n";
-        let snippet = "\n/*ZO_PROBE:1*/ eprintln!(\"x\");";
-        let (path, sink) = temp_with_probe(original, snippet);
-        assert!(
-            std::fs::read_to_string(&path)
-                .expect("read")
-                .contains("ZO_PROBE")
-        );
-
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = ProbeRevertGuard::new(sink.clone());
-            panic!("simulated turn panic");
-        }));
-        assert!(result.is_err(), "panic propagated past the guard");
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            original,
-            "probe reverted during the unwind"
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn explicit_revert_then_guard_drop_is_idempotent() {
-        // Normal path: the explicit revert drains the ledger first, so the
-        // guard's later drop is a harmless no-op (no error, no double-strip).
-        let original = "let a = 1;\n";
-        let snippet = "\n/*ZO_PROBE:2*/ // trace";
-        let (path, sink) = temp_with_probe(original, snippet);
-
-        let guard = ProbeRevertGuard::new(sink.clone());
-        assert_eq!(revert_probe_sink(&sink), 1, "explicit revert strips it");
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), original);
-        drop(guard); // ledger already drained → no-op
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            original,
-            "still restored after the guard drops"
-        );
-        assert!(
-            sink.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty()
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-}
-
-#[cfg(test)]
-mod audit_context_tests {
-    use crate::gateway::{
-        RouteDecisionRecord, ToolResultMetadata, begin_tool_invocation, epoch_millis_now,
-        successful_result,
-    };
-    use serde_json::json;
-
-    fn ok_invocation(name: &str) -> crate::gateway::ToolInvocation {
-        begin_tool_invocation(name, name, &json!({}), None).finish(
-            successful_result(ToolResultMetadata {
-                output_chars: 1,
-                returned_chars: 1,
-                truncated: false,
-                artifact: None,
-            }),
-            epoch_millis_now(),
-        )
-    }
-
-    #[test]
-    fn tool_invocation_carries_run_and_turn_id() {
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        ctx.set_active_run_id(Some("run-7".to_string()));
-        ctx.set_active_turn_id(Some("turn-3".to_string()));
-
-        ctx.record_tool_invocation(ok_invocation("bash"));
-
-        let recorded = ctx.tool_invocations();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].run_id.as_deref(), Some("run-7"));
-        assert_eq!(recorded[0].turn_id.as_deref(), Some("turn-3"));
-
-        // Clearing the active ids leaves later calls unstamped — so a run's
-        // calls can be filtered out by joining on `run_id`.
-        ctx.set_active_run_id(None);
-        ctx.set_active_turn_id(None);
-        ctx.record_tool_invocation(ok_invocation("read_file"));
-        let recorded = ctx.tool_invocations();
-        assert_eq!(recorded[1].run_id, None);
-        assert_eq!(recorded[1].turn_id, None);
-    }
-
-    #[test]
-    fn audit_ledgers_are_bounded_to_the_cap() {
-        use super::MAX_AUDIT_LEDGER_ENTRIES;
-
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        let overflow = MAX_AUDIT_LEDGER_ENTRIES + 25;
-        for _ in 0..overflow {
-            ctx.record_tool_invocation(ok_invocation("bash"));
-            ctx.record_route_decision(RouteDecisionRecord {
-                shape: "solo".to_string(),
-                canonical_shape: "solo".to_string(),
-                intent: "other".to_string(),
-                confidence: 1.0,
-                host_prespawn: false,
-                semantic_triage: false,
-                reasons: Vec::new(),
-                turn_id: None,
-            });
-        }
-
-        // Both append-only, session-lifetime ledgers stay capped rather than
-        // growing without bound for a long-running session.
-        assert_eq!(ctx.tool_invocations().len(), MAX_AUDIT_LEDGER_ENTRIES);
-        assert_eq!(ctx.route_decisions().len(), MAX_AUDIT_LEDGER_ENTRIES);
-        // The audit reflects the retained recent window once capped.
-        assert_eq!(ctx.audit_summary().total, MAX_AUDIT_LEDGER_ENTRIES);
-    }
-
-
-    #[test]
-    fn route_decision_defaults_semantic_triage_for_old_records() {
-        let record: RouteDecisionRecord = serde_json::from_value(json!({
-            "shape": "pipeline",
-            "confidence": 0.7,
-            "host_prespawn": false
-        }))
-        .expect("old route decision record should deserialize");
-
-        assert!(!record.host_prespawn);
-        assert!(!record.semantic_triage);
-        assert!(record.intent.is_empty());
-    }
-
-    #[test]
-    fn route_decision_is_recorded_in_audit() {
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        ctx.set_active_turn_id(Some("turn-9".to_string()));
-        ctx.record_route_decision(RouteDecisionRecord {
-            shape: "delegate_one".to_string(),
-            canonical_shape: "one-specialist".to_string(),
-            intent: "analysis".to_string(),
-            confidence: 0.8,
-            host_prespawn: false,
-            semantic_triage: true,
-            reasons: vec!["red test escalated".to_string()],
-            turn_id: None,
-        });
-
-        let summary = ctx.audit_summary();
-        assert_eq!(summary.route_decisions.len(), 1);
-        assert_eq!(summary.route_decisions[0].shape, "delegate_one");
-        // The active turn id is stamped when the record omitted it.
-        assert_eq!(
-            summary.route_decisions[0].turn_id.as_deref(),
-            Some("turn-9")
-        );
-        // Structured, not an eprintln: it round-trips through the audit JSON.
-        let value = serde_json::to_value(&summary).expect("audit summary serializes");
-        assert_eq!(value["route_decisions"][0]["shape"], "delegate_one");
-        assert_eq!(value["route_decisions"][0]["intent"], "analysis");
-        assert_eq!(value["route_decisions"][0]["host_prespawn"], false);
-        assert_eq!(value["route_decisions"][0]["semantic_triage"], true);
-    }
-
+mod helper_model_tests {
     #[test]
     fn helper_model_roundtrips_and_propagates_across_context_clones() {
         let ctx = crate::tests::tool_context_outside_cwd_windows();

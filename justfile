@@ -98,25 +98,17 @@ tools-test:
     t tools/computer-bench/long-form/test_long_form.py; \
     t tools/game-state-probe/test_summarize.py; \
     macos beside "builds the game-state probe with swiftc and the helper's Core sources" tools/game-state-probe/test_probe.py; \
-    t tools/tests/test_decision_shadow_summary.py; \
-    t tools/tests/test_jev_token_diet_baseline.py; \
     t tools/tests/test_summon_replay_seed.py; \
     t tools/tests/test_summon_difficulty_replay_seed.py; \
-    t tools/tests/test_compaction_replay_seed.py; \
     t tools/tests/test_agent_tool_replay_seed.py; \
     t tools/tests/test_notify_replay_seed.py; \
     t tools/tests/test_branching_replay_seed.py; \
-    t tools/tests/test_file_pick_replay_seed.py; \
-    t tools/tests/test_routing_replay_seed.py; \
     t tools/tests/test_label_audit_seed.py; \
     t tools/tests/test_jev_seat_replay.py; \
     t tools/tests/test_jev_answered.py; \
     t tools/tests/test_command_guard_replay_seed.py; \
     t tools/tests/test_ask_wait_replay_seed.py; \
-    t tools/tests/test_question_discovery.py; \
     t tools/tests/test_jev_review_study.py; \
-    t tools/tests/test_challenger_replay_seed.py; \
-    t tools/tests/test_delegation_eval.py; \
     t tools/tests/test_claude_code_panel_rules.py; \
     t tools/tests/test_codegraph_bench.py; \
     t tools/tests/test_test_times.py; \

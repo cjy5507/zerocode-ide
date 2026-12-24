@@ -22,9 +22,8 @@
 //! Design: [`OtlpHttpSink::record`] only enqueues into a bounded channel —
 //! telemetry must never stall the agent loop, so a full queue drops the
 //! event. A dedicated worker thread owns the HTTP client (a single-threaded
-//! tokio runtime, the same pattern `mcp_tools` uses) and flushes batches on
-//! the configured intervals; metrics are cumulative monotonic sums
-//! aggregated in the worker.
+//! tokio runtime) and flushes batches on the configured intervals; metrics
+//! are cumulative monotonic sums aggregated in the worker.
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};

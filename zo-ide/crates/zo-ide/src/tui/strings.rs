@@ -126,7 +126,7 @@ pub const REWIND_NOTHING: &str = "Nothing to rewind — the conversation has no 
 pub const REWIND_BLOCKED: &str = "Nothing was rewound — the last record is a summary or system notice, which a rewind does not remove";
 pub const REWIND_NOT_SAVED: &str = "Nothing was rewound — the saved transcript changed on disk, so the conversation was left as it was";
 pub const REWIND_FILES_ONLY: &str = "Files only — the conversation was not rewound; /rewind turn drops the last turn";
-pub const REWIND_LIST_NOTE: &str = "Checkpoints are saved with the session. They cover recorded file-tool edits, not untracked shell or helper changes.";
+pub const REWIND_LIST_NOTE: &str = "Checkpoints last only while this session is open. They cover recorded file-tool edits, not untracked shell or helper changes.";
 pub const REWIND_BUSY: &str = "'/rewind' is disabled while a task is in progress.";
 
 /// The reminder the model reads after `/rewind N` changed files: the
@@ -239,33 +239,16 @@ pub const THOUGHT: &str = "Thought";
 pub const THOUGHT_FOR: &str = "Thought for";
 pub const THINKING_HIDDEN: &str = "thinking hidden · /thinking shows it";
 
-/// What kind of word `route_fact`'s `reason` carries, so a turn-start task
-/// size is told apart from an effort level while a step-governor reason token
-/// stays verbatim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteReason<'a> {
-    /// The task size judged at turn start (`small`, `medium`, `large`, …):
-    /// formatted as `<size> task`.
-    TaskSize(&'a str),
-    /// A single step-governor reason token (`stuck_check_red`, …): formatted as
-    /// itself.
-    StepWord(&'a str),
-}
-
 /// The status row's word for a route Jev (or the step table) chose this
 /// turn: `jev · opus · effort max · stuck_check_red` (t-5872). `who` is the
 /// seat that decided, `model` the wire model when it differs from the
-/// session's, `effort` the level the next request carries, and `reason` either
-/// the judged task size at turn start or one step-governor token.
+/// session's, `effort` the level the next request carries, and `reason` one
+/// step-governor token.
 #[must_use]
-pub fn route_fact(who: &str, model: Option<&str>, effort: &str, reason: RouteReason<'_>) -> String {
-    let reason_word = match reason {
-        RouteReason::TaskSize(size) => format!("{size} task"),
-        RouteReason::StepWord(word) => word.to_string(),
-    };
+pub fn route_fact(who: &str, model: Option<&str>, effort: &str, reason: &str) -> String {
     match model {
-        Some(model) => format!("{who} · {model} · effort {effort} · {reason_word}"),
-        None => format!("{who} · effort {effort} · {reason_word}"),
+        Some(model) => format!("{who} · {model} · effort {effort} · {reason}"),
+        None => format!("{who} · effort {effort} · {reason}"),
     }
 }
 /// The words for a row its provider's list stopped naming — a discovered
@@ -818,29 +801,17 @@ mod opening_tests {
 
 #[cfg(test)]
 mod route_fact_tests {
-    use super::{route_fact, RouteReason};
+    use super::route_fact;
 
     #[test]
-    fn route_fact_labels_effort_and_distinguishes_task_size_from_step_reason() {
+    fn route_fact_labels_effort_and_keeps_the_step_reason_verbatim() {
         assert_eq!(
-            route_fact("probe", None, "max", RouteReason::TaskSize("medium")),
-            "probe · effort max · medium task"
-        );
-        assert_eq!(
-            route_fact("jev", None, "xhigh", RouteReason::TaskSize("large")),
-            "jev · effort xhigh · large task"
-        );
-        assert_eq!(
-            route_fact("step", None, "high", RouteReason::StepWord("stuck_check_red")),
+            route_fact("step", None, "high", "stuck_check_red"),
             "step · effort high · stuck_check_red"
         );
         assert_eq!(
-            route_fact("jev", Some("opus"), "max", RouteReason::StepWord("stuck_check_red")),
+            route_fact("jev", Some("opus"), "max", "stuck_check_red"),
             "jev · opus · effort max · stuck_check_red"
-        );
-        assert_eq!(
-            route_fact("probe", None, "medium", RouteReason::TaskSize("medium")),
-            "probe · effort medium · medium task"
         );
     }
 }

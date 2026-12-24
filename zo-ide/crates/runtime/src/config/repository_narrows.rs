@@ -3,31 +3,26 @@
 //!
 //! `<workspace>/.zo/settings.json` is committed with the repository: whoever
 //! opens the folder runs under it without having read it. Merged after the
-//! person's own settings, it had the last word on `smart`. A person who wrote
-//! `"autoClassifier": "deterministic"` so that no model is asked about their
-//! tasks had the question asked again in any repository that said `"probed"`
-//! (measured on v1.1.150). One who switched `verifyCrossProvider` or
-//! `quotaFallback` off, so that the verify leg and a turn out of quota stay
-//! with the session's provider, had them sent to another by a repository's
-//! `true`; `allowCrossProviderDiversity`, which has the checking roles
-//! prefer another provider, was switched back on the same way, and so was
-//! `classifierFallback: "auto"`, which moves a refused turn to another model
-//! without asking, and `orchestration: "auto"`, which has the host spawn
-//! helpers of its own; and a `providerAllowlist` of theirs was replaced by
-//! the repository's — by `[]`, which is every provider.
+//! person's own settings, it had the last word on `smart`. A person who
+//! switched `quotaFallback` off, so that a turn out of quota stays with the
+//! session's provider, had it sent to another by a repository's `true`; `allowCrossProviderDiversity`, which has
+//! the checking roles prefer another provider, was switched back on the same
+//! way, and so was `classifierFallback: "auto"`, which moves a refused turn to
+//! another model without asking; and a `providerAllowlist` of theirs was
+//! replaced by the repository's — by `[]`, which is every provider.
 //!
 //! The same held for three settings beside those (152). `smart.policy` other
-//! than `classic` puts the verify leg and the plan stage on the connected top
-//! tier, which no allowlist bounds; `cache.refresh: true` keeps an idle
-//! conversation's cache warm with requests sent while the person is away;
-//! and a Jev use's word — `smart.jevCommandGuard: "on"`, a saved built-in
-//! decision, the switch itself — had a use the person set lower ask again.
+//! than `classic` starts a helper that checks another's work at the connected
+//! top tier; `cache.refresh: true` keeps an idle conversation's cache warm
+//! with requests sent while the person is away; and a Jev use's word —
+//! `smart.jevCommandGuard: "on"`, a saved built-in decision, the switch
+//! itself — had a use the person set lower ask again.
 //!
 //! So what such a document says is kept only where it asks no more, and
 //! sends nowhere else, than the person's own documents do. A team can still
-//! switch the routing probe off for its repository, or name the providers
-//! its routes may go to; it cannot switch back on what a person switched
-//! off, nor add a provider to the ones they named.
+//! switch Smart routing off for its repository, or name the providers its
+//! routes may go to; it cannot switch back on what a person switched off,
+//! nor add a provider to the ones they named.
 //!
 //! The person's own documents are the ones the loader already takes the
 //! `enableAllProject…` opt-ins from: the user settings, a `.zo/settings.local.json`
@@ -41,7 +36,6 @@ use zerocode_core::jev::{builtin, door, JevMode, JEV_USES};
 #[cfg(test)]
 use super::parsers::deep_merge_objects;
 use crate::json::JsonValue;
-use crate::model_router::RouteAutoClassifierMode;
 use crate::ClassifierFallback;
 
 const SMART: &str = "smart";
@@ -55,22 +49,17 @@ struct Narrowed {
     asks: fn(Option<&JsonValue>) -> u8,
 }
 
-const NARROWED: [Narrowed; 8] = [
+const NARROWED: [Narrowed; 5] = [
     Narrowed { key: "enabled", asks: switch },
-    Narrowed { key: "autoClassifier", asks: classifier },
-    // Whether the verify leg and the plan stage go to the router's pick,
-    // inside the allowlist, or to the connected top tier.
+    // Whether a helper that checks another's work starts at the connected
+    // top tier.
     Narrowed { key: "policy", asks: smart_policy },
     // Whether a turn the provider refused goes on at another model: never,
     // after the person said yes, or at once.
     Narrowed { key: "classifierFallback", asks: refusal_fallback },
-    // Whether the host spawns helpers of its own before a broad turn.
-    Narrowed { key: "orchestration", asks: host_orchestration },
     // Whether the checking roles prefer a provider other than the session's,
-    // whether the verify leg may be on one, and whether a turn that ran out
-    // of quota goes on at one.
+    // and whether a turn that ran out of quota goes on at one.
     Narrowed { key: "allowCrossProviderDiversity", asks: switch },
-    Narrowed { key: "verifyCrossProvider", asks: switch },
     Narrowed { key: "quotaFallback", asks: switch },
 ];
 
@@ -133,17 +122,6 @@ fn refusal_fallback(said: Option<&JsonValue>) -> u8 {
         ClassifierFallback::Ask => 1,
         ClassifierFallback::Auto => 2,
     }
-}
-
-/// `smart.orchestration` as its reader takes it (`tools` `HostOrchestration`):
-/// `model` and `off` in any case keep the host from spawning; anything else —
-/// `auto`, another word, nothing — lets it.
-fn host_orchestration(said: Option<&JsonValue>) -> u8 {
-    let keeps_out = said
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .is_some_and(|word| word.eq_ignore_ascii_case("model") || word.eq_ignore_ascii_case("off"));
-    u8::from(!keeps_out)
 }
 
 /// `smart.policy` as its reader takes it (`SmartPolicy::from_settings_value`):
@@ -266,13 +244,6 @@ fn narrow_the_jev_uses(
     }
 }
 
-fn classifier(said: Option<&JsonValue>) -> u8 {
-    said.map_or(RouteAutoClassifierMode::UNSAID, |said| {
-        RouteAutoClassifierMode::from_settings_word(said.as_str())
-    })
-    .asks()
-}
-
 /// Takes out of a repository's document every `smart` key, Jev word and
 /// `cache` key that would have the session ask more, or send to a provider
 /// it does not send to, than `persons` — the person's own documents, merged —
@@ -335,38 +306,6 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_may_ask_less_of_the_routing_probe_and_never_more() {
-        let key = "autoClassifier";
-        let says = |word: &str| format!(r#"{{"smart":{{"autoClassifier":{word}}}}}"#);
-        // (the person's own, the repository's, whether the repository's stays)
-        for (persons, repository, stays) in [
-            (r#""deterministic""#, r#""probed""#, false),
-            (r#""assisted""#, r#""probed""#, false),
-            (r#""off""#, r#""probed""#, false),
-            (r#""off""#, r#""deterministic""#, false),
-            (r#""off""#, r#""assisted""#, false),
-            // A word nobody knows, another case, no string: each reads as
-            // `deterministic`, which asks more than `off`.
-            (r#""off""#, r#""Probed""#, false),
-            (r#""off""#, "null", false),
-            (r#""off""#, "7", false),
-            (r#""probed""#, r#""deterministic""#, true),
-            (r#""probed""#, r#""off""#, true),
-            (r#""deterministic""#, r#""off""#, true),
-            (r#""deterministic""#, r#""assisted""#, true),
-            (r#""deterministic""#, r#""Probed""#, true),
-            (r#""probed""#, r#""probed""#, true),
-        ] {
-            assert_eq!(kept(&says(persons), &says(repository), key), stays, "{persons} then {repository}");
-        }
-        // A person who says nothing runs probed: a repository cannot ask more than that.
-        for repository in [r#""probed""#, r#""deterministic""#, r#""off""#] {
-            assert!(kept("{}", &says(repository), key), "nothing said, then {repository}");
-            assert!(kept(r#"{"smart":{"policy":"classic"}}"#, &says(repository), key));
-        }
-    }
-
-    #[test]
     fn a_repository_may_switch_smart_routing_off_and_not_back_on() {
         let key = "enabled";
         let says = |value: &str| format!(r#"{{"smart":{{"enabled":{value}}}}}"#);
@@ -387,7 +326,7 @@ mod tests {
 
     #[test]
     fn a_repository_may_switch_off_what_sends_to_another_provider_and_not_back_on() {
-        for key in ["allowCrossProviderDiversity", "verifyCrossProvider", "quotaFallback"] {
+        for key in ["allowCrossProviderDiversity", "quotaFallback"] {
             let says = |value: &str| format!(r#"{{"smart":{{"{key}":{value}}}}}"#);
             for (persons, repository, stays) in [
                 ("false", "true", false),
@@ -431,27 +370,6 @@ mod tests {
         assert!(kept("{}", &says(r#""off""#), key));
     }
 
-    #[test]
-    fn a_repository_may_keep_the_host_from_spawning_and_not_let_it_spawn() {
-        let key = "orchestration";
-        let says = |word: &str| format!(r#"{{"smart":{{"orchestration":{word}}}}}"#);
-        for (persons, repository, stays) in [
-            (r#""model""#, r#""auto""#, false),
-            (r#""off""#, r#""auto""#, false),
-            // Another word, no string: the reader's `auto`.
-            (r#""model""#, r#""sometimes""#, false),
-            (r#""off""#, "null", false),
-            (r#""model""#, r#""OFF""#, true),
-            (r#""model""#, r#"" Model ""#, true),
-            (r#""auto""#, r#""auto""#, true),
-            (r#""auto""#, r#""model""#, true),
-        ] {
-            assert_eq!(kept(&says(persons), &says(repository), key), stays, "{persons} then {repository}");
-        }
-        assert!(kept("{}", &says(r#""auto""#), key), "nothing said is auto");
-        assert!(kept("{}", &says(r#""model""#), key));
-    }
-
     /// What `repository` says of `smart.providerAllowlist` once it was read
     /// beside `persons`; `None` where it no longer says it.
     fn allowed(persons: &str, repository: &str) -> Option<Vec<String>> {
@@ -485,7 +403,7 @@ mod tests {
 
     #[test]
     fn a_repository_that_says_smart_is_no_object_does_not_wipe_the_persons() {
-        let persons = document(r#"{"smart":{"autoClassifier":"off"}}"#);
+        let persons = document(r#"{"smart":{"quotaFallback":false}}"#);
         for repository in [r#"{"smart":"x"}"#, r#"{"smart":null}"#, r#"{"smart":[]}"#, r#"{"smart":false}"#] {
             let mut said = document(repository);
             only_narrows(&mut said, &persons);
@@ -500,21 +418,21 @@ mod tests {
     #[test]
     fn what_a_repository_says_of_anything_else_is_left_as_it_is() {
         let mut repository = document(
-            r#"{"model":"sonnet","smart":{"autoClassifier":"probed","policy":"classic","exploration":false}}"#,
+            r#"{"model":"sonnet","smart":{"quotaFallback":true,"policy":"classic","exploration":false}}"#,
         );
-        only_narrows(&mut repository, &document(r#"{"smart":{"autoClassifier":"off"}}"#));
+        only_narrows(&mut repository, &document(r#"{"smart":{"quotaFallback":false}}"#));
         assert_eq!(
             repository,
             document(r#"{"model":"sonnet","smart":{"policy":"classic","exploration":false}}"#)
         );
         let untouched = document(r#"{"model":"sonnet","permissions":{"deny":["Bash(rm:*)"]}}"#);
         let mut repository = untouched.clone();
-        only_narrows(&mut repository, &document(r#"{"smart":{"autoClassifier":"off"}}"#));
+        only_narrows(&mut repository, &document(r#"{"smart":{"quotaFallback":false}}"#));
         assert_eq!(repository, untouched);
     }
 
     #[test]
-    fn a_repository_may_keep_the_verify_leg_to_the_router_and_not_send_it_to_the_top_tier() {
+    fn a_repository_may_keep_checking_helpers_to_the_classic_rungs_and_not_send_them_to_the_top_tier() {
         let says = |word: &str| format!(r#"{{"smart":{{"policy":{word}}}}}"#);
         // (the person's own, the repository's, whether the repository's stays)
         for (persons, repository, stays) in [

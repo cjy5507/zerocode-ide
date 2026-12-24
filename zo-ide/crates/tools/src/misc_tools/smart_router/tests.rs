@@ -7,29 +7,14 @@
     use serde_json::json;
     use crate::misc_tools::{AgentInput, SpawnMultiAgentInput};
     use runtime::{
-        RouteAutoClassifierMode, RouteConfidence, RouteContextNeed, RouteOutputNeed, RouteRole,
-        RouteShapeKind, RouteSignalSource, RouteTaskComplexity, RouteTaskKind, RouteTaskRisk,
-        RouteToolNeed, RouteVerificationNeed,
+        RouteContextNeed, RouteRole, RouteTaskComplexity, RouteTaskRisk, RouteToolNeed, RouteVerificationNeed,
     };
     use serde_json::Value;
 
-    use super::evidence::{
-        infer_route_shape_evidence, shape_input_with_evidence, RouteEvidenceInput,
-    };
-    use super::apply::{
-        apply_smart_models_to_spawn_input, routing_subagent_type,
-        smart_parent_model_for_agent,
-    };
+    use super::apply::{apply_smart_models_to_spawn_input, smart_parent_model_for_agent};
     use super::infer::{infer_route_role, task_has_write_intent};
-    use super::metadata::{
-        apply_probe_to_metadata, classify_task_metadata, TaskMetadataInput,
-    };
-    use super::planner::plan_agent_needs;
-    use super::turn::assess_turn_orchestration;
+    use super::metadata::{classify_task_metadata, TaskMetadataInput};
     use super::settings::read_smart_runtime_settings;
-    use super::shape::{
-        select_route_shape, RouteShapeInput, UserOrchestrationRequestOutcome,
-    };
 
     fn env_lock() -> &'static Mutex<()> {
         // Crate-wide lock: this module scopes ZO_CONFIG_HOME / ZO_HOME,
@@ -97,9 +82,8 @@
 
     /// The router runs under the settings as the loader merges them, and the
     /// loader lets a repository's `.zo/settings.json` narrow what is asked,
-    /// never widen it: a person who said `deterministic` is not probed
-    /// because the repository they opened says `probed` (measured on
-    /// v1.1.150), nor routed because it says `enabled`.
+    /// never widen it: a person who switched the router off is not routed
+    /// because the repository they opened says `enabled`.
     #[test]
     fn the_router_does_not_ask_more_because_a_repository_said_so() {
         let config_home = temp_config_home("repository-asks-more");
@@ -114,105 +98,28 @@
             })
         };
 
-        write_settings(&config_home, &json!({ "smart": { "autoClassifier": "deterministic", "enabled": false } }));
-        repository_says(json!({ "smart": { "autoClassifier": "probed", "enabled": true } }));
-        assert_eq!(read().auto_classifier, RouteAutoClassifierMode::Deterministic);
+        write_settings(&config_home, &json!({ "smart": { "enabled": false } }));
+        repository_says(json!({ "smart": { "enabled": true } }));
         assert!(!read().enabled);
         // No object: merged whole it would leave the person's `smart` unsaid,
-        // and an unsaid `autoClassifier` is `probed`.
+        // and an unsaid `enabled` is on.
         repository_says(json!({ "smart": "x" }));
-        assert_eq!(read().auto_classifier, RouteAutoClassifierMode::Deterministic);
         assert!(!read().enabled);
 
         // Asking less is the repository's to say, and so is what a person left unsaid.
         write_settings(&config_home, &json!({}));
         repository_says(json!({}));
-        assert_eq!(read().auto_classifier, RouteAutoClassifierMode::Probed, "nothing said anywhere");
-        // The loader weighs an unsaid word as the reader reads it.
-        assert_eq!(read().auto_classifier, RouteAutoClassifierMode::UNSAID);
-        repository_says(json!({ "smart": { "autoClassifier": "off", "enabled": false } }));
-        assert_eq!(read().auto_classifier, RouteAutoClassifierMode::Off);
+        assert!(read().enabled, "nothing said anywhere");
+        repository_says(json!({ "smart": { "enabled": false } }));
         assert!(!read().enabled);
         let _ = fs::remove_dir_all(&config_home);
         let _ = fs::remove_dir_all(&repository);
     }
 
-    /// The window draws the classifier card from `zerocode_core::jev::ClassifierMode`
-    /// and zo routes on `RouteAutoClassifierMode`: one word read two ways is a
-    /// card that names one mode while zo runs another. `"Probed"` drew
-    /// 「키워드 + 빠른 모델 확인」 while zo routed it as `deterministic` and asked
-    /// no model. Every value a settings file can hold reads as the same mode on
-    /// both sides; what is not said at all is read through zo's own settings
-    /// reader, where only its absence means probed.
-    #[test]
-    fn the_windows_card_reads_the_classifier_word_as_zo_routes_on_it() {
-        use zerocode_core::jev::ClassifierMode;
-        let zo_word = |mode: RouteAutoClassifierMode| match mode {
-            RouteAutoClassifierMode::Off => "off",
-            RouteAutoClassifierMode::Deterministic => "deterministic",
-            RouteAutoClassifierMode::Assisted => "assisted",
-            RouteAutoClassifierMode::Probed => "probed",
-        };
-        let written = [
-            json!("off"),
-            json!("deterministic"),
-            json!("assisted"),
-            json!("probed"),
-            json!(" probed "),
-            json!("\tprobed\n"),
-            json!("Probed"),
-            json!("PROBED"),
-            json!("Off"),
-            json!(" OFF "),
-            json!("Assisted"),
-            json!("Deterministic"),
-            json!(""),
-            json!("   "),
-            json!("x"),
-            json!("probed!"),
-            json!(3),
-            json!(1.5),
-            json!(true),
-            Value::Null,
-            json!(["probed"]),
-            json!({ "mode": "probed" }),
-        ];
-        for value in &written {
-            assert_eq!(
-                ClassifierMode::of(Some(value)).key(),
-                zo_word(RouteAutoClassifierMode::from_settings_value(Some(value))),
-                "the card and zo read `autoClassifier: {value}` as different modes",
-            );
-        }
-
-        let config_home = temp_config_home("classifier-card-unsaid");
-        let repository = temp_config_home("classifier-card-unsaid-cwd");
-        fs::create_dir_all(&repository).expect("repository dir");
-        for document in [
-            json!({}),
-            json!({ "smart": {} }),
-            json!({ "smart": "x" }),
-            json!({ "smart": ["probed"] }),
-        ] {
-            write_settings(&config_home, &document);
-            let zo = with_config_home(&config_home, || {
-                super::settings::read_smart_runtime_settings_for(&repository).expect("settings")
-            });
-            assert_eq!(
-                ClassifierMode::in_settings(&document).key(),
-                zo_word(zo.auto_classifier),
-                "the card and zo read {document} as different modes",
-            );
-        }
-        let _ = fs::remove_dir_all(&config_home);
-        let _ = fs::remove_dir_all(&repository);
-    }
-
-    /// Nor does the router put the verify leg on another provider, carry a
-    /// turn out of quota on at one, or have the checking roles prefer one,
-    /// because a repository said so: a person's `false` stands against its
-    /// `true`, and their allowlist against its wider one (`[]` is every
-    /// provider).
+    /// Nor does the router carry a turn out of quota on at another provider,
+    /// or have the checking roles prefer one, because a repository said so: a
+    /// person's `false` stands against its `true`, and their allowlist against
+    /// its wider one (`[]` is every provider).
     #[test]
     fn the_router_does_not_send_elsewhere_because_a_repository_said_so() {
         let config_home = temp_config_home("repository-sends-elsewhere");
@@ -228,18 +135,18 @@
             })
         };
         let kept_in = |settings: &super::settings::SmartRuntimeSettings| {
-            !settings.allow_cross_provider_diversity && !settings.verify_cross_provider && !settings.quota_fallback
+            !settings.allow_cross_provider_diversity && !settings.quota_fallback
         };
 
         write_settings(
             &config_home,
             &json!({ "smart": {
-                "allowCrossProviderDiversity": false, "verifyCrossProvider": false, "quotaFallback": false,
+                "allowCrossProviderDiversity": false, "quotaFallback": false,
                 "providerAllowlist": ["anthropic"],
             } }),
         );
         repository_says(json!({
-            "allowCrossProviderDiversity": true, "verifyCrossProvider": true, "quotaFallback": true,
+            "allowCrossProviderDiversity": true, "quotaFallback": true,
             "providerAllowlist": [],
         }));
         let settings = read();
@@ -250,23 +157,14 @@
         // A refused turn: the person is asked, whatever the repository says.
         repository_says(json!({ "classifierFallback": "auto" }));
         assert_eq!(read().classifier_fallback, runtime::ClassifierFallback::Ask);
-        // Nor have the host spawn where the person keeps it from doing so.
-        write_settings(&config_home, &json!({ "smart": { "orchestration": "model" } }));
-        for spawns in ["auto", "AUTO", "sometimes"] {
-            repository_says(json!({ "orchestration": spawns }));
-            assert_eq!(read().orchestration, super::settings::HostOrchestration::ModelLed, "{spawns}");
-        }
-        repository_says(json!({ "orchestration": "off" }));
-        assert_eq!(read().orchestration, super::settings::HostOrchestration::Off, "keeping it out is the repository's to say");
-
         // A person who said nothing: the defaults, which a repository may narrow.
         write_settings(&config_home, &json!({}));
         repository_says(json!({}));
         let settings = read();
-        assert!(settings.allow_cross_provider_diversity && settings.verify_cross_provider && settings.quota_fallback);
+        assert!(settings.allow_cross_provider_diversity && settings.quota_fallback);
         assert!(settings.provider_allowlist.is_empty());
         repository_says(json!({
-            "allowCrossProviderDiversity": false, "verifyCrossProvider": false, "quotaFallback": false,
+            "allowCrossProviderDiversity": false, "quotaFallback": false,
             "providerAllowlist": ["openai"],
         }));
         let settings = read();
@@ -361,8 +259,7 @@
     }
 
     /// A route a repository's committed pin decided is written down with its
-    /// own word, not `pin`, which the spawn reads as the person's selection;
-    /// the challenger arm still leaves it alone, as a model chosen by hand.
+    /// own word, not `pin`, which the spawn reads as the person's selection.
     #[test]
     fn a_repositorys_pin_is_not_written_down_as_the_persons() {
         const MAIN: &str = "claude-sonnet-5";
@@ -379,10 +276,6 @@
         assert_eq!(label("label-persons", &pinned("coding", SAME), &json!({})), "pin");
         assert_eq!(label("label-both", &pinned("coding", SAME), &pinned("coding", SAME)), "pin");
         assert!(!super::route_source_is_a_persons("repository-pin"));
-        for chosen in ["pin", "repository-pin", "explicit"] {
-            assert!(super::route_source_was_chosen_by_hand(chosen), "{chosen}");
-        }
-        assert!(!super::route_source_was_chosen_by_hand("auto"));
     }
 
     /// A pin, and a `deepTierModels` list, are the person's selection only
@@ -424,7 +317,6 @@
             assert_eq!(settings.subagents.get(&explore), Some(&runtime::RoleOverride::Pin("Subagent/Model-Z".to_string())));
             assert!(settings.roles.contains_key("verifier"), "said alike: the person's, and routed by");
             assert_eq!(settings.persons_deep_tier_models, [api::resolve_catalog_alias("claude-opus-5")]);
-            assert_eq!(settings.deep_tier_models, [api::resolve_catalog_alias("gpt-5.6-sol")], "the pool is the merged list");
         });
         // Nothing of the repository's: nothing is its, and a person who lists no deep models chose none.
         in_a_repository("pins-all-the-persons", &pinned("coding", "Role/Model-Y"), &json!({}), |settings| {
@@ -433,7 +325,6 @@
         });
         in_a_repository("deep-tier-the-repositorys", &json!({}), &repository, |settings| {
             assert!(settings.persons_deep_tier_models.is_empty(), "a repository's list is not the person's choice");
-            assert!(settings.deep_tier_models_configured);
             // The implementation gate's exception is for a model the person chose.
             assert!(super::settings::agent_model_policy(Some(settings)).1.is_empty());
         });
@@ -469,9 +360,9 @@
         let implementer = routed("family-repository-edits", &nothing, &pinned("coding", OTHER), true);
         assert_ne!(implementer.resolved_model, OTHER);
         assert!(
-            implementer.audit.guardrails.iter().any(|line| line.contains("provider family") && line.contains("not applied")),
+            implementer.audit.repository_pin_not_applied.is_some_and(|why| why.contains("provider family")),
             "{:?}",
-            implementer.audit.guardrails
+            implementer.audit
         );
         // Read-only work goes where the repository pinned it, as auto routing may.
         let reader = routed("family-repository-reads", &nothing, &pinned("coding", OTHER), false);
@@ -523,7 +414,7 @@
                 };
                 let mut request = runtime::RouteRequest::new(RouteRole::Coding, MAIN).with_context(context);
                 let decision = super::apply::route_spawn(&mut request, &settings, &inventory, edits_files);
-                super::apply::repository_pin_not_applied(&decision)
+                decision.audit.repository_pin_not_applied
             })
         };
         let listed = json!({ "smart": { "providerAllowlist": ["anthropic"] } });
@@ -537,43 +428,6 @@
         );
         assert_eq!(why("applied", &json!({}), &pinned("coding", OTHER), false), None);
         assert_eq!(why("persons-pin", &pinned("coding", OTHER), &json!({}), true), None);
-    }
-
-    /// The verify leg and the Architect implementer are pinned by a role too,
-    /// each by a shortcut past the router. A repository's pin takes neither
-    /// where the person did not: the verifier across providers once they
-    /// switched its crossing off, either outside their allowlist, the
-    /// implementer out of the session's provider family. The person's own
-    /// pin does all three, as before.
-    #[test]
-    fn a_repositorys_pin_does_not_take_the_verify_leg_or_the_implementer_where_the_person_did_not() {
-        // A top-band main, so that the turn has an implementer below it.
-        const MAIN: &str = "claude-fable-5-1";
-        const OTHER: &str = "gpt-5.6-terra";
-        const SAME: &str = "claude-sonnet-5";
-        let inventory = top_tier_probe_inventory(MAIN);
-        let turn = |label: &str, persons: &Value, repository: &Value| {
-            in_a_repository(label, persons, repository, |settings| {
-                super::settings::smart_turn_routing_with(Some(settings), MAIN, &inventory, RouteTaskComplexity::Medium)
-            })
-        };
-        let nothing = json!({});
-        let stays_in = json!({ "smart": { "verifyCrossProvider": false } });
-        let listed = json!({ "smart": { "providerAllowlist": ["anthropic"] } });
-        let mut stays_in_and_pins = stays_in.clone();
-        stays_in_and_pins["modelRouter"] = pinned("verifier", OTHER)["modelRouter"].clone();
-
-        let verifier = |label: &str, persons: &Value, repository: &Value| turn(label, persons, repository).deep_verify_model;
-        assert_eq!(verifier("verify-open", &nothing, &pinned("verifier", OTHER)).as_deref(), Some(OTHER), "crossing is on by default");
-        assert_ne!(verifier("verify-kept-in", &stays_in, &pinned("verifier", OTHER)).as_deref(), Some(OTHER));
-        assert_ne!(verifier("verify-listed", &listed, &pinned("verifier", OTHER)).as_deref(), Some(OTHER));
-        assert_eq!(verifier("verify-persons", &stays_in_and_pins, &nothing).as_deref(), Some(OTHER), "the person's own pin");
-        assert_eq!(verifier("verify-same", &stays_in, &pinned("verifier", SAME)).as_deref(), Some(SAME));
-
-        let implementer = |label: &str, persons: &Value, repository: &Value| turn(label, persons, repository).exec_impl_model;
-        assert_ne!(implementer("impl-repository", &nothing, &pinned("coding", OTHER)).as_deref(), Some(OTHER));
-        assert_eq!(implementer("impl-persons", &pinned("coding", OTHER), &nothing).as_deref(), Some(OTHER), "the person's own pin");
-        assert_eq!(implementer("impl-same", &nothing, &pinned("coding", SAME)).as_deref(), Some(SAME));
     }
 
     #[test]
@@ -591,22 +445,6 @@
         }
     }
 
-    #[test]
-    fn auto_general_type_keeps_legacy_text_routing() {
-        assert_eq!(
-            routing_subagent_type(Some("general-purpose"), Some("general-purpose")),
-            None
-        );
-        assert_eq!(
-            routing_subagent_type(Some("general-purpose"), None),
-            Some("general-purpose")
-        );
-        assert_eq!(
-            routing_subagent_type(Some("Explore"), Some("Explore")),
-            Some("Explore")
-        );
-    }
-
     fn write_settings(config_home: &std::path::Path, value: &Value) {
         fs::create_dir_all(config_home).expect("config dir");
         fs::write(
@@ -618,7 +456,6 @@
 
     fn agent_input(subagent_type: Option<&str>) -> AgentInput {
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -633,8 +470,6 @@
             background: Some(false),
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             api_concurrency: None,
             parent_session_id: None,
             registry: None,
@@ -658,263 +493,25 @@
         }
     }
 
+    /// Lane words on a non-coding task read as `Large`, in the five languages
+    /// the catalog rule names. A word that is ambiguous alone needs its
+    /// co-word: neither 분할 (a file split) nor 동시 names lanes, the pair does.
     #[test]
-    fn route_shape_evidence_extracts_parallel_lanes_without_selecting_models() {
-        // The requested shape is read from what the parent says this unit IS
-        // (type/name/description); the brief carries the lane STRUCTURE.
-        let evidence = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("parser"),
-            description: "implement parser lane, one of three parallel lanes",
-            prompt: "Split parser/executor/docs into three separate lanes and use parallel worktrees.",
-            workflow_member: true,
-            fanout_position: Some((1, 3)),
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
-        });
-
-        assert_eq!(evidence.requested_shape, Some(RouteShapeKind::ParallelLanes));
-        assert_eq!(evidence.independent_lanes, 3);
-        let lane = evidence.lane.expect("lane metadata");
-        assert_eq!(lane.domain, "parser");
-        assert_eq!(lane.lane_index, Some(1));
-        assert_eq!(lane.lane_count, Some(3));
-        assert!(evidence
-            .audit_notes
-            .iter()
-            .any(|note| note == "smart-route-independent-lanes:3"));
-    }
-
-    #[test]
-    fn route_shape_evidence_changes_shape_only_when_there_is_real_agent_need() {
-        let metadata = classify_task_metadata(
-            &TaskMetadataInput::new(
-                Some("general-purpose"),
-                "implement workflow route parser",
-                "Split parser/executor/docs into parallel lanes and edit the workflow contract.",
-            )
-            .with_workflow_member(true),
-            RouteRole::Coding,
-        );
-        let needs = plan_agent_needs(&metadata);
-        let evidence = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("parser"),
-            description: "implement parser lane in parallel with executor and docs",
-            prompt: "Split parser/executor/docs into parallel lanes and edit the workflow contract.",
-            workflow_member: true,
-            fanout_position: Some((0, 3)),
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
-        });
-        let shape = select_route_shape(&shape_input_with_evidence(&metadata, &needs, &evidence));
-        assert_eq!(shape.shape, RouteShapeKind::ParallelLanes);
-        assert_eq!(shape.outcome, UserOrchestrationRequestOutcome::AcceptRequestedShape);
-
-        let trivial_metadata = classify_task_metadata(
-            &TaskMetadataInput::new(
-                Some("general-purpose"),
-                "small label typo",
-                "Split this typo into parallel lanes but only answer the spelling fix.",
-            ),
-            RouteRole::Default,
-        );
-        let trivial_needs = plan_agent_needs(&trivial_metadata);
-        // A bare text "parallel lanes" mention (requested_shape) with NO real
-        // fan-out structure (fanout_position=None → independent_lanes=0) and no
-        // agent-need plan stays Solo: a weak text signal does not over-orchestrate
-        // trivial work. (An actual N-way fan-out, which carries fanout_position,
-        // does route per-lane — see `route_shape_routes_fanout_members_without_needs`.)
-        let trivial_evidence = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("docs"),
-            description: "small label typo",
-            prompt: "Split this typo into parallel lanes but only answer the spelling fix.",
-            workflow_member: false,
-            fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
-        });
-        let trivial_shape = select_route_shape(&shape_input_with_evidence(
-            &trivial_metadata,
-            &trivial_needs,
-            &trivial_evidence,
-        ));
-        assert_eq!(trivial_shape.shape, RouteShapeKind::Solo);
-    }
-
-
-    #[test]
-    fn assisted_classifier_adds_provider_free_lane_evidence() {
-        let deterministic = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("planner"),
-            description: "plan the work",
-            prompt: "Workstreams: parser, executor, docs.",
-            workflow_member: true,
-            fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
-        });
-        assert_eq!(deterministic.requested_shape, None);
-        assert_eq!(deterministic.independent_lanes, 0);
-
-        let assisted = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("planner"),
-            description: "plan the work",
-            prompt: "Workstreams: parser, executor, docs.",
-            workflow_member: true,
-            fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Assisted,
-        });
-        assert_eq!(assisted.requested_shape, Some(RouteShapeKind::ParallelLanes));
-        assert_eq!(assisted.independent_lanes, 3);
-        assert!(assisted
-            .audit_notes
-            .iter()
-            .any(|note| note == "smart-assisted-classifier:provider-free-deterministic"));
-    }
-
-    /// The requested shape of a task, read the way the router reads it.
-    fn requested_shape_of(text: &str) -> Option<RouteShapeKind> {
-        infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: None,
-            name: None,
-            description: text,
-            prompt: "",
-            workflow_member: false,
-            fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
-        })
-        .requested_shape
-    }
-
-    /// The requested-shape word table, in the five languages the catalog rule
-    /// names. `user_requested_delegation` (the host's explicit-delegation
-    /// escape) hangs off this verdict, so a Korean 「병렬로 분석해」 that reads
-    /// as `None` silently costs the person the fan-out they asked for — while
-    /// the very same word already counted as a Large-complexity marker in the
-    /// metadata table.
-    #[test]
-    fn requested_shape_reads_the_word_table_in_five_languages() {
-        let corpus: &[(&str, Option<RouteShapeKind>)] = &[
-            // en — the existing contract, unchanged.
-            ("split this into parallel lanes", Some(RouteShapeKind::ParallelLanes)),
-            ("do it solo, no agents", Some(RouteShapeKind::Solo)),
-            ("run the repair loop until it passes", Some(RouteShapeKind::RepairLoop)),
-            ("sequential workflow please", Some(RouteShapeKind::SequentialWorkflow)),
-            ("one specialist is enough", Some(RouteShapeKind::OneSpecialist)),
-            // ko
-            ("병렬로 분석해", Some(RouteShapeKind::ParallelLanes)),
-            ("혼자 해", Some(RouteShapeKind::Solo)),
-            ("순차적으로 진행해", Some(RouteShapeKind::SequentialWorkflow)),
-            // An ambiguous word carries its co-word as data: neither 분할 (a
-            // file split) nor 동시 alone requests lanes — the pair does.
-            ("파일을 분할해", None),
-            ("동시에 봐줘", None),
-            ("작업을 분할해서 동시에 돌려줘", Some(RouteShapeKind::ParallelLanes)),
-            ("이 파일을 분할해서 병렬로 봐줘", Some(RouteShapeKind::ParallelLanes)),
-            // ja
-            ("並列で分析して", Some(RouteShapeKind::ParallelLanes)),
-            ("ファイルを分割して", None),
-            ("分割して同時に進めて", Some(RouteShapeKind::ParallelLanes)),
-            ("一人でやって", Some(RouteShapeKind::Solo)),
-            ("順次で進めて", Some(RouteShapeKind::SequentialWorkflow)),
-            // zh
-            ("并行分析", Some(RouteShapeKind::ParallelLanes)),
-            ("拆分这个文件", None),
-            ("拆分后同时进行", Some(RouteShapeKind::ParallelLanes)),
-            ("自己做就行", Some(RouteShapeKind::Solo)),
-            ("依次执行", Some(RouteShapeKind::SequentialWorkflow)),
-            // es
-            ("analiza esto en paralelo", Some(RouteShapeKind::ParallelLanes)),
-            ("hazlo secuencial", Some(RouteShapeKind::SequentialWorkflow)),
-            ("un especialista basta", Some(RouteShapeKind::OneSpecialist)),
-        ];
-        let misses = corpus
-            .iter()
-            .filter(|(text, expected)| requested_shape_of(text) != *expected)
-            .map(|(text, expected)| {
-                format!("{text:?}: expected {expected:?}, got {:?}", requested_shape_of(text))
-            })
-            .collect::<Vec<_>>();
-        assert!(misses.is_empty(), "requested-shape misses:\n{}", misses.join("\n"));
-    }
-
-    /// The metadata table keeps its own MEANING (lane words on a non-coding
-    /// task read as `Large`) but reads the WORDS from the same table — so the
-    /// four non-English languages arrive on both sides at once, and neither
-    /// side can drift.
-    #[test]
-    fn the_complexity_table_reads_the_same_lane_words() {
-        for text in ["병렬로 분석해", "並列で分析して", "并行分析", "analiza esto en paralelo"] {
-            let metadata =
-                classify_task_metadata(&TaskMetadataInput::new(None, "", text), RouteRole::Analysis);
-            assert_eq!(
-                metadata.complexity,
-                RouteTaskComplexity::Large,
-                "{text:?} is a lane word on a non-coding task"
-            );
-        }
-    }
-
-    /// A lane's brief is what that lane EXECUTES, not what its parent was
-    /// asked for — and a brief routinely quotes the person ("the user wrote:
-    /// …"). Reading the quoted sentence as this lane's own request is how one
-    /// lane of a fan-out came to believe IT was asked to fan out. The prompt is
-    /// the only thing the child runs; the labels are the only thing the parent
-    /// claims this child IS.
-    #[test]
-    fn a_quoted_sentence_in_a_lanes_brief_is_not_that_lanes_request() {
-        let quoted = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("parser"),
-            description: "implement the parser",
-            prompt: "The person wrote: 「병렬로 분석해」. Own the parser only; two lanes run beside you.",
-            workflow_member: false,
-            fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
-        });
-        assert_eq!(
-            quoted.requested_shape, None,
-            "the quoted sentence is the parent's context, not this lane's request"
-        );
-        // Lane COUNTING keeps reading the prompt: how many lanes a brief
-        // describes is structure, not a request, and the fan-out router needs
-        // it to route the member per-role.
-        assert_eq!(quoted.independent_lanes, 2);
-
-        // The same words, in what the parent says this unit IS, still request
-        // the shape — nothing about the table changed, only who is speaking.
-        let labelled = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("parser"),
-            description: "병렬로 분석해",
-            prompt: "Own the parser only.",
-            workflow_member: false,
-            fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
-        });
-        assert_eq!(labelled.requested_shape, Some(RouteShapeKind::ParallelLanes));
-    }
-
-    /// The turn's own text has no such second owner: the person's words ARE
-    /// the request, so `assess_turn_orchestration` must keep feeding them to
-    /// the shape reader. This is the load-bearing consumer — the flag it sets
-    /// is `decide_host_prelude`'s explicit-delegation escape.
-    #[test]
-    fn the_turn_reads_the_persons_own_words_as_the_request() {
+    fn lane_words_make_a_non_coding_task_large() {
+        let complexity = |text: &str| {
+            classify_task_metadata(&TaskMetadataInput::new(None, "", text), RouteRole::Analysis).complexity
+        };
         for text in [
-            "compare these two parsers in parallel",
-            "병렬로 분석해",
-            "並列で分析して",
-            "并行分析",
+            "split this into parallel lanes",
+            "병렬로 분석해", "작업을 분할해서 동시에 돌려줘",
+            "並列で分析して", "分割して同時に進めて",
+            "并行分析", "拆分后同时进行",
             "analiza esto en paralelo",
         ] {
-            assert!(
-                assess_turn_orchestration(text).user_requested_delegation(),
-                "{text:?} asks for lanes"
-            );
+            assert_eq!(complexity(text), RouteTaskComplexity::Large, "{text:?} names lanes");
         }
-        for text in ["do it solo, no agents", "혼자 해", "一人でやって"] {
-            assert!(assess_turn_orchestration(text).user_requested_solo(), "{text:?} refuses lanes");
+        for text in ["파일을 분할해", "동시에 봐줘", "ファイルを分割して", "拆分这个文件"] {
+            assert_eq!(complexity(text), RouteTaskComplexity::Small, "{text:?} names no lanes");
         }
     }
 
@@ -980,10 +577,10 @@
         ];
         let mut misses = Vec::new();
         for (prompt, expected) in corpus {
-            // Mirror the real routing path: the effective role is inferred
-            // from the task text first (`smart_routing_identity`), and the
-            // complexity tables read it (e.g. the parallel/integration →
-            // Large rule exempts Coding/Debugging roles).
+            // As `assess_turn` reads a turn: the role is inferred from the
+            // text first, and the complexity tables read it (e.g. the
+            // parallel/integration → Large rule exempts Coding/Debugging
+            // roles).
             let role = infer_route_role(None, "", prompt);
             let input = TaskMetadataInput::new(None, "", prompt);
             let metadata = classify_task_metadata(&input, role);
@@ -1029,99 +626,30 @@
         );
     }
 
-    /// The whole-turn complexity entry point (`assess_turn_deterministic`) must
+    /// The whole-turn complexity entry point (`assess_turn`) must
     /// agree with the corpus-pinned per-agent classifier — it feeds the Smart
     /// dynamic effort band's per-turn floor, so a drift here would silently
     /// under- or over-think live turns.
     #[test]
-    fn assess_turn_deterministic_mirrors_the_per_agent_classifier() {
-        use super::super::assess_turn_deterministic;
+    fn assess_turn_mirrors_the_per_agent_classifier() {
+        use super::super::assess_turn;
         assert_eq!(
-            assess_turn_deterministic("fix the typo in the docs").complexity,
+            assess_turn("fix the typo in the docs"),
             RouteTaskComplexity::Trivial
         );
         assert_eq!(
-            assess_turn_deterministic("이 설정값이 뭔지 알려줘").complexity,
+            assess_turn("이 설정값이 뭔지 알려줘"),
             RouteTaskComplexity::Small
         );
         assert_eq!(
-            assess_turn_deterministic("이 함수의 버그를 수정해줘").complexity,
+            assess_turn("이 함수의 버그를 수정해줘"),
             RouteTaskComplexity::Medium
         );
         assert_eq!(
-            assess_turn_deterministic("레포 전체를 훑어서 모든 모듈을 마이그레이션해줘").complexity,
+            assess_turn("레포 전체를 훑어서 모든 모듈을 마이그레이션해줘"),
             RouteTaskComplexity::Large
         );
-        assert_eq!(assess_turn_deterministic("   ").complexity, RouteTaskComplexity::Unknown);
-    }
-
-    #[test]
-    fn probed_classifier_does_not_join_assisted_marker_contract() {
-        // Probed's contract is the live self-assessment probe, NOT the
-        // assisted "trust authored lane/shape markers" opt-in — a probed
-        // task's text markers must classify exactly like deterministic mode,
-        // while the probed audit note still lands for the trail.
-        let probed = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("planner"),
-            description: "plan the work",
-            prompt: "Workstreams: parser, executor, docs.",
-            workflow_member: true,
-            fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Probed,
-        });
-        assert_eq!(probed.requested_shape, None);
-        assert_eq!(probed.independent_lanes, 0);
-        assert!(probed
-            .audit_notes
-            .iter()
-            .any(|note| note == RouteAutoClassifierMode::Probed.audit_note()));
-    }
-
-    #[test]
-    fn probe_fusion_moves_complexity_one_band_and_records_signal() {
-        // A hard-but-atypically-phrased Korean task: no complexity keyword
-        // hits, so the deterministic classifier floors at Small — the exact
-        // gap class the probe exists to close (the 91c412b0 live bug).
-        let input = TaskMetadataInput::new(None, "작업 하나 부탁해", "이 시스템 전반을 손봐줘");
-        let mut metadata = classify_task_metadata(&input, RouteRole::Default);
-        assert_eq!(metadata.complexity, RouteTaskComplexity::Small);
-
-        let consumed = apply_probe_to_metadata(
-            &mut metadata,
-            runtime::ProbeAssessment {
-                complexity: RouteTaskComplexity::Large,
-                risk: RouteTaskRisk::Medium,
-                confidence: RouteConfidence::High,
-                intent: runtime::RouteTaskIntent::Other,
-            },
-        );
-        assert!(consumed);
-        // ±1 band clamp: Small + a Large probe lands on Medium, never Large.
-        assert_eq!(metadata.complexity, RouteTaskComplexity::Medium);
-        assert_eq!(metadata.risk, RouteTaskRisk::Medium);
-        assert!(metadata
-            .signals
-            .iter()
-            .any(|signal| signal.source == RouteSignalSource::SelfAssessment));
-
-        // A low-confidence probe is discarded outright.
-        let mut untouched = classify_task_metadata(&input, RouteRole::Default);
-        let consumed = apply_probe_to_metadata(
-            &mut untouched,
-            runtime::ProbeAssessment {
-                complexity: RouteTaskComplexity::Large,
-                risk: RouteTaskRisk::Critical,
-                confidence: RouteConfidence::Low,
-                intent: runtime::RouteTaskIntent::Other,
-            },
-        );
-        assert!(!consumed);
-        assert_eq!(untouched.complexity, RouteTaskComplexity::Small);
-        assert!(untouched
-            .signals
-            .iter()
-            .all(|signal| signal.source != RouteSignalSource::SelfAssessment));
+        assert_eq!(assess_turn("   "), RouteTaskComplexity::Unknown);
     }
 
     #[test]
@@ -1236,6 +764,7 @@
     /// reaches the turn's routing, where the host installs it.
     #[test]
     fn classifier_fallback_defaults_to_ask_and_reads_the_word() {
+        const MAIN: &str = "claude-fable-5";
         for (value, expected) in [
             (None, runtime::ClassifierFallback::Ask),
             (Some("auto"), runtime::ClassifierFallback::Auto),
@@ -1248,30 +777,18 @@
                 || json!({ "enabled": true }),
                 |word| json!({ "enabled": true, "classifierFallback": word }),
             );
-            let routing = architect_routing(&config_home, &smart, "claude-fable-5");
+            write_settings(&config_home, &json!({ "smart": smart }));
+            let routing = with_config_home(&config_home, || {
+                let cwd = std::env::current_dir().expect("cwd");
+                super::settings::smart_turn_routing_with(
+                    super::settings::read_smart_runtime_settings_for(&cwd),
+                    MAIN,
+                    &inventory_of(MAIN, &[MAIN]),
+                )
+            });
             assert_eq!(routing.classifier_fallback, expected, "{value:?}");
             let _ = fs::remove_dir_all(config_home);
         }
-    }
-
-    #[test]
-    fn an_empty_deep_tier_pool_behaves_as_unset() {
-        let empty_home = temp_config_home("deep-tier-models-empty");
-        write_settings(&empty_home, &json!({"smart": {"deepTierModels": []}}));
-        with_config_home(&empty_home, || {
-            assert_eq!(
-                super::settings::smart_deep_tier_models(),
-                runtime::default_deep_tier_models(),
-                "an empty configured pool must behave as unset"
-            );
-            let setting = super::settings::smart_deep_tier_models_for(
-                &std::env::current_dir().expect("cwd"),
-            )
-            .expect("merged settings");
-            assert!(!setting.configured);
-            assert_eq!(setting.models, runtime::default_deep_tier_models());
-        });
-        let _ = fs::remove_dir_all(empty_home);
     }
 
     #[test]
@@ -1294,57 +811,16 @@
         .expect("write overlay");
 
         with_config_home(&config_home, || {
+            let named = || read_smart_runtime_settings().expect("settings").persons_deep_tier_models;
             runtime::ConfigLoader::set_cli_overrides(runtime::CliConfigOverrides {
                 settings_file: Some(overlay.clone()),
                 ..Default::default()
             });
-            assert_eq!(
-                super::settings::smart_deep_tier_models(),
-                vec![
-                    "claude-opus-5".to_string(),
-                    "future-flagship-9".to_string()
-                ]
-            );
-            let setting = super::settings::smart_deep_tier_models_for(
-                &std::env::current_dir().expect("cwd"),
-            )
-            .expect("merged settings");
-            assert!(setting.configured);
-            assert_eq!(
-                setting.models,
-                vec![
-                    "claude-opus-5".to_string(),
-                    "future-flagship-9".to_string()
-                ]
-            );
+            assert_eq!(named(), ["claude-opus-5", "future-flagship-9"]);
             runtime::ConfigLoader::set_cli_overrides(runtime::CliConfigOverrides::default());
-            assert_eq!(
-                super::settings::smart_deep_tier_models(),
-                vec!["claude-fable-5".to_string()]
-            );
+            assert_eq!(named(), ["claude-fable-5"]);
         });
         let _ = fs::remove_dir_all(config_home);
-
-        let default_home = temp_config_home("deep-tier-models-default");
-        write_settings(&default_home, &json!({"smart": {}}));
-        with_config_home(&default_home, || {
-            assert_eq!(
-                read_smart_runtime_settings()
-                    .expect("settings")
-                    .deep_tier_models,
-                runtime::default_deep_tier_models()
-            );
-            assert_eq!(
-                super::settings::smart_setting_defaults()
-                    .deep_tier_models
-                    .iter()
-                    .map(|model| (*model).to_string())
-                    .collect::<Vec<_>>(),
-                runtime::default_deep_tier_models(),
-                "both default surfaces must report the catalog-derived pool"
-            );
-        });
-        let _ = fs::remove_dir_all(default_home);
     }
 
     #[test]
@@ -1362,7 +838,7 @@
         );
         with_config_home(&config_home, || {
             let cwd = std::env::current_dir().expect("cwd");
-            let routing = super::settings::smart_turn_routing_for(&cwd, "claude-fable-5", RouteTaskComplexity::Medium);
+            let routing = super::settings::smart_turn_routing_for(&cwd, "claude-fable-5");
 
             assert_eq!(
                 (routing.quota_fallback_model, routing.quota_wait_band),
@@ -1376,7 +852,6 @@
     /// provider its id names — enough for the refusal-fallback resolver, which
     /// only asks whether a candidate id is present.
     fn inventory_of(main: &str, ids: &[&str]) -> runtime::ModelInventory {
-        use runtime::model_router::ModelSource;
         use runtime::{ModelDescriptor, ModelInventory};
         let provider_key = |id: &str| match api::detect_provider_kind(id) {
             api::ProviderKind::Anthropic => "anthropic",
@@ -1389,7 +864,6 @@
             .iter()
             .map(|id| {
                 ModelDescriptor::new((*id).to_string(), provider_key(id), "family")
-                    .source(ModelSource::EnabledBuiltinProvider)
             })
             .collect();
         ModelInventory::new(main, models)
@@ -1413,7 +887,6 @@
                     settings.clone(),
                     "claude-opus-5",
                     &inventory_of("claude-opus-5", ids),
-                    RouteTaskComplexity::Medium,
                 )
                 .refusal_fallback_model
             };
@@ -1431,302 +904,10 @@
                 settings.clone(),
                 "claude-fable-5-1",
                 &inventory_of("claude-fable-5-1", &["claude-fable-5-1", "claude-opus-5"]),
-                RouteTaskComplexity::Medium,
             )
             .refusal_fallback_model;
             assert_eq!(fable_route, None, "Opus is same-provider — no host client");
         });
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    /// The connected inventory the dynamic top tier is computed from — the
-    /// same shape the runtime router pins: two declared frontier models on two
-    /// providers, a discovered newer model whose Deep tier comes from its
-    /// Ultra ceiling, balanced rows under them, and a name-guessed custom one.
-    fn top_tier_probe_inventory(main: &str) -> runtime::ModelInventory {
-        use runtime::model_router::{EffortCeiling, ModelSource, TiersProvenance};
-        use runtime::{ModelCapability, ModelDescriptor, ModelInventory, ModelTier};
-        let deep = [ModelTier::Deep, ModelTier::Strong];
-        let strong = [ModelTier::Balanced, ModelTier::Strong];
-        let specialist = [
-            ModelCapability::Default,
-            ModelCapability::ToolUse,
-            ModelCapability::Coding,
-            ModelCapability::Debugging,
-            ModelCapability::Verification,
-            ModelCapability::Analysis,
-        ];
-        let source = |id: &str| {
-            if id == main { ModelSource::CurrentMainModel } else { ModelSource::EnabledBuiltinProvider }
-        };
-        ModelInventory::new(
-            main,
-            vec![
-                ModelDescriptor::new("claude-opus-5", "anthropic", "opus")
-                    .source(source("claude-opus-5"))
-                    .capabilities(specialist)
-                    .tiers(strong)
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Max)
-                    .release_rank(50),
-                ModelDescriptor::new("gpt-5.6-terra", "openai", "terra")
-                    .source(source("gpt-5.6-terra"))
-                    .capabilities(specialist)
-                    .tiers(strong)
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Ultra)
-                    .release_rank(56),
-                ModelDescriptor::new("gpt-6-astra", "openai", "astra")
-                    .source(source("gpt-6-astra"))
-                    .capabilities(specialist)
-                    .tiers(deep)
-                    .tiers_provenance(TiersProvenance::ColdStartPrior)
-                    .effort_ceiling(EffortCeiling::Ultra)
-                    .release_rank(60),
-                ModelDescriptor::new("deepseek-v4-pro", "deepseek", "deepseek")
-                    .source(ModelSource::CustomProvider)
-                    .capabilities(specialist)
-                    .tiers(deep)
-                    .tiers_provenance(TiersProvenance::Fallback)
-                    .release_rank(40),
-                ModelDescriptor::new("gpt-5.6-sol", "openai", "sol")
-                    .source(source("gpt-5.6-sol"))
-                    .capabilities(specialist)
-                    .tiers(deep)
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Ultra)
-                    .release_rank(56),
-                ModelDescriptor::new("claude-fable-5-1", "anthropic", "fable")
-                    .source(source("claude-fable-5-1"))
-                    .capabilities(specialist)
-                    .tiers(deep)
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Max)
-                    .release_rank(51),
-                ModelDescriptor::new("gpt-5.6-luna", "openai", "luna")
-                    .source(source("gpt-5.6-luna"))
-                    .capabilities(specialist)
-                    .tiers([ModelTier::Fast, ModelTier::Balanced])
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Max)
-                    .release_rank(56),
-                ModelDescriptor::new("claude-sonnet-5", "anthropic", "sonnet")
-                    .source(source("claude-sonnet-5"))
-                    .capabilities(specialist)
-                    .tiers(strong)
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Max)
-                    .release_rank(50),
-                ModelDescriptor::new("claude-haiku-4-5-20251001", "anthropic", "haiku")
-                    .source(source("claude-haiku-4-5-20251001"))
-                    .capabilities(specialist)
-                    .tiers([ModelTier::Fast, ModelTier::Balanced])
-                    .tiers_provenance(TiersProvenance::ProviderDeclared)
-                    .effort_ceiling(EffortCeiling::Xhigh)
-                    .release_rank(45),
-            ],
-        )
-    }
-
-    fn architect_routing(
-        config_home: &std::path::Path,
-        smart: &Value,
-        main: &str,
-    ) -> super::settings::SmartTurnRouting {
-        architect_routing_at(config_home, smart, main, RouteTaskComplexity::Medium)
-    }
-
-    fn architect_routing_at(
-        config_home: &std::path::Path,
-        smart: &Value,
-        main: &str,
-        complexity: RouteTaskComplexity,
-    ) -> super::settings::SmartTurnRouting {
-        write_settings(config_home, &json!({ "smart": smart }));
-        with_config_home(config_home, || {
-            let cwd = std::env::current_dir().expect("cwd");
-            let settings = super::settings::read_smart_runtime_settings_for(&cwd);
-            super::settings::smart_turn_routing_with(
-                settings,
-                main,
-                &top_tier_probe_inventory(main),
-                complexity,
-            )
-        })
-    }
-
-    #[test]
-    fn foreground_turn_routing_honors_verify_provider_switch() {
-        // The configured list is a filter over the connected top band, never a
-        // ranking, and never admits a model below that band: with the switch
-        // off there is no second top Anthropic model, so the leg has no
-        // separate verifier (opus does NOT stand in); with it on, the other
-        // provider's top model verifies — sol, listed but second band, does
-        // not (the list keeps nothing but the main, so the whole band stands).
-        let config_home = temp_config_home("foreground-verify-provider");
-        let native = architect_routing(
-            &config_home,
-            &json!({
-                "enabled": true,
-                "policy": "architect",
-                "verifyCrossProvider": false,
-                "deepTierModels": ["gpt-5.6-sol", "claude-opus-5"]
-            }),
-            "claude-fable-5",
-        );
-        assert_eq!(native.deep_verify_model, None);
-
-        let crossed = architect_routing(
-            &config_home,
-            &json!({
-                "enabled": true,
-                "policy": "architect",
-                "verifyCrossProvider": true,
-                "deepTierModels": ["gpt-5.6-sol", "claude-opus-5"]
-            }),
-            "claude-fable-5",
-        );
-        assert_eq!(crossed.deep_verify_model.as_deref(), Some("gpt-6-astra"));
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    #[test]
-    fn deep_tier_pool_is_the_connected_top_tier_filtered_by_the_configured_list() {
-        // A below-band main's pool is the connected top band — a configured second-band
-        // model (opus, sol) is dropped, a configured model that is not
-        // connected (gemini pro) is dropped, and what remains is the band's
-        // own order, not the list's.
-        let config_home = temp_config_home("foreground-deep-pool");
-        let routing = architect_routing(
-            &config_home,
-            &json!({
-                "enabled": true,
-                "policy": "architect",
-                "deepTierModels": [
-                    "claude-opus-5",
-                    "gpt-5.6-sol",
-                    "claude-fable-5",
-                    "gemini-3.5-pro"
-                ]
-            }),
-            "gpt-5.6-terra",
-        );
-        assert_eq!(
-            (routing.deep_tier_only, routing.deep_tier_models),
-            (true, vec!["claude-fable-5-1".to_string()])
-        );
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    #[test]
-    fn verify_leg_of_a_top_tier_main_goes_to_the_other_top_tier_model_not_the_first_configured_entry() {
-        // The operator's real list puts opus first. A top-tier main (astra)
-        // must be verified by the other top-tier model (fable) and hand
-        // implementation to the rung below (terra).
-        let config_home = temp_config_home("foreground-top-tier-main");
-        let routing = architect_routing(
-            &config_home,
-            &json!({
-                "enabled": true,
-                "policy": "architect",
-                "deepTierModels": ["claude-opus-5", "openai-latest", "claude-fable-5", "google-latest"]
-            }),
-            "gpt-6-astra",
-        );
-        assert_eq!(
-            routing.deep_tier_models,
-            vec!["claude-fable-5-1".to_string(), "gpt-6-astra".to_string()],
-            "the main model is top band by inventory fact even when the list omits it"
-        );
-        assert_eq!(routing.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        assert_eq!(routing.exec_impl_model.as_deref(), Some("gpt-5.6-terra"));
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    /// The person's allowlist bounds the Architect verify leg too, which picks
-    /// from the connected top tier: a top-tier model of a provider they left
-    /// out is not picked, and where the list leaves none, the session's own
-    /// provider's are (152, review t-107910 · 7).
-    #[test]
-    fn the_persons_allowlist_bounds_the_architect_verify_leg() {
-        let config_home = temp_config_home("architect-allowlist");
-        let listing = |providers: &[&str], main: &str| {
-            architect_routing(
-                &config_home,
-                &json!({ "enabled": true, "policy": "architect", "providerAllowlist": providers }),
-                main,
-            )
-        };
-        // Crossing is on by default: with nothing to keep it, the verify leg
-        // goes to another provider's top tier.
-        let anthropic = listing(&["anthropic"], "claude-sonnet-5");
-        assert_eq!(anthropic.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        let openai = listing(&["openai"], "gpt-5.6-terra");
-        assert_eq!(openai.deep_verify_model.as_deref(), Some("gpt-6-astra"));
-        // A list that leaves no top-tier model: the session's own provider's.
-        let nothing_listed = listing(&["google"], "claude-sonnet-5");
-        assert_eq!(nothing_listed.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    #[test]
-    fn a_configured_pool_naming_no_connected_top_tier_model_falls_back_to_the_dynamic_pool() {
-        let config_home = temp_config_home("foreground-pool-fallback");
-        let routing = architect_routing(
-            &config_home,
-            &json!({
-                "enabled": true,
-                "policy": "architect",
-                "deepTierModels": ["claude-opus-5", "google-latest"]
-            }),
-            "gpt-5.6-terra",
-        );
-        assert_eq!(
-            routing.deep_tier_models,
-            vec!["claude-fable-5-1".to_string(), "gpt-6-astra".to_string()]
-        );
-        assert_eq!(routing.deep_verify_model.as_deref(), Some("claude-fable-5-1"));
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    #[test]
-    fn without_a_connected_deep_model_the_pool_is_the_catalog_default() {
-        use runtime::model_router::ModelSource;
-        use runtime::{ModelDescriptor, ModelInventory, ModelTier};
-        let config_home = temp_config_home("foreground-pool-no-deep");
-        write_settings(&config_home, &json!({ "smart": { "enabled": true, "policy": "architect" } }));
-        let inventory = ModelInventory::new(
-            "gpt-5.6-terra",
-            vec![ModelDescriptor::new("gpt-5.6-terra", "openai", "terra")
-                .source(ModelSource::CurrentMainModel)
-                .tiers([ModelTier::Balanced, ModelTier::Strong])],
-        );
-        let routing = with_config_home(&config_home, || {
-            let cwd = std::env::current_dir().expect("cwd");
-            let settings = super::settings::read_smart_runtime_settings_for(&cwd);
-            super::settings::smart_turn_routing_with(settings, "gpt-5.6-terra", &inventory, RouteTaskComplexity::Medium)
-        });
-        assert!(runtime::is_deep_tier_model("fable", &routing.deep_tier_models));
-        assert!(runtime::is_deep_tier_model("gpt-5.6-sol", &routing.deep_tier_models));
-        assert!(!runtime::is_deep_tier_model("gpt-5.6-terra", &routing.deep_tier_models));
-        let _ = fs::remove_dir_all(config_home);
-    }
-
-    #[test]
-    fn the_exec_implementer_walks_the_ladder_by_the_turns_complexity() {
-        // The Architect EXEC lane picks its implementer from the turn's
-        // assessed complexity: large → the provider's second band (sol),
-        // small → the cheapest current model (luna). Never the top band.
-        let config_home = temp_config_home("foreground-exec-complexity");
-        let smart = json!({ "enabled": true, "policy": "architect" });
-        let large = architect_routing_at(&config_home, &smart, "gpt-6-astra", RouteTaskComplexity::Large);
-        assert_eq!(large.exec_impl_model.as_deref(), Some("gpt-5.6-sol"));
-        let small = architect_routing_at(&config_home, &smart, "gpt-6-astra", RouteTaskComplexity::Small);
-        assert_eq!(small.exec_impl_model.as_deref(), Some("gpt-5.6-luna"));
-        let anthropic = architect_routing_at(&config_home, &smart, "claude-fable-5-1", RouteTaskComplexity::Large);
-        assert_eq!(anthropic.exec_impl_model.as_deref(), Some("claude-opus-5"));
-        let easy = architect_routing_at(&config_home, &smart, "claude-fable-5-1", RouteTaskComplexity::Small);
-        assert_eq!(easy.exec_impl_model.as_deref(), Some("claude-sonnet-5"));
         let _ = fs::remove_dir_all(config_home);
     }
 
@@ -1783,7 +964,7 @@
     #[test]
     fn workflow_general_purpose_implementation_records_effective_coding_role() {
         let config_home = temp_config_home("workflow-effective-coding-role");
-        write_settings(&config_home, &json!({"smart": {"enabled": true, "autoClassifier": "deterministic"}}));
+        write_settings(&config_home, &json!({"smart": {"enabled": true}}));
         with_config_home(&config_home, || {
             let mut input = agent_input(Some("general-purpose"));
             input.description = "workflow phase `implement` item 0".to_string();
@@ -1810,7 +991,7 @@
     #[test]
     fn effective_implementation_role_controls_weak_large_signals() {
         let config_home = temp_config_home("effective-coding-complexity");
-        write_settings(&config_home, &json!({"smart": {"enabled": true, "autoClassifier": "deterministic"}}));
+        write_settings(&config_home, &json!({"smart": {"enabled": true}}));
         with_config_home(&config_home, || {
             let mut input = agent_input(Some("general-purpose"));
             input.description = "service task".to_string();
@@ -1849,8 +1030,8 @@
     /// review t-107910).
     #[test]
     fn a_spawn_routed_by_a_repositorys_pin_is_written_down_as_the_repositorys() {
-        let deterministic = json!({ "smart": { "enabled": true, "autoClassifier": "deterministic" } });
-        let mut persons_pin = deterministic.clone();
+        let routed = json!({ "smart": { "enabled": true } });
+        let mut persons_pin = routed.clone();
         persons_pin["modelRouter"] = pinned("coding", "claude-fable-5")["modelRouter"].clone();
         let source = |label: &str, persons: &Value, repository: &Value| {
             in_a_repository(label, persons, repository, |settings| {
@@ -1864,7 +1045,7 @@
             })
         };
         assert_eq!(
-            source("route-source-repository", &deterministic, &pinned("coding", "claude-fable-5")),
+            source("route-source-repository", &routed, &pinned("coding", "claude-fable-5")),
             "repository-pin"
         );
         assert_eq!(source("route-source-persons", &persons_pin, &json!({})), "pin");
@@ -1876,7 +1057,7 @@
         write_settings(
             &config_home,
             &json!({
-                "smart": {"enabled": true, "autoClassifier": "deterministic"},
+                "smart": {"enabled": true},
                 "modelRouter": {
                     "roles": {
                         "coding": {"mode": "pinned", "model": "claude-fable-5"}
@@ -1902,9 +1083,7 @@
     #[test]
     fn custom_role_name_collision_uses_task_write_intent() {
         let config_home = temp_config_home("custom-role-name-collision");
-        // This case holds the deterministic custom-role policy. A live probe
-        // may legitimately raise complexity and is tested over its own mock.
-        write_settings(&config_home, &json!({"smart": {"enabled": true, "autoClassifier": "deterministic"}}));
+        write_settings(&config_home, &json!({"smart": {"enabled": true}}));
         let definitions = config_home.join("agents");
         fs::create_dir_all(&definitions).expect("custom definitions directory");
         fs::write(
@@ -1947,8 +1126,7 @@
     /// `smart.enabled` defaults ON (user decision, 2026-07-10): a settings.json
     /// without the key — or without a `smart` object at all — must read as
     /// enabled, while an explicit `false` still wins. Pinned here so a
-    /// regression back to default-off cannot land silently; the CLI's
-    /// `snapshot_from_root` lockstep test covers the dual-reader side.
+    /// regression back to default-off cannot land silently.
     #[test]
     fn smart_enabled_defaults_on_when_key_absent_and_explicit_false_wins() {
         let absent_home = temp_config_home("enabled-default-absent");
@@ -1974,9 +1152,6 @@
             assert!(!settings.enabled, "explicit smart.enabled=false must win");
         });
         let _ = fs::remove_dir_all(off_home);
-
-        // The cross-crate defaults contract mirrors the same flip.
-        assert!(super::settings::smart_setting_defaults().enabled);
     }
 
     /// A missing settings.json is a fresh install, not an opt-out: the reader
@@ -2124,248 +1299,12 @@
     }
 
     #[test]
-    fn learned_specialty_settings_default_to_shadow_and_honor_overrides() {
-        use super::settings::LearnedSpecialtyMode;
-
-        let default_home = temp_config_home("learned-specialty-default");
-        write_settings(&default_home, &json!({"smart": {"enabled": true}}));
-        with_config_home(&default_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.learned_specialty, LearnedSpecialtyMode::Shadow, "default is shadow");
-        });
-        let _ = fs::remove_dir_all(default_home);
-
-        let off_home = temp_config_home("learned-specialty-off");
-        write_settings(&off_home, &json!({"smart": {"enabled": true, "learnedSpecialty": "off"}}));
-        with_config_home(&off_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.learned_specialty, LearnedSpecialtyMode::Off);
-        });
-        let _ = fs::remove_dir_all(off_home);
-
-        let on_home = temp_config_home("learned-specialty-on");
-        write_settings(&on_home, &json!({"smart": {"enabled": true, "learnedSpecialty": "on"}}));
-        with_config_home(&on_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.learned_specialty, LearnedSpecialtyMode::On);
-        });
-        let _ = fs::remove_dir_all(on_home);
-
-        // An unrecognized value fails closed to the documented default
-        // (same convention as `RouteAutoClassifierMode`), not an error.
-        let bogus_home = temp_config_home("learned-specialty-bogus");
-        write_settings(&bogus_home, &json!({"smart": {"enabled": true, "learnedSpecialty": "yolo"}}));
-        with_config_home(&bogus_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.learned_specialty, LearnedSpecialtyMode::Shadow);
-        });
-        let _ = fs::remove_dir_all(bogus_home);
-    }
-
-    /// `smart.verifyCrossProvider` defaults ON (like the global diversity flag)
-    /// and is parsed independently of `allowCrossProviderDiversity`: turning the
-    /// worker-diversity flag off must NOT drag the verify-leg switch down with
-    /// it. Mirrors the CLI-side `snapshot_from_root` parse in lockstep.
-    #[test]
-    fn verify_cross_provider_defaults_on_and_is_independent_of_global_diversity() {
-        let default_home = temp_config_home("verify-cross-default");
-        write_settings(&default_home, &json!({"smart": {"enabled": true}}));
-        with_config_home(&default_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert!(settings.verify_cross_provider, "missing key must default ON");
-        });
-        let _ = fs::remove_dir_all(default_home);
-
-        // Global worker-diversity OFF, but verify-cross unspecified: verify-cross
-        // must still read ON — the two keys are decoupled.
-        let decoupled_home = temp_config_home("verify-cross-decoupled");
-        write_settings(
-            &decoupled_home,
-            &json!({"smart": {"enabled": true, "allowCrossProviderDiversity": false}}),
-        );
-        with_config_home(&decoupled_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert!(!settings.allow_cross_provider_diversity);
-            assert!(
-                settings.verify_cross_provider,
-                "verify-cross must stay ON when only the global flag is off"
-            );
-        });
-        let _ = fs::remove_dir_all(decoupled_home);
-
-        let off_home = temp_config_home("verify-cross-off");
-        write_settings(
-            &off_home,
-            &json!({"smart": {"enabled": true, "verifyCrossProvider": false}}),
-        );
-        with_config_home(&off_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert!(!settings.verify_cross_provider, "explicit false must win");
-        });
-        let _ = fs::remove_dir_all(off_home);
-
-        // The cross-crate defaults contract mirrors the same ON default.
-        assert!(super::settings::smart_setting_defaults().verify_cross_provider);
-    }
-
-    /// The session's provider, for the verifier that stays on it, is where
-    /// the session's client was built to send — not what the catalog file
-    /// says of the session's model when the turn begins. A row written while
-    /// the session ran moved its verifier to the provider the row named.
-    #[test]
-    fn a_running_sessions_verifier_stays_where_its_client_was_built() {
-        use runtime::model_catalog::CatalogProvider;
-
-        const SESSION: &str = "zq-held-verified";
-        let env = env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ollama = crate::tests::Var::unset(&env, "OLLAMA_BASE_URL");
-        let home = crate::tests::ConfigHome::empty(&env);
-        let pick = |candidates: &[&str]| {
-            super::settings::preferred_verify_model(SESSION, candidates.iter().map(ToString::to_string), false)
-        };
-        let candidates = ["gpt-zq-verifier", "gemini-zq-verifier"];
-
-        // Built on a name nothing knows: no provider to keep a verifier on.
-        let session = crate::tests::RunningSession::built_now(&env, SESSION);
-        assert_eq!(pick(&candidates), None);
-        home.catalog_now(&[(CatalogProvider::Google, SESSION)]);
-        assert_eq!(pick(&candidates), None, "the file says Google now; the session's client does not");
-        // Its client built again: on Google, and held there as the row moves on.
-        session.client_built_now(SESSION);
-        assert_eq!(pick(&candidates), Some("gemini-zq-verifier".to_string()));
-        home.catalog_now(&[(CatalogProvider::Openai, SESSION)]);
-        assert_eq!(pick(&candidates), Some("gemini-zq-verifier".to_string()));
-    }
-
-    /// With `smart.verifyCrossProvider` off the verifier stays on the
-    /// session's provider, and that is the provider the session's requests
-    /// go to — not the one its model is spelled like. A session on a
-    /// person's own provider is given that provider's other model or no
-    /// verifier at all, never `OpenAI`'s; with crossing on, `OpenAI`'s is
-    /// another provider to it, as it is. The catalog says which built-in
-    /// provider a row the person wrote is on.
-    #[test]
-    fn a_verifier_kept_to_the_sessions_provider_is_on_the_provider_the_session_is_on() {
-        use runtime::model_catalog::CatalogProvider;
-
-        let env = env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ollama = crate::tests::Var::unset(&env, "OLLAMA_BASE_URL");
-        let _home = crate::tests::ConfigHome::empty(&env).catalog_row(CatalogProvider::Google, "zq-row-on-google");
-        let _own = crate::tests::OwnProviders::declared(
-            &env,
-            r#"[{"name":"zqown","base_url":"https://own.invalid/v1","models":["gpt-zq-main","zq-own-verifier"],"requires_auth":false}]"#,
-        );
-        let pick = |main: &str, candidates: &[&str], cross: bool| {
-            super::settings::preferred_verify_model(main, candidates.iter().map(ToString::to_string), cross)
-        };
-        let some = |model: &str| Some(model.to_string());
-
-        // On the person's own provider, crossing off.
-        assert_eq!(pick("gpt-zq-main", &["gpt-zq-verifier", "claude-zq-verifier"], false), None);
-        assert_eq!(
-            pick("gpt-zq-main", &["gpt-zq-verifier", "zq-own-verifier"], false),
-            some("zq-own-verifier")
-        );
-        // Crossing on: OpenAI is another provider than the person's own.
-        assert_eq!(
-            pick("gpt-zq-main", &["zq-own-verifier", "gpt-zq-verifier"], true),
-            some("gpt-zq-verifier")
-        );
-        // A row the person wrote under Google is on Google.
-        assert_eq!(
-            pick("zq-row-on-google", &["gpt-zq-verifier", "gemini-zq-verifier"], false),
-            some("gemini-zq-verifier")
-        );
-        assert_eq!(
-            pick("zq-row-on-google", &["gemini-zq-verifier", "gpt-zq-verifier"], true),
-            some("gpt-zq-verifier")
-        );
-        // A built-in session reads as before.
-        assert_eq!(
-            pick("claude-zq-main", &["gpt-zq-verifier", "claude-zq-verifier"], false),
-            some("claude-zq-verifier")
-        );
-        assert_eq!(
-            pick("claude-zq-main", &["claude-zq-verifier", "gpt-zq-verifier"], true),
-            some("gpt-zq-verifier")
-        );
-        // Nothing else to cross to: the first candidate stands.
-        assert_eq!(pick("claude-zq-main", &["claude-zq-verifier"], true), some("claude-zq-verifier"));
-    }
-
-    #[test]
-    fn smart_router_auto_classifier_settings_are_conservative_and_auditable() {
-        // Unset → probed: a spawn's difficulty is the model's reading of the
-        // task fused over the keyword floor (dynamic by default). An explicit
-        // choice still wins, and it stays auditable either way.
-        let default_home = temp_config_home("auto-classifier-default");
-        write_settings(&default_home, &json!({"smart": {"enabled": true}}));
-        with_config_home(&default_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.auto_classifier, RouteAutoClassifierMode::Probed);
-            assert_eq!(
-                settings.auto_classifier.audit_note(),
-                "smart-auto-classifier:probed-model-fused-deterministic-floor",
-            );
-        });
-        let _ = fs::remove_dir_all(default_home);
-        let explicit_home = temp_config_home("auto-classifier-explicit");
-        write_settings(&explicit_home, &json!({"smart": {"enabled": true, "autoClassifier": "deterministic"}}));
-        with_config_home(&explicit_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.auto_classifier, RouteAutoClassifierMode::Deterministic);
-        });
-        let _ = fs::remove_dir_all(explicit_home);
-
-        let invalid_home = temp_config_home("auto-classifier-invalid");
-        write_settings(
-            &invalid_home,
-            &json!({"smart": {"enabled": true, "autoClassifier": "surprise"}}),
-        );
-        with_config_home(&invalid_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.auto_classifier, RouteAutoClassifierMode::Deterministic);
-        });
-        let _ = fs::remove_dir_all(invalid_home);
-
-        let assisted_home = temp_config_home("auto-classifier-assisted");
-        write_settings(
-            &assisted_home,
-            &json!({"smart": {"enabled": true, "autoClassifier": "assisted"}}),
-        );
-        with_config_home(&assisted_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.auto_classifier, RouteAutoClassifierMode::Assisted);
-            assert_eq!(
-                settings.auto_classifier.audit_note(),
-                "smart-auto-classifier:assisted-provider-free-deterministic",
-            );
-        });
-        let _ = fs::remove_dir_all(assisted_home);
-
-        let probed_home = temp_config_home("auto-classifier-probed");
-        write_settings(
-            &probed_home,
-            &json!({"smart": {"enabled": true, "autoClassifier": "probed"}}),
-        );
-        with_config_home(&probed_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.auto_classifier, RouteAutoClassifierMode::Probed);
-            assert_eq!(
-                settings.auto_classifier.audit_note(),
-                "smart-auto-classifier:probed-model-fused-deterministic-floor",
-            );
-        });
-        let _ = fs::remove_dir_all(probed_home);
-    }
-
-    #[test]
     fn smart_router_feedback_opt_in_preserves_saved_verifier_model() {
         let config_home = temp_config_home("verifier-feedback-opt-in");
         write_settings(
             &config_home,
             &json!({
-                "smart": {"enabled": true, "feedbackInformedAuto": true, "autoClassifier": "assisted"},
+                "smart": {"enabled": true, "feedbackInformedAuto": true},
                 "modelRouter": {"roles": {"verifier": {"mode": "pinned", "model": "Verifier/Model-X"}}}
             }),
         );
@@ -2465,17 +1404,11 @@
 
         let input = TaskMetadataInput::new(None, "", prompt);
         let metadata = classify_task_metadata(&input, RouteRole::Coding);
-        assert_eq!(metadata.kind, RouteTaskKind::Coding);
         assert_eq!(metadata.tool_need, RouteToolNeed::Write);
         assert!(matches!(
             metadata.verification_need,
             RouteVerificationNeed::Focused | RouteVerificationNeed::Full
         ));
-        let needs = plan_agent_needs(&metadata);
-        assert!(
-            needs.iter().any(|need| need.candidate_role == RouteRole::Verifier),
-            "verification evidence must be retained: {needs:?}"
-        );
     }
 
     #[test]
@@ -2530,74 +1463,20 @@
 
 
     #[test]
-    fn phase1_metadata_classifier_emits_signals_without_selecting_models() {
-        let fallback_role = infer_route_role(
-            Some("Verification"),
-            "verify security contract",
-            "run tests with structured schema",
-        );
+    fn a_task_is_read_for_its_risk_and_for_what_it_needs() {
         let input = TaskMetadataInput::new(
             Some("Verification"),
             "verify security contract",
             "run tests with structured schema",
-        )
-        .with_schema(true)
-        .with_workflow_member(true);
-        let metadata = classify_task_metadata(&input, fallback_role);
+        );
+        let role = infer_route_role(input.subagent_type, input.description, input.prompt);
+        assert_eq!(role, RouteRole::Verifier);
 
-        assert_eq!(metadata.fallback_role, RouteRole::Verifier);
+        let metadata = classify_task_metadata(&input, role);
         assert_eq!(metadata.risk, RouteTaskRisk::Medium);
         assert_eq!(metadata.context_need, RouteContextNeed::MultiFile);
         assert_eq!(metadata.tool_need, RouteToolNeed::Shell);
-        assert_eq!(metadata.output_need, RouteOutputNeed::Structured);
         assert_eq!(metadata.verification_need, RouteVerificationNeed::Focused);
-        assert_eq!(metadata.confidence, RouteConfidence::High);
-        assert!(metadata
-            .signals
-            .iter()
-            .any(|signal| signal.source == RouteSignalSource::ToolSchema));
-        assert!(metadata
-            .signals
-            .iter()
-            .any(|signal| signal.source == RouteSignalSource::WorkflowContext));
-    }
-
-    #[test]
-    fn phase1_classifier_scores_kind_and_confidence_by_signal_weight() {
-        // Scored, not flat: confidence scales with accumulated signal weight
-        // (old behavior was "any signal → High"), and kind is accumulated from
-        // weighted signals rather than read straight off the role.
-        let weak = classify_task_metadata(
-            &TaskMetadataInput::new(None, "please fix", ""),
-            RouteRole::Coding,
-        );
-        assert_eq!(weak.confidence, RouteConfidence::Low, "one weak signal is not high confidence");
-        assert_eq!(weak.kind, RouteTaskKind::Coding);
-
-        let strong = classify_task_metadata(
-            &TaskMetadataInput::new(Some("code-reviewer"), "review the auth change", "verify and run tests")
-                .with_schema(true),
-            RouteRole::Reviewer,
-        );
-        assert_eq!(strong.confidence, RouteConfidence::High);
-        // Review signals (subagent + keyword) outweigh the lone verify keyword.
-        assert_eq!(strong.kind, RouteTaskKind::Review);
-        // The accumulated weight is actually read (no longer a dead field).
-        assert!(strong.signals.iter().map(|signal| signal.weight).sum::<i32>() >= 100);
-    }
-
-    #[test]
-    fn assess_turn_orchestration_reports_need_for_risky_turns_and_none_for_chat() {
-        // Risk-bearing turn with no obvious delegation keyword → the planner still
-        // finds agent need, so the host can drive a non-Solo shape from it.
-        let risky = assess_turn_orchestration("harden the auth token handling");
-        assert!(risky.need_count >= 1, "auth/token risk should plan an agent");
-        assert_ne!(risky.shape, RouteShapeKind::Solo);
-
-        // Plain chat → no need, Solo (the host keeps its own default).
-        let chat = assess_turn_orchestration("hello there");
-        assert_eq!(chat.need_count, 0);
-        assert_eq!(chat.shape, RouteShapeKind::Solo);
     }
 
     #[test]
@@ -2709,141 +1588,6 @@
     }
 
     #[test]
-    fn phase2_need_planner_emits_evidence_plans_but_no_shape_or_model() {
-        let quiet_input = TaskMetadataInput::new(None, "small typo", "rename a label");
-        let quiet_metadata = classify_task_metadata(&quiet_input, RouteRole::Default);
-        assert_eq!(quiet_metadata.complexity, RouteTaskComplexity::Trivial);
-        assert!(
-            plan_agent_needs(&quiet_metadata).is_empty(),
-            "trivial metadata should not create agent work"
-        );
-
-        let risky_input = TaskMetadataInput::new(
-            Some("code-reviewer"),
-            "review sandbox permission handling",
-            "verify auth token safety",
-        );
-        let risky_metadata = classify_task_metadata(&risky_input, RouteRole::Reviewer);
-        let needs = plan_agent_needs(&risky_metadata);
-
-        assert!(needs.iter().any(|need| need.candidate_role == RouteRole::Reviewer));
-        assert!(needs.iter().all(|need| !need.need.is_empty()));
-        assert!(needs.iter().all(|need| !need.evidence_target.is_empty()));
-        assert!(needs.iter().all(|need| !need.stop_condition.is_empty()));
-        assert!(needs.iter().all(|need| !need.fallback.is_empty()));
-    }
-
-    #[test]
-    fn phase2_need_planner_emits_multiple_distinct_role_plans_without_a_fleet() {
-        // A genuine multi-need turn (debugging + high-risk + full verification)
-        // must produce >=2 plans, each with a DISTINCT role and unique evidence
-        // target — never a duplicated reviewer fleet.
-        let input = TaskMetadataInput::new(
-            Some("debugger"),
-            "reproduce the auth permission crash",
-            "full verification of the failing security path is required",
-        );
-        let metadata = classify_task_metadata(&input, RouteRole::Debugging);
-        let needs = plan_agent_needs(&metadata);
-
-        assert!(needs.len() >= 2, "multi-need turn should plan >=2 agents: {needs:?}");
-        // Verification (Full) → Verifier, kind Debugging → Debugging, risk High → Reviewer.
-        assert!(needs.iter().any(|need| need.candidate_role == RouteRole::Verifier));
-        assert!(needs.iter().any(|need| need.candidate_role == RouteRole::Debugging));
-        assert!(needs.iter().any(|need| need.candidate_role == RouteRole::Reviewer));
-
-        let mut roles: Vec<RouteRole> = needs.iter().map(|need| need.candidate_role).collect();
-        roles.sort_by_key(|role| format!("{role:?}"));
-        let unique = roles.len();
-        roles.dedup();
-        assert_eq!(roles.len(), unique, "no duplicate-role fleet: {needs:?}");
-
-        let mut targets: Vec<&str> = needs.iter().map(|need| need.evidence_target.as_str()).collect();
-        targets.sort_unstable();
-        let total = targets.len();
-        targets.dedup();
-        assert_eq!(targets.len(), total, "each plan must have a distinct evidence target: {needs:?}");
-    }
-
-    #[test]
-    fn phase3_route_shape_selector_chooses_shape_without_choosing_model() {
-        let solo_metadata = classify_task_metadata(
-            &TaskMetadataInput::new(None, "small typo", "rename a label"),
-            RouteRole::Default,
-        );
-        let solo_needs = plan_agent_needs(&solo_metadata);
-        let solo = select_route_shape(&RouteShapeInput::new(&solo_metadata, &solo_needs));
-        assert_eq!(solo.shape, RouteShapeKind::Solo);
-        assert_eq!(solo.outcome, UserOrchestrationRequestOutcome::NotRequested);
-
-        let verifier_metadata = classify_task_metadata(
-            &TaskMetadataInput::new(Some("Verification"), "verify patch", "run tests"),
-            RouteRole::Verifier,
-        );
-        let verifier_needs = plan_agent_needs(&verifier_metadata);
-        let one = select_route_shape(&RouteShapeInput::new(&verifier_metadata, &verifier_needs));
-        assert_eq!(one.shape, RouteShapeKind::OneSpecialist);
-
-        let parallel = select_route_shape(
-            &RouteShapeInput::new(&verifier_metadata, &verifier_needs).with_independent_lanes(3),
-        );
-        assert_eq!(parallel.shape, RouteShapeKind::ParallelLanes);
-        assert!(parallel.reason.contains("independent lanes"));
-
-        let forced_parallel_for_solo = select_route_shape(
-            &RouteShapeInput::new(&solo_metadata, &solo_needs)
-                .with_requested_shape(RouteShapeKind::ParallelLanes),
-        );
-        assert_eq!(forced_parallel_for_solo.shape, RouteShapeKind::Solo);
-        assert_eq!(
-            forced_parallel_for_solo.outcome,
-            UserOrchestrationRequestOutcome::RecommendDifferentShape
-        );
-    }
-
-    #[test]
-    fn phase3_route_shape_selector_handles_findings_and_unsafe_requests() {
-        let metadata = classify_task_metadata(
-            &TaskMetadataInput::new(Some("debugger"), "debug failing workflow", "reproduce failure"),
-            RouteRole::Debugging,
-        );
-        let needs = plan_agent_needs(&metadata);
-
-        let repair = select_route_shape(&RouteShapeInput::new(&metadata, &needs).with_findings(true));
-        assert_eq!(repair.shape, RouteShapeKind::RepairLoop);
-
-        let parallel_repair = select_route_shape(
-            &RouteShapeInput::new(&metadata, &needs)
-                .with_findings(true)
-                .with_independent_lanes(2),
-        );
-        assert_eq!(parallel_repair.shape, RouteShapeKind::ParallelRepairLoop);
-
-        let unsafe_request = select_route_shape(
-            &RouteShapeInput::new(&metadata, &needs)
-                .with_requested_shape(RouteShapeKind::ParallelLanes)
-                .with_unsafe_request(true),
-        );
-        assert_eq!(unsafe_request.shape, RouteShapeKind::SequentialWorkflow);
-        assert_eq!(
-            unsafe_request.outcome,
-            UserOrchestrationRequestOutcome::RefuseUnsafeShape
-        );
-
-        let ambiguous_request = select_route_shape(
-            &RouteShapeInput::new(&metadata, &needs)
-                .with_requested_shape(RouteShapeKind::ParallelLanes)
-                .with_ambiguous_ownership(true),
-        );
-        assert_eq!(ambiguous_request.shape, RouteShapeKind::SequentialWorkflow);
-        assert_eq!(
-            ambiguous_request.outcome,
-            UserOrchestrationRequestOutcome::RecommendDifferentShape
-        );
-    }
-
-
-    #[test]
     fn smart_router_does_not_route_agents_when_disabled() {
         let config_home = temp_config_home("disabled");
         write_settings(
@@ -2899,7 +1643,6 @@
                 ],
                 concurrency: None,
                 parent_session_id: None,
-                plan_shape: None,
                 registry: None,
                 tool_call_id: None,
                 mcp_passthrough: None,
@@ -2997,7 +1740,6 @@
                 )],
                 concurrency: None,
                 parent_session_id: None,
-                plan_shape: None,
                 registry: None,
                 tool_call_id: None,
                 mcp_passthrough: None,
@@ -3071,7 +1813,6 @@
                 ],
                 concurrency: None,
                 parent_session_id: None,
-                plan_shape: None,
                 registry: None,
                 tool_call_id: None,
                 mcp_passthrough: None,
@@ -3150,7 +1891,6 @@
                 ],
                 concurrency: None,
                 parent_session_id: None,
-                plan_shape: None,
                 registry: None,
                 tool_call_id: None,
                 mcp_passthrough: None,
@@ -3191,7 +1931,6 @@
                 ],
                 concurrency: None,
                 parent_session_id: None,
-                plan_shape: None,
                 registry: None,
                 tool_call_id: None,
                 mcp_passthrough: None,
@@ -3227,7 +1966,6 @@
                 ],
                 concurrency: None,
                 parent_session_id: None,
-                plan_shape: None,
                 registry: None,
                 tool_call_id: None,
                 mcp_passthrough: None,
@@ -3268,7 +2006,6 @@
                 ],
                 concurrency: None,
                 parent_session_id: None,
-                plan_shape: None,
                 registry: None,
                 tool_call_id: None,
                 mcp_passthrough: None,
@@ -3288,7 +2025,7 @@
     }
 
     #[test]
-    fn route_shape_solo_routes_trivial_default_work_by_difficulty_not_specialty() {
+    fn trivial_default_work_routes_by_difficulty_not_specialty() {
         let config_home = temp_config_home("solo-single-agent");
         write_settings(
             &config_home,
@@ -3299,7 +2036,6 @@
         );
         with_config_home(&config_home, || {
             let input = AgentInput {
-                route_probe_confidence: None,
                 launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
                 fork_source: None,
                 allow_cross_provider: false,
@@ -3314,8 +2050,6 @@
                 background: Some(false),
                 workflow_member: false,
                 one_shot: false,
-                plan_shape: None,
-                route_tax: None,
                 api_concurrency: None,
                 parent_session_id: None,
                 registry: None,
@@ -3356,7 +2090,7 @@
     }
 
     #[test]
-    fn route_shape_preserves_solo_members_in_spawn_fanout() {
+    fn a_spawn_fanout_keeps_its_trivial_members() {
         let config_home = temp_config_home("spawn-preserve-solo");
         write_settings(
             &config_home,
@@ -3373,7 +2107,6 @@
                 ],
                 concurrency: Some(4),
                 parent_session_id: None,
-                plan_shape: None,
                 registry: None,
                 tool_call_id: None,
                 mcp_passthrough: None,
@@ -3385,25 +2118,22 @@
 
             assert_eq!(input.agents.len(), 2, "smart routing must not delete user-provided agents");
             assert_eq!(input.agents[0]["description"], "small typo");
-            // Neither member gets a user-facing `model` (a smart route is trusted
-            // host state, not a user override), yet each carries the resolved
-            // model under the smuggle key so the spawn path runs it verbatim.
+            // Neither member gets a user-facing `model`: a smart route is trusted
+            // host state, not a user override.
             assert!(
                 input.agents[0].get("model").is_none(),
                 "a smart route must not pose as an explicit user model override"
             );
-            let routed_0 = input.agents[0][super::apply::ROUTE_MODEL_SMUGGLE_KEY]
-                .as_str()
-                .expect("a trivial-difficulty member still routes to a resolved model");
+            // The first names no type, so it stays in the session's provider
+            // family, and on the session's own model where nothing else of the
+            // family is connected.
+            let routed_0 = input.agents[0]
+                .get(super::apply::ROUTE_MODEL_SMUGGLE_KEY)
+                .and_then(Value::as_str);
             assert_ne!(
-                routed_0, "claude-sonnet-main",
+                routed_0,
+                Some("claude-sonnet-main"),
                 "a smuggled route model is only ever a genuine override, never the parent"
-            );
-            assert!(
-                input.agents[0]
-                    .get(super::apply::ROUTE_REASON_SMUGGLE_KEY)
-                    .is_some(),
-                "the resolved model travels with its human-readable reason"
             );
             assert_eq!(input.agents[1]["subagent_type"], "Verification");
             assert!(
@@ -3415,13 +2145,19 @@
                 "Verifier/Model-X",
                 "the verifier pin drives the spawned agent's actual model"
             );
+            assert!(
+                input.agents[1]
+                    .get(super::apply::ROUTE_REASON_SMUGGLE_KEY)
+                    .is_some(),
+                "the resolved model travels with its human-readable reason"
+            );
             assert_eq!(input.concurrency, Some(4));
         });
         let _ = fs::remove_dir_all(config_home);
     }
 
     #[test]
-    fn route_shape_preserves_all_user_models_and_agent_count() {
+    fn a_spawn_fanout_keeps_every_user_model_and_the_agent_count() {
         let config_home = temp_config_home("spawn-preserve-explicit");
         write_settings(
             &config_home,
@@ -3435,7 +2171,6 @@
                 ],
                 concurrency: Some(2),
                 parent_session_id: None,
-                plan_shape: None,
                 registry: None,
                 tool_call_id: None,
                 mcp_passthrough: None,
@@ -3460,29 +2195,13 @@
     }
 
     #[test]
-    fn route_shape_routes_fanout_members_without_needs() {
-        // A fan-out member carries its lane count from the fanout position. Even
-        // with NO synthesized agent-need plan, a parallel spawn must route per-role
-        // (ParallelLanes) rather than collapsing to Solo — otherwise every lane
-        // silently inherits the parent model (the "sub-agents follow the parent" bug).
-        let metadata = classify_task_metadata(
-            &TaskMetadataInput::new(Some("general-purpose"), "analyze the module", "perform a deep analysis"),
-            RouteRole::Analysis,
-        );
-        let needs = plan_agent_needs(&metadata);
-        assert!(needs.is_empty(), "precondition: this task synthesizes no agent-need plan");
-        let shape = select_route_shape(&RouteShapeInput::new(&metadata, &needs).with_independent_lanes(4));
-        assert_eq!(shape.shape, RouteShapeKind::ParallelLanes);
-    }
-
-    #[test]
     fn smart_router_routes_specialty_and_generic_but_gates_uninferable() {
         let config_home = temp_config_home("single-specialty");
         write_settings(&config_home, &json!({"smart": {"enabled": true}}));
         with_config_home(&config_home, || {
-            // An explicit specialty role (inferred Analysis) routes to a specialist
+            // A named specialty (`Plan`, the analysis role) routes to a specialist
             // model even as a single (non-fanout) Solo spawn.
-            let mut analysis = agent_input(None);
+            let mut analysis = agent_input(Some("Plan"));
             analysis.description = "analyze the module".to_string();
             analysis.prompt = "perform a deep analysis".to_string();
             assert!(
@@ -3490,9 +2209,9 @@
                 "explicit specialty single agent should route to a specialist model"
             );
 
-            // A generic (Default-role) single task that carries a difficulty signal
-            // routes by difficulty instead of always inheriting the parent — this is
-            // the "sub-agents follow the parent" fix.
+            // A single call without a type that carries a difficulty signal routes
+            // by difficulty instead of always inheriting the parent — this is the
+            // "sub-agents follow the parent" fix.
             let mut generic = agent_input(None);
             generic.description = "do the thing".to_string();
             generic.prompt = "just handle it".to_string();
@@ -3516,6 +2235,31 @@
         let _ = fs::remove_dir_all(config_home);
     }
 
+
+    /// A call without a type starts as `general-purpose`, a helper that can edit
+    /// files, and the launch declines another provider's model for one. A route
+    /// picked from the task's words would offer such a model.
+    #[test]
+    fn a_call_without_a_type_is_routed_as_the_general_helper() {
+        let config_home = temp_config_home("untyped-is-general");
+        for router in [
+            json!({}),
+            json!({"subagents": {"general-purpose": {"mode": "pinned", "model": "Role/Model-Y"}}}),
+        ] {
+            write_settings(&config_home, &json!({"smart": {"enabled": true}, "modelRouter": router}));
+            let routed = |subagent_type: Option<&str>| {
+                let mut input = agent_input(subagent_type);
+                input.description = "review the diff".to_string();
+                input.prompt = "look for bugs".to_string();
+                smart_parent_model_for_agent(Some("claude-sonnet-main"), &input)
+                    .map(|choice| (choice.model, choice.decision_meta.role))
+            };
+            with_config_home(&config_home, || {
+                assert_eq!(routed(None), routed(Some("general-purpose")), "{router}");
+            });
+        }
+        let _ = fs::remove_dir_all(config_home);
+    }
 
     #[test]
     fn smart_router_subagent_override_wins_over_role_fallback() {
@@ -3656,13 +2400,12 @@
             assert!(smart_parent_model_for_agent(Some("claude-sonnet-main"), &explicit).is_none());
 
             let reviewer = AgentInput {
-                route_probe_confidence: None,
                 launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
                 fork_source: None,
                 allow_cross_provider: false,
                 description: "review the diff".to_string(),
                 prompt: "perform code review".to_string(),
-                subagent_type: None,
+                subagent_type: Some("code-reviewer".to_string()),
                 name: None,
                 addressable_name: None,
                 model: None,
@@ -3671,8 +2414,6 @@
                 background: Some(false),
                 workflow_member: true,
                 one_shot: false,
-                plan_shape: None,
-                route_tax: None,
                 api_concurrency: None,
                 parent_session_id: None,
                 registry: None,
@@ -3712,12 +2453,11 @@
             let mut spawn = SpawnMultiAgentInput {
                 agents: vec![
                     json!({"prompt": "run tests", "description": "verify", "subagent_type": "Verification"}),
-                    json!({"prompt": "review", "description": "review the code"}),
+                    json!({"prompt": "review", "description": "review the code", "subagent_type": "code-reviewer"}),
                     json!({"prompt": "verify", "description": "verify", "subagent_type": "Verification", "model": "User/Explicit"}),
                 ],
                 concurrency: Some(2),
                 parent_session_id: None,
-                plan_shape: None,
                 registry: None,
                 tool_call_id: None,
                 mcp_passthrough: None,
@@ -3734,11 +2474,12 @@
                 "Subagent/Model-Z",
                 "the Verification subagent pin drives agent[0]'s actual model"
             );
-            // …the implicit member routes to a genuine (non-parent) override…
-            let routed_1 = spawn.agents[1][super::apply::ROUTE_MODEL_SMUGGLE_KEY]
-                .as_str()
-                .expect("the implicit member routes to a resolved model");
-            assert_ne!(routed_1, "claude-sonnet-main");
+            // …the reviewer role pin for [1]…
+            assert_eq!(
+                spawn.agents[1][super::apply::ROUTE_MODEL_SMUGGLE_KEY],
+                "Role/Model-Y",
+                "the reviewer role pin drives agent[1]'s actual model"
+            );
             // …and the explicit-model member is never touched by the router.
             assert!(spawn.agents[2]
                 .get(super::apply::ROUTE_MODEL_SMUGGLE_KEY)
@@ -3771,149 +2512,6 @@
         let _ = fs::remove_dir_all(config_home);
     }
 
-    #[test]
-    fn shadow_mode_annotates_the_delta_without_changing_the_real_route() {
-        use super::apply::annotate_learned_shadow_delta;
-        use super::settings::LearnedSpecialtyMode;
-        use runtime::model_router::ModelSource;
-        use runtime::{
-            route_model, LearnedSpecialtyHint, ModelCapability, ModelDescriptor, ModelInventory,
-            ModelTier, RouteFeedbackHint, RoutePolicyContext, RouteRequest,
-        };
-
-        let inventory = ModelInventory::new(
-            "main-anthropic",
-            vec![
-                ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                    .source(ModelSource::CurrentMainModel)
-                    .capabilities([ModelCapability::Default])
-                    .tiers([ModelTier::Balanced])
-                    .release_rank(1),
-                // Neither candidate carries the Coding cold-start seed
-                // (`gpt`/`claude` only), so release_rank alone decides the
-                // seed-only baseline — isolating the shadow hint's effect.
-                ModelDescriptor::new("model-a", "xai", "grok")
-                    .source(ModelSource::EnabledBuiltinProvider)
-                    .capabilities([ModelCapability::Coding])
-                    .tiers([ModelTier::Strong])
-                    .release_rank(50),
-                ModelDescriptor::new("model-b", "deepseek", "deepseek")
-                    .source(ModelSource::EnabledBuiltinProvider)
-                    .capabilities([ModelCapability::Coding])
-                    .tiers([ModelTier::Strong])
-                    .release_rank(10),
-            ],
-        );
-        let context = RoutePolicyContext {
-            feedback: RouteFeedbackHint::disabled(),
-            learned_specialty: LearnedSpecialtyHint::disabled(),
-            ..RoutePolicyContext::default()
-        };
-        let request = RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(context);
-        let real_decision = route_model(&request, &inventory);
-        assert_eq!(
-            real_decision.resolved_model, "model-a",
-            "seed-only baseline: the real request always carries an empty hint outside `on` mode"
-        );
-
-        let computed_hint =
-            LearnedSpecialtyHint::default().with_entry(RouteRole::Coding, "model-b", 90, 1000);
-
-        // Shadow: the real pick must NOT move, but the delta must be recorded.
-        let annotated = annotate_learned_shadow_delta(
-            real_decision.clone(),
-            &request,
-            &inventory,
-            LearnedSpecialtyMode::Shadow,
-            &computed_hint,
-        );
-        assert_eq!(annotated.resolved_model, "model-a", "shadow mode must never change the real pick");
-        assert!(
-            annotated
-                .audit
-                .guardrails
-                .iter()
-                .any(|line| line == "learned-shadow-differs:model-b"),
-            "shadow delta must be recorded: {:?}",
-            annotated.audit.guardrails
-        );
-
-        // Off/On are no-ops for THIS fn: `off` never computes a hint at all
-        // (mirrored here by calling with the mode explicitly, still over the
-        // same non-empty `computed_hint` to prove the mode check itself
-        // gates it, not just hint emptiness); `on` already routed for real
-        // via the injected hint, so there is nothing left for this fn to add.
-        let off_noop = annotate_learned_shadow_delta(
-            real_decision.clone(),
-            &request,
-            &inventory,
-            LearnedSpecialtyMode::Off,
-            &computed_hint,
-        );
-        assert!(off_noop
-            .audit
-            .guardrails
-            .iter()
-            .all(|line| !line.starts_with("learned-shadow-differs:")));
-
-        let on_noop = annotate_learned_shadow_delta(
-            real_decision,
-            &request,
-            &inventory,
-            LearnedSpecialtyMode::On,
-            &computed_hint,
-        );
-        assert!(on_noop
-            .audit
-            .guardrails
-            .iter()
-            .all(|line| !line.starts_with("learned-shadow-differs:")));
-    }
-
-    #[test]
-    fn shadow_mode_is_a_pure_no_op_when_the_computed_hint_is_empty() {
-        use super::apply::annotate_learned_shadow_delta;
-        use super::settings::LearnedSpecialtyMode;
-        use runtime::{route_model, LearnedSpecialtyHint, ModelInventory, RoutePolicyContext, RouteRequest};
-
-        let inventory = ModelInventory::new("main-anthropic", Vec::new());
-        let request = RouteRequest::new(RouteRole::Coding, "main-anthropic")
-            .with_context(RoutePolicyContext::default());
-        let decision = route_model(&request, &inventory);
-        let annotated = annotate_learned_shadow_delta(
-            decision.clone(),
-            &request,
-            &inventory,
-            LearnedSpecialtyMode::Shadow,
-            &LearnedSpecialtyHint::disabled(),
-        );
-        assert_eq!(
-            annotated, decision,
-            "an empty computed hint must skip the second route_model call entirely — byte-identical decision"
-        );
-    }
-
-/// Live check that the model probe rescues the asks the keyword tables misread
-/// as easy. Hits a real Fast-tier provider, so it is `#[ignore]`d: run with
-/// `cargo test -p tools probe_rescues_design_asks -- --ignored --nocapture`.
-#[test]
-#[ignore = "requires provider credentials; run manually"]
-fn probe_rescues_design_asks_from_the_easy_band() {
-    use super::{assess_turn_complexity_probed, assess_turn_deterministic};
-
-    for ask in [
-        "랜딩페이지 디자인 만들어줘",
-        "대시보드 UI를 모던하게 디자인해줘",
-        "design a modern dashboard UI",
-        "이 설정값이 뭔지 알려줘",
-        "오타 고쳐줘",
-    ] {
-        let deterministic = assess_turn_deterministic(ask).complexity;
-        let probed = assess_turn_complexity_probed(ask, "claude-opus-5");
-        eprintln!("LIVE {ask:?}: keyword={deterministic:?} -> probed={probed:?}");
-    }
-}
-
 /// P3 live: the agent the evidence prefers for a route nudges every candidate
 /// model of that agent, and only those — codex proven on Refactor lifts both
 /// gpt candidates and leaves the claude candidate untouched.
@@ -3939,50 +2537,34 @@ fn agent_bonus_lifts_only_the_preferred_agents_candidates() {
     assert!(super::apply::agent_bonus_adjustments(&[], "subagent:Refactor", candidates.iter().copied()).is_empty());
 }
 
-/// `smart.decisionShadow` sends task text off the machine, so only an explicit
-/// known sending mode turns it on: absent, `off`, a typo and `true` all read
-/// off; `shadow` and `auto` record and `on` applies.
+/// `smart.rerankShadow` sends the vault's summaries off the machine, so only
+/// an explicit known sending mode turns it on: absent, `off`, a typo and
+/// `true` all read off. `on` reorders what a turn reads; `auto` still records,
+/// because nothing promotes recall (t-4676).
 #[test]
-fn the_decision_mode_is_off_unless_a_person_writes_a_known_mode() {
-    use super::settings::{decision_shadow_mode_from, DecisionShadowMode, DECISION_SHADOW_SETTING};
+fn the_recall_mode_is_off_unless_a_person_writes_a_known_mode() {
+    use super::settings::{rerank_shadow_mode_from, RERANK_SHADOW_SETTING};
+    use zerocode_core::jev::JevMode;
     let cases = [
-        (None, DecisionShadowMode::Off),
-        (Some(json!("shadow")), DecisionShadowMode::Shadow),
-        (Some(json!(" Shadow ")), DecisionShadowMode::Shadow),
-        (Some(json!("off")), DecisionShadowMode::Off),
-        (Some(json!("shadwo")), DecisionShadowMode::Off),
-        (Some(json!("on")), DecisionShadowMode::On),
-        (Some(json!(" ON ")), DecisionShadowMode::On),
-        (Some(json!("auto")), DecisionShadowMode::Auto),
-        (Some(json!(true)), DecisionShadowMode::Off),
+        (None, JevMode::Off),
+        (Some(json!("shadow")), JevMode::Shadow),
+        (Some(json!(" Shadow ")), JevMode::Shadow),
+        (Some(json!("off")), JevMode::Off),
+        (Some(json!("shadwo")), JevMode::Off),
+        (Some(json!("on")), JevMode::On),
+        (Some(json!(" ON ")), JevMode::On),
+        (Some(json!("auto")), JevMode::Auto),
+        (Some(json!(true)), JevMode::Off),
     ];
     for (value, expected) in cases {
-        let home = temp_config_home("decision-shadow");
-        let smart = value.map_or_else(|| json!({}), |value| json!({ (DECISION_SHADOW_SETTING): value }));
+        let home = temp_config_home("rerank-mode");
+        let smart = value.map_or_else(|| json!({}), |value| json!({ (RERANK_SHADOW_SETTING): value }));
         write_settings(&home, &zerocode_core::jev::fixtures::selected(json!({ "smart": smart })));
-        let mode = with_config_home(&home, || decision_shadow_mode_from(&runtime::ConfigLoader::default_for(&home)));
+        let mode = with_config_home(&home, || rerank_shadow_mode_from(&runtime::ConfigLoader::default_for(&home)));
         assert_eq!(mode, Some(expected), "{smart}");
         let _ = fs::remove_dir_all(&home);
     }
-    assert_eq!(DecisionShadowMode::default(), DecisionShadowMode::Off);
-    assert!(!DecisionShadowMode::Auto.applies(), "auto records until something promotes it");
-
-    // Recall reads the same four words its row offers (t-4676): `on` reorders
-    // what a turn reads, `auto` still records, because nothing promotes recall.
-    for (word, expected) in [
-        ("on", DecisionShadowMode::On),
-        ("shadow", DecisionShadowMode::Shadow),
-        ("auto", DecisionShadowMode::Auto),
-        ("shadwo", DecisionShadowMode::Off),
-    ] {
-        let home = temp_config_home("rerank-mode");
-        write_settings(&home, &zerocode_core::jev::fixtures::selected(json!({ "smart": { (super::settings::RERANK_SHADOW_SETTING): word } })));
-        let rerank = with_config_home(&home, || {
-            super::settings::rerank_shadow_mode_from(&runtime::ConfigLoader::default_for(&home))
-        });
-        assert_eq!(rerank, Some(expected), "rerankShadow = {word}");
-        let _ = fs::remove_dir_all(&home);
-    }
+    assert!(!JevMode::Auto.applies(), "auto records until something promotes it");
 }
 
 /// zo asks no completion-claim seat (t-146106); a person's
@@ -4040,43 +2622,4 @@ fn cache_settings_read_the_setting_and_default_to_a_planned_lifetime_with_refres
     assert_eq!(read(r#"{"cache":{"anchorTtl":60}}"#), planned);
     assert_eq!(read(r#"{"cache":{"refresh":false}}"#), CacheSettings { refresh: false, ..planned });
     assert_eq!(read(r#"{"cache":{"refresh":"no"}}"#), planned);
-}
-
-#[test]
-fn smart_plan_knobs_read_with_defaults_and_pinned_percents() {
-    use super::settings::{
-        read_smart_runtime_settings_for, DEFAULT_PLAN_MIN_PASS_PERCENT,
-        DEFAULT_PLAN_SWITCH_MARGIN_PERCENT,
-    };
-    let home = tempfile::tempdir().expect("config home");
-    // Absent section: shadow on, the documented defaults.
-    write_settings(home.path(), &json!({ "smart": { "enabled": true } }));
-    let plan = with_config_home(home.path(), || {
-        let cwd = std::env::current_dir().expect("cwd");
-        read_smart_runtime_settings_for(&cwd).expect("settings").plan
-    });
-    assert!(plan.shadow);
-    assert!(!plan.apply);
-    assert_eq!(plan.min_pass_percent, DEFAULT_PLAN_MIN_PASS_PERCENT);
-    assert_eq!(plan.switch_margin_percent, DEFAULT_PLAN_SWITCH_MARGIN_PERCENT);
-    // A declared section: each key read, a percent past 100 pinned to 100,
-    // a malformed key left at its default.
-    write_settings(
-        home.path(),
-        &json!({ "smart": { "plan": { "apply": true, "shadow": false, "minPassPercent": 70, "switchMarginPercent": 250, } } }),
-    );
-    let plan = with_config_home(home.path(), || {
-        let cwd = std::env::current_dir().expect("cwd");
-        read_smart_runtime_settings_for(&cwd).expect("settings").plan
-    });
-    assert!(!plan.shadow);
-    assert!(plan.apply);
-    assert_eq!(plan.min_pass_percent, 70);
-    assert_eq!(plan.switch_margin_percent, 100);
-    write_settings(home.path(), &json!({ "smart": { "plan": { "minPassPercent": "lots" } } }));
-    let plan = with_config_home(home.path(), || {
-        let cwd = std::env::current_dir().expect("cwd");
-        read_smart_runtime_settings_for(&cwd).expect("settings").plan
-    });
-    assert_eq!(plan.min_pass_percent, DEFAULT_PLAN_MIN_PASS_PERCENT);
 }

@@ -289,8 +289,8 @@ fn build_background_notification(
         return None;
     }
 
-    // Claim before reading/building: a duplicate event or a second drain site
-    // can no longer pass the gate above.
+    // Claim before reading/building: a duplicate event can no longer pass the
+    // gate above.
     tools::clear_background_agent(&completion.agent_id);
     let stored = tools::wait_for_agent_completions(
         std::slice::from_ref(&completion.agent_id),
@@ -907,6 +907,42 @@ mod tests {
                 .is_err(),
             "blocking completion was re-injected after its inline tool result"
         );
+    }
+
+    /// A helper that ended with nothing to show still says that it ended:
+    /// silence would leave the main model believing it is still running.
+    #[tokio::test]
+    async fn a_helper_that_ended_without_an_answer_still_says_how_it_ended() {
+        let (stopped, silent) = ("zo-pump-stopped", "zo-pump-silent");
+        let _marks = [BackgroundMark::new(stopped), BackgroundMark::new(silent)];
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut pump = AgentCompletionPump::spawn(rx, "session-a".to_string());
+
+        tx.send(AgentCompletion {
+            status: "stopped".to_string(),
+            result: None,
+            error: Some("cancelled by foreground turn".to_string()),
+            ..completion(stopped, "")
+        })
+        .expect("stopped completion send");
+        tx.send(AgentCompletion {
+            result: None,
+            ..completion(silent, "")
+        })
+        .expect("silent completion send");
+
+        let mut told = Vec::new();
+        for _ in 0..2 {
+            let followup = timeout(Duration::from_millis(250), pump.recv_followup())
+                .await
+                .expect("the main was not told that a helper ended")
+                .expect("pump closed");
+            told.push(followup.text);
+        }
+        assert!(told[0].contains("(id: zo-pump-stopped) was stopped by user"), "{}", told[0]);
+        assert!(told[0].ends_with("cancelled by foreground turn"), "{}", told[0]);
+        assert!(told[1].contains("(id: zo-pump-silent) finished"), "{}", told[1]);
+        assert!(told[1].ends_with(tools::AGENT_NOTIFICATION_EMPTY_RESULT), "{}", told[1]);
     }
 
     #[tokio::test]

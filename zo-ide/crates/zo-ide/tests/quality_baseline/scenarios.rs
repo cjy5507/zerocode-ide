@@ -22,7 +22,7 @@ fn pty(root: &Path, url: &str, resume: Option<&str>) -> PtyRun {
     let address = root.join("address").to_string_lossy().into_owned();
     let probe = root.join("evidence/paint").to_string_lossy().into_owned();
     PtyRun::spawn_with_env(&root.join("repo"), &root.join("home"), &root.join("sessions"), &root.join("state"), url, &args,
-        &[("ZO_PROBE_PAINT", &probe), ("ZO_CLAUDE_HOME", ""), ("ZO_CODEX_HOME", ""), ("ZO_EVENTS_ADDR_FILE", &address), ("ZO_SERVE_TOKEN", "baseline-canary")]).unwrap()
+        &[("ZO_PROBE_PAINT", &probe), ("ZO_EVENTS_ADDR_FILE", &address), ("ZO_SERVE_TOKEN", "baseline-canary")]).unwrap()
 }
 async fn capabilities(root: &Path) -> Value {
     let deadline = Instant::now() + timeout();

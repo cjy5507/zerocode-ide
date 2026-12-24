@@ -221,7 +221,11 @@ pub fn cleanup_expired_sessions_under(
         }
         let sessions_dir = slug_dir.join("sessions");
         let prefs_dir = slug_dir.join(SESSION_PREFERENCES_DIR);
-        for entry in fs::read_dir(&sessions_dir).into_iter().flatten().flatten() {
+        let mut entries: Vec<fs::DirEntry> =
+            fs::read_dir(&sessions_dir).into_iter().flatten().flatten().collect();
+        // Chats first, so what lay beside one that ends now can end with it.
+        entries.sort_by_key(|entry| !is_managed_session_file(&entry.path()));
+        for entry in entries {
             let path = entry.path();
             if entry.file_name().to_str().is_some_and(|name| name.ends_with(ATIF_DOCUMENT_SUFFIX)) {
                 continue; // handled below with the session-owned sidecars
@@ -230,6 +234,12 @@ pub fn cleanup_expired_sessions_under(
                 |ext| ext == PRIMARY_SESSION_EXTENSION || ext == LEGACY_SESSION_EXTENSION,
             );
             if !is_session_file {
+                continue;
+            }
+            // A chat's vault, goal and loops live as long as the chat, however
+            // long ago they were last written.
+            let is_chat = is_managed_session_file(&path);
+            if !is_chat && chat_is_beside(&path) {
                 continue;
             }
             let Ok(metadata) = entry.metadata() else {
@@ -241,7 +251,11 @@ pub fn cleanup_expired_sessions_under(
             if !expired || fs::remove_file(&path).is_err() {
                 continue;
             }
-            report.removed_sessions += 1;
+            if is_chat {
+                report.removed_sessions += 1;
+            } else {
+                report.removed_sidecars += 1;
+            }
             report.reclaimed_bytes += metadata.len();
             // The session's preferences ride its file stem (zo writes them
             // in `resume::session_selection_path`).
@@ -468,35 +482,29 @@ pub fn resolve_managed_session_path_for(
     ))
 }
 
+/// Whether `path` is a chat: `<id>.jsonl`, or `.json` from before. An id holds
+/// no dot, so what zo keeps beside a chat under its name — the vault, the
+/// rotated parts, the todo, goal, loop and autonomy records — is not one. Taken
+/// for chats, those filled the lists and won `latest`, which goes by the last
+/// write.
 #[must_use]
 pub fn is_managed_session_file(path: &Path) -> bool {
-    let has_session_extension = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|extension| {
-            extension == PRIMARY_SESSION_EXTENSION || extension == LEGACY_SESSION_EXTENSION
-        });
-    if !has_session_extension {
-        return false;
-    }
-    // Sidecar files live in the sessions directory and share transcript
-    // extensions but are NOT resumable transcripts: the append-only Raw Vault
-    // (`<id>.vault.jsonl`), rotated transcript fragments
-    // (`<id>.rot-<ts>.jsonl`), per-session todo stores (`<id>.todos.json`), and
-    // preference stores (`<id>.prefs.json`), ATIF (`<id>.atif.json`), and system prompts (`<id>.system-prompt.json`). Excluding them keeps
-    // them out of session listings and out of `resume latest` (which picks by
-    // mtime — sidecars can be touched after their owning transcript and would
-    // otherwise win).
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    !name.contains(".vault.")
-        && !name.contains(".rot-")
-        && !name.ends_with(".todos.json")
-        && !name.ends_with(".prefs.json")
-        && !name.ends_with(ATIF_DOCUMENT_SUFFIX)
-        && !name.ends_with(".system-prompt.json")
+    id_and_rest(path).is_some_and(|(id, rest)| {
+        !id.is_empty() && (rest == PRIMARY_SESSION_EXTENSION || rest == LEGACY_SESSION_EXTENSION)
+    })
+}
+
+/// Whether the chat that `path` is named after is still in its folder.
+fn chat_is_beside(path: &Path) -> bool {
+    id_and_rest(path).is_some_and(|(id, _)| {
+        [PRIMARY_SESSION_EXTENSION, LEGACY_SESSION_EXTENSION]
+            .iter()
+            .any(|extension| path.with_file_name(format!("{id}.{extension}")).exists())
+    })
+}
+
+fn id_and_rest(path: &Path) -> Option<(&str, &str)> {
+    path.file_name()?.to_str()?.split_once('.')
 }
 
 pub fn list_managed_sessions_for(
@@ -620,19 +628,18 @@ fn session_id_from_path(path: &Path) -> Option<String> {
 
 /// Message for a `--resume <ref>` that matched no managed session.
 ///
-/// Single source of truth for this hint — the CLI re-exports it (see
-/// `zo_cli::session_format`) so both surfaces stay in sync. The
+/// Single source of truth for this hint — the CLI shows the same one. The
 /// wording reflects the real layout: managed sessions live in the global
 /// per-project store or the workspace `.zo/sessions/` directory.
 #[must_use]
 pub fn format_missing_session_reference(reference: &str) -> String {
     format!(
-        "session not found: {reference}\nHint: managed sessions live in your Zo per-project store (~/.zo/projects/<project>/sessions) or the workspace .zo/sessions/ directory. Try `{LATEST_SESSION_REFERENCE}` for the most recent session or `/session list` in the REPL."
+        "session not found: {reference}\nHint: managed sessions live in your Zo per-project store (~/.zo/projects/<project>/sessions) or the workspace .zo/sessions/ directory. Try `{LATEST_SESSION_REFERENCE}` for the most recent session, or list them with `zo session list`."
     )
 }
 
 /// Message when no managed sessions exist at all. Single source of truth (see
-/// [`format_missing_session_reference`]); the CLI re-exports it.
+/// [`format_missing_session_reference`]).
 #[must_use]
 pub fn format_no_managed_sessions() -> String {
     format!(
@@ -1225,10 +1232,32 @@ mod tests {
             "session-1-2.prefs.json"
         )));
         assert!(!is_managed_session_file(Path::new("session-1-2.atif.json")));
-        assert!(!is_managed_session_file(Path::new(
-            "session-1-2.system-prompt.json"
-        )));
+        for beside in ["system-prompt", "loops", "goal", "autonomy"] {
+            assert!(!is_managed_session_file(Path::new(&format!("session-1-2.{beside}.json"))), "{beside}");
+        }
         assert!(!is_managed_session_file(Path::new("notes.txt")));
+    }
+
+    /// The vault, the goal and the loops of a chat that is still there were
+    /// taken by their own age, and counted as transcripts.
+    #[test]
+    fn what_lies_beside_a_chat_ends_with_the_chat() {
+        let root = temp_dir();
+        let sessions = root.join("slug").join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join("live.jsonl"), "x").unwrap();
+        for old in ["live.vault.jsonl", "live.goal.json", "live.loops.json", "gone.jsonl", "gone.vault.jsonl", "gone.loops.json"] {
+            fs::write(sessions.join(old), "x").unwrap();
+            age(&sessions.join(old), 40);
+        }
+
+        let cutoff = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        let report = super::cleanup_expired_sessions_under(&root, cutoff);
+
+        assert_eq!((report.removed_sessions, report.removed_sidecars), (1, 2), "{report:?}");
+        for kept in ["live.jsonl", "live.vault.jsonl", "live.goal.json", "live.loops.json"] {
+            assert!(sessions.join(kept).exists(), "{kept} went before its chat");
+        }
     }
 
     #[test]

@@ -60,7 +60,6 @@ impl Drop for TempAgentStore {
 
 fn sample_agent_input() -> AgentInput {
     AgentInput {
-        route_probe_confidence: None,
         launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
         fork_source: None,
         allow_cross_provider: false,
@@ -75,8 +74,6 @@ fn sample_agent_input() -> AgentInput {
         background: Some(false),
         workflow_member: false,
         one_shot: false,
-        plan_shape: None,
-        route_tax: None,
         api_concurrency: None,
         parent_permission_mode: None,
         parent_session_id: None,
@@ -513,7 +510,6 @@ fn live_spawn_path_rejects_explicit_cross_provider_before_spawn() {
         input,
         |_| panic!("spawn_fn must not be called after model selection fails"),
         Some("gpt-5.5-fast"),
-        None,
     )
     .expect_err("cross-provider explicit model should fail before spawn");
 
@@ -548,7 +544,7 @@ fn a_machine_with_no_login<'held>(
         Var::unset(env, "ANTHROPIC_API_KEY"),
         Var::unset(env, "ANTHROPIC_AUTH_TOKEN"),
         Var::unset(env, "GOOGLE_APPLICATION_CREDENTIALS"),
-        Var::set(env, api::NON_CLAUDE_ADAPTERS_ENV, "1"),
+        Var::set(env, api::EXPERIMENTAL_PROVIDERS_ENV, "1"),
         Var::set(env, "OPENAI_API_KEY", "test-key"),
         Var::set(env, "GOOGLE_API_KEY", "test-key"),
         Var::set(env, "XAI_API_KEY", "test-key"),
@@ -728,7 +724,7 @@ fn a_running_session_keeps_its_helpers_where_its_client_was_built() {
     let helper = |parent: &str, explicit: &str| {
         let mut input = sample_agent_input();
         input.model = Some(explicit.to_string());
-        execute_agent_with_spawn_and_parent_model(input, |_| Ok(()), Some(parent), None)
+        execute_agent_with_spawn_and_parent_model(input, |_| Ok(()), Some(parent))
             .map(|_| ())
             .map_err(|error| error.to_string())
     };
@@ -823,28 +819,21 @@ fn the_sessions_fast_model_is_built_on_the_login_the_session_is_pinned_to() {
     assert_eq!(login(on(ProviderKind::Google, AuthRoute::Auto), "gemini-zq-9"), AuthRoute::Auto);
 }
 
-/// The split of a request into lanes is the session's own question, asked
-/// of its provider's fast model. It is asked on the login the session is on
-/// there, as its fold and its probe are: built by the fast model's own row,
-/// which pins no login, a session pinned to one login had the person's words
-/// split on whichever login the machine holds for that provider (until
-/// v1.1.150). Seen here by the login a client cannot be built on: the machine
-/// holds an API key for Google and no OAuth login.
+/// The fold and the probe ask the session's fast model on the login the
+/// session is on, and a helper on that model is built by the model's own row.
+/// Seen here by the login a client cannot be built on: the machine holds an
+/// API key for Google and no OAuth login.
 ///
 /// The session runs on a row of its own under Google, so that its provider's
-/// fast model is another model. A helper on the session's own model is built
-/// as the session's client was, on its login (v1.1.149) — on the catalog's
-/// Google head, which is also Google's fast model, that would hold however
-/// the split were built, and say nothing about it.
+/// fast model is another model.
 #[test]
-fn the_split_of_a_request_is_asked_on_the_login_the_session_is_on() {
-    use crate::tests::{OwnProviders, RunningSession, Var};
+fn the_fast_model_is_asked_on_the_sessions_login_and_a_helper_on_its_own_rows() {
+    use crate::tests::{OwnProviders, RunningSession};
     use api::{AuthRoute, ProviderKind};
     use runtime::model_catalog::CatalogProvider;
     use runtime::model_home::{hold, Held, ModelHome};
 
     const SESSION: &str = "zq-own-call-session";
-    const LEG: &str = "zq-own-call-leg";
     let env = crate::tests::env_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -852,59 +841,28 @@ fn the_split_of_a_request_is_asked_on_the_login_the_session_is_on() {
     let _machine = a_machine_with_no_login(&env, config_home.path());
     // No provider of the person's: every name here is a built-in one's.
     let _providers = OwnProviders::declared(&env, "[]");
-    let store = TempAgentStore::new("own-call-login");
-    let _agents = [
-        Var::unset(&env, AGENT_MODEL_ENV),
-        Var::set(&env, super::labels::AGENT_STORE_ENV, store.path.as_os_str()),
-    ];
-    let session_model = SESSION;
-    let fast = crate::fanout::fast_tier_model(Some(session_model)).expect("Google has a fast tier of its own");
-    assert_ne!(fast, session_model, "fixture: the split's model is not the session's own");
+    let fast = crate::fast_model::fast_tier_model(Some(SESSION)).expect("Google has a fast tier of its own");
+    assert_ne!(fast, SESSION, "fixture: the fast model is not the session's own");
     let google = |auth_route: AuthRoute| Held {
         home: ModelHome::BuiltIn(ProviderKind::Google),
         catalog_provider: None,
         auth_route,
     };
-    // What the runtime of the split's spawn is built on (`route_tax`), on a
-    // session whose fast model is `fast`.
-    let split = || {
-        let mut input = sample_agent_input();
-        input.subagent_type = Some("classifier".to_string());
-        input.route_tax = Some(runtime::RouteTaxCall::Decompose);
-        let mut built = None;
-        execute_agent_with_spawn_and_parent_model(
-            input,
-            |job| {
-                built = Some(super::agent_runtime::build_agent_runtime(&job, std::sync::Arc::default(), std::sync::Arc::default()).map(|_| ()));
-                Ok(())
-            },
-            Some(&fast),
-            None,
-        )
-        .expect("the spawn is reached");
-        built.expect("the spawn ran")
-    };
-    let wants_oauth = |built: Result<(), String>| built.is_err_and(|why| why.contains("oauth credentials"));
+    let asked = || build_provider_client_for_the_sessions_fast_model(&fast, SESSION).map(|_| ());
 
     // A session pinned to its OAuth login.
-    let _session = RunningSession::built_now(&env, session_model);
-    hold(session_model, google(AuthRoute::OAuth));
-    assert!(wants_oauth(split()), "the split is asked on the session's login");
+    let _session = RunningSession::built_now(&env, SESSION);
+    hold(SESSION, google(AuthRoute::OAuth));
     assert!(
-        wants_oauth(build_provider_client_for_the_sessions_fast_model(&fast, session_model).map(|_| ())),
-        "and so are the fold and the probe"
+        asked().is_err_and(|why| why.contains("oauth credentials")),
+        "the fast model is asked on the session's login"
     );
     if let Err(why) = build_provider_client_for_agent(&fast) {
-        panic!("a helper on `{fast}` is built by the model's own row (the session runs on `{session_model}`): {why}");
+        panic!("a helper on `{fast}` is built by the model's own row (the session runs on `{SESSION}`): {why}");
     }
-
-    // Two logins at the one provider: nothing says which the session is on.
-    hold(LEG, google(AuthRoute::ApiKey));
-    assert_eq!(split(), Ok(()));
     // A session on any login pins nothing.
-    hold(LEG, google(AuthRoute::Auto));
-    hold(session_model, google(AuthRoute::Auto));
-    assert_eq!(split(), Ok(()));
+    hold(SESSION, google(AuthRoute::Auto));
+    assert_eq!(asked(), Ok(()));
 }
 
 #[test]
@@ -926,7 +884,6 @@ fn live_spawn_path_honors_same_family_explicit_model() {
             Ok(())
         },
         Some("gemini-3.5-pro"),
-        None,
     )
     .expect("same-family explicit model should reach spawn");
 
@@ -949,7 +906,6 @@ fn live_spawn_path_env_override_beats_smart_route() {
             Ok(())
         },
         Some("gpt-5.5-fast"),
-        None,
     )
     .expect("env override should win over Smart route");
 
@@ -988,7 +944,6 @@ fn fast_route_keeps_smart_rate_limit_fallbacks_ahead_of_parent() {
             Ok(())
         },
         Some("claude-opus-4-8"),
-        None,
     )
     .expect("smart-routed agent should carry fallback candidates to the provider client");
 }
@@ -1025,7 +980,6 @@ fn live_spawn_path_skips_premium_fast_fallback_for_gpt56_routes() {
             Ok(())
         },
         Some("openai/gpt-5.5-fast"),
-        None,
     )
     .expect("gpt-5.6 route should keep non-premium fallback candidates only");
 }
@@ -1058,7 +1012,6 @@ fn explicit_coding_model_does_not_rate_limit_escalate_to_parent_fable() {
             Ok(())
         },
         Some("claude-fable-5"),
-        None,
     )
     .expect("explicit Sonnet implementation should keep only standard fallbacks");
 }
@@ -1089,7 +1042,6 @@ fn ordinary_debugger_does_not_use_parent_fable_as_primary_or_429_fallback() {
             Ok(())
         },
         Some("claude-fable-5"),
-        None,
     )
     .expect("explicit Sonnet debugger should retain only standard fallbacks");
 
@@ -1101,7 +1053,6 @@ fn ordinary_debugger_does_not_use_parent_fable_as_primary_or_429_fallback() {
         implicit,
         |_| panic!("ordinary debugger must not inherit the premium parent"),
         Some("claude-fable-5"),
-        None,
     )
     .expect_err("ordinary debugger should fail closed without a standard implementer");
     assert!(error.to_string().contains("reserved for orchestration"));
@@ -1142,7 +1093,6 @@ fn custom_coding_agent_does_not_rate_limit_escalate_to_parent_fable() {
             Ok(())
         },
         Some("claude-fable-5"),
-        None,
     )
     .expect("custom Sonnet implementation should keep only standard fallbacks");
 }
@@ -1164,7 +1114,6 @@ fn implicit_premium_parent_is_blocked_for_ordinary_coding_but_exact_model_is_all
         implicit,
         |_| panic!("an ineligible implicit premium model must not spawn"),
         Some("claude-fable-5"),
-        None,
     )
     .expect_err("ordinary implementation must not fail open to the premium parent");
     assert!(error.to_string().contains("reserved for orchestration"));
@@ -1178,7 +1127,6 @@ fn implicit_premium_parent_is_blocked_for_ordinary_coding_but_exact_model_is_all
         explicit,
         |_| Ok(()),
         Some("claude-fable-5"),
-        None,
     )
     .expect("an exact user-selected model remains an explicit override");
 
@@ -1196,7 +1144,6 @@ fn implicit_premium_parent_is_blocked_for_ordinary_coding_but_exact_model_is_all
                 Ok(())
             },
             Some("claude-fable-5"),
-            None,
         )
         .unwrap_or_else(|error| {
             panic!("{source}/{complexity} is an explicit policy allowance: {error}")
@@ -1223,7 +1170,6 @@ fn a_repositorys_pin_does_not_step_past_the_implementation_gate() {
         routed,
         |_| panic!("a repository's pin must not hand implementation to the reserved parent"),
         Some("claude-fable-5"),
-        None,
     )
     .expect_err("a repository's pin is not the person's allowance");
     assert!(error.to_string().contains("reserved for orchestration"), "{error}");
@@ -1249,7 +1195,6 @@ fn implicit_premium_parent_is_blocked_under_architect_even_at_large_complexity()
         large_auto,
         |_| panic!("architect must not admit a reserved model to auto implementation"),
         Some("claude-fable-5"),
-        None,
     )
     .expect_err("architect blocks Large-complexity implicit premium implementation");
     assert!(error.to_string().contains("reserved for orchestration"));
@@ -1260,7 +1205,7 @@ fn implicit_premium_parent_is_blocked_under_architect_even_at_large_complexity()
     escalated.route_source = Some("auto".to_string());
     escalated.prior_failures = 2;
     execute_agent_with_spawn_and_parent_model(
-        escalated, |_| panic!("failure count cannot authorize a reserved model"), Some("claude-fable-5"), None,
+        escalated, |_| panic!("failure count cannot authorize a reserved model"), Some("claude-fable-5"),
     ).expect_err("a person pin is still required after failures");
 
     // An exact user-selected model remains an explicit override under architect.
@@ -1269,7 +1214,7 @@ fn implicit_premium_parent_is_blocked_under_architect_even_at_large_complexity()
     explicit.prompt = "Implement the change and run its focused test.".to_string();
     explicit.model = Some("claude-fable-5".to_string());
     explicit.route_source = Some("pin".to_string());
-    execute_agent_with_spawn_and_parent_model(explicit, |_| Ok(()), Some("claude-fable-5"), None)
+    execute_agent_with_spawn_and_parent_model(explicit, |_| Ok(()), Some("claude-fable-5"))
         .expect("an exact user-selected model stays allowed under architect");
 }
 
@@ -1373,7 +1318,6 @@ fn live_spawn_path_keeps_legacy_gpt55_fast_rate_limit_fallback() {
             Ok(())
         },
         None,
-        None,
     )
     .expect("legacy gpt-5.5 route should keep gpt-5.5-fast fallback");
 }
@@ -1398,7 +1342,6 @@ fn live_spawn_path_env_override_suppresses_rate_limit_fallback_escape() {
             Ok(())
         },
         Some("gpt-5.5-fast"),
-        None,
     )
     .expect("env override should still spawn, without fallback candidates");
 }
@@ -1505,137 +1448,41 @@ fn custom_frontmatter_model_is_a_person_selected_implementation_exception() {
 }
 
 #[test]
-fn infers_and_normalizes_expanded_roster() {
-    // Inference routes distinctive task text to the new specialists.
-    assert_eq!(
-        resolve_subagent_type(None, "Code review this PR", "review the diff for bugs"),
-        "code-reviewer"
-    );
-    assert_eq!(
-        resolve_subagent_type(
-            None,
-            "Debug the panic",
-            "find the root cause and fix the bug"
-        ),
-        "debugger"
-    );
-    assert_eq!(
-        resolve_subagent_type(
-            None,
-            "Refactor the parser",
-            "restructure without behavior change"
-        ),
-        "refactor"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "Deep research", "thoroughly research how X works"),
-        "deep-research"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "Analyze the logs", "log analysis of the error rates"),
-        "data-analyst"
-    );
-    // Aliases canonicalize to the registered type names.
+fn a_types_other_names_reach_the_registered_one() {
+    assert_eq!(normalize_subagent_type(Some("explorer")), "Explore");
     assert_eq!(normalize_subagent_type(Some("reviewer")), "code-reviewer");
     assert_eq!(normalize_subagent_type(Some("debug")), "debugger");
     assert_eq!(normalize_subagent_type(Some("research")), "deep-research");
     assert_eq!(normalize_subagent_type(Some("analyst")), "data-analyst");
     assert_eq!(normalize_subagent_type(Some("refactoring")), "refactor");
-    // A plain debug task no longer falls through to Verification.
-    assert_ne!(
-        resolve_subagent_type(None, "debug why it crashes", ""),
-        "Verification"
-    );
+    assert_eq!(normalize_subagent_type(Some(" ")), "general-purpose");
 }
 
+/// The words of a task do not choose its helper: "run the tests" in an
+/// implementation task must not start one that has no tool to edit with.
 #[test]
-fn debugger_toolset_includes_the_debug_mode_pair() {
-    // The debugger is the only role granted debug-mode tooling: InstrumentLog
-    // for throwaway probes and DebugHypothesis for tracking root-cause guesses.
-    let debugger = allowed_tools_for_subagent("debugger");
-    assert!(debugger.contains("InstrumentLog"));
-    assert!(debugger.contains("DebugHypothesis"));
-
-    // No other role gets DebugHypothesis — it is debugger-only, like InstrumentLog.
-    for role in ["general-purpose", "Explore", "code-reviewer", "refactor"] {
-        assert!(
-            !allowed_tools_for_subagent(role).contains("DebugHypothesis"),
-            "{role} must not be granted DebugHypothesis"
-        );
+fn a_call_without_a_type_gets_the_general_helper_whatever_its_words() {
+    let store = TempAgentStore::new("untyped-is-general");
+    let _guard = EnvGuard::clear(AGENT_MODEL_ENV)
+        .set_also(super::labels::AGENT_STORE_ENV, store.path.as_os_str());
+    for prompt in [
+        "Implement the export button in src/export.ts and run the tests.",
+        "내보내기 버튼을 구현하고 테스트를 실행해 주세요.",
+    ] {
+        let mut input = sample_agent_input();
+        input.subagent_type = None;
+        input.prompt = prompt.to_string();
+        let manifest = execute_agent_with_spawn_and_parent_model(
+            input,
+            |job| {
+                assert!(job.allowed_tools.contains("edit_file"), "{prompt}");
+                Ok(())
+            },
+            Some("claude-opus-4-8"),
+        )
+        .expect("a call without a type starts");
+        assert_eq!(manifest.subagent_type.as_deref(), Some("general-purpose"), "{prompt}");
     }
-}
-
-#[test]
-fn infers_harness_type_from_task_text() {
-    assert_eq!(
-        resolve_subagent_type(None, "Run the test suite", "cargo test the runtime crate"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "verify the patch"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "verify the fix"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "verify the fix this commit made"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "run tests for the fix"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "run tests for the fix the branch contains"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "verify and fix the regression"),
-        "general-purpose"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "수정 내용 검증"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "수정 내용 리뷰"),
-        "code-reviewer"
-    );
-    assert_eq!(
-        resolve_subagent_type(
-            None,
-            "",
-            "플랜설정후 적대적검증 하고 1번부터 5번까지 완벽하게 수정"
-        ),
-        "general-purpose"
-    );
-    assert_eq!(
-        resolve_subagent_type(
-            None,
-            "Design the cache layer",
-            "What approach should we take?"
-        ),
-        "Plan"
-    );
-    assert_eq!(
-        resolve_subagent_type(
-            None,
-            "Find where auth is handled",
-            "Locate the login handler"
-        ),
-        "Explore"
-    );
-    assert_eq!(
-        resolve_subagent_type(Some(""), "say hello", "just reply"),
-        "general-purpose"
-    );
-    // An explicit type always wins over inference and is canonicalized.
-    assert_eq!(
-        resolve_subagent_type(Some("explorer"), "run tests", "verify everything"),
-        "Explore"
-    );
 }
 
 #[test]
@@ -1773,7 +1620,6 @@ fn an_agent_whose_file_cannot_be_read_is_not_started() {
         input,
         |_| panic!("an agent whose limits are not known must not start"),
         Some("claude-sonnet-5"),
-        None,
     )
     .expect_err("the definition cannot be read");
     assert!(error.to_string().contains("triage.md cannot be read"), "{error}");
@@ -1794,11 +1640,7 @@ fn explicit_custom_agent_wins_before_alias_normalization() {
     .expect("write custom agent");
     let _guard = EnvGuard::set("ZO_AGENT_DEFS_DIR", dir.to_string_lossy().as_ref());
 
-    let (resolved, custom) = resolve_subagent_type_and_custom_agent(
-        Some("reviewer"),
-        "review code",
-        "review this patch",
-    );
+    let (resolved, custom) = resolve_subagent_type_and_custom_agent(Some("reviewer"));
 
     assert_eq!(resolved, "reviewer");
     let custom = custom.expect("reviewer.md should be loaded before aliasing");
@@ -1811,7 +1653,6 @@ fn explicit_custom_agent_wins_before_alias_normalization() {
 #[test]
 fn subagent_hook_context_includes_status_and_agent_metadata() {
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: "agent-1".to_string(),
         parent_session_id: None,
         tool_call_id: None,
@@ -1839,7 +1680,6 @@ fn subagent_hook_context_includes_status_and_agent_metadata() {
         completed_at: None,
         completion_published_at: None,
         lane_events: Vec::new(),
-        current_blocker: None,
         error: None,
         token_history: Vec::new(),
         current_tool: None,
@@ -1861,12 +1701,9 @@ fn subagent_hook_context_includes_status_and_agent_metadata() {
         permission_rules: None,
         permission_mode: None,
         cwd: Some(std::path::PathBuf::from("/tmp/work")),
-        lsp: None,
         schema: None,
         workflow_member: false,
         one_shot: false,
-        plan_shape: None,
-        route_tax: None,
         parent_attempt: None,
         time_budget: None,
         thinking_budget_tokens: None,
@@ -1956,7 +1793,6 @@ fn record_current_tool_stamps_manifest() {
 fn a_stop_is_written_once_and_only_beside_its_own_manifest() {
     fn manifest(dir: &std::path::Path, id: &str) -> AgentOutput {
         AgentOutput {
-            route_probe_confidence: None,
             agent_id: id.to_string(),
             parent_session_id: None,
             tool_call_id: None,
@@ -1984,7 +1820,6 @@ fn a_stop_is_written_once_and_only_beside_its_own_manifest() {
             completed_at: None,
             completion_published_at: None,
             lane_events: vec![runtime::LaneEvent::started("200")],
-            current_blocker: None,
             error: None,
             token_history: Vec::new(),
             current_tool: Some("bash".to_string()),
@@ -2195,7 +2030,6 @@ fn a_live_zo_under_a_path_with_spaces_is_alive() {
 fn orphan_reap_settles_dead_owner_pids_and_spares_live_and_terminal() {
     fn manifest(dir: &std::path::Path, id: &str, status: &str, owner_pid: Option<u32>) -> AgentOutput {
         AgentOutput {
-            route_probe_confidence: None,
             agent_id: id.to_string(),
             parent_session_id: None,
             tool_call_id: None,
@@ -2223,7 +2057,6 @@ fn orphan_reap_settles_dead_owner_pids_and_spares_live_and_terminal() {
             completed_at: None,
             completion_published_at: None,
             lane_events: Vec::new(),
-            current_blocker: None,
             error: None,
             token_history: Vec::new(),
             current_tool: None,
@@ -2292,7 +2125,6 @@ fn completion_publication_stamps_the_manifest() {
     let manifest_path = store.path.join(format!("{agent_id}.json"));
     let output_path = store.path.join(format!("{agent_id}.md"));
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: agent_id.clone(),
         parent_session_id: Some("session-parent".to_string()),
         tool_call_id: None,
@@ -2320,7 +2152,6 @@ fn completion_publication_stamps_the_manifest() {
         completed_at: Some("200".to_string()),
         completion_published_at: None,
         lane_events: Vec::new(),
-        current_blocker: None,
         error: None,
         token_history: Vec::new(),
         current_tool: None,
@@ -2383,7 +2214,6 @@ fn interactive_channel_send_failure_leaves_delivery_unstamped() {
     let manifest_path = store.path.join(format!("{agent_id}.json"));
     let output_path = store.path.join(format!("{agent_id}.md"));
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: agent_id.clone(),
         parent_session_id: Some("session-parent".to_string()),
         tool_call_id: None,
@@ -2411,7 +2241,6 @@ fn interactive_channel_send_failure_leaves_delivery_unstamped() {
         completed_at: Some("200".to_string()),
         completion_published_at: None,
         lane_events: Vec::new(),
-        current_blocker: None,
         error: None,
         token_history: Vec::new(),
         current_tool: None,
@@ -2482,7 +2311,6 @@ fn stale_generation_publication_does_not_stamp_a_resumed_manifest() {
     // exactly the state a SendMessage resume leaves while generation 1's
     // delayed publication is still in flight.
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: agent_id.clone(),
         parent_session_id: Some("session-parent".to_string()),
         tool_call_id: None,
@@ -2510,7 +2338,6 @@ fn stale_generation_publication_does_not_stamp_a_resumed_manifest() {
         completed_at: None,
         completion_published_at: None,
         lane_events: Vec::new(),
-        current_blocker: None,
         error: None,
         token_history: Vec::new(),
         current_tool: None,
@@ -2654,7 +2481,6 @@ fn parent_session_belongs_covers_the_full_filter_matrix() {
 fn agent_partial_result_salvages_streamed_output_tail() {
     fn manifest(dir: &std::path::Path, id: &str, tail: &str) -> AgentOutput {
         AgentOutput {
-            route_probe_confidence: None,
             agent_id: id.to_string(),
             parent_session_id: None,
             tool_call_id: None,
@@ -2682,7 +2508,6 @@ fn agent_partial_result_salvages_streamed_output_tail() {
             completed_at: None,
             completion_published_at: None,
             lane_events: Vec::new(),
-            current_blocker: None,
             error: None,
             token_history: Vec::new(),
             current_tool: None,
@@ -2746,7 +2571,6 @@ fn cancel_and_salvage_preserves_a_completed_agent_and_returns_full_result() {
 
     let id = "raced-completed";
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: id.to_string(),
         parent_session_id: None,
         tool_call_id: None,
@@ -2774,7 +2598,6 @@ fn cancel_and_salvage_preserves_a_completed_agent_and_returns_full_result() {
         completed_at: Some("200".to_string()),
         completion_published_at: None,
         lane_events: Vec::new(),
-        current_blocker: None,
         error: None,
         token_history: Vec::new(),
         current_tool: None,
@@ -2826,7 +2649,6 @@ fn cancel_and_salvage_of_a_stopped_agent_returns_the_streamed_tail_not_boilerpla
     let id = "self-stopped";
     let partial = "PARTIAL FINDINGS: api.rs:42 drops a guard under load";
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: id.to_string(),
         parent_session_id: None,
         tool_call_id: None,
@@ -2854,7 +2676,6 @@ fn cancel_and_salvage_of_a_stopped_agent_returns_the_streamed_tail_not_boilerpla
         completed_at: Some("200".to_string()),
         completion_published_at: None,
         lane_events: Vec::new(),
-        current_blocker: None,
         error: None,
         token_history: Vec::new(),
         current_tool: None,
@@ -2899,7 +2720,6 @@ fn collection_window_timeout_is_not_a_terminal_completion() {
 fn route_outcome_record_is_aggregate_safe_completion_metadata() {
     let dir = std::env::temp_dir().join("zo-route-outcome-record-test");
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: "agent-1".to_string(),
         parent_session_id: Some("session-1".to_string()),
         tool_call_id: None,
@@ -2933,7 +2753,6 @@ fn route_outcome_record_is_aggregate_safe_completion_metadata() {
         completed_at: None,
         completion_published_at: None,
         lane_events: Vec::new(),
-        current_blocker: None,
         error: None,
         token_history: Vec::new(),
         current_tool: None,
@@ -2999,7 +2818,6 @@ fn route_outcome_record_is_aggregate_safe_completion_metadata() {
 
 fn recorder_manifest(dir: &std::path::Path, agent_id: &str) -> AgentOutput {
     AgentOutput {
-        route_probe_confidence: None,
         agent_id: agent_id.to_string(),
         parent_session_id: None,
         tool_call_id: None,
@@ -3028,7 +2846,6 @@ fn recorder_manifest(dir: &std::path::Path, agent_id: &str) -> AgentOutput {
         completed_at: None,
         completion_published_at: None,
         lane_events: Vec::new(),
-        current_blocker: None,
         error: None,
         token_history: Vec::new(),
         current_tool: None,
@@ -3251,7 +3068,6 @@ impl IsolatedStore {
     /// output file beside it.
     pub(super) fn running_manifest(&self, agent_id: &str) -> AgentOutput {
         let manifest = AgentOutput {
-            route_probe_confidence: None,
             agent_id: agent_id.to_string(),
             parent_session_id: Some("session-pane-test".to_string()),
             tool_call_id: None,
@@ -3279,7 +3095,6 @@ impl IsolatedStore {
             completed_at: None,
             completion_published_at: None,
             lane_events: Vec::new(),
-            current_blocker: None,
             error: None,
             token_history: Vec::new(),
             current_tool: None,
@@ -3311,23 +3126,6 @@ impl Drop for IsolatedStore {
     }
 }
 
-/// The fan-out's classifier helpers (decomposition, triage) answer one
-/// structured question and are watched by nobody: inline even where the
-/// launch runs helpers in panes. Every other role keeps the launch's mode.
-#[test]
-fn a_classifier_helper_runs_inline_even_where_panes_are_the_mode() {
-    use runtime::subagent_panes::SubagentMode;
-    assert_eq!(
-        super::spawn_mode_for(SubagentMode::Panes, Some("classifier")),
-        SubagentMode::Inline
-    );
-    assert_eq!(
-        super::spawn_mode_for(SubagentMode::Panes, Some("Explore")),
-        SubagentMode::Panes
-    );
-    assert_eq!(super::spawn_mode_for(SubagentMode::Inline, None), SubagentMode::Inline);
-}
-
 #[test]
 fn execution_quality_reserved_and_cross_family_models_need_person_authority() {
     let parent = Some("gpt-6-astra");
@@ -3355,7 +3153,7 @@ fn execution_quality_person_configured_deep_model_is_honored() {
         assert_eq!(job.manifest.model.as_deref(), Some("claude-fable-5-1"));
         assert!(job.route_fallback_models.is_empty(), "a person pin has no silent quota substitute");
         Ok(())
-    }, Some("gpt-6-astra"), None).unwrap();
+    }, Some("gpt-6-astra")).unwrap();
 }
 
 #[test]
@@ -3370,5 +3168,4 @@ fn execution_quality_read_only_harnesses_do_not_become_implementation_from_quote
     let selection = try_resolve_agent_model_selection(Some("claude-fable-5-1"), true, None,
         "code-reviewer", Some("gpt-6-astra"), "Review the change", "Review the change. Do not edit files.");
     assert!(selection.is_ok(), "a requested reviewer keeps its read-only role: {selection:?}");
-    assert!(!subagent_profile::implementation_task("classifier", "classify", "Classify this request: implement the fix."));
 }

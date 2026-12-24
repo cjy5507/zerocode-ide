@@ -4,7 +4,7 @@ first prints is read straight into a commit message, so its readings must
 hold (the peak resident size `/usr/bin/time` reports, BSD bytes or GNU KiB;
 one column per label with every row the report names); and the second's
 verdicts are the precision numbers a commit cites, so what counts as a real
-dependency and a true reference is pinned on a hand-made LSIF.
+dependency is pinned on a hand-made LSIF.
 
 Run: python3 tools/tests/test_codegraph_bench.py   (stdlib only)
 """
@@ -129,9 +129,6 @@ class Truth(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
-        (self.root / "src").mkdir()
-        (self.root / "src" / "lib.rs").write_text("pub fn helper() {}\n")
-        (self.root / "src" / "use.rs").write_text("fn run() {\n    helper();\n    let helper = 1;\n}\n")
         self.lsif = truth.Lsif.read(tiny_lsif(self.root), self.root)
 
     def tearDown(self):
@@ -149,29 +146,8 @@ class Truth(unittest.TestCase):
         }]}
         report = truth.judge_links(links, self.lsif)
         # nowhere.rs is not an LSIF document: not judged, not counted.
-        self.assertEqual(report["uses_all"], {"links": 1, "confirmed": 1, "precision": 1.0})
+        self.assertEqual(report["uses"], {"links": 1, "confirmed": 1, "precision": 1.0})
         self.assertEqual(report["uses_recall"], 1.0)
-
-    def test_an_occurrence_is_true_only_where_it_resolves_to_the_definition(self):
-        definition = {"name": "helper", "kind": "fn", "file": "src/lib.rs", "container": None,
-                      "range": {"start": {"row": 0, "column": 7}, "end": {"row": 0, "column": 13},
-                                "start_byte": 7, "end_byte": 13}}
-        sample = {"samples": [{
-            "definition": definition,
-            "definers": 1,
-            "occurrences": [
-                {"file": "src/use.rs", "row": 1, "column": 4, "imports_spell": False},
-                {"file": "src/use.rs", "row": 2, "column": 8, "imports_spell": False},
-            ],
-        }]}
-        report = truth.judge_references(sample, self.lsif, self.root)
-        exact = report["filters"]["exact_name"]
-        self.assertEqual((exact["kept"], exact["kept_true"]), (2, 1))
-        self.assertEqual(exact["pooled_recall"], 1.0)
-        # Neither occurrence's file imports the name: only the one-definer
-        # rule keeps them.
-        self.assertEqual(report["filters"]["imports_spell"]["kept"], 0)
-        self.assertEqual(report["filters"]["unique_or_imports_spell"]["kept"], 2)
 
 
 if __name__ == "__main__":

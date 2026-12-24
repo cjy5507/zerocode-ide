@@ -528,10 +528,6 @@ checksum = "d7a1e2f27636f116493b8b860f5546edb47c8d8f8ea73e1d2a20be88e28d1fea"
 [[package]]
 name = "decision-core"
 version = "1.1.241"
-dependencies = [
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "deranged"
@@ -2420,7 +2416,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite",
- "url",
  "windows-sys 0.61.2",
  "zerocode-core",
  "zo-telemetry",
@@ -3063,7 +3058,6 @@ dependencies = [
  "pulldown-cmark",
  "reqwest",
  "runtime",
- "rusqlite",
  "serde",
  "serde_json",
  "session-corpus",

@@ -1,6 +1,5 @@
 use runtime::{
-    summary_compression::compress_summary_text, LaneEvent, LaneEventBlocker, LaneEventName,
-    LaneEventStatus, LaneFailureClass,
+    summary_compression::compress_summary_text, LaneEvent, LaneEventName, LaneEventStatus,
 };
 
 use super::super::epoch_seconds_now;
@@ -476,9 +475,7 @@ pub(super) fn persist_agent_terminal_state_with_history(
             return Ok(());
         }
 
-        let blocker = error.as_deref().map(classify_lane_blocker);
-        let terminal_output =
-            format_agent_terminal_output(status, result, blocker.as_ref(), error.as_deref());
+        let terminal_output = format_agent_terminal_output(status, result, error.as_deref());
         let append_error = match append_agent_output(&next_manifest, &terminal_output) {
             Ok(()) => None,
             Err(err) if is_security_validation_rejection(&err) => return Err(err),
@@ -490,20 +487,17 @@ pub(super) fn persist_agent_terminal_state_with_history(
         next_manifest.awaiting_provider_since = None;
         next_manifest.current_phase = None;
         next_manifest.last_activity_at = Some(epoch_seconds_now_u64());
-        next_manifest.current_blocker.clone_from(&blocker);
-        next_manifest.error = error;
         if !token_history.is_empty() {
             next_manifest.token_history = token_history;
         }
-        if let Some(blocker) = blocker {
+        if let Some(detail) = error.as_deref().map(str::trim) {
             next_manifest
                 .lane_events
-                .push(LaneEvent::blocked(epoch_seconds_now(), &blocker));
+                .push(LaneEvent::blocked(epoch_seconds_now(), detail));
             next_manifest
                 .lane_events
-                .push(LaneEvent::failed(epoch_seconds_now(), &blocker));
+                .push(LaneEvent::failed(epoch_seconds_now(), detail));
         } else {
-            next_manifest.current_blocker = None;
             let compressed_detail = result
                 .filter(|value| !value.trim().is_empty())
                 .map(|value| compress_summary_text(value.trim()));
@@ -511,6 +505,7 @@ pub(super) fn persist_agent_terminal_state_with_history(
                 .lane_events
                 .push(LaneEvent::finished(epoch_seconds_now(), compressed_detail));
         }
+        next_manifest.error = error;
         let key = (next_manifest.agent_id.clone(), next_manifest.run_generation);
         match write_agent_manifest(&next_manifest) {
             Ok(()) => {
@@ -570,7 +565,6 @@ pub(super) fn persist_agent_resumed_state_with(
         // The marker is per-generation: the resumed run has not delivered yet.
         next_manifest.completion_published_at = None;
         next_manifest.error = None;
-        next_manifest.current_blocker = None;
         next_manifest.current_tool = None;
         next_manifest.awaiting_provider_since = None;
         next_manifest.current_phase = None;
@@ -589,12 +583,11 @@ pub(super) fn persist_agent_resumed_state_with(
 }
 
 /// Best-effort post-mortem marker: stamp the manifest when a completion for
-/// this agent crossed the host's delivery edge — store publication on
-/// channel-less hosts (serve/headless sweep the store at turn boundaries)
-/// plus a successful interactive wakeup send where a channel is registered
-/// (the notify caller gates on that). A terminal manifest WITHOUT this stamp
-/// is the "died without delivering a result" signature that made the
-/// silent-death incident undiagnosable.
+/// this agent crossed the host's delivery edge — a successful wakeup send where
+/// an interactive session registered its channel, store publication where none
+/// did (the notify caller gates on that). A terminal manifest WITHOUT this
+/// stamp is a helper that died without handing over its answer; what the stamp
+/// does not say stands on the field, `completion_published_at`.
 ///
 /// The stamp is generation-safe: only a TERMINAL manifest whose
 /// `run_generation` matches the publishing run may carry it, so a delayed
@@ -752,7 +745,6 @@ pub(super) fn persist_agent_stopped_state_with(
         next_manifest.awaiting_provider_since = None;
         next_manifest.current_phase = None;
         next_manifest.last_activity_at = Some(epoch_seconds_now_u64());
-        next_manifest.current_blocker = None;
         next_manifest.error = None;
         next_manifest.lane_events.push(
             LaneEvent::new(
@@ -855,19 +847,9 @@ fn format_agent_stopped_output(reason: &str) -> String {
 fn format_agent_terminal_output(
     status: &str,
     result: Option<&str>,
-    blocker: Option<&LaneEventBlocker>,
     error: Option<&str>,
 ) -> String {
     let mut sections = vec![format!("{RESULT_BLOCK_MARKER}\n- status: {status}\n")];
-    if let Some(blocker) = blocker {
-        sections.push(format!(
-            "\n### Blocker\n\n- failure_class: {}\n- detail: {}\n",
-            serde_json::to_string(&blocker.failure_class)
-                .unwrap_or_else(|_| "\"infra\"".to_string())
-                .trim_matches('"'),
-            blocker.detail.trim()
-        ));
-    }
     if let Some(result) = result.filter(|value| !value.trim().is_empty()) {
         sections.push(format!("{FINAL_RESPONSE_MARKER}{}\n", result.trim()));
     }
@@ -875,67 +857,6 @@ fn format_agent_terminal_output(
         sections.push(format!("{}{}\n", POST_RESPONSE_MARKERS[0], error.trim()));
     }
     sections.join("")
-}
-
-fn classify_lane_blocker(error: &str) -> LaneEventBlocker {
-    let detail = error.trim().to_string();
-    LaneEventBlocker {
-        failure_class: classify_lane_failure(error),
-        detail,
-    }
-}
-
-pub(crate) fn classify_lane_failure(error: &str) -> LaneFailureClass {
-    let normalized = error.to_ascii_lowercase();
-
-    if normalized.contains("prompt") && normalized.contains("deliver") {
-        LaneFailureClass::PromptDelivery
-    } else if normalized.contains("trust") {
-        LaneFailureClass::TrustGate
-    } else if normalized.contains("branch")
-        && (normalized.contains("stale") || normalized.contains("diverg"))
-    {
-        LaneFailureClass::BranchDivergence
-    } else if normalized.contains("gateway")
-        || normalized.contains("routing")
-        || normalized.contains("429")
-        || normalized.contains("too many requests")
-        || normalized.contains("rate_limit")
-        || normalized.contains("rate limit")
-        || normalized.contains("401")
-        || normalized.contains("unauthorized")
-        || normalized.contains("403")
-        || normalized.contains("forbidden")
-        || normalized.contains("permission_error")
-        || normalized.contains("authentication")
-        || normalized.contains("api key")
-        || normalized.contains("credentials")
-    {
-        LaneFailureClass::GatewayRouting
-    } else if normalized.contains("compile")
-        || normalized.contains("build failed")
-        || normalized.contains("cargo check")
-    {
-        LaneFailureClass::Compile
-    } else if normalized.contains("test") {
-        LaneFailureClass::Test
-    } else if normalized.contains("tool failed")
-        || normalized.contains("runtime tool")
-        || normalized.contains("tool runtime")
-        || normalized.contains("conversation loop exceeded")
-        || normalized.contains("maximum number of iterations")
-        || normalized.contains("time budget")
-    {
-        LaneFailureClass::ToolRuntime
-    } else if normalized.contains("plugin") {
-        LaneFailureClass::PluginStartup
-    } else if normalized.contains("mcp") && normalized.contains("handshake") {
-        LaneFailureClass::McpHandshake
-    } else if normalized.contains("mcp") {
-        LaneFailureClass::McpStartup
-    } else {
-        LaneFailureClass::Infra
-    }
 }
 
 /// Maximum entries kept in a manifest's `recentTools` rolling feed.
@@ -1067,9 +988,9 @@ pub(super) fn record_tool_finished(manifest_path: &std::path::Path) {
     });
 }
 
-/// Stamp the beginning of a provider request, before opening its stream. If no
-/// decoded event follows, `streamOpenAt` + absent `firstProviderEventAt` is the
-/// observable signature of a provider/startup stall.
+/// Stamp the beginning of a provider request, before opening its stream.
+/// `streamOpenAt` with neither `lastReasoningAt` nor `firstTaskActionAt` after
+/// it is the observable signature of a provider/startup stall.
 ///
 /// This also opens the `awaitingProviderSince` bracket that
 /// [`record_provider_request_finished`] closes. `streamOpenAt` is
@@ -1078,13 +999,11 @@ pub(super) fn record_tool_finished(manifest_path: &std::path::Path) {
 pub(super) fn record_agent_stream_open(
     manifest_path: &std::path::Path,
     effective_effort: Option<&str>,
-    thinking_budget_tokens: Option<u32>,
 ) {
     update_manifest_best_effort(manifest_path, |manifest| {
         let now = epoch_seconds_now_u64();
         manifest.activity.stream_open_at.get_or_insert(now);
         manifest.activity.effective_effort = effective_effort.map(str::to_string);
-        manifest.activity.thinking_budget_tokens = thinking_budget_tokens;
         manifest.awaiting_provider_since = Some(now);
     });
 }
@@ -1099,33 +1018,19 @@ pub(super) fn record_provider_request_finished(manifest_path: &std::path::Path) 
     });
 }
 
-/// Stamp the first decoded provider event separately from raw transport life.
-pub(super) fn record_agent_provider_event(manifest_path: &std::path::Path) {
-    update_manifest_best_effort(manifest_path, |manifest| {
-        let now = epoch_seconds_now_u64();
-        manifest.activity.first_provider_event_at.get_or_insert(now);
-        manifest.activity.last_transport_at = Some(now);
-        manifest.activity.quiet_stream_since_at = None;
-    });
-}
-
 /// Record an API backend's structured quiet/reconnect notice. A quiet notice is
 /// evidence that keep-alives reached the client, not reasoning/task progress;
-/// the startup watchdog therefore never treats this field as an extension.
+/// the startup watchdog therefore never treats one as an extension.
 pub(super) fn record_agent_stream_notice(
     manifest_path: &std::path::Path,
     notice: &core_types::StreamRetryNotice,
 ) {
     update_manifest_best_effort(manifest_path, |manifest| {
-        let now = epoch_seconds_now_u64();
-        manifest.activity.last_transport_at = Some(now);
         match notice.kind {
             // The label is core's word for the stretch (`QuietStretch::words`):
             // reasoning only inside an open reasoning item, a wait otherwise.
             core_types::StreamNoticeKind::QuietReasoning
             | core_types::StreamNoticeKind::QuietWaiting => {
-                manifest.activity.quiet_stream_since_at =
-                    Some(now.saturating_sub(notice.delay.as_secs()));
                 manifest.activity.quiet_notice_count =
                     manifest.activity.quiet_notice_count.saturating_add(1);
                 manifest.current_phase = Some(format!(
@@ -1528,7 +1433,7 @@ mod activity_tests {
         let (dir, manifest) = test_manifest("quiet");
         write_agent_manifest(&manifest).expect("write manifest");
         let path = std::path::Path::new(&manifest.manifest_file);
-        record_agent_stream_open(path, Some("xhigh"), Some(10_000));
+        record_agent_stream_open(path, Some("xhigh"));
         record_agent_stream_notice(
             path,
             &core_types::StreamRetryNotice {
@@ -1545,8 +1450,7 @@ mod activity_tests {
             &std::fs::read_to_string(&manifest.manifest_file).expect("read manifest"),
         )
         .expect("parse manifest");
-        assert!(quiet.activity.last_transport_at.is_some());
-        assert!(quiet.activity.quiet_stream_since_at.is_some());
+        assert_eq!(quiet.activity.quiet_notice_count, 1);
         assert!(quiet.activity.last_reasoning_at.is_none());
         assert!(quiet.activity.first_task_action_at.is_none());
 
@@ -1568,7 +1472,7 @@ mod activity_tests {
         let (dir, manifest) = test_manifest("quiet-wait");
         write_agent_manifest(&manifest).expect("write manifest");
         let path = std::path::Path::new(&manifest.manifest_file);
-        record_agent_stream_open(path, Some("xhigh"), Some(10_000));
+        record_agent_stream_open(path, Some("xhigh"));
         record_agent_stream_notice(
             path,
             &core_types::StreamRetryNotice {
@@ -1594,6 +1498,54 @@ mod activity_tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A stop clears the phase and the tool before a timed-out batch member's brief is read, so the
+    /// counts are what still tells the model why that helper was stuck.
+    #[test]
+    fn a_stopped_helpers_brief_still_says_its_stream_kept_dropping() {
+        let (dir, manifest) = test_manifest("reconnects");
+        write_agent_manifest(&manifest).expect("write manifest");
+        record_agent_stream_notice(
+            Path::new(&manifest.manifest_file),
+            &core_types::StreamRetryNotice {
+                kind: core_types::StreamNoticeKind::Reconnect,
+                label: "connection reset",
+                attempt: 1,
+                max_attempts: 5,
+                delay: std::time::Duration::from_secs(1),
+                no_progress: None,
+            },
+        );
+        assert!(persist_agent_stopped_state(&manifest, "timed out").expect("stop a running helper"));
+
+        let brief = super::super::agent_live_brief(&manifest.manifest_file).expect("a stopped helper has a brief");
+
+        assert!(brief.get("phase").is_none(), "{brief}");
+        assert_eq!(brief["activity"]["reconnectCount"], 1, "{brief}");
+        assert_eq!(brief["activity"]["retryCause"], "stream_reconnect: connection reset", "{brief}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A record another zo wrote loads though it holds keys this one has no field for, and a class on
+    /// its failure event is one this zo knows: refusing the file would lose the helper's row.
+    #[test]
+    fn a_record_an_older_zo_wrote_loads_with_its_extra_keys() {
+        let (dir, manifest) = test_manifest("older-record");
+        let path = Path::new(&manifest.manifest_file);
+        let mut record = serde_json::to_value(&manifest).expect("serialize manifest");
+        record["currentBlocker"] = serde_json::json!({"failureClass": "gateway_routing", "detail": "HTTP 529"});
+        record["activity"] = serde_json::json!({"firstProviderEventAt": 100, "thinkingBudgetTokens": 10_000, "reconnectCount": 2});
+        record["laneEvents"] = serde_json::json!([
+            {"event": "lane.failed", "status": "failed", "emittedAt": "100", "failureClass": "gateway_routing"}
+        ]);
+        std::fs::write(path, record.to_string()).expect("write the older record");
+
+        let loaded = load_agent_manifest_from_scanned_path(path).expect("an older record loads");
+
+        assert_eq!(loaded.activity.reconnect_count, 2);
+        assert_eq!(loaded.lane_events[0].failure_class, Some(runtime::LaneFailureClass::GatewayRouting));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn stale_run_generation_ignores_live_activity() {
         let (dir, mut manifest) = test_manifest("generation");
@@ -1602,7 +1554,7 @@ mod activity_tests {
         let path = std::path::Path::new(&manifest.manifest_file);
 
         with_agent_run_generation(1, || {
-            record_agent_provider_event(path);
+            record_agent_reasoning_activity(path);
             record_current_tool(path, "bash", r#"{"command":"stale"}"#);
             record_agent_phase(path, Some("stale"));
         });
@@ -1703,7 +1655,6 @@ mod activity_tests {
         write_agent_manifest(&manifest).expect("write terminal manifest");
         let path = std::path::Path::new(&manifest.manifest_file);
 
-        record_agent_provider_event(path);
         record_agent_reasoning_activity(path);
         record_agent_task_activity(path);
         record_current_tool(path, "bash", r#"{"command":"late"}"#);
@@ -1739,7 +1690,7 @@ mod activity_tests {
             .expect("parse manifest")
         };
 
-        record_agent_stream_open(path, Some("high"), None);
+        record_agent_stream_open(path, Some("high"));
         let waiting = reread();
         assert!(
             waiting.awaiting_provider_since.is_some(),
@@ -1753,7 +1704,7 @@ mod activity_tests {
         record_provider_request_finished(path);
         assert!(reread().awaiting_provider_since.is_none());
 
-        record_agent_stream_open(path, Some("high"), None);
+        record_agent_stream_open(path, Some("high"));
         assert!(
             persist_agent_stopped_state(&manifest, "fan-out deadline elapsed")
                 .expect("stop a running agent"),

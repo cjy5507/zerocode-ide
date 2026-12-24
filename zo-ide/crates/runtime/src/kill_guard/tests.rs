@@ -798,7 +798,7 @@ mod real_run {
         let pid_file = std::env::temp_dir().join(format!("{}.pid", bait.marker));
         std::fs::write(&pid_file, bait.pid().to_string()).expect("the pid file is written");
         // A pid read at run time is a question, and the paths that reach the
-        // chokepoint past the permission layer (a deep_gate check, a `!` line)
+        // chokepoint past the permission layer (a workflow's check, a `!` line)
         // never put it to anyone.
         let command = format!("kill $(cat {})", pid_file.display());
         {
@@ -1593,7 +1593,7 @@ mod real_run {
             let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
             tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
             let summary = runtime
-                .run_turn_streaming_maybe_deep("go", Vec::new(), render_tx, std::sync::Arc::new(NobodyThere))
+                .run_turn_streaming_to_end("go", Vec::new(), render_tx, std::sync::Arc::new(NobodyThere))
                 .await
                 .expect("the turn ends");
             other.await.expect("the other task ends");

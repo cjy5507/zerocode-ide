@@ -957,33 +957,17 @@ fn mark_breakpoints_with_ttl(
     const MAX_MESSAGE_CACHE_BREAKPOINTS: usize = 2;
 
     let mut marked = 0;
-    // VERIFY runs against an isolated packet, then its raw transcript is
-    // spliced back for persistence, resume, and transcript inspection. Pin one
-    // of the existing message slots immediately before the newest VERIFY leg;
-    // otherwise both rolling slots can land deep inside a long appended leg.
-    // This makes the unchanged prefix eligible for direct reuse, but actual
-    // cache hits still depend on provider behavior.
-    let verify_boundary = messages
-        .iter()
-        .rposition(is_deep_verify_prompt)
-        .and_then(|verify_start| {
-            (0..verify_start)
-                .rev()
-                .find(|&index| is_cache_marker_eligible(&messages[index]))
-        });
     // The tail marker rolls; slot one is an ANCHOR, not a second rolling
     // marker (see [`previous_request_tail`]). Without it both markers sit on
     // content this request invented, so neither can ever be an exact hit.
-    // All three are found on durable messages and then carried over the
-    // reminder messages persisted right behind them (see
-    // [`reminder_tail_end`]) — the VERIFY boundary too, so it stands where a
-    // request ending at that boundary rolled.
+    // Both are found on durable messages and then carried over the reminder
+    // messages persisted right behind them (see [`reminder_tail_end`]).
     let durable = messages
         .iter()
         .rposition(is_cache_marker_eligible);
     let rolling = durable.map(|index| reminder_tail_end(messages, index));
-    let anchor = verify_boundary
-        .or_else(|| previous_request_tail(messages, durable?))
+    let anchor = durable
+        .and_then(|durable| previous_request_tail(messages, durable))
         .map(|index| reminder_tail_end(messages, index));
     if let Some(index) = anchor {
         if mark_last_cacheable_block(&mut messages[index].content, anchor_ttl) {
@@ -1087,18 +1071,6 @@ fn reminder_tail_end(messages: &[InputMessage], index: usize) -> usize {
         })
         .count();
     index + run
-}
-
-fn is_deep_verify_prompt(message: &InputMessage) -> bool {
-    message.role == "user"
-        && message.content.iter().any(|block| {
-            matches!(
-                block,
-                InputContentBlock::Text { text, .. }
-                    if text.trim_start().starts_with("[deep:VERIFY]")
-                        || text.trim_start().starts_with("[[ZO-DEEP:VERIFY]]")
-            )
-        })
 }
 
 fn has_cacheable_block(blocks: &[InputContentBlock]) -> bool {
@@ -1373,109 +1345,6 @@ mod cache_marking_tests {
         assert_eq!(marked, vec![2, 3], "anchor on the newest user message behind the tail");
     }
 
-    /// A completed isolated VERIFY leg is spliced back into the main transcript
-    /// for persistence, resume, and transcript inspection. Its tool-heavy tail
-    /// can add dozens of blocks, so keep one of the two message cache slots on
-    /// the prefix immediately before the VERIFY prompt instead of relying on
-    /// provider lookback to rediscover that boundary.
-    #[test]
-    fn verify_leg_keeps_the_pre_splice_prefix_cacheable() {
-        let messages = vec![
-            ConversationMessage::user_text("main task"),
-            ConversationMessage::assistant(vec![ContentBlock::Text {
-                text: "implementation complete".to_string(),
-            }]),
-            ConversationMessage::user_text("[deep:VERIFY] inspect the isolated packet"),
-            ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-                id: "verify-read".to_string(),
-                name: "read_file".to_string(),
-                input: "{}".to_string(),
-            }]),
-            ConversationMessage::tool_result(
-                "verify-read",
-                "read_file",
-                "large verifier observation",
-                false,
-            ),
-            ConversationMessage::assistant(vec![ContentBlock::Text {
-                text: r#"{"accepted":true,"issues":[]}"#.to_string(),
-            }]),
-            ConversationMessage::user_text("next foreground prompt"),
-        ];
-
-        let mut converted = convert_messages(&messages);
-        mark_conversation_cache_breakpoints(&mut converted);
-
-        assert_eq!(
-            block_cache(&converted[1].content[0]),
-            Some(&api::CacheControl::ephemeral()),
-            "the pre-VERIFY prefix must keep an explicit cache boundary"
-        );
-        assert_eq!(
-            block_cache(&converted[6].content[0]),
-            Some(&api::CacheControl::ephemeral()),
-            "the newest foreground prompt keeps the rolling tail boundary"
-        );
-        assert_eq!(
-            converted
-                .iter()
-                .flat_map(|message| &message.content)
-                .filter(|block| block_cache(block).is_some())
-                .count(),
-            2,
-            "conversation history must stay within its two cache-control slots"
-        );
-    }
-
-    /// The VERIFY boundary is an anchor like any other: it must stand where
-    /// a request ending at that boundary put its rolling marker, which rides
-    /// the reminder messages persisted behind the boundary
-    /// ([`super::reminder_tail_end`]). Two shapes: the reminder in front of
-    /// the boundary's assistant turn (adversarial review W3, P3-2, as
-    /// written), and the reminder between that turn and the VERIFY prompt,
-    /// the shape where a second rule shows.
-    #[test]
-    fn the_verify_anchor_rides_the_reminder_tail_like_the_rolling_marker() {
-        let reminder = || api::InputMessage::user_text(super::wrap_reminder("[zo:todo-progress] item A"));
-        let user = |text: &str| api::InputMessage::user_text(text);
-        let assistant = |text: &str| api::InputMessage {
-            role: "assistant".to_string(),
-            ..api::InputMessage::user_text(text)
-        };
-        let marked = |messages: &[api::InputMessage]| {
-            let mut messages = messages.to_vec();
-            super::mark_conversation_cache_breakpoints_short_lived(&mut messages);
-            messages
-                .iter()
-                .enumerate()
-                .filter(|(_, message)| message.content.iter().any(|block| block_cache(block).is_some()))
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>()
-        };
-        let shapes = [
-            (
-                "reminder in front of the boundary",
-                vec![user("main task"), reminder(), assistant("implementation complete"), user("[deep:VERIFY] check")],
-            ),
-            (
-                "reminder behind the boundary",
-                vec![user("main task"), assistant("implementation complete"), reminder(), user("[deep:VERIFY] check")],
-            ),
-        ];
-        for (shape, messages) in shapes {
-            let verify = messages.len() - 1;
-            let before = marked(&messages[..verify]);
-            let now = marked(&messages);
-            assert_eq!(
-                now.first(),
-                before.last(),
-                "{shape}: the VERIFY anchor (markers {now:?}) must stand where the request \
-                 ending at the boundary rolled (markers {before:?})"
-            );
-            assert_eq!(now.last(), Some(&verify), "{shape}: the VERIFY prompt keeps the rolling marker");
-        }
-    }
-
     /// The agentic-loop shape: the newest messages are a pure
     /// `tool_use`/`tool_result` exchange with no text anywhere near the tail.
     /// The markers must live in that tail — the rolling one on the newest
@@ -1670,7 +1539,7 @@ mod cache_marking_tests {
     /// `api::conversation_markers` derives `anchor` / `rolling` from POSITION
     /// (the highest-index message marker is the one the tail scan placed),
     /// because threading the policy's own choice through every
-    /// `record_usage` / `record_response` call site to record it would be a
+    /// `record_usage` call site to record it would be a
     /// wire change for a diagnostic. The derivation is only sound while this
     /// function keeps placing the anchor strictly BEHIND the rolling slot —
     /// which `previous_request_tail` does by construction, searching

@@ -326,10 +326,10 @@ pub(super) fn turn_ended(book: &mut PaneBook, pane: &Pane, at: u64) {
 
 /// Whether a line a decision at `point` earns can reach `agent` at all: the
 /// next turn's brief, where its prompt hook takes context
-/// ([`hook_guard::turn_start_road`]) — or, before a command, its next tool
-/// boundary first. With neither, its answer is recorded and never handed.
+/// ([`AgentKind::hook_additional_context`]) — or, before a command, its next
+/// tool boundary first. With neither, its answer is recorded and never handed.
 fn has_a_road(agent: AgentKind, point: Point) -> bool {
-    hook_guard::turn_start_road(agent).yes()
+    agent.hook_additional_context().is_some()
         || (point == Point::BeforeCommand
             && zerocode_core::hook_continuation::tool_boundary_context(agent).is_some())
 }
@@ -501,11 +501,7 @@ fn turn_lent(
             .collect::<Vec<_>>(),
         CUSTOM_EVIDENCE_BYTE_CAP,
     );
-    let edited = edited
-        .iter()
-        .filter_map(|path| zerocode_core::jev::project_rules::store::edit_path(root, path).ok())
-        .collect();
-    custom::lent_at_turn_end(task, final_text, evidence, edited)
+    custom::lent_at_turn_end(root, task, final_text, evidence, edited)
 }
 
 /// Ask one decision through the door inside its point's wall and its two

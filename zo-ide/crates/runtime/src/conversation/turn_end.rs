@@ -3,7 +3,7 @@
 //! the deterministic spec-literal auto-patch (opt-in). Split out of `mod.rs` so the turn
 //! loops there read as orchestration. Behaviour-preserving: these were
 //! `ConversationRuntime` methods and module-level helpers, now `pub(super)`
-//! where the loops in `mod.rs` (and `deep_gate`/tests) still reach them.
+//! where the loops in `mod.rs` (and tests) still reach them.
 
 use std::path::{Path, PathBuf};
 
@@ -173,13 +173,12 @@ thread_local! {
 
 /// Async wrapper that runs [`changed_files_snapshot`] on a blocking thread.
 ///
-/// The sync version spawns `git diff` and blocks until it returns. Inside the
-/// deep-gate loops it is called on the same `select!` task that drives the TUI
+/// The sync version spawns `git diff` and blocks until it returns. The
+/// streaming turn calls it on the same `select!` task that drives the TUI
 /// render tick, so on a large or index-locked working tree (e.g. a repo with a
 /// multi-MB tracked blob) the synchronous `git` spawn froze the spinner/stream
-/// mid-turn — the reported "도구 사용 중 멈춤". Offload it for the same reason
-/// [`command_is_green`](super::deep_gate) and `bounded_git_diff_for_paths` are
-/// offloaded: the turn task yields while git runs, keeping the event loop live.
+/// mid-turn — the reported "도구 사용 중 멈춤". Offloaded, the turn task yields
+/// while git runs, keeping the event loop live.
 pub(crate) async fn changed_files_snapshot_async() -> Vec<String> {
     #[cfg(test)]
     TURN_END_SNAPSHOT_CALLS.with(|c| c.set(c.get() + 1));
@@ -542,8 +541,7 @@ where
     /// ([`Self::run_turn_streaming_with_images`]) loops, which built an identical
     /// record inline — `turn_output_tokens` is the in-turn output-token delta
     /// (cumulative-now minus the `turn_start_output_tokens` baseline captured at
-    /// turn start). `deep_verification`/`verification_issues` start empty; the
-    /// deep gate fills them later when it runs.
+    /// turn start). `verification_issues` starts empty.
     /// Append the synthetic budget-exhausted closer to the session, record it as
     /// this turn's terminal assistant iteration, and mirror it into
     /// `assistant_messages`. Shared by the sync and streaming budget seams; the

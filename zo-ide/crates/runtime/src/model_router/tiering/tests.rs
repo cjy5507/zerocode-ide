@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::model_router::policy::{EffortCeiling, ModelCapability, ModelTier, TiersProvenance};
-use crate::model_router::{ModelInventory, ModelSource};
+use crate::model_router::ModelInventory;
 
 const FRONTIER: [ModelTier; 2] = [ModelTier::Deep, ModelTier::Strong];
 const BALANCED: [ModelTier; 2] = [ModelTier::Balanced, ModelTier::Strong];
@@ -17,7 +17,6 @@ const FAST: [ModelTier; 2] = [ModelTier::Fast, ModelTier::Balanced];
 /// the tier set it maps to), the release order and the effort ceiling.
 fn row(id: &str, provider: &str, class: [ModelTier; 2], release: u32) -> ModelDescriptor {
     ModelDescriptor::new(id, provider, id)
-        .source(ModelSource::EnabledBuiltinProvider)
         .capabilities([ModelCapability::Default, ModelCapability::ToolUse, ModelCapability::Coding])
         .tiers(class)
         .tiers_provenance(TiersProvenance::ProviderDeclared)
@@ -67,6 +66,87 @@ fn the_rungs_follow_the_fact_order_not_the_newest_release() {
     assert_eq!(rungs(&tiers, "b"), vec![ImplRung::Hard], "{tiers:?}");
     assert_eq!(rungs(&tiers, "c"), vec![ImplRung::Medium], "{tiers:?}");
     assert_eq!(rungs(&tiers, "d"), vec![ImplRung::Easy], "{tiers:?}");
+}
+
+/// Each rung is served by a model that costs less than the one above it: a
+/// second model at the top's price takes no hard work, and a balanced twin at
+/// the hard model's price no ordinary work.
+#[test]
+fn a_step_down_the_ladder_costs_less() {
+    let models = [
+        row("a", "p", FRONTIER, 1).list_price_micro_usd(8_000_000, 40_000_000),
+        row("b", "p", FRONTIER, 1).list_price_micro_usd(8_000_000, 40_000_000).effort_ceiling(EffortCeiling::High),
+        row("c", "p", BALANCED, 1).list_price_micro_usd(4_000_000, 20_000_000),
+        row("d", "p", BALANCED, 1).list_price_micro_usd(4_000_000, 20_000_000).effort_ceiling(EffortCeiling::High),
+        row("e", "p", BALANCED, 1).list_price_micro_usd(2_000_000, 10_000_000),
+        row("f", "p", FAST, 1).list_price_micro_usd(100_000, 500_000),
+    ];
+    let tiers = classify_model_tiers(&models);
+    assert_eq!(placed(&tiers, "a").band, ModelBand::Top, "{tiers:?}");
+    assert_eq!(rungs(&tiers, "c"), vec![ImplRung::Hard], "{tiers:?}");
+    assert_eq!(rungs(&tiers, "e"), vec![ImplRung::Medium], "{tiers:?}");
+    assert_eq!(rungs(&tiers, "f"), vec![ImplRung::Easy], "{tiers:?}");
+    for same_price in ["a", "b", "d"] {
+        assert!(rungs(&tiers, same_price).is_empty(), "{same_price}: {tiers:?}");
+    }
+    // With nothing cheaper left, the ordinary model takes the easy work too,
+    // and not its twin at the same price.
+    let twin = row("g", "p", BALANCED, 1).list_price_micro_usd(2_000_000, 10_000_000).effort_ceiling(EffortCeiling::High);
+    let tiers = classify_model_tiers(&[models[0].clone(), models[2].clone(), models[4].clone(), twin]);
+    assert_eq!(rungs(&tiers, "e"), vec![ImplRung::Easy, ImplRung::Medium], "{tiers:?}");
+    assert!(rungs(&tiers, "g").is_empty(), "{tiers:?}");
+}
+
+/// Two lines of one class are released days apart: the newer, dearer one takes
+/// the hard work, and ordinary work stays with the cheaper one until its own
+/// next release instead of falling to the fast model.
+#[test]
+fn a_dearer_release_of_the_class_ages_no_cheaper_one() {
+    let models = [
+        row("a", "p", FRONTIER, 1).list_price_micro_usd(8_000_000, 40_000_000),
+        row("b", "p", BALANCED, 2).list_price_micro_usd(4_000_000, 20_000_000),
+        row("c", "p", BALANCED, 1).list_price_micro_usd(2_000_000, 10_000_000),
+        row("d", "p", FAST, 1).list_price_micro_usd(100_000, 500_000),
+    ];
+    let tiers = classify_model_tiers(&models);
+    assert_eq!(rungs(&tiers, "b"), vec![ImplRung::Hard], "{tiers:?}");
+    assert_eq!(rungs(&tiers, "c"), vec![ImplRung::Medium], "{tiers:?}");
+    assert_eq!(rungs(&tiers, "d"), vec![ImplRung::Easy], "{tiers:?}");
+}
+
+/// A release that nobody has priced yet stands at its line's last price: the
+/// day it comes out moves no work to another line.
+#[test]
+fn a_release_without_a_price_stands_at_its_lines_last_one() {
+    let top = row("a", "p", FRONTIER, 51).list_price_micro_usd(8_000_000, 40_000_000);
+    let dear = |id: &str, release| row(id, "p", BALANCED, release).list_price_micro_usd(4_000_000, 20_000_000);
+    let cheap = |id: &str, release| row(id, "p", BALANCED, release).list_price_micro_usd(2_000_000, 10_000_000);
+    let fast = row("d", "p", FAST, 51).list_price_micro_usd(100_000, 500_000);
+    for (new, elder, other, hard, medium) in [
+        (row("b-5-2", "p", BALANCED, 52), dear("b-5-1", 51), cheap("c-5-1", 51), "b-5-2", "c-5-1"),
+        (row("c-5-2", "p", BALANCED, 52), cheap("c-5-1", 51), dear("b-5-1", 51), "b-5-1", "c-5-2"),
+    ] {
+        let tiers = classify_model_tiers(&[top.clone(), new, elder.clone(), other, fast.clone()]);
+        assert_eq!(placed(&tiers, elder.id()).band, ModelBand::Superseded, "{tiers:?}");
+        assert_eq!(rungs(&tiers, hard), vec![ImplRung::Hard], "{tiers:?}");
+        assert_eq!(rungs(&tiers, medium), vec![ImplRung::Medium], "{tiers:?}");
+        assert_eq!(rungs(&tiers, "d"), vec![ImplRung::Easy], "{tiers:?}");
+    }
+}
+
+/// A price nobody published says neither dearer nor cheaper: the model keeps
+/// the place the other facts give it, and so does the one below it.
+#[test]
+fn a_model_without_a_price_keeps_its_place_on_the_ladder() {
+    let models = [
+        row("a", "p", FRONTIER, 1).list_price_micro_usd(8_000_000, 40_000_000),
+        row("b", "p", BALANCED, 2),
+        row("c", "p", BALANCED, 1).list_price_micro_usd(4_000_000, 20_000_000),
+        row("d", "p", FAST, 1).list_price_micro_usd(100_000, 500_000),
+    ];
+    let tiers = classify_model_tiers(&models);
+    assert_eq!(rungs(&tiers, "b"), vec![ImplRung::Hard], "{tiers:?}");
+    assert_eq!(rungs(&tiers, "d"), vec![ImplRung::Easy, ImplRung::Medium], "c is an older release of b's class: {tiers:?}");
 }
 
 /// A point release of a stronger line ages nobody — a fast model of the
@@ -173,16 +253,36 @@ fn the_inventory_stamps_the_fact_order() {
 /// it stood (t-45961, the person and ZO, 10-11: with the size word fixed,
 /// Google's Pro became the top band and its one current Flash took easy,
 /// ordinary and hard work alike). The lone implementer keeps the easy and
-/// ordinary rungs; an older release of its class serves none. Where two
-/// implementers serve, the top band stays out of the rungs.
+/// ordinary rungs; an older release of its class serves none, for all that it
+/// costs less. Where two implementers serve, the top band stays out of the rungs.
 #[test]
 fn a_lone_implementer_leaves_the_hard_rung_to_the_top_model() {
     let lone = [row("a", "p", FRONTIER, 31), row("b", "p", FAST, 38), row("c", "p", FAST, 31)];
-    let tiers = classify_model_tiers(&lone);
-    assert_eq!(placed(&tiers, "a").band, ModelBand::Top, "{tiers:?}");
+    let priced = [
+        lone[0].clone().list_price_micro_usd(2_000_000, 12_000_000),
+        lone[1].clone().list_price_micro_usd(1_500_000, 7_500_000),
+        lone[2].clone().list_price_micro_usd(250_000, 1_500_000),
+    ];
+    for lone in [lone, priced] {
+        let tiers = classify_model_tiers(&lone);
+        assert_eq!(placed(&tiers, "a").band, ModelBand::Top, "{tiers:?}");
+        assert_eq!(rungs(&tiers, "a"), vec![ImplRung::Hard], "{tiers:?}");
+        assert_eq!(rungs(&tiers, "b"), vec![ImplRung::Easy, ImplRung::Medium], "{tiers:?}");
+        assert!(rungs(&tiers, "c").is_empty(), "an older release of the same class serves no rung: {tiers:?}");
+    }
+
+    // Two light models beside it, both current: the better one does the
+    // ordinary work, and hard work still stays with the top.
+    let light = [row("a", "p", FRONTIER, 38), row("b", "p", FAST, 38), row("c", "p", FAST, 38)];
+    let priced = [
+        light[0].clone().list_price_micro_usd(2_000_000, 12_000_000),
+        light[1].clone().list_price_micro_usd(1_500_000, 7_500_000),
+        light[2].clone().list_price_micro_usd(250_000, 1_500_000),
+    ];
+    let tiers = classify_model_tiers(&priced);
     assert_eq!(rungs(&tiers, "a"), vec![ImplRung::Hard], "{tiers:?}");
-    assert_eq!(rungs(&tiers, "b"), vec![ImplRung::Easy, ImplRung::Medium], "{tiers:?}");
-    assert!(rungs(&tiers, "c").is_empty(), "an older release of the same class serves no rung: {tiers:?}");
+    assert_eq!(rungs(&tiers, "b"), vec![ImplRung::Medium], "{tiers:?}");
+    assert_eq!(rungs(&tiers, "c"), vec![ImplRung::Easy], "{tiers:?}");
 
     let two = [row("a", "p", FRONTIER, 1), row("b", "p", BALANCED, 1), row("c", "p", FAST, 1)];
     let tiers = classify_model_tiers(&two);

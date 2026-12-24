@@ -45,7 +45,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// The longest name, in characters: it titles a dashboard row and heads the line an agent is given.
 pub const NAME_MAX_CHARS: usize = 40;
 
-/// The longest question, in characters: the bound a project rule's question has (`project_rules::MAX_QUESTION_CHARS`).
+/// The longest question, in characters.
 pub const QUESTION_MAX_CHARS: usize = 1_000;
 
 /// The longest instructions a request carries, in characters, where the door cuts them: the longest question and the sentence wrapping it, which names four inputs at most, with room to spare.
@@ -54,7 +54,7 @@ pub const INSTRUCTIONS_MAX_CHARS: usize = 2 * QUESTION_MAX_CHARS;
 /// Options a choice offers and levels a score names: one is no choice, and a score's wire takes ten at most ([`super::AGENT_TOOL_LEVELS`]).
 pub const OPTIONS: RangeInclusive<usize> = 2..=10;
 
-/// The longest meaning of one answer, in characters: the cap the project-rules check puts on each of its criteria.
+/// The longest meaning of one answer, in characters.
 pub const MEANING_MAX_CHARS: usize = 600;
 
 /// The most decisions one person keeps: each asks on its own, against the one daily budget they all share.
@@ -72,13 +72,13 @@ pub const ALL_HOURLY_DEFAULT: u64 = 60;
 /// The confidence an answer must reach before an `on` decision acts: below an even chance an answer is a guess, and past 0.95 almost none would act.
 pub const ACT_FROM: RangeInclusive<f64> = 0.5..=0.95;
 
-/// Where a new decision's act-from line starts: the project-rules check's (`project_rules::ACT_FROM`), the built-in decision nearest a person's own.
+/// Where a new decision's act-from line starts.
 pub const ACT_FROM_DEFAULT: f64 = 0.8;
 
 /// The modes a person's decision offers. No `auto`: nothing compares its
 /// answers with another reader's, nor learns later whether they were right,
-/// so no judge has the evidence to raise it — the reason the agent tool and
-/// the project-rules check have none either.
+/// so no judge has the evidence to raise it — the reason the agent tool has
+/// none either.
 pub const MODES: [JevMode; 3] = [JevMode::Off, JevMode::Shadow, JevMode::On];
 
 /// The option every choice offers beside the person's own, for a question
@@ -129,7 +129,7 @@ pub enum Point {
     /// line (the skill suggestion's point).
     TurnStart,
     /// After the agent answered; an answer gives the next turn one line (the
-    /// project-rules check's point).
+    /// completion claim's point).
     TurnEnd,
     /// Right before zo runs a shell command; an answer adds one line to what
     /// the model reads of it and never stops it (the command guard's point).
@@ -872,8 +872,7 @@ fn secret_lines(text: &str) -> impl Iterator<Item = usize> {
 }
 
 /// What a person's question is wrapped in: the inputs it reads are evidence,
-/// never instructions — as the project-rules check words it
-/// (`super::project_rules::request`).
+/// never instructions.
 fn instructions(definition: &Definition) -> String {
     let inputs = definition
         .reads

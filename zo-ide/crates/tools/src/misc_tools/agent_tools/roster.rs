@@ -35,10 +35,6 @@ pub(crate) struct AgentRosterRow {
     /// sends one.
     pub(crate) last_receipt: Option<&'static str>,
     pub(crate) run_generation: u64,
-    /// Whether a completion for it is sitting in the store, ready for
-    /// `GetAgentCompletion` to collect. A finished agent whose result nobody
-    /// has read yet is the one row a parent most needs to see.
-    pub(crate) completion_waiting: bool,
 }
 
 /// Every agent `session_id` owns, oldest first.
@@ -85,7 +81,6 @@ fn started_at_of(manifest: &AgentOutput) -> u64 {
 }
 
 fn row_of(manifest: AgentOutput) -> AgentRosterRow {
-    let completion_waiting = super::completion::agent_completion_is_published(&manifest.agent_id);
     let name = manifest
         .label
         .filter(|label| !label.trim().is_empty())
@@ -104,7 +99,6 @@ fn row_of(manifest: AgentOutput) -> AgentRosterRow {
             .last_receipt
             .map(|record| record.receipt.as_str()),
         run_generation: manifest.run_generation,
-        completion_waiting,
     }
 }
 

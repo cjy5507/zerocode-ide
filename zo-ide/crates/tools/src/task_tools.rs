@@ -11,12 +11,6 @@ pub(crate) struct TaskIdInput {
     pub task_id: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct TaskUpdateInput {
-    pub task_id: String,
-    pub message: String,
-}
-
 #[derive(Debug, Deserialize, serde::Serialize, Clone, PartialEq, Eq)]
 pub(crate) struct TodoItem {
     /// Stable opaque identifier used to correlate this plan step with a
@@ -101,7 +95,6 @@ pub(crate) struct TodoWriteOutput {
     pub persistence_warning: Option<String>,
 }
 
-#[allow(clippy::too_many_lines)] // a flat spec table, clearer unsplit
 pub(crate) fn tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
@@ -137,19 +130,6 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::WorkspaceWrite,
         },
         ToolSpec {
-            name: "TaskGet",
-            description: "Get the status and details of a background task by ID.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" }
-                },
-                "required": ["task_id"],
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::ReadOnly,
-        },
-        ToolSpec {
             name: "TaskList",
             description: "List all background tasks and their current status.",
             input_schema: json!({
@@ -168,20 +148,6 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                     "task_id": { "type": "string" }
                 },
                 "required": ["task_id"],
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::DangerFullAccess,
-        },
-        ToolSpec {
-            name: "TaskUpdate",
-            description: "Send a message or update to a running background task.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" },
-                    "message": { "type": "string" }
-                },
-                "required": ["task_id", "message"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::DangerFullAccess,
@@ -217,12 +183,6 @@ pub(crate) fn dispatch(
                     .and_then(|i| run_todo_write(ctx.plan_session_id().as_deref(), i))
             }),
         ),
-        "TaskGet" => Some(
-            maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
-                from_value::<TaskIdInput>(input)
-                    .and_then(|i| run_task_get(reg, session_id.as_deref(), &i))
-            }),
-        ),
         "TaskList" => Some(
             maybe_enforce_permission_check(enforcer, name, input)
                 .and_then(|()| run_task_list(reg, session_id.as_deref(), input.clone())),
@@ -231,12 +191,6 @@ pub(crate) fn dispatch(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<TaskIdInput>(input)
                     .and_then(|i| run_task_stop(reg, session_id.as_deref(), &i))
-            }),
-        ),
-        "TaskUpdate" => Some(
-            maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
-                from_value::<TaskUpdateInput>(input)
-                    .and_then(|i| run_task_update(reg, session_id.as_deref(), &i))
             }),
         ),
         "TaskOutput" => Some(
@@ -255,9 +209,19 @@ fn task_visible_in_session(task: &Task, session_id: Option<&str>) -> bool {
         .is_none_or(|owner| Some(owner) == session_id)
 }
 
-fn require_task_session(task: &Task, session_id: Option<&str>) -> Result<(), ToolError> {
-    if task_visible_in_session(task, session_id) {
-        return Ok(());
+/// The task `task_id` names, when this session may read and stop it.
+fn session_task(
+    registry: &TaskRegistry,
+    session_id: Option<&str>,
+    task_id: &str,
+) -> Result<Task, ToolError> {
+    let Some(task) = registry.get(task_id) else {
+        return Err(ToolError::Execution(format!(
+            "task not found: {task_id} (TaskList names the tasks of this session)"
+        )));
+    };
+    if task_visible_in_session(&task, session_id) {
+        return Ok(task);
     }
     Err(ToolError::Execution(format!(
         "task {} belongs to session '{}'; current session is '{}'",
@@ -265,39 +229,6 @@ fn require_task_session(task: &Task, session_id: Option<&str>) -> Result<(), Too
         task.session_id.as_deref().unwrap_or("<none>"),
         session_id.unwrap_or("<none>")
     )))
-}
-
-pub(crate) fn run_task_get(
-    registry: &TaskRegistry,
-    session_id: Option<&str>,
-    input: &TaskIdInput,
-) -> Result<String, ToolError> {
-    match registry.get(&input.task_id) {
-        Some(task) => {
-            require_task_session(&task, session_id)?;
-            to_pretty_json(json!({
-                "task_id": task.task_id,
-                "status": task.status,
-                "kind": task.kind,
-                "prompt": task.prompt,
-                "description": task.description,
-                "task_packet": task.task_packet,
-                "created_at": task.created_at,
-                "updated_at": task.updated_at,
-                "messages": task.messages,
-                "team_id": task.team_id
-            }))
-        }
-        None => to_pretty_json(json!({
-            "error": "not_found",
-            "task_id": input.task_id,
-            "message": format!("No task with ID '{}'. Task IDs start with 'task_'. Use TaskList to see available tasks.", input.task_id),
-            "available_tasks": registry.list(None).into_iter()
-                .filter(|task| task_visible_in_session(task, session_id))
-                .map(|task| task.task_id)
-                .collect::<Vec<_>>()
-        })),
-    }
 }
 
 pub(crate) fn run_task_list(
@@ -316,10 +247,8 @@ pub(crate) fn run_task_list(
                 "kind": t.kind,
                 "prompt": t.prompt,
                 "description": t.description,
-                "task_packet": t.task_packet,
                 "created_at": t.created_at,
-                "updated_at": t.updated_at,
-                "team_id": t.team_id
+                "updated_at": t.updated_at
             })
         })
         .collect();
@@ -334,33 +263,12 @@ pub(crate) fn run_task_stop(
     session_id: Option<&str>,
     input: &TaskIdInput,
 ) -> Result<String, ToolError> {
-    if let Some(task) = registry.get(&input.task_id) {
-        require_task_session(&task, session_id)?;
-    }
-    match registry.stop(&input.task_id) {
+    let task = session_task(registry, session_id, &input.task_id)?;
+    match registry.stop(&task.task_id) {
         Ok(task) => to_pretty_json(json!({
             "task_id": task.task_id,
             "status": task.status,
             "message": "Task stopped"
-        })),
-        Err(e) => Err(ToolError::Execution(e)),
-    }
-}
-
-pub(crate) fn run_task_update(
-    registry: &TaskRegistry,
-    session_id: Option<&str>,
-    input: &TaskUpdateInput,
-) -> Result<String, ToolError> {
-    if let Some(task) = registry.get(&input.task_id) {
-        require_task_session(&task, session_id)?;
-    }
-    match registry.update(&input.task_id, &input.message) {
-        Ok(task) => to_pretty_json(json!({
-            "task_id": task.task_id,
-            "status": task.status,
-            "message_count": task.messages.len(),
-            "last_message": input.message
         })),
         Err(e) => Err(ToolError::Execution(e)),
     }
@@ -371,8 +279,7 @@ pub(crate) fn run_task_output(
     session_id: Option<&str>,
     input: &TaskIdInput,
 ) -> Result<String, ToolError> {
-    let task = registry.get(&input.task_id).ok_or_else(|| ToolError::Execution(format!("task not found: {}", input.task_id)))?;
-    require_task_session(&task, session_id)?;
+    let task = session_task(registry, session_id, &input.task_id)?;
     let output = registry.output(&task.task_id).map_err(ToolError::Execution)?;
     to_pretty_json(json!({
         "task_id": task.task_id,
@@ -716,7 +623,7 @@ mod tests {
             Some("local background bash"),
             Some("session-b"),
         );
-        let legacy = registry.create("legacy task", None);
+        let legacy = registry.create_background_process("legacy task", None, None);
         let ctx = crate::tests::tool_context_outside_cwd_windows().with_tasks(registry.clone());
         ctx.set_session_id("session-b");
 
@@ -741,32 +648,18 @@ mod tests {
             .expect("local background task should be listed");
         assert_eq!(listed_local["kind"], "background_process");
 
-        let fetched = dispatch(
-            &ctx,
-            None,
-            "TaskGet",
-            &json!({"task_id": local.task_id}),
-        )
-        .expect("TaskGet should dispatch")
-        .expect("TaskGet should succeed");
-        let fetched: Value = serde_json::from_str(&fetched).expect("TaskGet json");
-        assert_eq!(fetched["kind"], "background_process");
-
-        for (tool, input) in [
-            ("TaskGet", json!({"task_id": foreign.task_id})),
-            ("TaskOutput", json!({"task_id": foreign.task_id})),
-            ("TaskStop", json!({"task_id": foreign.task_id})),
-            (
-                "TaskUpdate",
-                json!({"task_id": foreign.task_id, "message": "cross-session"}),
-            ),
-        ] {
-            let error = dispatch(&ctx, None, tool, &input)
+        for tool in ["TaskOutput", "TaskStop"] {
+            let error = dispatch(&ctx, None, tool, &json!({"task_id": foreign.task_id}))
                 .expect("task tool should dispatch")
                 .expect_err("cross-session access must fail");
             let message = error.to_string();
             assert!(message.contains("belongs to session 'session-a'"), "{message}");
             assert!(message.contains("current session is 'session-b'"), "{message}");
+            let unknown = dispatch(&ctx, None, tool, &json!({"task_id": "task_none"}))
+                .expect("task tool should dispatch")
+                .expect_err("no such task")
+                .to_string();
+            assert!(unknown.contains("task not found: task_none") && unknown.contains("TaskList"), "{unknown}");
         }
 
         assert_eq!(

@@ -482,6 +482,8 @@ export async function testConversationReviewUndo(browser, origin, ok) {
       return { disabled: button?.disabled, tip: button?.dataset.tip, label: button?.getAttribute("aria-label") };
     });
     ok("Without the files scope the button is disabled and its tooltip is the dialog's own reason", off.disabled === true && off.tip === "읽기 전용 세션에서는 파일을 복원할 수 없습니다.", JSON.stringify(off));
+    const none = await page.evaluate(() => conversationControlError("conversation-checkpoint-unmapped-no-edits"));
+    ok("A turn without a recorded edit is told apart from one whose checkpoint is unknown", none.startsWith("이 턴부터 기록된 파일 변경이 없습니다."), none);
     ok("Review undo raises no page errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
 }

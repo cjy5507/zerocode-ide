@@ -329,6 +329,7 @@ fn the_json_says_why_the_rows_compare_nothing_word_by_word() {
 #[test]
 fn a_summary_counts_the_marks_a_proxy_label_made() {
     use zerocode_core::jev::provenance::{stamp_label, LabelSource};
+    use zerocode_core::jev::summary::{wilson_lower, WILSON_Z_95};
     use zerocode_core::worker_placement::UNSEEN;
     let home = tempfile::tempdir().expect("tmp");
     let roots = [home.path().to_path_buf()];
@@ -375,7 +376,25 @@ fn a_summary_counts_the_marks_a_proxy_label_made() {
     assert_eq!(placement["agreementWeek"]["proxied"], proxy_marks.len(), "the week counts the marks a proxy label made");
     assert_eq!(placement["agreementWeek"]["compared"], executed_marks.len(), "and compares only the executed ones");
     assert_eq!(placement["agreementWeek"]["notCompared"], unmarked.len(), "a row that compared nothing is no mark");
-    assert_eq!(placement["judged"]["agreement"]["proxied"], proxy_marks.len(), "the judged window");
+    let compared = executed_marks.len();
+    assert_eq!(
+        placement["judged"]["agreement"],
+        serde_json::json!({
+            "compared": compared,
+            "agreed": compared,
+            "lowerBound": wilson_lower(compared, compared, WILSON_Z_95),
+            "baselineCompared": 0,
+            "baselineAgreed": 0,
+            "baselineShare": null,
+            "notCompared": unmarked.len(),
+            "notComparedBy": { UNSEEN: unmarked.len() },
+            "proxied": proxy_marks.len(),
+        }),
+        "the judged window, whole"
+    );
+    let text = render_text(&seats);
+    let line = text.lines().find(|line| line.starts_with(seat.id)).expect("the placement line");
+    assert!(line.contains(&format!("agrees {compared} of {compared}")), "{line}");
     assert_eq!(placement["days"][6]["agreement"]["proxied"], proxy_marks.len(), "today");
 }
 
@@ -648,84 +667,6 @@ fn the_text_answer_names_every_seat_once() {
         );
     }
     assert!(report.text.contains("never asked"));
-}
-
-/// The routing seat with one active row and its control row: the judgment
-/// named what the probe named on every axis. Both rows are the rubric that
-/// asks now — the judge windows the seat by it (t-6346).
-fn routing_ledger_with_a_control_row(home: &std::path::Path) {
-    use zerocode_core::jev::questions::ROUTING_RUBRIC_VERSION;
-    use zerocode_core::jev::summary::CONTROL;
-    let axis = |choice: &str| serde_json::json!({"choice": choice, "probabilities": {}, "confidence": 0.9});
-    let jev = serde_json::json!({"complexity": axis("large"), "risk": axis("low"), "intent": axis("analysis")});
-    let active = serde_json::json!({
-        "at": 1, "task": "0000000000000005", "rubricVersion": ROUTING_RUBRIC_VERSION, "outcome": "answered",
-        "elapsedMs": 400, "retries": 0, "cached": false, "requests": 1, "routeUse": "applied", "probe": "not_run",
-        "jev": jev,
-    });
-    let control = serde_json::json!({
-        "at": 2, "task": "0000000000000005", "rubricVersion": ROUTING_RUBRIC_VERSION, "outcome": CONTROL, "elapsedMs": 0,
-        "retries": 0, "cached": false, "requests": 0, "routeUse": CONTROL,
-        "probe": {"complexity": "large", "risk": "low", "intent": "analysis", "confidence": "high"}, "jev": jev,
-    });
-    std::fs::write(
-        home.join(zerocode_core::jev::ROUTING.ledger),
-        format!("{active}\n{control}\n"),
-    )
-    .expect("write");
-}
-
-#[test]
-fn the_control_rows_the_agreement_borrowed_are_named_in_both_answers() {
-    let home = tempfile::tempdir().expect("tmp");
-    routing_ledger_with_a_control_row(home.path());
-    let roots = [home.path().to_path_buf()];
-    // A clock just past the rows, so the day holds them.
-    let seats = tools::jev_summary::report(&roots, None, None, 1_000, 0);
-
-    let value: serde_json::Value = serde_json::from_str(&render_json(&seats, false).to_string()).expect("json");
-    let routing = value["seats"]
-        .as_array()
-        .expect("seats")
-        .iter()
-        .find(|seat| seat["id"] == "routing")
-        .expect("routing");
-    assert_eq!(routing["judged"]["window"]["rows"], 1, "the control row was counted in the window");
-    assert_eq!(routing["today"]["rows"], 1, "the control row was counted in the day");
-    // The countdown is the judge's own: the first judgment waits for the
-    // window routing's floor can be cleared on, and this row took one off it.
-    let owed = zerocode_core::jev::promote::rows_to_next_judgment(&zerocode_core::jev::ROUTING, 1)
-        .expect("routing rises");
-    assert_eq!(
-        routing["rowsToNextJudgment"],
-        serde_json::json!(owed),
-        "the control row moved the cadence"
-    );
-    assert_eq!(
-        routing["judged"]["agreement"],
-        serde_json::json!({
-            "compared": 3,
-            "agreed": 3,
-            "lowerBound": zerocode_core::jev::summary::wilson_lower(3, 3, zerocode_core::jev::summary::WILSON_Z_95),
-            "controlRows": 1,
-            // The routing writer stamps no baseline mark yet (t-6342).
-            "baselineCompared": 0,
-            "baselineAgreed": 0,
-            "baselineShare": null,
-            "notCompared": 0,
-            "notComparedBy": {},
-            // The control row's own axes made the three marks, and no label did, so none is withheld (t-60961).
-            "proxied": 0,
-        })
-    );
-
-    let text = render_text(&seats);
-    let line = text.lines().find(|line| line.starts_with("routing")).expect("the routing line");
-    assert!(line.contains("agrees 3 of 3 (1 control row)"), "{line}");
-    assert!(line.contains(&format!("{owed} rows to judgment")), "{line}");
-    // A seat that borrowed nothing says nothing of it.
-    let summon = text.lines().find(|line| line.starts_with("summon")).expect("the summon line");
-    assert!(!summon.contains("control row"), "{summon}");
 }
 
 /// How many times `id` stands in `text` as a whole word — `effort` inside
@@ -1036,7 +977,7 @@ fn every_builtin_editor_exports_typed_questions_and_criteria() {
         let report = super::run(&args, std::path::Path::new("."), 0, 0).unwrap();
         let value: serde_json::Value = serde_json::from_str(&report.text).unwrap();
         let questions: Vec<builtin::QuestionDefinition> = serde_json::from_value(value["questions"].clone()).unwrap();
-        assert_eq!(questions.is_empty(), [jev::AGENT_TOOL.id, jev::PROJECT_RULES.id].contains(&seat.id), "{}", seat.id);
+        assert_eq!(questions.is_empty(), seat.id == jev::AGENT_TOOL.id, "{}", seat.id);
         let edits = questions.iter().map(|question| (question.id.clone(), question.question.clone())).collect();
         builtin::validate_against(&edits, &questions).unwrap_or_else(|error| panic!("{}: {error}", seat.id));
     }
@@ -1077,7 +1018,7 @@ fn every_registerable_event_offers_its_own_owner_wording_beside_blank_fields() {
         assert!(openings.insert(opening.lines().next().unwrap().to_string()), "{} repeats another event's framing", seat.id);
         events.insert(seat.id);
     }
-    assert_eq!(events.len(), 26, "{events:?}");
+    assert_eq!(events.len(), 21, "{events:?}");
 }
 
 

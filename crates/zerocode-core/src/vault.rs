@@ -2637,12 +2637,12 @@ impl Parsed {
         };
         let shown = if role == USER {
             // Two readings that already exist, in order: the task's own words
-            // out of a worker's prompt ([`crate::jev::file_pick::task_words`]
+            // out of a worker's prompt ([`crate::transcript::task_words`]
             // — everything a summoned worker is told before `Now do this:` is
             // the same in every prompt, and 553 of 623 Claude cards on one
             // machine were named by its first sentence), then the words
             // without the frames and envelopes a CLI wrote ([`shown_words`]).
-            let task = crate::jev::file_pick::task_words(&words);
+            let task = crate::transcript::task_words(&words);
             let Some(asked) = shown_words(&task) else {
                 return;
             };

@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Maximum number of bytes captured for one file state in a workspace checkpoint.
 pub const MAX_CHECKPOINT_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -22,23 +22,19 @@ pub const MAX_WORKSPACE_CHECKPOINTS: usize = 50;
 /// 512 MiB, and only if each wrote that much (t-19459).
 pub const MAX_WORKSPACE_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 
-const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
 const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSnapshotSkip {
-    #[serde(default)]
     pub size_bytes: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceFileSnapshot {
     /// `None` means the file did not exist. Ignored when `skipped` is present.
-    #[serde(default)]
     pub content: Option<Vec<u8>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<WorkspaceSnapshotSkip>,
 }
 
@@ -67,49 +63,27 @@ impl WorkspaceFileSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceCheckpointFile {
-    #[serde(default)]
     pub path: PathBuf,
-    #[serde(default)]
     pub before: WorkspaceFileSnapshot,
-    #[serde(default)]
     pub after: WorkspaceFileSnapshot,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceCheckpoint {
-    #[serde(default = "checkpoint_schema_version")]
-    pub schema_version: u32,
-    #[serde(default)]
     pub turn_index: usize,
     /// Absolute message index of the prompt whose turn produced these edits.
-    /// Older checkpoints have no anchor and must not be guessed from a row number.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `None` for a restore's own checkpoint and for a prompt since rewound or
+    /// evicted; its place must not be guessed from a row number.
     pub message_index: Option<u32>,
     /// Exclusive message end of the model turn, including any mid-turn steers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_end_index: Option<u32>,
-    #[serde(default)]
     pub created_at_epoch_secs: u64,
-    #[serde(default)]
+    /// Something other than a file tool may have written files, in this turn or
+    /// in a later one that recorded no edit and so has no checkpoint.
     pub incomplete: bool,
-    #[serde(default)]
     pub files: Vec<WorkspaceCheckpointFile>,
-}
-
-impl Default for WorkspaceCheckpoint {
-    fn default() -> Self {
-        Self {
-            schema_version: checkpoint_schema_version(),
-            turn_index: 0,
-            message_index: None,
-            message_end_index: None,
-            created_at_epoch_secs: 0,
-            incomplete: false,
-            files: Vec::new(),
-        }
-    }
 }
 
 impl WorkspaceCheckpoint {
@@ -153,7 +127,7 @@ pub struct WorkspaceRestorePreview {
     pub paths: Vec<PathBuf>,
     pub conflicted: Vec<PathBuf>,
     pub skipped: Vec<WorkspaceRestoreSkippedPath>,
-    /// Shell writes may exist outside the file tools' recorded edits.
+    /// Writes may exist outside the file tools' recorded edits.
     pub incomplete_range: bool,
 }
 
@@ -227,7 +201,7 @@ pub fn render_workspace_restore_summary(summary: &WorkspaceRestoreSummary) -> St
     }
     if summary.incomplete_range {
         output.push_str(
-            "\n  Warning          range is incomplete because a shell command may have written files",
+            "\n  Warning          only recorded file-tool edits are put back; a shell, the REPL or a helper may have written more",
         );
     }
     if !summary.conflicted.is_empty() {
@@ -270,10 +244,6 @@ pub(crate) struct WorkspaceRestorePlan {
     pub(crate) entries: Vec<WorkspaceRestoreEntry>,
 }
 
-const fn checkpoint_schema_version() -> u32 {
-    CHECKPOINT_SCHEMA_VERSION
-}
-
 #[derive(Debug, Clone)]
 struct TouchedFile {
     before: WorkspaceFileSnapshot,
@@ -296,7 +266,6 @@ struct ActiveCheckpoint {
 pub(crate) struct WorkspaceCheckpointStore {
     checkpoints: VecDeque<WorkspaceCheckpoint>,
     active: Option<ActiveCheckpoint>,
-    durable_dir: Option<PathBuf>,
     /// Test seam: a smaller byte budget than [`MAX_WORKSPACE_CHECKPOINT_BYTES`].
     byte_cap: Option<u64>,
 }
@@ -330,21 +299,14 @@ impl WorkspaceCheckpointStore {
 
     /// A rewound conversation can reuse message indices. Keep the file
     /// snapshots, but never attach discarded prompts' edits to a new prompt.
-    pub(crate) fn retire_messages(&mut self, from: u32) -> io::Result<()> {
-        let mut result = Ok(());
+    pub(crate) fn retire_messages(&mut self, from: u32) {
         for checkpoint in &mut self.checkpoints {
             if checkpoint.message_index.is_some_and(|index| index >= from)
                 || checkpoint.message_end_index.is_some_and(|index| index > from) {
                 checkpoint.message_index = None;
                 checkpoint.message_end_index = None;
-                if let Some(dir) = &self.durable_dir {
-                    if let Err(error) = persist_checkpoint(dir, checkpoint) {
-                        result = Err(error);
-                    }
-                }
             }
         }
-        result
     }
 
     pub(crate) fn mark_incomplete(&mut self) {
@@ -423,10 +385,17 @@ impl WorkspaceCheckpointStore {
             });
         }
         if files.is_empty() {
+            // There is nothing to restore in this turn, so it gets no row. A
+            // restore from before it still leaves what a shell wrote in it:
+            // the last checkpoint says so.
+            if active.incomplete {
+                if let Some(last) = self.checkpoints.back_mut() {
+                    last.incomplete = true;
+                }
+            }
             return Ok(None);
         }
         let checkpoint = WorkspaceCheckpoint {
-            schema_version: CHECKPOINT_SCHEMA_VERSION,
             turn_index: active.turn_index,
             message_index: active.message_index,
             message_end_index: active.message_end_index,
@@ -436,14 +405,9 @@ impl WorkspaceCheckpointStore {
         };
         self.checkpoints.push_back(checkpoint.clone());
         while self.checkpoints.len() > MAX_WORKSPACE_CHECKPOINTS {
-            if let Some(evicted) = self.checkpoints.pop_front() {
-                self.remove_durable_checkpoint(evicted.turn_index);
-            }
+            self.checkpoints.pop_front();
         }
         self.evict_over_budget(MAX_WORKSPACE_CHECKPOINT_BYTES);
-        if let Some(dir) = self.durable_dir.as_ref() {
-            persist_checkpoint(dir, &checkpoint)?;
-        }
         Ok(Some(checkpoint))
     }
 
@@ -460,7 +424,6 @@ impl WorkspaceCheckpointStore {
                 break;
             };
             held = held.saturating_sub(evicted.content_bytes());
-            self.remove_durable_checkpoint(evicted.turn_index);
         }
     }
 
@@ -516,72 +479,6 @@ impl WorkspaceCheckpointStore {
             entries,
         })
     }
-
-    pub(crate) fn reset_session(&mut self, durable_dir: Option<PathBuf>) -> io::Result<()> {
-        self.active = None;
-        self.checkpoints.clear();
-        self.durable_dir = durable_dir;
-        let Some(dir) = self.durable_dir.as_ref() else {
-            return Ok(());
-        };
-        fs::create_dir_all(dir)?;
-        let _ = core_types::paths::restrict_permissions_owner_only(dir);
-        let mut loaded = BTreeMap::new();
-        for entry in fs::read_dir(dir)? {
-            let Ok(entry) = entry else { continue };
-            let path = entry.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else { continue };
-            let Ok(checkpoint) = serde_json::from_slice::<WorkspaceCheckpoint>(&bytes) else {
-                continue;
-            };
-            loaded.insert(checkpoint.turn_index, checkpoint);
-        }
-        self.checkpoints = loaded.into_values().collect();
-        while self.checkpoints.len() > MAX_WORKSPACE_CHECKPOINTS {
-            if let Some(evicted) = self.checkpoints.pop_front() {
-                self.remove_durable_checkpoint(evicted.turn_index);
-            }
-        }
-        Ok(())
-    }
-
-    fn remove_durable_checkpoint(&self, turn_index: usize) {
-        if let Some(dir) = self.durable_dir.as_ref() {
-            let _ = fs::remove_file(checkpoint_path(dir, turn_index));
-        }
-    }
-}
-
-fn persist_checkpoint(dir: &Path, checkpoint: &WorkspaceCheckpoint) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let _ = core_types::paths::restrict_permissions_owner_only(dir);
-    let path = checkpoint_path(dir, checkpoint.turn_index);
-    let temporary = dir.join(format!(
-        ".checkpoint-{:020}-{}.tmp",
-        checkpoint.turn_index,
-        std::process::id()
-    ));
-    let encoded = serde_json::to_vec_pretty(checkpoint)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    fs::write(&temporary, encoded)?;
-    let _ = core_types::paths::restrict_permissions_owner_only(&temporary);
-    match fs::rename(&temporary, &path) {
-        Ok(()) => {
-            let _ = core_types::paths::restrict_permissions_owner_only(&path);
-            Ok(())
-        }
-        Err(error) => {
-            let _ = fs::remove_file(temporary);
-            Err(error)
-        }
-    }
-}
-
-fn checkpoint_path(dir: &Path, turn_index: usize) -> PathBuf {
-    dir.join(format!("checkpoint-{turn_index:020}.json"))
 }
 
 pub(crate) fn capture_snapshot(path: &Path) -> io::Result<WorkspaceFileSnapshot> {
@@ -765,10 +662,6 @@ mod tests {
         let checkpoint = store.finish_turn().unwrap().unwrap();
         assert_eq!(checkpoint.files[0].before.content.as_deref(), Some(before.as_slice()));
         assert_eq!(checkpoint.files[0].after.content.as_deref(), Some(after.as_slice()));
-        let encoded = serde_json::to_vec(&checkpoint).expect("serialize checkpoint");
-        let decoded: WorkspaceCheckpoint =
-            serde_json::from_slice(&encoded).expect("deserialize checkpoint");
-        assert_eq!(decoded, checkpoint);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -802,6 +695,21 @@ mod tests {
         store.record_before(&path).unwrap();
         assert!(store.finish_turn().unwrap().is_none());
         assert!(store.checkpoints().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_turn_that_only_ran_a_shell_marks_the_last_checkpoint_and_adds_none() {
+        let (dir, context) = history("shell-only");
+        let incomplete = |turn| context.preview_workspace_restore(turn).unwrap().incomplete_range;
+        assert!(!incomplete(1));
+
+        context.begin_workspace_checkpoint(4);
+        context.mark_workspace_checkpoint_incomplete();
+        assert!(context.finish_workspace_checkpoint().unwrap().is_none());
+
+        assert_eq!(context.workspace_checkpoints().len(), 3);
+        assert!(incomplete(1) && incomplete(3), "each range runs past the shell's turn");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -936,28 +844,6 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_message_anchor_survives_persistence() {
-        let dir = temp_dir("anchored");
-        let path = dir.join("file.txt");
-        fs::write(&path, b"before").unwrap();
-        let store_path = dir.join("checkpoints");
-        let mut store = WorkspaceCheckpointStore::default();
-        store.reset_session(Some(store_path.clone())).unwrap();
-        store.begin_turn(38);
-        store.record_before(&path).unwrap();
-        fs::write(&path, b"after").unwrap();
-        store.record_write_success(&path);
-        store.bind_message(120, 124);
-        store.finish_turn().unwrap();
-        let mut loaded = WorkspaceCheckpointStore::default();
-        loaded.reset_session(Some(store_path)).unwrap();
-        assert_eq!(loaded.checkpoints()[0].message_index, Some(120));
-        assert_eq!(loaded.checkpoints()[0].message_end_index, Some(124));
-        assert_eq!(loaded.checkpoints()[0].turn_index, 38);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn conflict_blocks_restore_without_force_and_force_records_an_undo_checkpoint() {
         let dir = temp_dir("conflict");
         let path = dir.join("file.bin");
@@ -1019,46 +905,5 @@ mod tests {
         assert!(rendered.contains("1. Turn 8 · 1m ago · 1 file(s) [incomplete, skipped-oversized]"));
         assert!(rendered.contains("2. Turn 4 · 2m ago · 1 file(s)"));
         assert!(rendered.contains("/rewind <Turn number> [force]"));
-    }
-
-    #[test]
-    fn durable_roundtrip_loads_legacy_and_ignores_corrupt_files() {
-        let dir = temp_dir("durable");
-        let durable_dir = dir.join("checkpoints");
-        let path = dir.join("file.bin");
-        fs::write(&path, b"before").unwrap();
-        let mut store = WorkspaceCheckpointStore::default();
-        store
-            .reset_session(Some(durable_dir.clone()))
-            .expect("configure durability");
-        store.begin_turn(1);
-        store.record_before(&path).unwrap();
-        fs::write(&path, b"after").unwrap();
-        store.record_write_success(&path);
-        store.finish_turn().expect("persist checkpoint");
-        fs::write(
-            durable_dir.join("checkpoint-legacy.json"),
-            br#"{"turn_index":7,"created_at_epoch_secs":9,"incomplete":true,"files":[],"future_field":"ignored"}"#,
-        )
-        .unwrap();
-        fs::write(durable_dir.join("checkpoint-corrupt.json"), b"not json").unwrap();
-
-        let mut reloaded = WorkspaceCheckpointStore::default();
-        reloaded
-            .reset_session(Some(durable_dir))
-            .expect("reload checkpoints");
-
-        let checkpoints = reloaded.checkpoints();
-        assert_eq!(
-            checkpoints
-                .iter()
-                .map(|checkpoint| checkpoint.turn_index)
-                .collect::<Vec<_>>(),
-            vec![1, 7]
-        );
-        assert_eq!(checkpoints[0].files[0].before.content.as_deref(), Some(b"before".as_slice()));
-        assert_eq!(checkpoints[1].schema_version, CHECKPOINT_SCHEMA_VERSION);
-        assert!(checkpoints[1].incomplete);
-        let _ = fs::remove_dir_all(dir);
     }
 }

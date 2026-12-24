@@ -95,18 +95,6 @@ impl ComplexityCalibration {
         self.promoted.is_empty()
     }
 
-    /// The promoted classes as `(role, complexity, completed, failed)` rows,
-    /// for `/smart doctor`.
-    #[must_use]
-    pub fn promoted_classes(&self) -> Vec<(String, String, usize, usize)> {
-        self.promoted
-            .iter()
-            .map(|((role, complexity), outcome)| {
-                (role.clone(), complexity.clone(), outcome.completed, outcome.failed)
-            })
-            .collect()
-    }
-
     /// The calibrated complexity for a route: one band above the classified
     /// one when this (role, complexity) class is promoted, otherwise the
     /// classified value unchanged. Only ever raises, only ever one band.
@@ -244,8 +232,11 @@ mod tests {
 
         let calibration = ComplexityCalibration::compute(&records);
         assert_eq!(
-            calibration.promoted_classes(),
-            vec![("coding".to_string(), "small".to_string(), 2, 3)]
+            calibration.promoted,
+            BTreeMap::from([(
+                ("coding".to_string(), "small".to_string()),
+                ClassOutcome { completed: 2, failed: 3 },
+            )])
         );
     }
 

@@ -6,15 +6,12 @@ use core_types::MemoryRetriever;
 use serde_json::json;
 use telemetry::SessionTracer;
 
-use crate::model_router::{RouteTaskComplexity, RouteTaskIntent, RouteTaskRisk};
-
 mod api;
 mod budget_wrap_up;
 mod cache_breaks;
 mod timing_ledger;
 mod compaction;
 mod config;
-mod deep_gate;
 mod error;
 mod fallback;
 mod helpers;
@@ -31,7 +28,7 @@ mod tool_call_salvage;
 mod turn_end;
 mod turn_end_gate;
 pub use turn_end_gate::{COMPLETION_RECEIPT_LEAD, COMPLETION_RECEIPT_SEPARATOR};
-pub mod claim_check;
+mod turn_loop;
 mod turn_support;
 mod verified_state;
 mod verify_treadmill;
@@ -55,11 +52,7 @@ pub use config::{
     ClassifierFallback, DEFAULT_TURN_DEADLINE_SECS,
     DEFAULT_TURN_INPUT_TOKEN_BUDGET, DEFAULT_TURN_OUTPUT_TOKEN_BUDGET,
 };
-pub use deep_gate::{
-    bash_result_exited_zero, detect_check_command, DeepGateConfig, DeepMode, DeepOutcome,
-    ExecContract,
-    AUTO_RETRY_MARKER, DEEP_EXEC_MARKER, DEEP_PLAN_MARKER, DEEP_VERIFY_MARKER,
-};
+pub use turn_loop::bash_result_exited_zero;
 // `parse_auto_compaction_threshold` is only touched from `#[cfg(test)]`,
 // re-exported here so the test mod's `super::` paths keep working.
 #[cfg(test)]
@@ -74,7 +67,6 @@ pub use step_effort::{
     ROUTINE_STEPS_FOR_LIGHTER, STEP_JUDGMENT_EVERY, STEP_ROW_KIND, STEP_RUBRIC_VERSION,
     STRONG_STEPS_FOR_HEAVIER,
 };
-pub use reminders::{PRELUDE_FANNED_OUT_REMINDER, ROUTE_HINT_REMINDER_PREFIX};
 pub use tool::{
     is_fan_out_tool, ConcurrentDispatchFn, ConcurrentResultDispatchFn, ResolvedToolCall,
     StaticToolExecutor, ToolExecutionResult, ToolExecutor,
@@ -110,7 +102,7 @@ use fallback::{
     refusal_surfaced_message, surfaced_refusal_notice, QuotaEscape, RefusalDecision,
     REFUSAL_CONTEXT_CLEANED_WARN,
 };
-// Turn-completion items the turn loops + `deep_gate` still reference.
+// Turn-completion items the turn loops still reference.
 use turn_end::{
     budget_exhausted_notice, build_turn_end_hook_context, changed_files_snapshot,
     changed_files_snapshot_async, deadline_notice,
@@ -150,7 +142,7 @@ use crate::permission::{
     PermissionDecision as AsyncPermissionDecision, PermissionPrompter as AsyncPermissionPrompter,
 };
 use crate::permissions::{
-    PermissionContext, PermissionMode, PermissionOutcome, PermissionPolicy,
+    PermissionContext, PermissionOutcome, PermissionPolicy,
     PermissionPromptDecision, PermissionPrompter, TemporaryAllowGrant,
 };
 use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
@@ -314,15 +306,6 @@ fn is_malformed_tool_call_stop_reason(reason: &str) -> bool {
 
 
 
-/// Thinking-budget floor the deep-gate escalates to on a stalled retry. Equal to
-/// the `Xhigh` preset (the `effort_picker` SSOT): the bench shows genuinely hard
-/// tasks that `High` cannot solve pass at `Xhigh`, while `Max` only over-thinks
-/// without converging — so escalation never *raises* effort past `Xhigh`.
-/// Applied as a floor (`max(configured, this)`): it only raises, so a task the
-/// user already configured at `Max` keeps `Max` on a retry — escalation just
-/// never introduces `Max` on its own.
-const ESCALATION_EFFORT_BUDGET: u32 = 16_000;
-
 /// Default cap on consecutive `TurnEnd`-hook continuations (the Stop-loop). A
 /// `TurnEnd` hook returning a `followupMessage` re-injects it as the next user
 /// message and runs another turn; this bounds "keep going until done" loops so
@@ -382,10 +365,6 @@ fn format_auto_compaction_done_notice(
     tokens_before: usize,
     tokens_after: usize,
 ) -> String {
-    if removed_message_count == 0 && tokens_after < tokens_before {
-        return format!("Compacted conversation · original messages retained · {} → {} tokens",
-            format_kilo_tokens(tokens_before), format_kilo_tokens(tokens_after));
-    }
     format!(
         "Compacted conversation · {removed_message_count} messages summarized · {} → {} tokens",
         format_kilo_tokens(tokens_before),
@@ -723,23 +702,13 @@ fn user_prompt_submit_denial_message(reason: Option<&str>) -> String {
     }
 }
 
-
-/// Coordinates the model loop, tool execution, hooks, and session updates.
-struct FilePickPendingTurn {
-    attempt: String,
-    message_count_before: usize,
-}
-
-/// The longest a turn's first request waits for its turn-start judgments
-/// (the file pick and the skill suggestion, together). The window's hook
-/// holds a turn-start brief to the same 800 ms of its 1.5 s reply. The
-/// judgments' own walls are 1.5 s and ten seconds, and on 2026-10-27 a
-/// remote judge spent both in front of the first token while the first
-/// request sat unsent: the skill suggestion answered in 6.6–6.8 s, and the
-/// file pick timed out at 1.5 s on every turn it was asked. A judgment that
-/// lands later rides the turn's next request instead ([`PendingTurnNote`]),
-/// and a judgment that keeps landing later is not waited for at all
-/// ([`ConversationRuntime::slow_turn_notes`]).
+/// The longest a turn's first request waits for its turn-start judgment (the
+/// skill suggestion). The window's hook holds a turn-start brief to the same
+/// 800 ms of its 1.5 s reply. The judgment's own wall is ten seconds, and on
+/// 2026-10-27 a remote judge answered in 6.6–6.8 s while the first request
+/// sat unsent. A judgment that lands later rides the turn's next request
+/// instead ([`PendingTurnNote`]), and a judgment that keeps landing later is
+/// not waited for at all ([`ConversationRuntime::slow_turn_notes`]).
 const TURN_START_JUDGMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// A turn-start judgment not yet installed. Every one is asked before the
@@ -761,6 +730,7 @@ struct TurnNote {
     in_time: bool,
 }
 
+/// Coordinates the model loop, tool execution, hooks, and session updates.
 #[allow(clippy::struct_excessive_bools)] // each bool is an independent feature gate threaded from settings, not a state machine
 pub struct ConversationRuntime<C, T> {
     session: Session,
@@ -781,20 +751,6 @@ pub struct ConversationRuntime<C, T> {
     /// the message that told it. One the transcript still holds is not written
     /// again until it is set anew, however long the turn runs.
     turn_notices: Vec<reminders::TurnNotice>,
-    /// Set while an isolated VERIFY leg runs: its requests carry none of the
-    /// turn notices and mark none of them told (t-166893), a message taken
-    /// from its transcript moves none of their told places (t-167155), a fold
-    /// in it does not write its transcript as the session file, and the agent
-    /// notifications it folds are kept in [`Self::leg_notifications`]
-    /// (t-167947).
-    turn_notices_withheld: bool,
-    /// The agent notifications an isolated VERIFY leg folded into its tool
-    /// results, in the order it took them from the inbox. They are the main
-    /// turn's: a leg that joins carries them into the transcript, and the
-    /// guard puts them back at the head of the inbox when the leg joins
-    /// nothing — its cleaned retry discarded it, or its transcript was put
-    /// back to empty whole (t-167947).
-    leg_notifications: Vec<AgentNotification>,
     /// Slugs of memory entries whose full body is already persisted in this
     /// session's transcript. A plain re-appearing entry is omitted at the
     /// absorb seam unless it carries a contradiction or supersession warning,
@@ -814,11 +770,8 @@ pub struct ConversationRuntime<C, T> {
     ///
     /// Owned by the runtime rather than the tool context because both
     /// recording seams (`record_turn_completed`) already sit here. Bound to a session sidecar
-    /// by [`Self::reset_verified_state_session`], which the hosts call from the
-    /// same places they bind the file-read registry — including inside
-    /// `build_runtime`, since headless rebuilds a runtime every turn and an
-    /// unbound ledger would be empty at exactly the stage boundary it exists
-    /// to cross.
+    /// by [`Self::reset_verified_state_session`]; unbound, it lives only as
+    /// long as this runtime.
     verified_state: crate::verified_state::VerifiedStateLedger,
     /// The attempt this runtime is currently spending requests on — the key
     /// four ledgers join on (`crate::model_router::attempt`). Minted at every
@@ -855,13 +808,6 @@ pub struct ConversationRuntime<C, T> {
     /// The reading this turn's seat last settled, so a turn asks it once per
     /// reading and not once per request ([`turn_support::SettledOnce`]).
     turn_settled: Arc<Mutex<Option<turn_support::SettledReading>>>,
-    /// Seated beside full compaction and asked, once per boundary, which
-    /// tool results the summary still needs to read. See
-    /// [`crate::CompactionSeat`].
-    compaction_seat: Option<Arc<dyn crate::CompactionSeat>>,
-    /// Seated at the public turn boundary to rank candidate files. The row
-    /// only shows a hint when its mode acts; otherwise the seat records it.
-    file_pick_seat: Option<Arc<dyn crate::FilePickSeat>>,
     skill_suggestion_seat: Option<Arc<dyn crate::skill_rank::SkillSuggestionSeat>>,
     skill_suggestion_turn_start: Option<usize>,
     /// This turn's turn-start judgments not yet installed.
@@ -875,8 +821,6 @@ pub struct ConversationRuntime<C, T> {
     /// When this turn began and how long its turn-start judgments held it,
     /// for its requests' timing rows (t-78938).
     turn_clock: crate::request_timings::TurnClock,
-    /// The start-of-turn reading awaiting its actual edited-file label.
-    file_pick_pending_turn: Option<FilePickPendingTurn>,
     /// Seated beside the tools and handed each shell command before it runs
     /// and each text a tool hands back before the model reads it. See
     /// [`crate::ToolGuardSeat`].
@@ -907,7 +851,7 @@ pub struct ConversationRuntime<C, T> {
     /// cannot silently burn tokens for hours. `None` is unbounded. Set by the
     /// interactive host each turn from `ZO_TURN_OUTPUT_TOKEN_BUDGET`.
     turn_output_token_budget: Option<u32>,
-    /// Foreground invocation limits survive nested deep subturn boundaries.
+    /// Foreground invocation limits survive nested turn boundaries.
     invocation_iterations_remaining: Option<usize>,
     invocation_initial_iterations: Option<usize>,
     invocation_output_budget: Option<(u32, u32)>,
@@ -996,10 +940,6 @@ pub struct ConversationRuntime<C, T> {
     /// moves from `queued` to `consumed` here and nowhere else). `None` for
     /// every host that does not report receipts.
     steering_observer: Option<SteeringObserver>,
-    /// Told each model switch this runtime makes or lends out (see
-    /// [`ModelSwitch`]). Set-or-cleared by the host at every turn entry;
-    /// `None` means nobody is keeping score.
-    switch_observer: Option<SwitchObserver>,
     /// Background-agent completions staged for mid-turn delivery while a turn
     /// is in flight. Drained at the same tool-result boundary as `steering`
     /// and folded as extra text blocks (CC's task-notification contract), so a
@@ -1013,11 +953,6 @@ pub struct ConversationRuntime<C, T> {
     autonomous_surface: bool,
     /// Plain output hosts opt out of promise retries even though they stream.
     streaming_promise_check_enabled: bool,
-    /// How many deep-lane sub-turns (PLAN/EXEC/VERIFY legs) are open on this
-    /// runtime. Non-zero while a leg runs; the completion-receipt screen of
-    /// the turn-end gate stands down inside one, because a leg's completion is
-    /// judged by the VERIFY leg that follows it, not by a check of its own.
-    deep_subturn_depth: u32,
     /// Rolling fingerprints of the most recent tool calls in the current turn.
     /// Used to detect a confused agent re-issuing an identical call and nudge
     /// it to break out. Cleared at each turn start; see
@@ -1058,9 +993,9 @@ pub struct ConversationRuntime<C, T> {
     /// How many tool batches in a row held exactly one read-only call. The
     /// prompt asks for independent reads in one message; the day before r40
     /// had 83% of tool batches carrying a single call (694 of 837, counted by
-    /// `docs/analysis/tools/tool-habits-r40.py`). At
-    /// [`repetition::SERIAL_READS_NUDGE_AT`] the harness says so once, on the
-    /// result the model is about to read. Reset with the other per-turn tallies.
+    /// `tools/tool-habits-r40.py`). At [`repetition::SERIAL_READS_NUDGE_AT`]
+    /// the harness says so once, on the result the model is about to read.
+    /// Reset with the other per-turn tallies.
     serial_read_batches: u8,
     /// Whether this turn already had its one nudge.
     serial_reads_nudged: bool,
@@ -1109,9 +1044,7 @@ pub struct ConversationRuntime<C, T> {
     /// The preflight figure right after the last full compaction, on the
     /// estimate the next preflight starts from. Warn and Auto skip another
     /// proactive compaction if the floor already met their threshold. Every
-    /// full compaction rewrites it; a retained compaction (a relevance trim
-    /// that clears tool results and writes no summary) leaves it as it was;
-    /// a replaced session drops it.
+    /// full compaction rewrites it; a replaced session drops it.
     post_compaction_context_tokens: Option<u64>,
     /// Cross-turn tally of identical (normalized) tool-call fingerprints. Unlike
     /// [`Self::tool_fingerprint_counts`] this is SESSION-scoped: it is NOT
@@ -1180,10 +1113,6 @@ pub struct ConversationRuntime<C, T> {
     /// phase always yields a captured `StructuredOutput` tool input. `None`
     /// (the default for the main loop and every free-text agent) is a no-op.
     structured_output_tool: Option<String>,
-    /// Deep-lane gate config (plan → implement → verify → retry). `None` is an
-    /// ordinary single-pass turn; `Some` means the host routes turns through
-    /// [`Self::run_deep_turn_streaming`]. See `conversation/deep_gate.rs`.
-    deep_gate: Option<DeepGateConfig>,
     /// Stable logical workspace directory for this session, used to root the
     /// durable external traces (`.zo/turns/`). `None` falls
     /// back to the live process cwd. This must be set when the process cwd can
@@ -1202,15 +1131,6 @@ pub struct ConversationRuntime<C, T> {
     /// [`Self::fire_todo_lifecycle_hooks`]. Seeded at turn start so a plan
     /// written by the FIRST tool batch still reads as created.
     todo_baseline: std::collections::BTreeMap<String, crate::todo_progress::TodoStatus>,
-    /// Reasoning-effort floor (thinking budget, tokens) applied to outgoing
-    /// requests, or `None` for the client default. Plumbed onto every
-    /// [`ApiRequest`] as `effort_override` and treated as a floor by the client
-    /// (`max(this, configured)`), so it can only *raise* effort. The deep-gate
-    /// sets it on a stalled retry to power up a hard task that the starting
-    /// effort could not solve; cleared at the end of the deep turn. `None` on an
-    /// ordinary turn, so configured effort is unchanged unless escalation
-    /// explicitly engages. See [`Self::set_effort_override`].
-    effort_override: Option<u32>,
     /// The session's base model id (set by [`Self::set_context_model`] and at
     /// construction from the feature config). Kept so the loop can identify the
     /// active model family — the only reason the runtime needs the raw string,
@@ -1232,9 +1152,8 @@ pub struct ConversationRuntime<C, T> {
     refusal_same_model_retry_used: bool,
     /// Whether the current PUBLIC turn has armed [`Self::refusal_fallback_model`]
     /// at least once. Set only when [`Self::decide_refusal_fallback`] returns
-    /// `Retry`; folded and cleared at the next public turn begin so internal
-    /// deep-lane legs and auto-continuations never double-count the same user
-    /// turn.
+    /// `Retry`; folded and cleared at the next public turn begin so
+    /// auto-continuations never double-count the same user turn.
     refusal_turn_hit: bool,
     /// Number of consecutive completed PUBLIC turns that hit the refusal
     /// fallback. A clean completed turn resets this to zero when the next public
@@ -1302,30 +1221,19 @@ pub struct ConversationRuntime<C, T> {
     /// The category of the refusal that armed [`Self::refusal_dry_until`]:
     /// the pre-arm routes that category, and only a routed one arms it.
     refusal_dry_category: Option<String>,
-    /// Per-turn wire-model ESCALATION plumbed onto [`ApiRequest`] as
+    /// The rung the step governor moved this turn's requests to
+    /// (`step_effort.rs`, `apply_step_move`), plumbed onto [`ApiRequest`] as
     /// `model_override` (below the refusal fallback in precedence — a refusal
-    /// on the escalated model must still swap to the safe fallback). Installed
-    /// by the host at turn entry when the confidence cascade armed (the model
-    /// verbalized low confidence at the end of the previous turn) and a
-    /// same-provider Deep-tier model is routable; set-or-cleared every turn
-    /// entry like [`Self::deep_verify_candidates`], so it can never outlive the
-    /// one escalated turn. Same-provider only: this rides the bound client's
-    /// wire model id, it never swaps clients. See
-    /// [`Self::set_escalation_model_override`].
+    /// on the moved model must still swap to the safe fallback). Same-provider
+    /// only: this rides the bound client's wire model id, it never swaps
+    /// clients. Cleared where the next turn begins, see
+    /// [`Self::begin_turn_escalation`].
     escalation_model_override: Option<String>,
-    /// One-shot freshness latch for [`Self::escalation_model_override`]:
-    /// `set_escalation_model_override(Some)` arms it, and the FIRST turn
-    /// begin after that consumes it (the escalated turn). A later turn begin
-    /// without a fresh install clears the override instead — so a turn path
-    /// that never runs the installing host code (a slash-command render, a
-    /// queued-text turn on the same runtime) can never silently run on a
-    /// stale Deep model from a previous turn's escalation.
-    escalation_armed_fresh: bool,
     /// Cross-provider client the turn loop swaps to when the main model's
     /// subscription/quota window is exhausted — a `RateLimit` failure that
     /// survived the retry budget and would otherwise kill the turn. Carries the
     /// client plus its model id (for the notice). Installed by the host on every
-    /// turn entry (mirrors [`Self::deep_verify_candidates`]): the top-ranked
+    /// turn entry: the top-ranked
     /// *different-provider* alternative for the main model, or `None` when Smart
     /// routing is off, the quota-fallback feature is disabled, the pool is
     /// single-provider, or the other provider's client cannot be built. `None`
@@ -1400,73 +1308,6 @@ pub struct ConversationRuntime<C, T> {
     /// fallback rather than walking the ladder to nothing inside one turn.
     /// Reset at turn start.
     overload_demoted_this_turn: bool,
-    /// True while a deep-gate VERIFY leg has swapped [`Self::async_api_client`]
-    /// to a cross-model deep-lane client (see the
-    /// `DeepSubturnPermissionGuard`). The verifier and planner run on their own
-    /// clients regardless of the main model's quota state, so these flags
-    /// suppress the quota-fallback override in
-    /// [`Self::active_async_client`] / [`Self::effective_request_model`] for the
-    /// duration of those legs — the turn-scoped client swaps compose instead
-    /// of the quota fallback shadowing the verifier. Restored by the guard's
-    /// `Drop`, so a cancelled verify leg cannot leave it stuck on.
-    deep_verify_leg_active: bool,
-    /// Architect invariant for PLAN/VERIFY: never fall back to a non-reserved
-    /// native session model when a deep-lane client is unavailable.
-    deep_tier_only: bool,
-    /// Ordered Architect PLAN/VERIFY membership pool installed by the host
-    /// from `smart.deepTierModels` on every turn entry.
-    deep_tier_models: Vec<String>,
-    /// Ordered cross-model VERIFY candidates for the deep gate, top-ranked
-    /// first, each `(client, model)`. Built by the host from Smart Router
-    /// ranking (configured verifier primary/role-override first, then the
-    /// router's next available models), so a candidate that is itself hard
-    /// rate-limited can fail over to the next *different-provider* candidate
-    /// without a hardcoded fallback model. Set every turn entry alongside
-    /// [`Self::deep_verify_candidates`] (which stays the top candidate for the
-    /// phase-note label). Empty ⇒ VERIFY runs on the native main client, the
-    /// pre-feature behavior. See [`Self::set_deep_verify_candidates`] and the
-    /// deep gate's `verify_subturn`.
-    deep_verify_candidates: Vec<(Arc<dyn AsyncApiClient>, String)>,
-    /// Index into [`Self::deep_verify_candidates`] the current VERIFY leg's
-    /// `DeepSubturnPermissionGuard` swaps in. `verify_subturn` sets it before
-    /// each candidate attempt; the guard reads it to pick the client. Never
-    /// outlives a leg (the guard's swap is restored on `Drop`).
-    deep_verify_candidate_idx: usize,
-    /// The verifier model that actually produced the verdict this deep turn,
-    /// set by `verify_subturn` when a candidate streams successfully. Recorded
-    /// into the summary/telemetry so the *successful* verifier is reported, not
-    /// the first candidate that was rate-limited and skipped. Reset at the top
-    /// of each deep turn.
-    deep_verify_succeeded_model: Option<String>,
-    /// Per-turn Architect execution contract (`smart.policy=architect`): the
-    /// implementer client the deep gate's EXEC legs swap to when the host
-    /// classified this turn implementation-shaped and the session main model
-    /// is reserved for plan/verify duty. Installed by the host on every turn
-    /// entry (mirrors [`Self::deep_verify_candidates`] — set-or-cleared, never
-    /// outlives its turn); `None` keeps every leg native (pre-contract
-    /// behavior). See [`Self::set_exec_contract`].
-    exec_contract: Option<deep_gate::ExecContract>,
-    /// True while a deep-gate EXEC leg has swapped [`Self::async_api_client`]
-    /// to the contract implementer (mirrors [`Self::deep_verify_leg_active`]):
-    /// suppresses the quota-fallback override for the duration of that leg so
-    /// the two turn-scoped client swaps compose. Restored by the guard's
-    /// `Drop`, so a cancelled leg cannot leave it stuck on.
-    exec_impl_leg_active: bool,
-    /// True while an Architect EXEC leg intentionally runs on the session's
-    /// native client because the implementer swap did not arm for the turn. This
-    /// remains a defensive edit-gate exemption if a host manually arms the
-    /// gate; it does not affect fallback or effective-model selection because
-    /// no client swap occurred.
-    exec_native_leg_active: bool,
-    /// Host-installed per-turn Architect edit gate: `true` only while this
-    /// turn's execution contract has a live swapped implementer. A direct
-    /// workspace edit by the foreground planner is then denied with an
-    /// instruction to use that EXEC/delegation path instead.
-    /// Set or cleared on every turn entry like the other per-turn slots; the
-    /// deep gate also clears it mid-turn when failure escalation hands
-    /// implementation back to the native model. Default `false` — sub-agent
-    /// and headless runtimes never arm it.
-    reserved_edit_gate: bool,
     /// The step effort governor the host installed for this turn, with its
     /// counters: the effort each request carries is decided here per step
     /// (`conversation/step_effort.rs`). `None` — every host that never asked,
@@ -1477,19 +1318,6 @@ pub struct ConversationRuntime<C, T> {
     /// row counts its attempts from. An answer with content, and a new turn,
     /// start it over.
     empty_answers: usize,
-    /// Per-turn routing band used to choose proportional deep-gate VERIFY
-    /// depth. `None` is deliberately full verification for hosts that do not
-    /// install routing metadata.
-    verify_band: Option<(RouteTaskComplexity, RouteTaskRisk)>,
-    /// Per-turn probed task intent, installed next to [`Self::verify_band`] —
-    /// the same set-every-turn-entry slot, since it answers the same question
-    /// for the same consumer: what the deep gate's VERIFY leg should look at.
-    /// [`RouteTaskIntent::Design`] arms the VERIFY design lens and floors the
-    /// proportional depth at one lens; every other value (and every host that
-    /// never installs one — headless, serve, sub-agents) keeps the exact
-    /// pre-intent behavior. The design kill switch is applied by the host
-    /// before this is set, so `off` simply never delivers `Design` here.
-    verify_intent: RouteTaskIntent,
 }
 
 struct PreparedSyncTool<'a> {
@@ -1743,83 +1571,21 @@ impl<C, T> ConversationRuntime<C, T> {
     /// Bind the verified-state ledger to a session sidecar
     /// (`<session>.verified-state.json`) and restore whatever it recorded.
     ///
-    /// The mirror of `ToolContext::reset_file_reads_session`, and it must be
-    /// called from the same places for the same reason: a multi-stage bench run
-    /// is a chain of PROCESSES resuming one session, and headless rebuilds the
-    /// runtime on every turn. An unbound ledger is therefore empty precisely at
-    /// the stage boundary the observation exists to cross. `None` unbinds
-    /// (in-memory only — sub-agent runtimes), which is also the default, so a
-    /// host that never binds it degrades to byte-neutral rather than to a wrong
-    /// observation.
+    /// A multi-stage bench run is a chain of PROCESSES resuming one session,
+    /// and headless rebuilds the runtime on every turn. An unbound ledger is
+    /// therefore empty precisely at the stage boundary the observation exists
+    /// to cross. `None` unbinds (in-memory only — sub-agent runtimes), which is
+    /// also the default, so a host that never binds it degrades to byte-neutral
+    /// rather than to a wrong observation.
     ///
     /// Rebinding is also how a conversation RESET drops the history: `/clear`
     /// swaps in a fresh session and rebinds here, so the new conversation reads
     /// its own (empty) sidecar. There is deliberately no "wipe" entry point —
     /// at `/clear` time the ledger is still bound to the PREVIOUS session's
     /// sidecar, so a write-through wipe would destroy the history of the
-    /// session `/clear` exists to keep resumable (the same trap already
-    /// documented at the read-registry swap in `live_cli_commands`).
+    /// session `/clear` exists to keep resumable.
     pub fn reset_verified_state_session(&mut self, sidecar: Option<std::path::PathBuf>) {
         self.verified_state.rebind_sidecar(sidecar);
-    }
-
-    /// Install this turn's routing band for proportional deep-gate VERIFY.
-    pub fn set_verify_band(
-        &mut self,
-        complexity: RouteTaskComplexity,
-        risk: RouteTaskRisk,
-    ) {
-        self.verify_band = Some((complexity, risk));
-    }
-
-    /// Install this turn's probed task intent for the deep-gate VERIFY leg
-    /// (set-or-cleared every turn entry, exactly like [`Self::set_verify_band`]
-    /// — pass [`RouteTaskIntent::Other`] on a turn that arms nothing rather
-    /// than leaving a prior turn's `Design` standing).
-    ///
-    /// The host is the kill-switch seam: it must map `Design` to `Other` when
-    /// the user disabled design guidance, so this slot always means "the design
-    /// lens is entitled to run".
-    pub fn set_verify_intent(&mut self, intent: RouteTaskIntent) {
-        self.verify_intent = intent;
-    }
-
-    /// The task intent installed for this turn's VERIFY lens selection.
-    #[must_use]
-    pub fn verify_intent(&self) -> RouteTaskIntent {
-        self.verify_intent
-    }
-
-    /// Architect edit gate (`smart.policy=architect`): the denial reason when a
-    /// live swapped implementer owns this turn's workspace mutation and a
-    /// foreground tool call must be redirected to that EXEC path, `None` when
-    /// the call may proceed.
-    ///
-    /// Exemptions, in order: no live implementer swap; an Architect EXEC leg;
-    /// a deep-verify leg (its client never edits, and `ReadOnly` covers it
-    /// anyway); and any leg whose active permission mode already forbids writes
-    /// — the mode's own denial message is clearer there. Checked in BOTH tool-
-    /// authorization paths (streaming and sync) ahead of the permission policy,
-    /// so the instruction reaches the model as an ordinary denied tool result
-    /// it can act on.
-    fn architect_edit_gate_denial(&self, tool_name: &str) -> Option<String> {
-        if !self.reserved_edit_gate
-            || self.exec_impl_leg_active
-            || self.exec_native_leg_active
-            || self.deep_verify_leg_active
-            || !is_edit_or_write_tool(tool_name)
-            || !self
-                .permission_policy
-                .active_mode()
-                .satisfies(PermissionMode::WorkspaceWrite)
-        {
-            return None;
-        }
-        Some(format!(
-            "architect policy: this turn has a swapped implementer EXEC leg armed — route \
-             `{tool_name}` through that EXEC/delegation path instead of editing from the \
-             foreground planner."
-        ))
     }
 }
 
@@ -1879,33 +1645,6 @@ impl WindowNotices {
 /// Told the steers a boundary drained, in the order they were read. Installed
 /// by a host that reports receipts ([`ConversationRuntime::with_steering_observer`]).
 pub type SteeringObserver = Arc<dyn Fn(&[String]) + Send + Sync>;
-
-/// One model change on the wire, as the runtime saw it happen: which door it
-/// came through, which model it left and which it went to, how much context
-/// the first request on the new model has to rewrite, and the attempt that
-/// pays for it. Told to the [`SwitchObserver`] a host installs
-/// ([`ConversationRuntime::set_switch_observer`]); the runtime records
-/// nothing itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelSwitch {
-    pub trigger: crate::SwitchTrigger,
-    pub from: String,
-    pub to: String,
-    /// The conversation the new model reads, as the runtime estimates it at
-    /// the moment of the switch — for an isolated leg, what the leg sends.
-    pub context_tokens: u64,
-    /// The attempt key the switched requests will bill to.
-    pub attempt: String,
-    /// The category a safety classifier named for the refusal that moved the
-    /// turn (t-6747); `None` for every other switch.
-    pub category: Option<String>,
-}
-
-/// Told each model switch the runtime makes or lends out — the quota and
-/// refusal fallbacks, the overload demotion, and a deep-gate leg's client
-/// swap. Installed set-or-clear at every turn entry by the host that files
-/// the plan scorer's shadow rows; `None` for every other host.
-pub type SwitchObserver = Arc<dyn Fn(&ModelSwitch) + Send + Sync>;
 
 /// What a staged [`AgentNotification`] actually reports. The two kinds share
 /// one inbox so the ORDER a sub-agent's mid-run messages and its final
@@ -2036,8 +1775,6 @@ where
             system_prompt: Arc::from(system_prompt),
             transient_reminders,
             turn_notices: Vec::new(),
-            turn_notices_withheld: false,
-            leg_notifications: Vec::new(),
             recalled_memory_slugs,
             recall_withheld_gateways: HashSet::new(),
             verified_state: crate::verified_state::VerifiedStateLedger::new(),
@@ -2048,14 +1785,11 @@ where
             user_preference_source: None,
             recall_seat: None,
             turn_settled: Arc::default(),
-            compaction_seat: None,
-            file_pick_seat: None,
             skill_suggestion_seat: None,
             skill_suggestion_turn_start: None,
             pending_turn_notes: Vec::new(),
             slow_turn_notes: HashSet::new(),
             turn_clock: crate::request_timings::TurnClock::default(),
-            file_pick_pending_turn: None,
             tool_guard_seat: None,
             max_iterations: default_max_iterations(),
             deadline: None,
@@ -2099,11 +1833,9 @@ where
             steering: Arc::new(Mutex::new(Vec::new())),
             window_notices: WindowNotices::default(),
             steering_observer: None,
-            switch_observer: None,
             agent_notifications: Arc::new(Mutex::new(Vec::new())),
             autonomous_surface: false,
             streaming_promise_check_enabled: true,
-            deep_subturn_depth: 0,
             tool_fingerprint_counts: HashMap::new(),
             tool_repetition_pending_hard_stop_fps: HashSet::new(),
             tool_repetition_hard_stop_fps: HashSet::new(),
@@ -2131,12 +1863,10 @@ where
             budget_closer_pending: false,
             turn_writes: turn_end::TurnWrites::default(),
             structured_output_tool: None,
-            deep_gate: None,
             workspace_cwd: None,
             last_observed_cwd: None,
             file_change_watermark: initial_message_count,
             todo_baseline: std::collections::BTreeMap::new(),
-            effort_override: None,
             context_model: feature_config.model().map(str::to_string),
             refusal_fallback_model: None,
             refusal_same_model_retry_used: false,
@@ -2158,7 +1888,6 @@ where
             sent_to: None,
             refusal_dry_category: None,
             escalation_model_override: None,
-            escalation_armed_fresh: false,
             quota_fallback_client: None,
             refusal_fallback_client: None,
             active_cross_fallback: None,
@@ -2168,21 +1897,9 @@ where
             quota_waited_this_turn: false,
             overload_demotion_model: None,
             overload_demoted_this_turn: false,
-            deep_verify_leg_active: false,
-            deep_verify_candidates: Vec::new(),
-            deep_verify_candidate_idx: 0,
-            deep_verify_succeeded_model: None,
-            deep_tier_only: false,
-            deep_tier_models: crate::default_deep_tier_models(),
-            exec_contract: None,
-            exec_impl_leg_active: false,
-            exec_native_leg_active: false,
-            reserved_edit_gate: false,
             step_effort: None,
             empty_retry_effort_cap: None,
             empty_answers: 0,
-            verify_band: None,
-            verify_intent: RouteTaskIntent::Other,
         }
     }
 
@@ -2239,58 +1956,12 @@ where
         PromptSubmitDecision::Proceed
     }
 
-    /// Ask the installed file-pick seat at the one public turn boundary. A
-    /// recording mode returns without waiting; an acting mode may give the
-    /// agent one line to consider before the request is sent — waited for
-    /// as long as [`Self::wait_for_turn_start_notes`] waits, and otherwise
-    /// carried by a later request of the turn. The turn boundary asks both
-    /// judgments before it waits, so only tests ask this one alone.
-    #[cfg(test)]
-    fn inject_file_pick_hint(&mut self, user_input: &str) {
-        self.ask_file_pick(user_input);
-        self.wait_for_turn_start_notes();
-    }
-
-    /// [`Self::inject_file_pick_hint`] without the wait.
-    fn ask_file_pick(&mut self, user_input: &str) {
-        self.finish_file_pick_turn();
-        self.replace_transient_system_reminder_by_prefix(
-            crate::FILE_PICK_NOTE_PREFIX,
-            None,
-        );
-        if !crate::file_pick::is_code_edit_intent(user_input) {
-            return;
-        }
-        let Some(seat) = self.file_pick_seat.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let attempt = self.next_attempt();
-        let ask = crate::FilePickAsk {
-            attempt: attempt.clone(),
-            session_id: self.session.session_id.clone(),
-            request: user_input.to_string(),
-        };
-        self.ask_turn_start_note(crate::FILE_PICK_NOTE_PREFIX, async move {
-            seat.suggest(ask).await.map(|hint| hint.text)
-        });
-        self.file_pick_pending_turn = Some(FilePickPendingTurn {
-            attempt,
-            message_count_before: self.session.messages.len(),
-        });
-    }
-
     /// Ask about skills at the public turn boundary, including turns whose
     /// prompt index fits. Recording mode keeps the existing hint unchanged.
     ///
     /// The turn waits [`TURN_START_JUDGMENT_WAIT`] at most; a judgment still
     /// out then is left running and rides a later request of this turn.
     fn inject_skill_suggestion(&mut self, user_input: &str) {
-        self.ask_skill_suggestion(user_input);
-        self.wait_for_turn_start_notes();
-    }
-
-    /// [`Self::inject_skill_suggestion`] without the wait.
-    fn ask_skill_suggestion(&mut self, user_input: &str) {
         self.finish_skill_suggestion_turn();
         let prefix = crate::skills::SKILL_RECOMMENDATION_REMINDER_PREFIX;
         self.replace_transient_system_reminder_by_prefix(prefix, None);
@@ -2300,6 +1971,7 @@ where
         self.skill_suggestion_turn_start = Some(self.session.messages.len());
         let request = user_input.to_string();
         self.ask_turn_start_note(prefix, async move { seat.suggest(request).await });
+        self.wait_for_turn_start_notes();
     }
 
     /// Start a turn-start judgment without waiting for it. It is timed from
@@ -2414,37 +2086,8 @@ where
         }
     }
 
-    pub(super) fn finish_turn_seats(&mut self) {
-        self.finish_file_pick_turn();
-        self.finish_skill_suggestion_turn();
-    }
-
-    /// Label a settled public turn with only the paths its edit results say it
-    /// changed. No edit means there is no file-match comparison to record.
-    pub(super) fn finish_file_pick_turn(&mut self) {
-        let Some(pending) = self.file_pick_pending_turn.take() else {
-            return;
-        };
-        let Some(seat) = self.file_pick_seat.as_ref() else {
-            return;
-        };
-        let Some(turn) = self.session.messages.get(pending.message_count_before..) else {
-            return;
-        };
-        let edited_paths = crate::edited_file_paths(turn);
-        seat.label(
-            &pending.attempt,
-            &edited_paths,
-            crate::file_pick::search_calls_before_first_edit(turn),
-        );
-    }
-
     /// Run the streaming user-entry lifecycle policy without recording telemetry
-    /// or pushing a user message. Deep-mode orchestration calls this once for the
-    /// outer, user-submitted prompt before its program-generated internal subturns;
-    /// those subturns still call [`Self::begin_streaming_turn`] with
-    /// `internal_subturn = true`, so they record their own subturn telemetry but do
-    /// not re-run `TurnStart`/`UserPromptSubmit`.
+    /// or pushing a user message.
     pub(crate) fn run_user_prompt_submit_for_streaming_user_entry(
         &mut self,
         user_input: &str,
@@ -2462,9 +2105,7 @@ where
         match self.apply_user_prompt_submit_hook(user_input) {
             PromptSubmitDecision::Proceed => {
                 self.install_turn_budget_continuation_reminder();
-                self.ask_file_pick(user_input);
-                self.ask_skill_suggestion(user_input);
-                self.wait_for_turn_start_notes();
+                self.inject_skill_suggestion(user_input);
                 Ok(())
             }
             PromptSubmitDecision::Denied { reason } => Err(StreamingTurnError::runtime(
@@ -2576,10 +2217,7 @@ where
                 .saturating_sub(turn_start_output_tokens),
             auto_compaction,
             microcompact,
-            deep_verification: None,
             verification_issues: Vec::new(),
-            deep_verifier_parse: None,
-            deep_verifier_model: None,
             budget_exhausted,
             unanswered_attempts,
         }
@@ -2671,9 +2309,8 @@ where
         // is still inside a recorded quota-dry cooldown. See
         // [`Self::begin_turn_quota_fallback`].
         self.begin_turn_quota_fallback();
-        // Escalation freshness (sync mirror of the streaming turn entry):
-        // followup continuations run inside the escalated instruction, so
-        // they are exempt like internal subturns. See
+        // The step governor's move ended with its turn; a followup
+        // continuation runs inside the same instruction and keeps it. See
         // [`Self::begin_turn_escalation`].
         self.begin_turn_escalation(is_continuation);
         // Refusal-dry sees the would-be wire model only after the ordinary
@@ -2683,9 +2320,8 @@ where
         // tally so legitimately re-reading the same file across separate
         // user-driven turns never accumulates into a false cross-turn stop. An
         // auto-continuation leg — a `TurnEnd`/Stop-hook `followupMessage` that
-        // `run_turn` re-injects (loop_count > 0), the sync analogue of a
-        // streaming internal subturn — is NOT new user intent, so it KEEPS the
-        // tally: a re-read loop that spans followup continuations must still trip
+        // `run_turn` re-injects (loop_count > 0) — is NOT new user intent, so it
+        // KEEPS the tally: a re-read loop that spans followup continuations must still trip
         // the cross-turn guard even though each leg resets the per-turn one.
         if !is_continuation {
             self.cross_turn_tool_fingerprints.clear();
@@ -2780,8 +2416,7 @@ where
         }
         // Baseline for this turn's output-token delta (see `TurnSummary.turn_output_tokens`).
         // `loop_count > 0` marks a Stop-hook followup leg (auto-continuation): it
-        // preserves the cross-turn re-read tally, mirroring the streaming
-        // `internal_subturn` path.
+        // preserves the cross-turn re-read tally.
         let turn_start_output_tokens = self.begin_turn_once(user_input, loop_count > 0)?;
         // Input-side baseline for the third cost breaker; captured here (after
         // `begin_turn_once`, which makes no provider call) so both token
@@ -3387,11 +3022,6 @@ where
                     pre_hook_denial_outcome(&pre_hook_result, &told_name)
                 {
                     outcome
-                } else if let Some(reason) = self.architect_edit_gate_denial(&told_name) {
-                    // Architect contract backstop — sync mirror of the
-                    // streaming path's gate, so headless/sub-agent hosts that
-                    // arm the gate get identical enforcement.
-                    PermissionOutcome::Deny { reason }
                 } else if let Some(prompt) = prompter.as_mut() {
                     self.permission_policy.authorize_with_context(
                         tool_name,

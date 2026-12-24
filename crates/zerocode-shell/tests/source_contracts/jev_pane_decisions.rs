@@ -10,8 +10,6 @@ use crate::support::strip_rust_comments;
 
 const ZO: &str =
     include_str!("../../../../zo-ide/crates/tools/src/misc_tools/smart_router/custom_decisions.rs");
-const ZO_ADVICE: &str =
-    include_str!("../../../../zo-ide/crates/tools/src/misc_tools/smart_router/project_rules.rs");
 const WINDOW: &str = include_str!("../../src/pane_guard/decisions.rs");
 
 /// A source's shipped part: what comes before its test module.
@@ -72,10 +70,8 @@ fn zo_and_a_window_pane_ask_a_persons_decision_by_one_set_of_functions() {
             );
         }
     }
-    // zo's turn's-end advice bounds its lines by the core's one count.
-    let advice = shipped(ZO_ADVICE);
-    assert!(advice.contains("custom::introduced_within("));
-    assert!(!advice.contains("LINES_INTRO.chars()"));
+    // What zo hands the next turn keeps its room by the core's one count.
+    assert!(zo.contains("custom::introduced_within("));
 }
 
 /// A decision whose refusal repeats is quiet in one book (t-107587): zo and a

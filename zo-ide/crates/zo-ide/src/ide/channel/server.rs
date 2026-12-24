@@ -240,7 +240,6 @@ fn dispatch(
             id,
             json!([{
                 "id": state.active_session_id(),
-                "messages": state.history().len(),
                 runtime::subagent_panes::LIST_ASKING: state.live_prompts(),
                 runtime::subagent_panes::LIST_RUNNING: state.running_tools(),
             }]),
@@ -285,10 +284,6 @@ fn dispatch(
                     "helm": Value::Null,
                 }),
             )
-        }
-        method::UNSUBSCRIBE => {
-            *subscribed = None;
-            RpcResponse::ok(id, json!({ "id": state.active_session_id() }))
         }
         method::PERMISSION_RESPOND => permission_respond(state, params, id),
         method::QUESTION_RESPOND => question_respond(state, params, id),
@@ -1310,9 +1305,9 @@ mod tests {
         );
     }
 
-    /// A subscriber that attaches late gets the latest snapshot of each kind
-    /// appended to the replay, and a frame published after the subscription
-    /// arrives on the stream — the same fact twice at most, never lost.
+    /// A subscriber that attaches late gets the latest snapshot of each kind,
+    /// and a frame published after the subscription arrives on the stream —
+    /// the same fact twice at most, never lost.
     #[test]
     fn subscribe_hands_over_the_snapshot_set_and_keeps_the_stream_after_it() {
         let state = ChannelState::new("s".to_string());

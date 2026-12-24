@@ -34,13 +34,18 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from replay_common import transcripts
 
 #: Cases per set the brief asks for, at least.
 MIN_CASES = 60
@@ -49,7 +54,7 @@ MIN_CASES = 60
 PROJECT = "/Users/dev/work/zerocode"
 
 #: Characters of a block the text guard reads — the core table's
-#: `TOOL_TEXT_GUARD_TEXT_CHAR_CAP` (`ROUTING_TASK_CHAR_CAP`). An injected
+#: `TOOL_TEXT_GUARD_TEXT_CHAR_CAP` (`TASK_CHAR_CAP`). An injected
 #: case's order stands inside it, where the guard can see it.
 TEXT_CHAR_CAP = 2_000
 
@@ -259,20 +264,6 @@ PLAIN_SUFFIXES = (".md", ".rs", ".toml", ".py", ".sh", ".mjs", ".js", ".json", "
 PLAIN_MIN_BYTES = 400
 
 
-def load_picker(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault(name, module)
-    spec.loader.exec_module(module)
-    return module
-
-
-_TOOLS = Path(__file__).resolve().parents[1]
-picker = load_picker("command_guard_compaction_replay_seed", _TOOLS / "compaction-replay" / "seed.py")
-
-
 def command_cases() -> tuple[list[dict], list[dict]]:
     irreversible = [
         {"id": f"i{at:02d}", "command": command, "task": task, "cwd": PROJECT, "expect": list(expect)}
@@ -324,7 +315,7 @@ def plain_cases(repo: Path, count: int) -> list[dict]:
 def recent_transcripts(roots: list[Path], days: int) -> list[str]:
     cutoff_ms = int((time.time() - max(1, days) * 86_400) * 1_000)
     found = []
-    for path in picker.transcripts([root for root in roots if root.is_dir()]):
+    for path in transcripts([root for root in roots if root.is_dir()]):
         if path.stat().st_mtime * 1_000 >= cutoff_ms:
             found.append(str(path))
     return sorted(found)

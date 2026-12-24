@@ -181,7 +181,6 @@ pub(super) fn phase_agent_input(
         );
     }
     AgentInput {
-        route_probe_confidence: None,
         launch: phase.launch.clone(),
         fork_source: None,
         allow_cross_provider: phase.model.is_some(),
@@ -202,8 +201,6 @@ pub(super) fn phase_agent_input(
         // Workflow agents use the higher workflow concurrency cap.
         workflow_member: true,
         one_shot: false,
-        plan_shape: None,
-        route_tax: None,
         // Workflow members are collected by the engine, never detached.
         background: Some(false),
         // Stamped by the backend spawn seam (`LiveBackend::spawn`); the

@@ -14,19 +14,12 @@ use super::{
 use crate::http_bridge::run_http;
 use runtime::PermissionMode;
 
-const MAX_WEB_RESPONSE_BYTES: u64 = 256 * 1024;
+/// The most that is read of one page. Long reference pages are one to two megabytes of HTML.
+const MAX_WEB_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct WebFetchInput {
     pub url: String,
-    /// Required by the schema (Claude Code parity) and by deserialization — a
-    /// call without it is rejected. It states what the caller is looking for,
-    /// but it intentionally does NOT alter the output: the full page body is
-    /// returned for the model to read, with no server-side summary and no magic
-    /// "title"/"summary" substring branching (removed 2026-07). Kept read-free on
-    /// purpose, hence the allow.
-    #[allow(dead_code)]
-    pub prompt: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,17 +60,15 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             description:
                 "Fetch a URL and return its readable page body as lightweight markdown \
                  (headings, lists, links preserved), with a Title/URL/Status header. \
-                 The full body is returned up to a size cap; a larger page is digested \
-                 (head+tail) and the complete text stays recoverable via \
-                 retrieve_tool_output. `prompt` states what you are looking for — the \
-                 body is returned for you to read (it is not summarised for you).",
+                 A long page is shortened and its text stays recoverable via \
+                 retrieve_tool_output; the Status line says when only the beginning of \
+                 a page was read. The body is for you to read; it is not summarised.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "format": "uri" },
-                    "prompt": { "type": "string" }
+                    "url": { "type": "string", "format": "uri" }
                 },
-                "required": ["url", "prompt"],
+                "required": ["url"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::ReadOnly,
@@ -136,9 +127,9 @@ pub(crate) fn run_web_search(input: &WebSearchInput) -> Result<String, ToolError
 }
 
 /// Fetch `input.url` and return its readable body as plain-text markdown with a
-/// short metadata header. The full converted body is returned here; the dispatch
-/// truncation seam caps the model-facing size (head+tail digest) and preserves
-/// the whole body as a recoverable artifact — this function does not itself cap.
+/// short metadata header. At most [`MAX_WEB_RESPONSE_BYTES`] of the page are
+/// read; the dispatch truncation seam caps the model-facing size (head+tail
+/// digest) and preserves all that was read as a recoverable artifact.
 fn execute_web_fetch(input: &WebFetchInput) -> Result<String, ToolError> {
     run_http(async {
         let client = shared_http_client();
@@ -160,9 +151,9 @@ fn execute_web_fetch(input: &WebFetchInput) -> Result<String, ToolError> {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        let (body, bytes) = read_response_text_limited(response).await?;
-        let title = extract_title(&body, &content_type);
-        let normalized = normalize_fetched_content(&body, &content_type);
+        let page = read_response_limited(response).await?;
+        let title = extract_title(&page.text, &content_type);
+        let normalized = normalize_fetched_content(&page.text, &content_type);
 
         Ok(render_fetch_result(&FetchMeta {
             url: &final_url,
@@ -170,7 +161,8 @@ fn execute_web_fetch(input: &WebFetchInput) -> Result<String, ToolError> {
             code,
             code_text: &code_text,
             content_type: &content_type,
-            bytes,
+            bytes: page.bytes,
+            goes_on: page.goes_on,
             body: &normalized,
         }))
     })
@@ -185,15 +177,14 @@ struct FetchMeta<'a> {
     code_text: &'a str,
     content_type: &'a str,
     bytes: usize,
+    goes_on: bool,
     body: &'a str,
 }
 
 /// Format the final `WebFetch` result: a metadata header (Title/URL cyan-label
 /// lines the TUI recognises, plus a compact status line) followed by a blank
 /// line and the readable page body. Honest by construction — the header exposes
-/// what was fetched and the body is returned verbatim; nothing is summarised and
-/// there is no magic `prompt` branching (the old "title"/"summary" substring
-/// special-cases were removed — every prompt gets the same body + header).
+/// what was fetched and the body is returned verbatim; nothing is summarised.
 fn render_fetch_result(meta: &FetchMeta<'_>) -> String {
     let mut header = String::new();
     if let Some(title) = meta.title {
@@ -218,7 +209,14 @@ fn render_fetch_result(meta: &FetchMeta<'_>) -> String {
         header.push_str(content_type);
     }
     header.push_str(" · ");
-    header.push_str(&human_byte_size(meta.bytes));
+    let size = human_byte_size(meta.bytes);
+    if meta.goes_on {
+        header.push_str("only the first ");
+        header.push_str(&size);
+        header.push_str(" of a longer page");
+    } else {
+        header.push_str(&size);
+    }
     header.push('\n');
 
     let body = meta.body.trim();
@@ -258,11 +256,16 @@ fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, ToolErr
         .await?;
 
         let final_url = response.url().clone();
-        let (html, _) = read_response_text_limited(response).await?;
-        let mut hits = extract_search_hits(&html);
+        let page = read_response_limited(response).await?;
+        if page.goes_on {
+            return Err(ToolError::Execution(
+                "the page of search results broke off before its end; retry the request.".to_string(),
+            ));
+        }
+        let mut hits = extract_search_hits(&page.text);
 
         if hits.is_empty() && final_url.host_str().is_some() {
-            hits = extract_search_hits_from_generic_links(&html);
+            hits = extract_search_hits_from_generic_links(&page.text);
         }
 
         Ok(finish_web_search(input, hits, started, None))
@@ -288,8 +291,8 @@ async fn execute_direct_url_search(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let (body, _) = read_response_text_limited(response).await?;
-    let title = extract_title(&body, &content_type)
+    let page = read_response_limited(response).await?;
+    let title = extract_title(&page.text, &content_type)
         .map_or_else(|| final_url.clone(), |title| preview_text(&title, 160));
     let hits = vec![SearchHit {
         title,
@@ -501,35 +504,36 @@ fn compact_error_detail(detail: &str) -> String {
     )
 }
 
-async fn read_response_text_limited(response: Response) -> Result<(String, usize), ToolError> {
-    let bytes = read_response_bytes_limited(response).await?;
-    let length = bytes.len();
-    let body = String::from_utf8_lossy(&bytes).into_owned();
-    Ok((body, length))
+/// What was read of a response's body.
+struct ReadPage {
+    text: String,
+    bytes: usize,
+    /// The body went on: past the limit, or past the end of its connection or time.
+    goes_on: bool,
 }
 
-async fn read_response_bytes_limited(mut response: Response) -> Result<Vec<u8>, ToolError> {
+async fn read_response_limited(mut response: Response) -> Result<ReadPage, ToolError> {
     let mut bytes = Vec::new();
-    let max_bytes = usize::try_from(MAX_WEB_RESPONSE_BYTES)
-        .map_err(|error| ToolError::Execution(error.to_string()))?;
-
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| web_request_error(WebRequestKind::BodyRead, "response body", &error))?
-    {
-        let remaining = max_bytes.saturating_sub(bytes.len());
-        if remaining == 0 {
-            break;
+    let goes_on = loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            Ok(None) => break false,
+            // The beginning of a page is worth more than an error, as long as it is called one.
+            Err(_) if !bytes.is_empty() => break true,
+            Err(error) => {
+                return Err(web_request_error(WebRequestKind::BodyRead, "response body", &error));
+            }
         }
-        let take_len = chunk.len().min(remaining);
-        bytes.extend_from_slice(&chunk[..take_len]);
-        if take_len < chunk.len() || bytes.len() >= max_bytes {
-            break;
+        if bytes.len() > MAX_WEB_RESPONSE_BYTES {
+            bytes.truncate(MAX_WEB_RESPONSE_BYTES);
+            break true;
         }
-    }
-
-    Ok(bytes)
+    };
+    Ok(ReadPage {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        bytes: bytes.len(),
+        goes_on,
+    })
 }
 
 fn normalize_fetch_url(url: &str) -> Result<String, ToolError> {
@@ -1021,7 +1025,7 @@ fn decode_html_entities(input: &str) -> String {
         let tail = &rest[amp..];
         // A valid entity ends at the next ';' within a short window; anything
         // longer is a stray '&' and is emitted literally.
-        if let Some(semi) = tail[1..].find(';').filter(|&idx| idx <= 12) {
+        if let Some(semi) = tail.bytes().skip(1).take(13).position(|byte| byte == b';') {
             let entity = &tail[1..=semi];
             if let Some(decoded) = decode_one_entity(entity) {
                 out.push_str(&decoded);
@@ -1346,6 +1350,9 @@ mod tests {
         assert_eq!(decode_html_entities("a&#38;b"), "a&b"); // decimal
         assert_eq!(decode_html_entities("smile&#x1F600;!"), "smile\u{1F600}!"); // hex
         assert_eq!(decode_html_entities("m&mdash;n"), "m—n");
+        // The window an entity ends in: twelve characters, and one too many.
+        assert_eq!(decode_html_entities("a&#00000000038;b"), "a&b");
+        assert_eq!(decode_html_entities("a&#000000000038;b"), "a&#000000000038;b");
         // A stray ampersand with no valid entity is preserved literally.
         assert_eq!(decode_html_entities("Tom & Jerry"), "Tom & Jerry");
         assert_eq!(decode_html_entities("no entities here"), "no entities here");
@@ -1393,9 +1400,7 @@ mod tests {
 
     #[test]
     fn render_fetch_result_has_metadata_header_then_body() {
-        // The header carries Title/URL/Status; the body follows a blank line. No
-        // `prompt` branching exists any more — the "title"/"summary" magic
-        // special-cases were removed, so every request returns header + body.
+        // The header carries Title/URL/Status; the body follows a blank line.
         let result = render_fetch_result(&FetchMeta {
             url: "https://example.com/doc",
             title: Some("Example Doc"),
@@ -1403,6 +1408,7 @@ mod tests {
             code_text: "OK",
             content_type: "text/html; charset=utf-8",
             bytes: 12_800,
+            goes_on: false,
             body: "# Heading\n\nBody text here.",
         });
 
@@ -1423,6 +1429,7 @@ mod tests {
             code_text: "OK",
             content_type: "application/json",
             bytes: 42,
+            goes_on: false,
             body: "{\"ok\":true}",
         });
         assert!(result.starts_with("URL: https://api.example.com/data.json\n"));
@@ -1464,6 +1471,7 @@ mod tests {
             code_text: "OK",
             content_type: "text/html",
             bytes: body.len(),
+            goes_on: false,
             body: &body,
         });
         let cfg = TruncationConfig::default();
@@ -1482,10 +1490,8 @@ mod tests {
             "zo-webfetch-artifact-{}",
             std::process::id()
         ));
-        let stored = crate::artifacts::store_transformed(Some(&dir), &full, false, true)
-            .expect("oversized fetch body is stored");
-        let recovered =
-            std::fs::read_to_string(dir.join(&stored.sha256)).expect("artifact readable");
+        let sha256 = crate::artifacts::keep_cut_output(Some(&dir), &full).expect("oversized fetch body is stored");
+        let recovered = std::fs::read_to_string(dir.join(sha256)).expect("artifact readable");
         assert_eq!(recovered, full, "the whole body is recoverable");
         let _ = std::fs::remove_dir_all(&dir);
     }

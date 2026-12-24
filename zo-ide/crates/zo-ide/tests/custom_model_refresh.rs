@@ -156,7 +156,6 @@ fn empty_request() -> runtime::ApiRequest {
         wire_reminders: std::sync::Arc::from(Vec::<String>::new()),
         messages: std::sync::Arc::new(Vec::new()),
         tool_choice: None,
-        effort_override: None,
         effort_step: None,
         effort_ceiling: None,
         model_override: None,

@@ -1,58 +1,25 @@
 //! Verified-state observation: the conversation-layer half of
 //! [`crate::verified_state`].
 //!
-//! Two seams, both on paths the sync and streaming loops already share:
-//!
-//! * **record** — [`ConversationRuntime::record_verified_state_from_tool`] runs
-//!   at `record_tool_finished`, folding each settled tool result into the
-//!   session ledger as it happens (which write-throughs to its sidecar, so the
-//!   next stage's process sees them). `record_turn_completed` only closes the
-//!   turn counter ([`ConversationRuntime::note_verified_state_turn_boundary`]);
-//!   it records no facts, so nothing can be counted twice.
-//! * **cite** — [`ConversationRuntime::verify_leg_session_checks`] hands the
-//!   deep gate's VERIFY leg the session checks that are still fresh, joining
-//!   them to this attempt's own `exec_green_checks`.
+//! [`ConversationRuntime::record_verified_state_from_tool`] runs at
+//! `record_tool_finished`, which the sync and streaming loops already share,
+//! folding each settled tool result into the session ledger as it happens
+//! (which write-throughs to its sidecar, so the next stage's process sees
+//! them). `record_turn_completed` only closes the turn counter
+//! ([`ConversationRuntime::note_verified_state_turn_boundary`]); it records no
+//! facts, so nothing can be counted twice.
 //!
 //! ## Why the classifier is shared, not re-derived
 //!
-//! `exec_green_checks` already owns "what counts as a check that ran green",
+//! `turn_loop` already owns "what counts as a check that ran green",
 //! including the bash success landmine (`returnCodeInterpretation` absent =
 //! success, `interrupted: false`, no `backgroundTaskId`). A second definition
-//! here would drift, and the drift would be invisible — both surfaces report
-//! the same class of fact. So the vocabulary stays in `deep_gate` and this
-//! module only differs where the SEMANTICS differ: `exec_green_checks` DROPS
-//! every check that predates the turn's last edit (stale evidence for a
-//! verifier judging one diff), whereas the session ledger KEEPS it and reports
-//! the edit delta instead — a check invalidated by a later edit is exactly the
-//! fact worth telling the planner.
-//!
-//! ## Joining the session ledger into the VERIFY leg
-//!
-//! The deep-gate VERIFY prompt reports `exec_green_checks` — THIS attempt's
-//! post-edit greens. The session ledger's still-fresh greens now join them, and
-//! the seam move above is what makes that honest rather than merely useful.
-//! While recording happened at turn end, a mid-turn reader saw a ledger that
-//! did not yet know about the edits the turn had just made, so a session check
-//! rendered into a VERIFY prompt could assert "nothing edited since" about a
-//! tree the EXEC leg had just changed — a harness-owned IO fact that was false.
-//! Recording at the tool-result seam does not make that unlikely, it makes it
-//! unrepresentable: EXEC's edits are in the ledger before the leg is built, so
-//! every check they invalidate is already excluded by
-//! [`crate::verified_state::VerifiedStateLedger::fresh_green_checks`].
-//!
-//! Only fresh checks join: a verifier is handed facts to CITE, and a fact it
-//! must qualify for itself is one it can only be misled by.
-//!
-//! The join is therefore narrow ON PURPOSE, and its firing rate is the thing
-//! worth watching rather than assuming: since this attempt's edits invalidate
-//! everything older, the leg gains a session line only where the ledger knows
-//! something this turn's summary does not — a retry attempt that edited nothing
-//! since the previous attempt's green run, a leg whose turn ran checks without
-//! edits, and fresh checks that fell off `exec_green_checks`' newest-3 cap.
-//! Hence [`telemetry::HarnessFeature::VerifiedStateVerifyLeg`], which counts
-//! those.
+//! here would drift, and the drift would be invisible — the step governor
+//! reads the same class of fact. So the vocabulary stays in `turn_loop`. The
+//! session ledger keeps the order of checks and edits, and gives out no check
+//! that an edit followed.
 
-use super::deep_gate::{
+use super::turn_loop::{
     bash_command_is_foreground_check, bash_result_exited_zero, tool_result_path, truncate_on_boundary,
     EXEC_CHECK_COMMAND_BYTES,
 };
@@ -72,7 +39,7 @@ use crate::verified_state::VerifiedStateEvent;
 /// the `tool_use` block the turn-end fold used to join by id: a hook that
 /// rewrites a command changes what ran, and the ledger must record the command
 /// whose exit 0 was observed, not the one that was proposed.
-pub(super) fn tool_verified_state_events(
+fn tool_verified_state_events(
     result_message: &ConversationMessage,
     tool_input: &str,
 ) -> Vec<VerifiedStateEvent> {
@@ -119,12 +86,6 @@ fn bash_command(input: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Session checks reported to ONE VERIFY leg (newest kept). Mirrors
-/// `EXEC_CHECK_MAX_COMMANDS`, the cap this attempt's own observations use: the
-/// leg's objective section stays a handful of quotable lines whichever source
-/// they came from.
-const SESSION_CHECK_MAX_COMMANDS: usize = 3;
-
 impl<C, T> ConversationRuntime<C, T>
 where
     C: ApiClient,
@@ -133,9 +94,8 @@ where
     /// Fold one settled tool result into the session ledger, as it settles.
     ///
     /// Called from `record_tool_finished`, which BOTH turn loops reach for every
-    /// tool result on every path — including a deep-lane sub-turn's, so an EXEC
-    /// leg's edits are on record before the VERIFY leg that follows it is even
-    /// built. That immediacy is the whole point: see the module docs.
+    /// tool result on every path, so an edit is on record before anything later
+    /// in the turn asks about it.
     ///
     /// This is the ONLY place facts enter the ledger. The turn-end fold that
     /// used to do it is gone rather than kept as a backstop — a second writer
@@ -157,54 +117,6 @@ where
     /// — every fact this turn produced was recorded when it happened.
     pub(super) fn note_verified_state_turn_boundary(&mut self) {
         self.verified_state.note_turn_boundary();
-    }
-
-    /// The session-ledger green checks a VERIFY leg may cite, given what this
-    /// attempt already observed for itself.
-    ///
-    /// Fresh only, and never a command `exec_checks` already reports: the two
-    /// surfaces truncate identically (`EXEC_CHECK_COMMAND_BYTES`), so a repeat
-    /// is exact string equality, and printing the same command under two
-    /// headings would read as two independent runs.
-    ///
-    /// Returns empty — leaving the prompt byte-identical — whenever there is
-    /// nothing safe to add, and attests WHICH kind of nothing it was, because
-    /// "no fresh check exists" and "every fresh check is already in this
-    /// attempt's own list" are the same silence with very different meanings.
-    pub(super) fn verify_leg_session_checks(&self, exec_checks: &[String]) -> Vec<String> {
-        let fresh = self
-            .verified_state
-            .fresh_green_checks(SESSION_CHECK_MAX_COMMANDS + exec_checks.len());
-        if fresh.is_empty() {
-            telemetry::attest_declined(
-                telemetry::HarnessFeature::VerifiedStateVerifyLeg,
-                "no_fresh_session_checks",
-            );
-            return Vec::new();
-        }
-        let mut joined: Vec<String> = fresh
-            .into_iter()
-            .filter(|command| !exec_checks.iter().any(|exec| exec == command))
-            .map(str::to_string)
-            .collect();
-        if joined.len() > SESSION_CHECK_MAX_COMMANDS {
-            joined.drain(..joined.len() - SESSION_CHECK_MAX_COMMANDS);
-        }
-        if joined.is_empty() {
-            telemetry::attest_declined(
-                telemetry::HarnessFeature::VerifiedStateVerifyLeg,
-                "already_reported_by_this_attempt",
-            );
-            return Vec::new();
-        }
-        // Checked after the content gate: an ablation decline must count the
-        // legs that would really have carried a session line, not every leg
-        // that ran.
-        if telemetry::attest_ablated(telemetry::HarnessFeature::VerifiedStateVerifyLeg) {
-            return Vec::new();
-        }
-        telemetry::attest_fired(telemetry::HarnessFeature::VerifiedStateVerifyLeg);
-        joined
     }
 }
 
@@ -293,11 +205,10 @@ mod tests {
         );
     }
 
-    /// The classifier keeps the same bash-success landmine as
-    /// `exec_green_checks` (non-zero / interrupted / backgrounded are not
-    /// green, non-check shapes are not evidence) but — unlike it — does NOT
-    /// drop a check that a later edit invalidated: it records both, in arrival
-    /// order, and lets the ledger report the delta.
+    /// The classifier takes only a foreground exit 0 as green (non-zero /
+    /// interrupted / backgrounded are not, non-check shapes are not evidence),
+    /// and does NOT drop a check that a later edit invalidated: it records
+    /// both, in arrival order, and lets the ledger report the delta.
     #[test]
     fn settled_results_record_green_checks_and_edits_in_arrival_order() {
         let mut runtime = static_runtime();
@@ -326,10 +237,10 @@ mod tests {
             "only foreground exit-0 check shapes are evidence"
         );
         assert_eq!(
-            runtime.verified_state.fresh_green_checks(8),
+            runtime.verified_state.receipt_checks_this_turn(),
             vec!["cargo test -p runtime"],
-            "the edit invalidated the earlier check, the post-edit check is still \
-             fresh, and a failed edit invalidated nothing"
+            "the edit invalidated the earlier check, the post-edit check still \
+             stands, and a failed edit invalidated nothing"
         );
     }
 
@@ -369,80 +280,5 @@ mod tests {
             "the sidecar must carry the ledger across the stage boundary"
         );
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// **The reason the join was deferred, now a test.**
-    ///
-    /// A previous turn ran a check green. THIS turn's EXEC edits a file and the
-    /// VERIFY leg opens immediately — mid-turn, before any turn boundary. The
-    /// leg must be handed NOTHING, because "nothing edited since" stopped being
-    /// true the moment that edit settled.
-    ///
-    /// Under the turn-end fold this test could not pass: the ledger would not
-    /// learn about the edit until `record_turn_completed`, which is after the
-    /// leg is built, so the stale check would have been quoted to the verifier
-    /// as a harness-owned IO fact. Recording at the seam is what makes it fail
-    /// to be quotable rather than merely unlikely to be.
-    #[test]
-    fn an_edit_this_turn_withholds_the_stale_check_from_a_mid_turn_verify_leg() {
-        let mut runtime = static_runtime();
-        settle_green_bash(&mut runtime, "c1", "cargo test -p runtime");
-        runtime.note_verified_state_turn_boundary();
-        assert_eq!(
-            runtime.verify_leg_session_checks(&[]),
-            vec!["cargo test -p runtime".to_string()],
-            "before this turn edits anything the check is quotable"
-        );
-
-        // EXEC edits. No turn boundary — the turn is still in flight, which is
-        // exactly when a deep-lane VERIFY leg opens.
-        settle_edit(&mut runtime, "e1", "/repo/crates/runtime/src/a.rs", false);
-        assert!(
-            runtime.verify_leg_session_checks(&[]).is_empty(),
-            "a check the turn's own edits invalidated must never reach the leg"
-        );
-    }
-
-    /// The join never repeats a command this attempt already reports for itself:
-    /// the same run printed under two headings would read as two runs.
-    #[test]
-    fn the_leg_join_drops_commands_this_attempt_already_reported() {
-        let mut runtime = static_runtime();
-        settle_green_bash(&mut runtime, "c1", "cargo test -p runtime");
-        settle_green_bash(&mut runtime, "c2", "cargo clippy -p runtime");
-        runtime.note_verified_state_turn_boundary();
-
-        assert_eq!(
-            runtime.verify_leg_session_checks(&["cargo test -p runtime".to_string()]),
-            vec!["cargo clippy -p runtime".to_string()],
-            "only the commands the attempt did NOT report join"
-        );
-        assert!(
-            runtime
-                .verify_leg_session_checks(&[
-                    "cargo test -p runtime".to_string(),
-                    "cargo clippy -p runtime".to_string(),
-                ])
-                .is_empty(),
-            "a fully-covered ledger adds nothing, leaving the prompt byte-identical"
-        );
-    }
-
-    /// The leg cap is small and newest-wins, whatever the ledger holds.
-    #[test]
-    fn the_leg_join_is_capped_and_keeps_the_newest() {
-        let mut runtime = static_runtime();
-        for index in 0..8 {
-            settle_green_bash(&mut runtime, &format!("c{index}"), &format!("cargo test case{index}"));
-        }
-        runtime.note_verified_state_turn_boundary();
-        assert_eq!(
-            runtime.verify_leg_session_checks(&[]),
-            vec![
-                "cargo test case5".to_string(),
-                "cargo test case6".to_string(),
-                "cargo test case7".to_string(),
-            ]
-        );
     }
 }

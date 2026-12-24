@@ -1,9 +1,7 @@
 pub(crate) mod agent_tools;
 mod advisor;
 pub use advisor::advisor_answers;
-mod audit;
 mod config_tools;
-pub(crate) mod council;
 pub(crate) mod dispatch;
 mod fanout_isolation;
 mod notebook_tools;
@@ -25,27 +23,12 @@ pub(crate) use smart_router::{
     canonicalize_route_model_id, smart_parent_model_for_agent,
 };
 pub use smart_router::{
-    assess_turn_complexity_probed,
-    assess_turn_deterministic, assess_turn_orchestration, assess_turn_probed,
-    decide_host_prelude, smart_deep_tier_models, smart_deep_tier_models_for,
-    smart_setting_defaults, smart_turn_routing_and_inventory_for, smart_turn_routing_for,
-    turn_has_write_intent,
-    DeepTierModelsSetting, HostOrchestration, HostPrelude, PlanShadowSettings,
-    SmartSettingDefaults, AssessmentReaders, SmartTurnRouting, TurnOrchestrationHint,
-    TurnProbeAssessment,
+    assess_turn, user_named_model,
+    smart_turn_routing_and_inventory_for, smart_turn_routing_for, SmartTurnRouting,
     merged_settings_root,
 };
 pub use smart_router::{
-    note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered,
-};
-pub use smart_router::{
-    file_pick_path, jev_file_pick_mode_from, note_file_pick_turn, FilePickJudge,
-    FilePickLabelRow, FilePickRow, FILE_PICK_FILE,
-    FILE_PICK_OUTCOME_ANSWERED,
-};
-pub use smart_router::{
-    challenger_path, jev_challenger_mode_from, note_challenger_verdicts, read_learning_outcomes,
-    ChallengerRow, CHALLENGER_FILE, CHALLENGER_ROUTE_SOURCE, CHALLENGER_RUBRIC_VERSION,
+    note_turn_ended, pending_turn_end_lines, turn_end_lines_delivered, TurnEndLines, TURN_END_LINES_PREFIX,
 };
 pub use smart_router::{
     command_guard_path, jev_command_guard_mode_from, jev_tool_text_guard_mode_from,
@@ -55,20 +38,9 @@ pub use smart_router::{
     TOOL_TEXT_GUARD_FILE,
 };
 pub use smart_router::{
-    compaction_relevance_path, jev_compaction_mode_from, note_compaction_reread, CompactionJudge,
-    CompactionLabelRow, CompactionRow, COMPACTION_JUDGMENT_DEADLINE, COMPACTION_OUTCOME_ANSWERED,
-    COMPACTION_RELEVANCE_FILE, JEV_COMPACTION_SETTING,
-};
-pub use smart_router::{
-    basis_points, check_system_one, check_system_one_for, decision_shadow_mode_from, decision_shadow_path,
-    evaluate_decision_labels, note_recall_read, note_route_followed, read_shadow_rows,
-    rerank_shadow_mode_from, rerank_shadow_path, route_unseated_by, summarize_decision_shadow,
-    task_fingerprint, AxisAgreement, AxisEvaluation, CheckFailure, DecisionShadowMode,
-    DecisionShadowRow, DecisionShadowSummary, Judged, JudgedAxis, LabelEvaluation, ProbeCell,
-    RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote, RouteLabelRow, SystemOneCheck, BASIS_POINTS,
-    DECISION_SHADOW_FILE, DECISION_SHADOW_SETTING, KEY_CHECK_TASK, OUTCOME_ANSWERED,
-    RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE,
-    RERANK_SHADOW_SETTING, ROUTE_STOOD,
+    note_recall_read, rerank_shadow_mode_from, rerank_shadow_path,
+    Judged, JudgedAxis, RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote,
+    RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE, RERANK_SHADOW_SETTING,
 };
 pub use smart_router::{
     agent_tool_mode_from, agent_tool_path, jev_decide, AgentToolRow, JevAnswer, JevCaller, JevInvalid,
@@ -84,14 +56,8 @@ pub use smart_router::{
     JUDGMENT_ROW_KIND, STEP_EFFORT_FILE, STEP_EFFORT_SETTING, STEP_JUDGMENT_DEADLINE,
 };
 pub use smart_router::{
-    build_plan_shadow, cache_settings_for, cache_settings_from_root,
-    model_options_for, model_price_for, plan_priors_for, plan_shadow_path,
-    record_plan_shadow, switch_candidates, CACHE_ANCHOR_TTL_ENV,
-    PlanShadowActual, PlanShadowCandidate, PlanShadowInputs, PlanShadowRow,
-    plan_cohort_for_turn, choose_measured_plan, plan_pins_allow, read_plan_receipts, record_plan_receipt, PlanRunReceipt,
-    measure_plan_usage, PlanUsage,
+    cache_settings_for, cache_settings_from_root, CACHE_ANCHOR_TTL_ENV,
 };
-pub(crate) use dispatch::apply_helper_model_to_spawn_input;
 #[allow(unused_imports)]
 pub(crate) use agent_tools::{
     agent_usage_cost_for_attempt, AgentUsageCost, wait_for_next_agent_completions,
@@ -99,11 +65,10 @@ pub(crate) use agent_tools::{
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
     goes_the_sessions_way, agent_permission_policy, allowed_tools_for_subagent, apply_helper_model_to_agent_input,
     custom_agent_declares_model, inspection_shell_for_subagent, cancel_and_salvage_agent,
-    classify_lane_failure, execute_agent_with_parent_model_and_hooks, execute_agent_with_spawn,
+    execute_agent_with_parent_model_and_hooks, execute_agent_with_spawn,
     execute_agent_with_spawn_and_parent_model_and_hooks, final_assistant_text,
     normalize_subagent_type, persist_agent_terminal_state, push_output_block,
-    wait_for_agent_completions_cancellable,
-    wait_for_agent_completions_until_done, workflow_concurrency_limit,
+    wait_for_agent_completions_cancellable, workflow_concurrency_limit,
     agent_activity_snapshot_by_id, AgentActivitySnapshot, AgentInput, AgentJob, AgentOutput,
     SubagentToolExecutor, AGENT_MODEL_ENV,
 };
@@ -115,23 +80,14 @@ pub use agent_tools::{
     mark_background_agent, runs_on_the_helper_model,
     background_task_completion, notify_background_task_completion,
     live_pane_children, PaneChildChannel,
-    parent_session_belongs, provider_error_class_from_completion, provider_error_class_metadata,
+    parent_session_belongs, provider_error_class_metadata,
     reap_orphaned_agents, register_agent_completion_channel,
     stop_agent_for_session, wait_for_agent_completions,
     AgentCompletion, AgentStopOutcome, StopReason, AGENT_MESSAGE_STATUS,
     AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
 };
-pub(crate) use audit::run_audit;
 pub(crate) use config_tools::write_plan_artifact;
-pub use config_tools::{
-    execute_config, execute_enter_plan_mode, execute_exit_plan_mode, forget_plan_mode_put_backs,
-    ConfigInput, ConfigOutput,
-    ConfigValue, EnterPlanModeInput, ExitPlanModeInput, PlanModeOutput,
-};
-#[allow(unused_imports)]
-pub(crate) use council::{
-    CouncilInput, MAX_COUNCIL_CANDIDATES, MAX_COUNCIL_CANDIDATE_CHARS, MAX_COUNCIL_LLM_JUDGE_CALLS,
-};
+pub use config_tools::{execute_config, ConfigInput, ConfigOutput, ConfigValue};
 #[allow(unused_imports)]
 pub(crate) use notebook_tools::{NotebookCellType, NotebookEditInput, NotebookEditMode};
 pub(crate) use retrieve_output::{run_retrieve_tool_output, RetrieveToolOutputInput};
@@ -158,7 +114,7 @@ use super::{
     ToolContext, ToolError, ToolSpec,
 };
 use runtime::subagent_panes::{AgeRule, SteerReceipt};
-use runtime::{lsp_client::LspRegistry, McpDegradedReport, RuntimeHookConfig};
+use runtime::{McpDegradedReport, RuntimeHookConfig};
 
 use super::{execute_tool_with_context, from_value, maybe_enforce_permission_check};
 
@@ -401,7 +357,7 @@ pub(crate) fn run_stop_agent(
 /// The compact table's columns, in the order a row prints them. One table,
 /// read by the header and by every cell, so a renamed column cannot leave the
 /// header saying one thing and the rows another.
-pub(crate) const ROSTER_COLUMNS: [&str; 8] = [
+pub(crate) const ROSTER_COLUMNS: [&str; 7] = [
     "id",
     "name",
     "status",
@@ -409,7 +365,6 @@ pub(crate) const ROSTER_COLUMNS: [&str; 8] = [
     "pane",
     "receipt",
     "gen",
-    "completion",
 ];
 
 /// What an empty roster says. A model that asked for the list deserves a
@@ -418,9 +373,6 @@ pub(crate) const NO_AGENTS_LINE: &str = "no agents in this session";
 
 /// The table's stand-in for a fact this row does not have.
 const ROSTER_ABSENT_CELL: &str = "-";
-
-/// The `completion` cell of an agent whose result is sitting in the store.
-const ROSTER_COMPLETION_WAITING: &str = "waiting";
 
 /// How `ListAgents` renders. JSON is the default because the tool result is
 /// read by a model; the table is for a human-facing surface that wants one
@@ -478,7 +430,6 @@ fn roster_row_json(row: &agent_tools::AgentRosterRow) -> serde_json::Value {
         "pane": row.pane,
         "lastReceipt": row.last_receipt,
         "run_generation": row.run_generation,
-        "completion_waiting": row.completion_waiting,
     })
 }
 
@@ -522,11 +473,6 @@ fn roster_row_cells(row: &agent_tools::AgentRosterRow) -> [String; ROSTER_COLUMN
         row.pane.clone().unwrap_or_else(absent),
         row.last_receipt.map_or_else(absent, str::to_string),
         row.run_generation.to_string(),
-        if row.completion_waiting {
-            ROSTER_COMPLETION_WAITING.to_string()
-        } else {
-            absent()
-        },
     ]
 }
 
@@ -547,13 +493,6 @@ pub(crate) struct SpawnMultiAgentInput {
     /// manifest. Hidden from tool input; dispatch fills it from [`ToolContext`].
     #[serde(skip)]
     pub parent_session_id: Option<String>,
-    /// The shape stamped on every member's outcome row when the HOST laid the
-    /// batch out — the prelude's read-only lanes. Hidden from tool input.
-    /// `None` is a fan-out the MODEL asked for, which the member spawn labels
-    /// as parallel lanes of the batch's own width; the two are different
-    /// decisions and a scorer must not read them as one.
-    #[serde(skip)]
-    pub plan_shape: Option<runtime::PlanShape>,
     /// The session-owned agent registry every member is written into
     /// (t-2511). Hidden from tool input; dispatch fills it from [`ToolContext`].
     #[serde(skip)]
@@ -769,6 +708,9 @@ pub(crate) fn run_skill(input: SkillInput, ctx: &ToolContext) -> Result<String, 
     let output = skill_tools::execute_skill(input)?;
     let text = to_pretty_json(&output)?;
     ctx.note_artifact_skill_read(std::path::Path::new(&output.path));
+    if let Some(cwd) = graded_turn(ctx) {
+        note_loaded_skill(&cwd, &output.name);
+    }
     Ok(text)
 }
 
@@ -782,6 +724,13 @@ fn tool_cwd(ctx: &ToolContext) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
+/// The project whose turn is graded on the first skill it loads: this one,
+/// while the call is the turn's own. A helper loads skills for its own work,
+/// which says nothing about what the turn was told to load.
+fn graded_turn(ctx: &ToolContext) -> Option<std::path::PathBuf> {
+    ctx.subagent_identity().is_none().then(|| tool_cwd(ctx))
+}
+
 pub(crate) fn run_skill_search(
     input: &SkillSearchInput,
     ctx: &ToolContext,
@@ -789,6 +738,11 @@ pub(crate) fn run_skill_search(
     let output = skill_tools::execute_skill_search_for_session(input, &tool_cwd(ctx), ctx.session_id().as_deref())?;
     for skill in &output.skills {
         ctx.note_artifact_skill_read(std::path::Path::new(&skill.path));
+    }
+    // A skill handed back whole is loaded, but no answer to the search's own
+    // question: that one is graded by the load that follows.
+    if let (Some(cwd), Some(first)) = (graded_turn(ctx), output.skills.first()) {
+        smart_router::note_turn_load(&cwd, &first.skill);
     }
     to_pretty_json(&output)
 }
@@ -824,6 +778,9 @@ pub(crate) fn run_skill_load(
     for skill in &output.skills {
         ctx.note_artifact_skill_read(std::path::Path::new(&skill.path));
     }
+    if let (Some(cwd), Some(first)) = (graded_turn(ctx), output.skills.first()) {
+        note_loaded_skill(&cwd, &first.skill);
+    }
     to_pretty_json(&output)
 }
 
@@ -840,8 +797,8 @@ const BACKGROUND_AGENT_NOTE: &str = "Agent is running in the background; you wil
     your turn is still running, its result reaches you mid-turn at your next tool boundary as a \
     task notification; if your turn has ended, it arrives as a follow-up message. Do NOT poll the \
     output file and do NOT idle-wait; when nothing is left but waiting, end your turn. To steer it \
-    mid-run, or to follow up after it finishes without losing its context, call SendMessage with its \
-    name (load the schema via ToolSearch if needed). If it stops being worth its remaining cost, end \
+    mid-run, or to follow up after it finishes without losing its context, call SendMessage with \
+    {to, message}, its name as `to`. If it stops being worth its remaining cost, end \
     it with StopAgent and this agentId rather than leaving it running unwatched.";
 
 /// Why an agent the model did not start in the background goes on there.
@@ -957,7 +914,6 @@ fn finish_blocking_agent_call(
 pub(crate) fn run_agent(
     input: AgentInput,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
     turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<String, ToolError> {
@@ -975,7 +931,6 @@ pub(crate) fn run_agent(
         let manifest = agent_tools::execute_agent_with_parent_model_and_hooks(
             input,
             parent_model,
-            parent_lsp,
             hook_config,
         )?;
         return running_background_agent_result(&manifest, None);
@@ -989,7 +944,6 @@ pub(crate) fn run_agent(
     let (manifest, completion) = agent_tools::execute_agent_blocking(
         input,
         parent_model,
-        parent_lsp,
         hook_config,
         turn_stop,
     )?;
@@ -1003,12 +957,12 @@ pub(crate) fn run_tool_search(
     to_pretty_json(execute_tool_search(input, ctx))
 }
 
-pub(crate) fn run_council(input: &CouncilInput) -> Result<String, ToolError> {
-    to_pretty_json(council::execute_council(input)?)
-}
-
-pub(crate) fn run_notebook_edit(input: NotebookEditInput) -> Result<String, ToolError> {
-    to_pretty_json(notebook_tools::execute_notebook_edit(input)?)
+pub(crate) fn run_notebook_edit(
+    input: NotebookEditInput,
+    enforcer: Option<&runtime::permission_enforcer::PermissionEnforcer>,
+    ctx: &ToolContext,
+) -> Result<String, ToolError> {
+    to_pretty_json(notebook_tools::execute_notebook_edit(input, enforcer, ctx)?)
 }
 
 pub(crate) fn run_sleep(input: &SleepInput) -> Result<String, ToolError> {
@@ -1022,8 +976,8 @@ pub(crate) fn run_sleep(input: &SleepInput) -> Result<String, ToolError> {
 /// returns `{delivered:true}`; with no interactive surface (headless runs,
 /// sub-agents whose fresh context carries no channel, or a channel that does
 /// not support the push) it degrades to an inline echo — `{delivered:false,
-/// message}` — so the content is never silently lost. A sub-agent thus reports
-/// the text back to its parent instead of barging into the parent's TUI.
+/// message}` — so the model that called reads that nobody saw the text. The
+/// echo reaches no one else: a sub-agent's road to its parent is `SendMessage`.
 pub(crate) fn run_send_to_user(
     input: SendToUserInput,
     ctx: &ToolContext,
@@ -1138,28 +1092,6 @@ fn push_title(ctx: &ToolContext) -> String {
 pub(crate) fn run_spawn_multi_agent(
     input: &SpawnMultiAgentInput,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
-    hook_config: Option<&RuntimeHookConfig>,
-) -> Result<String, ToolError> {
-    run_spawn_multi_agent_with_timeout_and_hooks(
-        input,
-        parent_model,
-        parent_lsp,
-        SPAWN_MULTI_AGENT_WAIT_TIMEOUT,
-        None,
-        false,
-        hook_config,
-    )
-}
-
-#[allow(clippy::too_many_lines)]
-pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
-    input: &SpawnMultiAgentInput,
-    parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
-    wait_timeout: Duration,
-    agent_time_budget: Option<Duration>,
-    workflow_member: bool,
     hook_config: Option<&RuntimeHookConfig>,
 ) -> Result<String, ToolError> {
     if input.agents.is_empty() {
@@ -1180,9 +1112,6 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
         )));
     }
 
-    // The lane count this batch ran, captured once before any member spawns:
-    // the shape stamped on every member's outcome row.
-    let fanout_width = input.agents.len();
     let mut spawned: Vec<Value> = Vec::with_capacity(input.agents.len());
     let mut errors: Vec<Value> = Vec::new();
     let mut name_by_id: BTreeMap<String, String> = BTreeMap::new();
@@ -1237,7 +1166,7 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
     // a count, so what bounds the collection is the members' own progress and
     // any limit somebody named on a member — never the age of the call. A cut
     // leaves the window elapsed, which is what stops further spawns.
-    let mut collect = CollectWindow::new(wait_timeout);
+    let mut collect = CollectWindow::new(SPAWN_MULTI_AGENT_WAIT_TIMEOUT);
     {
         for (idx, agent_val) in input.agents.iter().enumerate() {
             // Never spawn a fresh worker once the collection window has run out:
@@ -1452,7 +1381,6 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
             let name_for_judged_lookup = name.clone();
 
             let mut agent_input = agent_tools::AgentInput {
-                route_probe_confidence: None,
                 launch,
                 fork_source: None,
                 allow_cross_provider,
@@ -1468,18 +1396,10 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
                 model,
                 cwd: None,
                 schema: None,
-                workflow_member,
+                workflow_member: false,
                 // Every member of a batch is a lane: its answer is read here,
                 // with its siblings', and its pane is released on that read.
                 one_shot: true,
-                // The batch counted its own lanes; a reader of the outcome
-                // ledger must never have to re-count them off the agent store.
-                plan_shape: Some(input.plan_shape.unwrap_or(
-                    runtime::PlanShape::Parallel {
-                        width: u32::try_from(fanout_width).unwrap_or(u32::MAX),
-                    },
-                )),
-                route_tax: None,
                 // Fan-out members are always collected synchronously; background
                 // detach is a single-`Agent`-tool affordance only.
                 background: Some(false),
@@ -1492,7 +1412,7 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
                 // concurrency via the adaptive governor, not just OS-thread spawn
                 // windowing — so a tighter value genuinely throttles the API.
                 api_concurrency: input.concurrency,
-                time_budget: agent_time_budget,
+                time_budget: None,
                 prior_failures: 0,
                 route_reason,
                 route_model,
@@ -1529,7 +1449,6 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
             match agent_tools::execute_agent_with_parent_model_and_hooks(
                 agent_input,
                 parent_model,
-                parent_lsp,
                 hook_config,
             ) {
                 Ok(output) => {
@@ -2399,14 +2318,6 @@ pub(crate) fn run_config(input: ConfigInput) -> Result<String, ToolError> {
     to_pretty_json(config_tools::execute_config(input)?)
 }
 
-pub(crate) fn run_enter_plan_mode(input: EnterPlanModeInput) -> Result<String, ToolError> {
-    to_pretty_json(config_tools::execute_enter_plan_mode(input)?)
-}
-
-pub(crate) fn run_exit_plan_mode(input: ExitPlanModeInput) -> Result<String, ToolError> {
-    to_pretty_json(config_tools::execute_exit_plan_mode(input)?)
-}
-
 pub(crate) fn run_structured_output(input: StructuredOutputInput) -> Result<String, ToolError> {
     to_pretty_json(execute_structured_output(input)?)
 }
@@ -2980,7 +2891,6 @@ pub(crate) fn run_send_message(
     registry: Option<std::sync::Arc<agent_tools::AgentRegistry>>,
     input: &SendMessageInput,
     caller: Option<&crate::context::SubagentIdentity>,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<runtime::PermissionMode>,
@@ -3054,7 +2964,6 @@ pub(crate) fn run_send_message(
         registry,
         &manifest,
         &outgoing_message,
-        parent_lsp,
         hook_config,
         mcp_passthrough,
         parent_permission_mode,
@@ -3136,7 +3045,7 @@ fn steer_receipt_response(
     to_pretty_json(response)
 }
 
-/// Outcome of a host-initiated agent send ([`send_agent_message`]), shaped for
+/// Outcome of a host-initiated agent send ([`send_agent_message_for_session`]), shaped for
 /// direct display (the Alt+A viewer's footer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentSendOutcome {
@@ -3160,45 +3069,20 @@ pub enum AgentSendOutcome {
 /// Deliver `message` to the agent named/ided `target` on behalf of the USER —
 /// the Alt+A viewer's message box. Same steer/resume semantics as the
 /// model-facing `SendMessage` tool, minus session-context inheritance
-/// (LSP/MCP passthrough/hooks), which a user-initiated send has no handle on;
+/// (MCP passthrough/hooks), which a user-initiated send has no handle on;
 /// the resumed agent's builtin toolset does not depend on it.
 /// `parent_permission_mode` is the host session's active mode — a resume
 /// re-clamps to it, so the fresh-spawn clamp is not escapable via the viewer.
-#[must_use]
-pub fn send_agent_message(
-    registry: &std::sync::Arc<agent_tools::AgentRegistry>,
-    target: &str,
-    message: &str,
-    parent_permission_mode: Option<runtime::PermissionMode>,
-) -> AgentSendOutcome {
-    send_agent_message_scoped(registry, target, message, None, parent_permission_mode)
-}
-
-/// Session-strict host send for the agents viewer. Unlike the model-facing
-/// tool, a human selects a concrete row that was filtered to one foreground
-/// session, so a race or forged id must not cross that ownership boundary.
+///
+/// Session-strict, unlike the model-facing tool: a human selects a concrete row
+/// that was filtered to one foreground session, so a race or forged id must not
+/// cross that ownership boundary.
 #[must_use]
 pub fn send_agent_message_for_session(
     registry: &std::sync::Arc<agent_tools::AgentRegistry>,
     target: &str,
     message: &str,
     session_id: &str,
-    parent_permission_mode: Option<runtime::PermissionMode>,
-) -> AgentSendOutcome {
-    send_agent_message_scoped(
-        registry,
-        target,
-        message,
-        Some(session_id),
-        parent_permission_mode,
-    )
-}
-
-fn send_agent_message_scoped(
-    registry: &std::sync::Arc<agent_tools::AgentRegistry>,
-    target: &str,
-    message: &str,
-    session_id: Option<&str>,
     parent_permission_mode: Option<runtime::PermissionMode>,
 ) -> AgentSendOutcome {
     let message = message.trim();
@@ -3215,13 +3099,11 @@ fn send_agent_message_scoped(
         .label
         .clone()
         .unwrap_or_else(|| manifest.name.clone());
-    if session_id.is_some()
-        && !agent_tools::parent_session_belongs(
-            manifest.parent_session_id.as_deref(),
-            session_id,
-            false,
-        )
-    {
+    if !agent_tools::parent_session_belongs(
+        manifest.parent_session_id.as_deref(),
+        Some(session_id),
+        false,
+    ) {
         return AgentSendOutcome::NotOwned { name };
     }
     if manifest.status == "running" {
@@ -3253,7 +3135,6 @@ fn send_agent_message_scoped(
         message,
         None,
         None,
-        None,
         parent_permission_mode,
         false,
     ) {
@@ -3263,51 +3144,6 @@ fn send_agent_message_scoped(
             error: error.to_string(),
         },
     }
-}
-
-/// Drain terminal background-agent completions belonging to `session_id`,
-/// clearing their background marks. Hosts WITHOUT an idle re-injection pump
-/// (serve — the interactive REPL consumes the completion channel instead)
-/// sweep this at the next turn boundary and fold the results into the turn
-/// input via [`fold_background_completions_into_input`], so a detached
-/// agent's answer is never lost. Agents stamped with a different (or no)
-/// session are left marked for their own host to consume.
-#[must_use]
-pub fn drain_background_completions_for_session(
-    registry: &agent_tools::AgentRegistry,
-    session_id: &str,
-) -> Vec<AgentCompletion> {
-    let mut drained = Vec::new();
-    for agent_id in agent_tools::background_agent_ids_snapshot() {
-        let belongs_to_session = match agent_tools::background_task_session_id(&agent_id) {
-            agent_tools::BackgroundTaskSession::Session(task_session_id) => {
-                task_session_id == session_id
-            }
-            agent_tools::BackgroundTaskSession::Unstamped => false,
-            agent_tools::BackgroundTaskSession::NotTask => {
-                manifest_by_id(registry, &agent_id).is_some_and(|manifest| {
-                    manifest.parent_session_id.as_deref() == Some(session_id)
-                        && matches!(manifest.status.as_str(), "completed" | "failed")
-                })
-            }
-        };
-        if !belongs_to_session {
-            continue;
-        }
-        let Some(completion) = agent_tools::wait_for_agent_completions(
-            std::slice::from_ref(&agent_id),
-            std::time::Duration::ZERO,
-        )
-        .into_iter()
-        .find(|completion| {
-            completion.agent_id == agent_id && completion.status != "still_running"
-        }) else {
-            continue;
-        };
-        clear_background_agent(&agent_id);
-        drained.push(completion);
-    }
-    drained
 }
 
 /// Retire every background-completion delivery claim owned by `session_id`.
@@ -3359,8 +3195,8 @@ const AGENT_NOTIFICATION_SUMMARY_ERROR_CHARS: usize = 200;
 
 /// CC's summary grammar for a terminal agent: `finished`, `failed: {error}`,
 /// `was stopped by user`, or a bare/qualified `was stopped`. zo does not track
-/// *who* stopped an agent, so a cancellation reason (the foreground Esc path
-/// writes "cancelled by foreground turn") is what identifies a user stop.
+/// *who* stopped an agent, so a reason that speaks of a cancellation is what
+/// identifies a user stop.
 #[must_use]
 pub fn agent_terminal_summary(status: &str, error: Option<&str>) -> String {
     let reason = error
@@ -3385,12 +3221,11 @@ pub fn agent_terminal_summary(status: &str, error: Option<&str>) -> String {
     }
 }
 
-/// The ONE header every background-agent notification leads with, in every
-/// host: the interactive mid-turn fold, the interactive idle follow-up turn,
-/// and the headless/serve turn-boundary sweep below. It names the agent's NAME
-/// and its ID (either one addresses it) and carries the continuation hint, so
-/// the model reaches for a context-preserving resume instead of re-spawning
-/// and re-explaining the task.
+/// The ONE header every background-agent notification leads with, whether it
+/// joins the running turn or opens a follow-up turn of an idle session. It names
+/// the agent's NAME and its ID (either one addresses it) and carries the
+/// continuation hint, so the model reaches for a context-preserving resume
+/// instead of re-spawning and re-explaining the task.
 #[must_use]
 pub fn background_agent_notification_header(
     agent_id: &str,
@@ -3413,49 +3248,6 @@ pub fn background_agent_notification_header(
          follow up without losing its context, use SendMessage with that id/name as `to` to \
          continue this agent]"
     )
-}
-
-/// Render drained background completions plus the user's input as ONE turn
-/// input — each completion leads with the same
-/// [`background_agent_notification_header`] the interactive re-injection uses,
-/// so the model reads byte-identical framing on every host. Pure, for
-/// testability.
-#[must_use]
-pub fn fold_background_completions_into_input(
-    completions: &[AgentCompletion],
-    input: &str,
-) -> String {
-    if completions.is_empty() {
-        return input.to_string();
-    }
-    let mut sections = Vec::with_capacity(completions.len() + 1);
-    for completion in completions {
-        let body = completion
-            .result
-            .as_deref()
-            .map(str::trim)
-            .filter(|result| !result.is_empty())
-            .or_else(|| {
-                (completion.status != "completed")
-                    .then(|| completion.error.as_deref().map(str::trim))
-                    .flatten()
-                    .filter(|error| !error.is_empty())
-            })
-            .unwrap_or(AGENT_NOTIFICATION_EMPTY_RESULT);
-        sections.push(format!(
-            "{header}\n{body}",
-            header = background_agent_notification_header(
-                &completion.agent_id,
-                &completion.name,
-                &completion.status,
-                completion.error.as_deref(),
-                completion.run,
-            ),
-            body = core_types::text::elide_middle(body, AGENT_RESULT_RELAY_CHARS),
-        ));
-    }
-    sections.push(input.to_string());
-    sections.join("\n\n---\n\n")
 }
 
 /// The manifest for one agent id, read straight from its store path (no

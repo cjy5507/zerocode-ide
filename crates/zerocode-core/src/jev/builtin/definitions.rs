@@ -30,9 +30,7 @@ pub fn default_questions(id: &str) -> Option<Vec<QuestionDefinition>> {
         ),
         (jev::NOTIFY.id, crate::notify_call::question_definitions),
         (jev::BRANCHING.id, crate::branching::question_definitions),
-        (jev::CHALLENGER.id, jev::challenger::question_definitions),
         (jev::CLAIM.id, jev::claim::question_definitions),
-        (jev::FILE_PICK.id, jev::file_pick::question_definitions),
         (
             jev::REFLEX_DECIDE.id,
             jev::reflex_decide::question_definitions,
@@ -75,7 +73,5 @@ pub fn default_questions(id: &str) -> Option<Vec<QuestionDefinition>> {
             ),
         ]);
     }
-    [jev::AGENT_TOOL.id, jev::PROJECT_RULES.id]
-        .contains(&id)
-        .then(Vec::new)
+    (id == jev::AGENT_TOOL.id).then(Vec::new)
 }

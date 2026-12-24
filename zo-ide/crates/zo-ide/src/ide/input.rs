@@ -6,6 +6,7 @@
 //! 사용자 텍스트 안의 ESC 는 IDE 가 `␛` 로 바꿔 보내므로 마커는 모호하지 않다.
 
 use std::io::{self, BufRead, Seek};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -354,6 +355,39 @@ where
     } else {
         Ok(StdinSource::Unbuffered(file))
     }
+}
+
+/// How long stdin may stay open without a word before [`stdin_to_its_end`]
+/// says that it waits.
+const SAID_AFTER: Duration = Duration::from_secs(1);
+
+/// All of stdin as text, read to its end.
+pub fn read_whole_stdin() -> io::Result<String> {
+    String::from_utf8(stdin_to_its_end()?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("cannot read stdin: {error}")))
+}
+
+/// [`read_whole_stdin`] for text that stands beside a prompt: one file in
+/// another encoding must not keep a whole diff or log from the model, so each
+/// byte that is not UTF-8 becomes `U+FFFD`.
+pub fn read_text_beside_a_prompt() -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&stdin_to_its_end()?).into_owned())
+}
+
+/// A caller that leaves its end of the pipe open is told on stderr what the
+/// run waits for: from outside, that wait looks like a zo that hangs.
+fn stdin_to_its_end() -> io::Result<Vec<u8>> {
+    let (ended, waiting) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if waiting.recv_timeout(SAID_AFTER) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("zo: reading stdin until it closes (`< /dev/null` when nothing is to be read)");
+        }
+    });
+    let mut bytes = Vec::new();
+    let read = io::Read::read_to_end(&mut io::stdin(), &mut bytes);
+    drop(ended);
+    read.map_err(|error| io::Error::new(error.kind(), format!("cannot read stdin: {error}")))?;
+    Ok(bytes)
 }
 
 /// 루프의 유일한 stdin 독자 스레드를 띄운다.

@@ -110,8 +110,8 @@ fn the_agent_difficulty_and_pair_questions_ride_one_request() {
     assert_eq!(state["models_codex"].as_array().unwrap().len(), 4);
 }
 
-/// The endpoint's answer to one pair question: `chosen`, with every offered
-/// word given an equal share.
+/// The endpoint's answer to one pair question: `chosen` with nine tenths, the
+/// rest shared by every other offered word.
 fn answer_to(ask: &ModelAsk, question: &str, chosen: &str) -> Value {
     let words: Vec<String> = ask
         .offered()
@@ -119,10 +119,11 @@ fn answer_to(ask: &ModelAsk, question: &str, chosen: &str) -> Value {
         .map(|(model, effort)| crate::summon_model::option_word(model, effort))
         .chain([crate::summon_model::ABSTAIN.to_string()])
         .collect();
-    let share = 1.0 / words.len() as f64;
+    let rest = 0.1 / (words.len() - 1) as f64;
+    let share = |word: &str| if word == chosen { 0.9 } else { rest };
     json!({ question: {
         "type": "choice", "choice": chosen, "confidence": 0.8,
-        "probabilities": words.iter().map(|word| (word.clone(), json!(share))).collect::<serde_json::Map<_, _>>(),
+        "probabilities": words.iter().map(|word| (word.clone(), json!(share(word)))).collect::<serde_json::Map<_, _>>(),
     }})
 }
 

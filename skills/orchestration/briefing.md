@@ -53,9 +53,8 @@ zerocode-find the parser crash on an empty line
 ```
 
 It prints the files most likely involved, each with its first comment line —
-the window's search for the task's own words, ranked by the file pick
-judgment where that judgment acts for the pane. Start from those files
-instead of searching; they are suggestions, so verify them.
+the window's search for the task's own words. Start from those files instead
+of searching; they are suggestions, so verify them.
 
 Copy into each implementation briefing:
 

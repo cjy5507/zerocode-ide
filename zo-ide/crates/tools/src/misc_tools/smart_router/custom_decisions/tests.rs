@@ -15,19 +15,18 @@ use api::sync_bridge::run_blocking;
 use runtime::skill_rank::SkillSuggestionSeat;
 use runtime::tool_guard::SHELL_TOOL;
 use runtime::{
-    ApiRequest, AssistantEvent, CommandRan, ContentBlock, ConversationMessage, ConversationRuntime, MessageRole,
-    PermissionMode, PermissionPolicy, RuntimeError, Session, StaticToolExecutor, ToolGuardSeat,
+    ApiRequest, AssistantEvent, CommandRan, ConversationRuntime, PermissionMode, PermissionPolicy, RuntimeError,
+    Session, StaticToolExecutor, ToolGuardSeat,
 };
 use serde_json::{json, Map};
 use zerocode_core::jev::custom::{Answer, Field, Folders, Refusal};
 use zerocode_core::jev::door::{CUSTOM_HOURLY_REQUESTS_SETTING, JEV_SETTINGS_KEY};
 use zerocode_core::jev::{
-    project_rules, AGENT_TOOL_ASK_OPTIONS, COMMAND_GUARD, COMMAND_GUARD_TASK_CHAR_CAP, PROJECT_RULES,
-    SKILL_SUGGESTION, SMART_SETTINGS_KEY, TOOL_TEXT_GUARD,
+    AGENT_TOOL_ASK_OPTIONS, COMMAND_GUARD, COMMAND_GUARD_TASK_CHAR_CAP, SKILL_SUGGESTION, SMART_SETTINGS_KEY,
+    TOOL_TEXT_GUARD,
 };
 
 use super::super::jev_mock::{machine_words, Mock};
-use super::super::project_rules::{note_project_rule_turn, pending_project_rule_advice, project_rule_advice_delivered};
 use super::super::shadow_ledger::read_shadow_rows;
 use super::super::skill_search::SkillSuggestionJudge;
 use super::super::tool_guard::ToolGuardJudge;
@@ -59,7 +58,6 @@ pub(crate) fn words(switch: Option<&'static str>) -> Vec<(&'static str, &'static
         (SKILL_SUGGESTION.setting, off),
         (COMMAND_GUARD.setting, off),
         (TOOL_TEXT_GUARD.setting, off),
-        (PROJECT_RULES.setting, off),
     ];
     words.extend(switch.map(|word| (CUSTOM_DECISIONS.setting, word)));
     words
@@ -146,7 +144,7 @@ fn scoring(name: &str, at: Point, levels: usize) -> Definition {
 /// it.
 pub(crate) fn keep(definition: &Definition, mode: JevMode) -> store::Entry {
     let home = runtime::default_config_home();
-    store::create(&home, definition, mode, super::super::decision_shadow::now_ms()).expect("the store keeps the decision");
+    store::create(&home, definition, mode, super::super::shadow_ledger::now_ms()).expect("the store keeps the decision");
     store::list(&home).expect("the index reads").into_iter().find(|entry| entry.id == definition.id).expect("its entry")
 }
 
@@ -350,7 +348,7 @@ fn shadow_asks_and_writes_but_hands_nothing() {
         let guard = ToolGuardJudge::at(cwd);
         guard.command(command_ask(cwd, "clean", "rm -rf build"));
         assert_eq!(run_blocking(guard.command_ran(finished("clean"))), None, "the command's result");
-        note_project_rule_turn(cwd, "session", "turn-1", &[ConversationMessage::user_text(TASK)]);
+        note_turn_ended(cwd, "session", &[ConversationMessage::user_text(TASK)]);
         let verdict = decide(cwd, Point::AgentAsks.key(), Some("the diff adds one test"), &[]).expect("a verdict");
         assert_eq!((verdict.line.as_deref(), verdict.mode.as_str()), (None, JevMode::Shadow.key()), "an agent's answer");
         let rows = rows_in(cwd, Point::ALL.len());
@@ -367,7 +365,7 @@ fn shadow_asks_and_writes_but_hands_nothing() {
         let ledger = fs::read_to_string(shadow_ledger_path(cwd, CUSTOM_DECISIONS.ledger)).expect("the ledger");
         print!("{ledger}");
         assert_eq!(mock.requests().len(), Point::ALL.len());
-        assert_eq!(pending_project_rule_advice(cwd, "session", project_rules::ADVICE_CHAR_CAP), None, "the next turn");
+        assert_eq!(pending_turn_end_lines(cwd, "session"), None, "the next turn");
     });
 }
 
@@ -625,14 +623,14 @@ fn with_no_decision_or_every_one_off_nothing_changes() {
             let guard = ToolGuardJudge::at(cwd);
             guard.command(command_ask(cwd, "clean", "rm -rf build"));
             assert_eq!(run_blocking(guard.command_ran(finished("clean"))), None);
-            note_project_rule_turn(cwd, "session", "turn-1", &[ConversationMessage::user_text(TASK)]);
+            note_turn_ended(cwd, "session", &[ConversationMessage::user_text(TASK)]);
             let mut read = false;
             at_turn_end(cwd, "session", || {
                 read = true;
                 TurnEnd { task: TASK.to_string(), final_text: String::new(), evidence: String::new(), edited_paths: Vec::new() }
             });
             assert!(!read, "{switch:?} {kept:?}: the turn is not read");
-            assert_eq!(pending_project_rule_advice(cwd, "session", project_rules::ADVICE_CHAR_CAP), None);
+            assert_eq!(pending_turn_end_lines(cwd, "session"), None);
             match decide(cwd, Point::AgentAsks.key(), Some("the diff adds one test"), &[]) {
                 Ok(verdict) => assert_eq!((verdict.line, verdict.outcome.as_str()), (None, off), "{switch:?} {kept:?}"),
                 Err(error) => assert!(kept.is_none(), "{switch:?} {kept:?}: {error}"),
@@ -660,7 +658,7 @@ fn a_folders_own_store_is_never_read() {
         let guard = ToolGuardJudge::at(cwd);
         guard.command(command_ask(cwd, "clean", "rm -rf build"));
         assert_eq!(run_blocking(guard.command_ran(finished("clean"))), None);
-        note_project_rule_turn(cwd, "session", "turn-1", &[ConversationMessage::user_text(TASK)]);
+        note_turn_ended(cwd, "session", &[ConversationMessage::user_text(TASK)]);
         assert!(decide(cwd, Point::AgentAsks.key(), None, &[]).is_err(), "no decision of zo's has the name");
         assert!(unasked(&mock), "the folder's store asked nothing");
         assert!(rows_now(cwd).is_empty());
@@ -783,10 +781,9 @@ fn a_read_only_command_asks_nothing_and_writes_no_row() {
 }
 
 /// Each point asks its decisions with the use already asking there off — the
-/// skill suggestion, the command guard, the project-rules check — and hands
-/// the line all the same: at a turn's start alone under the skill note's
-/// prefix, beside a command's result, and to the next turn as an advice of
-/// its own, once, that names no rule and leaves no rule's receipt.
+/// skill suggestion, the command guard — and hands the line all the same: at a
+/// turn's start alone under the skill note's prefix, beside a command's
+/// result, and to the next turn once, under the prefix saved sessions hold.
 #[test]
 fn each_point_asks_with_the_use_already_there_off() {
     let mock = replying(|_| a_noul(0.9));
@@ -804,17 +801,14 @@ fn each_point_asks_with_the_use_already_there_off() {
         let guard = ToolGuardJudge::at(cwd);
         guard.command(command_ask(cwd, "clean", "rm -rf build"));
         assert_eq!(run_blocking(guard.command_ran(finished("clean"))), Some(introduced(Point::BeforeCommand)));
-        note_project_rule_turn(cwd, "session", "turn-1", &[ConversationMessage::user_text(TASK)]);
-        let advice =
-            waited(|| pending_project_rule_advice(cwd, "session", project_rules::ADVICE_CHAR_CAP)).expect("the next turn's advice");
-        let mut said = advice.text.lines();
-        assert!(said.next().is_some_and(|head| head.contains(&advice.key)), "{}", advice.text);
-        assert_eq!(said.next(), Some(custom::LINES_INTRO), "the lines open with what they are: {}", advice.text);
+        note_turn_ended(cwd, "session", &[ConversationMessage::user_text(TASK)]);
+        let lines = waited(|| pending_turn_end_lines(cwd, "session")).expect("the next turn's lines");
+        let mut said = lines.text.lines();
+        assert_eq!(said.next(), Some(format!("[zo:project-rules:{}]", lines.key).as_str()), "{}", lines.text);
+        assert_eq!(said.next(), Some(custom::LINES_INTRO), "the lines open with what they are: {}", lines.text);
         assert_eq!(said.collect::<Vec<&str>>(), [line(Point::TurnEnd).as_str()]);
-        assert!(advice.rules.is_empty(), "it names no rule");
-        project_rule_advice_delivered(cwd, "session", &advice);
-        assert_eq!(pending_project_rule_advice(cwd, "session", project_rules::ADVICE_CHAR_CAP), None, "it is handed once");
-        assert!(!shadow_ledger_path(cwd, PROJECT_RULES.ledger).exists(), "and leaves no rule's receipt");
+        turn_end_lines_delivered(cwd, "session", &lines.key);
+        assert_eq!(pending_turn_end_lines(cwd, "session"), None, "they are handed once");
         let rows = rows_in(cwd, 3);
         assert_eq!(rows.iter().filter(|row| row["applied"] == true).count(), 3, "{rows:?}");
         assert_eq!(mock.requests().len(), 3);
@@ -869,7 +863,7 @@ fn a_no_at_a_turns_end_hands_the_next_turn_nothing() {
         for definition in [&checked, &asked_back] {
             keep(definition, JevMode::On);
         }
-        note_project_rule_turn(cwd, "session", "turn-1", &[ConversationMessage::user_text(TASK)]);
+        note_turn_ended(cwd, "session", &[ConversationMessage::user_text(TASK)]);
         let rows = rows_in(cwd, 2);
         assert_eq!(rows.len(), 2, "{rows:?}");
         for row in &rows {
@@ -879,11 +873,7 @@ fn a_no_at_a_turns_end_hands_the_next_turn_nothing() {
         // The rows are written before the turn's end offers what it handed:
         // look once an offer sent late would have landed.
         std::thread::sleep(LATE);
-        assert_eq!(
-            pending_project_rule_advice(cwd, "session", project_rules::ADVICE_CHAR_CAP),
-            None,
-            "a no leaves the next turn nothing"
-        );
+        assert_eq!(pending_turn_end_lines(cwd, "session"), None, "a no leaves the next turn nothing");
     });
 }
 
@@ -955,7 +945,7 @@ const HOUR_MS: i64 = 3_600_000;
 
 /// A moment a minute past `hours` o'clock today, on this machine's clock.
 fn today_at(hours: i64) -> Moment {
-    let now = super::super::decision_shadow::now_ms();
+    let now = super::super::shadow_ledger::now_ms();
     let offset = i64::from(Moment::at(now).offset_minutes) * 60_000;
     let midnight = now - (now + offset).rem_euclid(24 * HOUR_MS);
     Moment::at(midnight + hours * HOUR_MS + 60_000)
@@ -1115,12 +1105,21 @@ fn a_turn_that_edited_nothing_is_left_out_by_a_decision_that_asks_after_edits() 
         let home = runtime::default_config_home();
         let said = AskWhen { words: Vec::new(), edited: true };
         store::set_ask_when(&home, &checked.id, &said).expect("when it asks is kept");
-        note_project_rule_turn(cwd, "session", "turn-1", &[ConversationMessage::user_text(TASK)]);
+        note_turn_ended(cwd, "session", &[ConversationMessage::user_text(TASK)]);
         std::thread::sleep(LATE);
         assert!(unasked(&mock), "a turn that edited nothing was asked about");
         assert!(rows_now(cwd).is_empty(), "a moment left out wrote a row");
         assert_eq!(count::left_out_over(&home, &checked.id, &Moment::now().day(), 1), [1]);
     });
+}
+
+/// A giant tool output is neither parsed nor lent: a turn's evidence stays
+/// within its cap and says what it left out.
+#[test]
+fn a_giant_tool_output_is_left_out_of_a_turns_evidence_and_said_so() {
+    let turn = turn_ended(&[ConversationMessage::tool_result("read", "Read", "x".repeat(1024 * 1024), false)]);
+    assert!(turn.evidence.len() <= CUSTOM_EVIDENCE_BYTE_CAP, "{} bytes", turn.evidence.len());
+    assert!(turn.evidence.contains("omitted"), "{}", turn.evidence);
 }
 
 #[test]

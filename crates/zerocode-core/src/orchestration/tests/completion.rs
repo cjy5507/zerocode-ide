@@ -2,6 +2,12 @@ use super::*;
 use task_cost::{JevTally, SessionAttribution, SessionBook, TaskCost};
 
 fn reported() -> (Bench, String, String) {
+    reported_with(
+        "{\"ok\":true,\"head\":\"abc1234\",\"verified\":true,\"merged\":true,\"completed_ms\":1}",
+    )
+}
+
+fn reported_with(body: &str) -> (Bench, String, String) {
     let mut bench = Bench::new();
     bench.json("run-create --name completion");
     let task = bench.json("task-create --spec work")["taskId"]
@@ -11,8 +17,7 @@ fn reported() -> (Bench, String, String) {
     let (_, pane) = bench.seat(&format!("worker-start --agent claude --task {task}"));
     let dispatch = bench.ledger.runs()[0].dispatches[0].id.clone();
     bench.clock = 2_000;
-    bench.json_at(&pane,
-        "send --type worker_done --body {\"ok\":true,\"head\":\"abc1234\",\"verified\":true,\"merged\":true,\"completed_ms\":1}");
+    bench.json_at(&pane, &format!("send --type worker_done --body {body}"));
     (bench, task, dispatch)
 }
 
@@ -60,6 +65,62 @@ fn completion_waits_for_independent_acceptance_and_survives_rebuild() {
         .unwrap();
         assert_eq!(outcome.task_wall_ms, total.completion_wall_ms);
         assert_eq!(outcome.first_attempt_success, Some(true));
+    }
+}
+
+/// Most verified work merges nothing — an audit, a review, a design. It counts
+/// as a pass once the coordinator says so, not only where it fails: a short
+/// one whose report is its words alone, too. Passed or not, its time runs to
+/// the moment the coordinator said so.
+#[test]
+fn a_verified_work_with_nothing_to_merge_passed_its_first_attempt() {
+    for (body, before, after) in [
+        ("{\"ok\":true,\"head\":\"abc1234\"}", None, true),
+        ("{\"ok\":true,\"summary\":\"nothing-found\"}", None, true),
+        (
+            "{\"ok\":false,\"summary\":\"stopped-short\"}",
+            Some(false),
+            false,
+        ),
+    ] {
+        let (mut bench, task, dispatch) = reported_with(body);
+        let report = bench.ledger.runs()[0]
+            .messages()
+            .iter()
+            .rfind(|one| one.kind == MessageKind::WorkerDone)
+            .unwrap()
+            .id
+            .clone();
+        let source = if body.contains("head") {
+            "abc1234"
+        } else {
+            &report
+        };
+        let started = bench.ledger.runs()[0].dispatches[0].started_ms;
+        bench.clock = 9_000;
+        for (review, passed, wall) in [
+            ("{\"verified\":true}", before, None),
+            (
+                "{\"verified\":true,\"nothingToLand\":true}",
+                Some(after),
+                Some(9_001 - started),
+            ),
+        ] {
+            bench.json(&format!(
+                "task-update --task {task} --result {review} --attempt {dispatch} --source {source}"
+            ));
+            let total = cost(&bench.ledger, &task);
+            let run = &bench.ledger.runs()[0];
+            let outcome = crate::summon_difficulty::outcomes::observe(
+                run,
+                &run.dispatches[0],
+                &total.generation,
+                &total,
+            )
+            .unwrap();
+            assert_eq!(outcome.first_attempt_success, passed, "{body} {review}");
+            assert_eq!(outcome.task_wall_ms, wall, "{body} {review}");
+        }
     }
 }
 

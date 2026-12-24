@@ -82,7 +82,6 @@ pub(crate) struct SessionRecallInput {
 const DEFAULT_RECALL_TAIL: usize = 30; // messages returned when neither query nor last_n is given
 const MAX_RECALL_MESSAGES: usize = 200; // hard ceiling on recalled messages
 const MAX_SEARCH_SESSIONS: usize = 100; // sessions scanned in search mode
-const MAX_RENDERED_CHARS: usize = 4000; // per-message render cap
 const SNIPPET_CHARS: usize = 160; // search-result snippet length
 
 pub(crate) fn run_session_recall(
@@ -449,18 +448,18 @@ fn run_recall(
     // Recovered originals are ALWAYS surfaced (the whole point of recall) —
     // never dropped by the recent-tail cap, which only ever applied to live
     // messages. They lead the output, tagged `[evicted …]`.
-    let mut evicted: Vec<&ConversationMessage> = vault
+    let mut evicted: Vec<(u32, &ConversationMessage)> = vault
         .iter()
         .filter(|record| record.vault_seq < first_live_seq && seq_in_range(record.vault_seq))
-        .map(|record| &record.message)
-        .filter(|msg| matches_filters(msg))
+        .map(|record| (record.vault_seq, &record.message))
+        .filter(|(_, msg)| matches_filters(msg))
         .collect();
 
     // Live transcript. When the vault recovered the originals, the index-0
     // compaction summary is the LOSSY restatement of those same messages —
     // suppress it so the model is not handed both the raw batch and its summary.
     let suppress_summary = evicted_total > 0;
-    let mut live: Vec<&ConversationMessage> = session
+    let mut live: Vec<(u32, &ConversationMessage)> = session
         .messages
         .iter()
         .enumerate()
@@ -471,8 +470,8 @@ fn run_recall(
         // Prefer the sealed pre-clear original over the live, body-blanked copy
         // of the same turn. The swap happens before `matches_filters` so a query
         // matches the text the reader is actually shown.
-        .map(|(index, msg)| healed.get(&index).unwrap_or(msg))
-        .filter(|msg| matches_filters(msg))
+        .map(|(index, msg)| (live_seq(first_live_seq, index), healed.get(&index).unwrap_or(msg)))
+        .filter(|(_, msg)| matches_filters(msg))
         .collect();
 
     let matched_count = evicted.len() + live.len();
@@ -529,22 +528,11 @@ fn run_recall(
         out.push_str("\n(no messages matched)");
         return Ok(out);
     }
-    // Render each message, skipping any left with no content once tool results
-    // are omitted (a tool-result-only message renders to nothing).
-    for msg in &evicted {
-        if let Some(rendered) = render_message(msg, true, include_tool_results) {
-            out.push('\n');
-            out.push_str(&rendered);
-            out.push('\n');
-        }
-    }
-    for msg in &live {
-        if let Some(rendered) = render_message(msg, false, include_tool_results) {
-            out.push('\n');
-            out.push_str(&rendered);
-            out.push('\n');
-        }
-    }
+    // Tag vault-recovered originals so the model knows it is reading the exact
+    // pre-compaction content, not the lossy summary that replaced it.
+    let evicted = evicted.into_iter().map(|(seq, msg)| ("evicted ", seq, msg));
+    let live = live.into_iter().map(|(seq, msg)| ("", seq, msg));
+    render_messages(&mut out, evicted.chain(live), include_tool_results);
     Ok(out)
 }
 
@@ -820,7 +808,9 @@ fn truncation_note(total_sessions: usize, before_days: Option<f64>) -> String {
         );
     }
     format!(
-        "(scanned the {MAX_SEARCH_SESSIONS} most recent of {total_sessions} sessions —          {skipped} older session(s) were NOT searched. To search them, re-run with          `before_days: <N>` to move the window back past the newest N days.)"
+        "(scanned the {MAX_SEARCH_SESSIONS} most recent of {total_sessions} sessions — \
+         {skipped} older session(s) were NOT searched. To search them, re-run with \
+         `before_days: <N>` to move the window back past the newest N days.)"
     )
 }
 
@@ -934,31 +924,63 @@ fn message_plain_with(msg: &ConversationMessage, include_tool_results: bool) -> 
     parts.join("\n")
 }
 
-/// Render one recalled message, or `None` when omitting tool results leaves it
-/// with no content (a tool-result-only message asked to drop tool output).
-fn render_message(
-    msg: &ConversationMessage,
-    evicted: bool,
+/// What a message cut to its share of an answer ends in, and the line under
+/// such an answer that says how one is read whole.
+const CUT: &str = "… [cut]\n";
+const CUT_NOTE: &str = "\n[cut]: `seq_from` and `seq_to` both set to a message's number bring all of it.\n";
+
+/// Write the recalled messages, each a tag, its seq and itself, skipping one
+/// left with no content once tool results are omitted.
+///
+/// They come whole while one answer holds them. Where it does not, the short
+/// ones still do, and the long ones share the rest evenly. A message asked
+/// alone is never cut here: the dispatch keeps one longer than an answer and
+/// names the call that reads it.
+fn render_messages<'m>(
+    out: &mut String,
+    messages: impl Iterator<Item = (&'static str, u32, &'m ConversationMessage)>,
     include_tool_results: bool,
-) -> Option<String> {
-    let plain = message_plain_with(msg, include_tool_results);
-    if plain.trim().is_empty() {
-        return None;
+) {
+    let entries: Vec<String> = messages
+        .filter_map(|(tag, seq, msg)| {
+            let plain = message_plain_with(msg, include_tool_results);
+            (!plain.trim().is_empty())
+                .then(|| format!("\n[{tag}{} #{seq}] {plain}\n", role_label(msg.role)))
+        })
+        .collect();
+    let share = if entries.len() > 1 {
+        let cap = runtime::TruncationConfig::default().default_max_chars;
+        let lengths = entries.iter().map(|entry| entry.chars().count()).collect();
+        even_share(lengths, cap.saturating_sub(out.chars().count() + CUT_NOTE.chars().count()))
+    } else {
+        usize::MAX
+    };
+    for entry in &entries {
+        if entry.chars().count() <= share {
+            out.push_str(entry);
+        } else {
+            out.extend(entry.chars().take(share.saturating_sub(CUT.chars().count())));
+            out.push_str(CUT);
+        }
     }
-    let body = truncate_chars(&plain, MAX_RENDERED_CHARS);
-    // Tag vault-recovered originals so the model knows it is reading the exact
-    // pre-compaction content, not the lossy summary that replaced it.
-    let tag = if evicted { "evicted " } else { "" };
-    Some(format!("[{tag}{}] {body}", role_label(msg.role)))
+    if share < usize::MAX {
+        out.push_str(CUT_NOTE);
+    }
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_owned()
-    } else {
-        let head: String = s.chars().take(max).collect();
-        format!("{head}… [truncated]")
+/// The most room one entry may take so that entries of these `lengths` fit in
+/// `room` together: what the short ones leave is shared by the long ones.
+fn even_share(mut lengths: Vec<usize>, mut room: usize) -> usize {
+    lengths.sort_unstable();
+    let mut left = lengths.len();
+    for length in lengths {
+        if length > room / left {
+            return room / left;
+        }
+        room -= length;
+        left -= 1;
     }
+    usize::MAX
 }
 
 /// A one-line snippet of `plain` centered on the (case-insensitive) match, for
@@ -1925,11 +1947,110 @@ mod tests {
         );
         assert!(out.contains("live three"), "live seq 3 included: {out}");
         assert!(
+            out.contains("[evicted user #1] ") && out.contains("[user #3] "),
+            "each message carries the number it is asked by: {out}"
+        );
+        assert!(
             !out.contains("live four") && !out.contains("live five"),
             "live seqs 4-5 excluded: {out}"
         );
         assert!(out.contains("seq 1-3"), "header names the seq window: {out}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_message_asked_by_its_number_comes_back_whole() {
+        // An average file read is longer than 4,000 characters, where every
+        // message used to be cut with no call that reads the rest.
+        let base = temp_base("whole-by-seq");
+        let long = format!("{}THE_LAST_WORD", "long file ".repeat(900));
+        write_session(
+            &base,
+            "sess-whole",
+            vec![msg(MessageRole::User, "read it"), tool_msg("t1", &long)],
+        );
+        let out = run_session_recall(
+            SessionRecallInput {
+                session_ref: Some("sess-whole".into()),
+                seq_from: Some(1),
+                seq_to: Some(1),
+                ..Default::default()
+            },
+            &ctx_for(&base),
+        )
+        .expect("recall ok");
+        assert!(out.contains(&long), "the whole message, to its last word: {}", out.len());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn messages_too_long_for_one_answer_share_it_under_their_numbers() {
+        let base = temp_base("shared-answer");
+        let mut messages = vec![msg(MessageRole::User, "a short question")];
+        messages.extend((1..=5).map(|i| tool_msg(&format!("t{i}"), &"long result ".repeat(1_000))));
+        write_session(&base, "sess-shared", messages);
+        let out = run_session_recall(
+            SessionRecallInput {
+                session_ref: Some("sess-shared".into()),
+                ..Default::default()
+            },
+            &ctx_for(&base),
+        )
+        .expect("recall ok");
+        let cap = runtime::TruncationConfig::default().default_max_chars;
+        let length = out.chars().count();
+        assert!(length <= cap && length > cap - 100, "one answer, and all of it used: {length}");
+        assert!(out.contains("[user #0] a short question\n"), "the short one is whole");
+        for seq in 1..=5 {
+            assert!(out.contains(&format!("[tool #{seq}] ")), "message {seq} is shown");
+        }
+        assert_eq!(out.matches(CUT).count(), 5, "each cut one says so");
+        assert!(out.ends_with(CUT_NOTE), "how to read one whole is said once, at the end");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Four hundred long messages are the most one answer takes. Each still
+    /// shows what it begins with; a number alone would name nothing to ask for.
+    #[test]
+    fn every_message_of_a_crowded_answer_shows_how_it_begins() {
+        let base = temp_base("crowded-answer");
+        let dir = base.join(".zo").join("sessions");
+        std::fs::create_dir_all(&dir).expect("mk sessions dir");
+        let path = dir.join("sess-crowd.jsonl");
+        let all: Vec<_> = (0..2 * MAX_RECALL_MESSAGES)
+            .map(|seq| msg(MessageRole::Assistant, &format!("answer {seq} says {}", "more and more ".repeat(50))))
+            .collect();
+        let (evicted, live) = all.split_at(MAX_RECALL_MESSAGES);
+        let mut session = Session::new();
+        session.session_id = "sess-crowd".to_owned();
+        let mut session = session.with_persistence_path(path.clone());
+        let _ = session.seal_evicted_to_vault(evicted);
+        session.messages = Arc::new(live.to_vec());
+        session.record_compaction("summary of evicted", MAX_RECALL_MESSAGES);
+        session.save_to_path(&path).expect("save");
+
+        let out = run_session_recall(
+            SessionRecallInput {
+                session_ref: Some("sess-crowd".into()),
+                last_n: Some(MAX_RECALL_MESSAGES),
+                ..Default::default()
+            },
+            &ctx_for(&base),
+        )
+        .expect("recall ok");
+        assert!(out.chars().count() <= runtime::TruncationConfig::default().default_max_chars);
+        for seq in 0..2 * MAX_RECALL_MESSAGES {
+            assert!(out.contains(&format!("assistant #{seq}] answer {seq} says")), "message {seq} shows no word");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn what_short_entries_leave_is_shared_by_the_long_ones() {
+        assert_eq!(even_share(vec![10, 20, 30], 60), usize::MAX, "all of it fits");
+        assert_eq!(even_share(vec![1_000, 10, 1_000, 20], 1_030), 500);
+        assert_eq!(even_share(vec![50, 50, 50], 60), 20);
+        assert_eq!(even_share(vec![5, 5], 0), 0);
     }
 
     #[test]
@@ -2217,6 +2338,7 @@ mod tests {
             note.contains("before_days"),
             "it names the one field that reaches them: {note}"
         );
+        assert!(!note.contains("  "), "one space between two words: {note}");
     }
 
     /// …and stays quiet about it for a caller already steering the window.

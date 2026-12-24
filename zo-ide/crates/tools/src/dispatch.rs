@@ -6,7 +6,7 @@
 //! execute_tool / GlobalToolRegistry::execute
 //!     └── execute_tool_with_context
 //!             ├── dispatch_tool_inner           (per-family fan-out)
-//!             ├── maybe_enrich_file_tool_result (auto-format + LSP diagnostics)
+//!             ├── maybe_enrich_file_tool_result (auto-format)
 //!             └── runtime::truncate_tool_output (per-tool size cap)
 //! ```
 //!
@@ -14,29 +14,27 @@
 //! `to_pretty_json`, `maybe_enforce_permission_check`) live here too so the
 //! root namespace stays uncluttered.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use runtime::{
     auto_format::{self, FormatOutcome},
-    context_compression::compress_tool_output,
+    context_compression::{compress_tool_output, compression_enabled},
     permission_enforcer::{EnforcementResult, PermissionEnforcer},
-    truncate_tool_output, TruncatedOutput, TruncationConfig,
+    truncate_tool_output, TruncationConfig,
 };
 use runtime::ToolExecutionResult;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::aliases::canonical_tool_name;
-use crate::context::{disabled_tool_error, ToolContext, TOOL_TOGGLE_DENIAL_REASON};
+use crate::context::{disabled_tool_error, ToolContext};
 use crate::error::ToolError;
-use crate::gateway::{
-    self, failed_result, successful_result, toggle_denied_decision, ToolResultMetadata,
-};
 use crate::{
-    artifact_tools, bash_tools, codegraph_tools, computer_tools, file_tools, image_tools, mcp_tools, misc_tools,
-    plan_mode_v2, task_tools, team_tools, web_tools, workflow_tools, worktree_tools,
+    artifact_tools, bash_tools, computer_tools, cron_tools, file_tools, image_tools, misc_tools,
+    plan_mode_v2, task_tools, web_tools, workflow_tools, worktree_tools,
 };
 
 type BuiltinDispatcher = fn(
@@ -47,14 +45,12 @@ type BuiltinDispatcher = fn(
 ) -> Option<Result<String, ToolError>>;
 
 const BUILTIN_DISPATCHERS: &[BuiltinDispatcher] = &[
-    codegraph_tools::dispatch,
     file_tools::dispatch,
     image_tools::dispatch,
     artifact_tools::dispatch,
     web_tools::dispatch,
     task_tools::dispatch,
-    team_tools::dispatch,
-    mcp_tools::dispatch,
+    cron_tools::dispatch,
     misc_tools::dispatch,
     dispatch_worktree_family,
     dispatch_plan_mode_v2_family,
@@ -153,8 +149,8 @@ const MAX_TOOL_ERROR_CHARS: usize = 4_000;
 ///
 /// Only the variants that carry free-form text are bounded, and only when they
 /// are actually over the cap — everything else is returned untouched, same
-/// variant, same bytes, so `failed_result`'s error classification and every
-/// caller matching on the variant are unaffected. Arbitrary strings reach
+/// variant, same bytes, so every caller matching on the variant is
+/// unaffected. Arbitrary strings reach
 /// `ToolError` through `Execution` (see the `From<String>` impl in
 /// `crate::error`), which is why `Io`/`Json` are left alone: their `Display` is
 /// bounded by the OS and serde messages, not by tool output.
@@ -194,10 +190,8 @@ pub fn bound_tool_error_text(text: String, artifact_dir: Option<&Path>) -> Strin
     // Store before cutting: the notice below is only worth emitting if the full
     // text actually persisted, and a store failure must not advertise an id
     // that cannot be resolved.
-    let artifact = crate::artifacts::store_transformed(artifact_dir, &text, false, true);
-    let notice = artifact
-        .as_ref()
-        .map(|artifact| format!("\n{}", recovery_notice(&artifact.sha256)))
+    let notice = crate::artifacts::keep_cut_output(artifact_dir, &text)
+        .map(|sha256| format!("\n{}", recovery_notice(&sha256)))
         .unwrap_or_default();
     // The cap is a ceiling on the WHOLE replacement, not just on the surviving
     // slices, so the marker and the recovery notice come out of the same budget
@@ -244,11 +238,10 @@ pub fn bound_tool_output_text(
     }
     // Store before advertising: a notice naming a sha that cannot be resolved is
     // worse than no notice (same rule as `bound_tool_error_text`).
-    let artifact = crate::artifacts::store_transformed(artifact_dir, &text, false, true);
     let mut content = truncated.content;
-    if let Some(artifact_ref) = &artifact {
+    if let Some(sha256) = crate::artifacts::keep_cut_output(artifact_dir, &text) {
         content.push('\n');
-        content.push_str(&recovery_notice(&artifact_ref.sha256));
+        content.push_str(&recovery_notice(&sha256));
     }
     content
 }
@@ -316,75 +309,40 @@ fn execute_tool_result_with_output_policy(
     // handler's own fields first (`core_types::tool_names`, t-96186). Then a
     // deferred tool's schema, which never reached the provider, puts back the
     // boolean or integer a string arrived as. Both happen before anything reads
-    // the input — the policy check included, so the audit and the enforcer
-    // judge the same call (`schema_scalars`, t-68770).
+    // the input — the policy check included, so the enforcer judges the call
+    // that runs (`schema_scalars`, t-68770).
     let respelled = core_types::tool_names::input_from_wire(canonical_ref, input);
     let input = respelled.as_ref().unwrap_or(input);
     let restored = spec
         .and_then(|spec| crate::schema_scalars::restore_declared_scalars(&spec.input_schema, input));
     let input = restored.as_ref().unwrap_or(input);
-    let invocation = gateway::begin_tool_invocation(name, canonical_ref, input, enforcer);
     if ctx.is_tool_disabled(canonical_ref) {
-        let error = disabled_tool_error(canonical_ref);
-        ctx.record_tool_invocation(
-            invocation
-                .with_policy_decision(toggle_denied_decision(TOOL_TOGGLE_DENIAL_REASON))
-                .finish(failed_result(&error), gateway::epoch_millis_now()),
-        );
-        return Err(error);
+        return Err(disabled_tool_error(canonical_ref));
     }
-    let dispatched = match spec.and_then(|spec| wrong_shape(spec, input)) {
+    let raw = match spec.and_then(|spec| wrong_shape(spec, input)) {
         Some(error) => Err(error),
         None => dispatch_tool_inner(ctx, enforcer, canonical_ref, input)
             .map_err(|error| with_the_shape_it_takes(spec, input, error)),
-    };
-    let raw = match dispatched {
-        Ok(raw) => raw,
-        Err(error) => {
-            // Bound BEFORE the audit record, so the invocation log does not
-            // keep the full text either.
-            let error = bound_tool_error(error, artifact_dir);
-            ctx.record_tool_invocation(
-                invocation.finish(failed_result(&error), gateway::epoch_millis_now()),
-            );
-            return Err(error);
-        }
-    };
+    }
+    .map_err(|error| bound_tool_error(error, artifact_dir))?;
 
     if host_raw {
-        let chars = raw.text.chars().count();
-        ctx.record_tool_invocation(invocation.finish(successful_result(ToolResultMetadata {
-            output_chars: chars, returned_chars: chars, truncated: false, artifact: None,
-        }), gateway::epoch_millis_now()));
         return Ok(raw);
     }
 
-    let text = finish_successful_tool_output(
-        ctx,
-        invocation,
-        canonical_ref,
-        input,
-        raw.text,
-        artifact_dir,
-    );
+    let text = finish_successful_tool_output(ctx, canonical_ref, input, raw.text, artifact_dir);
     Ok(ToolExecutionResult { text, surface: raw.surface })
 }
 
 pub(crate) fn finish_successful_tool_output(
     ctx: &ToolContext,
-    invocation: gateway::ToolInvocationStart,
     canonical_ref: &str,
     input: &Value,
     raw: String,
     artifact_dir: Option<&Path>,
 ) -> String {
     let enriched = maybe_enrich_file_tool_result(ctx, canonical_ref, input, raw);
-    // A bash run past its in-memory cap points at the spill holding every
-    // byte; that — not the capped envelope — is what the artifact keeps and
-    // what the fold reads, so the middle the cap dropped is neither lost to
-    // `retrieve_tool_output` nor invisible to the digester.
     let shell_run = shell_run(canonical_ref, &enriched);
-    let raw_spill = shell_run.as_ref().and_then(|run| run.raw_output_path.as_deref()).and_then(read_spill);
 
     // Compute the model-facing compressed/outline view first: it is what
     // bounds the wire size for JSON-envelope tools (read_file) whose raw
@@ -394,88 +352,60 @@ pub(crate) fn finish_successful_tool_output(
         canonical_ref,
         ctx.workspace_root.as_deref().or(ctx.cwd.as_deref()),
     );
+    let limit = global_truncation_config().limit_for(canonical_ref);
     let text = (compressed.was_compressed && is_read_as_text(canonical_ref)).then_some(compressed.content.as_str());
-    let kept_whole =
-        text.is_some_and(|text| text.chars().count() <= global_truncation_config().limit_for(canonical_ref));
-    let truncated = if kept_whole {
-        TruncatedOutput { content: enriched.clone(), was_truncated: false, original_len: enriched.chars().count() }
-    } else {
-        truncate_tool_output(text.unwrap_or(&enriched), canonical_ref, global_truncation_config())
-    };
-    // A JSON-envelope tool (read_file) is exempt from raw-envelope truncation,
-    // so `was_truncated` is always false for it even when the output is huge.
-    // We must still preserve the full bytes as an artifact in that case so the
-    // model can recover them via `retrieve_tool_output`. Treat any output that
-    // exceeds the global ceiling as "oversized" for artifact purposes, even
-    // when the structural rewrite did not happen to save enough to flip
-    // `was_compressed`. An envelope kept whole withholds nothing: its view
-    // drops only what the model sent, or a search's repeated paths. The
-    // ceiling is the tool's own: a skill chosen by name fits whole under its
-    // 50,000 chars (t-115139 Z7).
-    let oversized = !kept_whole && truncated.original_len > global_truncation_config().limit_for(canonical_ref);
-    // Phase-4: transformed output keeps its full pre-transform content as a
-    // content-addressed artifact (best-effort) so it stays recoverable without
-    // rendering raw bytes without bound into the transcript. The `None`
-    // override resolves the global `.zo/artifacts` store; tests inject a dir.
-    let artifact = crate::artifacts::store_transformed(
-        artifact_dir,
-        raw_spill.as_deref().unwrap_or(&enriched),
-        compressed.was_compressed,
-        truncated.was_truncated || oversized,
+    // A run is measured on its text too. Past the cap it is cut from its
+    // envelope, which still tells its two streams apart.
+    let measured = text.or_else(|| {
+        shell_run.as_ref().is_some_and(holds_all_it_printed).then_some(compressed.content.as_str())
+    });
+    // With the wire's own pass switched off the envelope would go out as it
+    // is, however long: the view is stored instead.
+    if compression_enabled() && measured.is_some_and(|text| text.chars().count() <= limit) {
+        return enriched;
+    }
+    let truncated = truncate_tool_output(text.unwrap_or(&enriched), canonical_ref, global_truncation_config());
+    // A read that was cut is read again, as its note says: the file is there,
+    // and its lines have one count. A copy kept here would start at the line
+    // the read started at, and count that one as its first.
+    if !truncated.was_truncated || canonical_ref == crate::file_tools::READ_FILE_TOOL_NAME {
+        return truncated.content;
+    }
+
+    // A bash run past its in-memory cap points at the spill holding every
+    // byte; that — not the capped envelope — is what is kept and what the
+    // fold reads, so the middle the cap dropped is neither lost to
+    // `retrieve_tool_output` nor invisible to the digester.
+    let raw_spill = shell_run.as_ref().and_then(|run| run.raw_output_path.as_deref()).and_then(read_spill);
+    let whole = raw_spill.as_deref().map_or_else(
+        || uncut_text(&enriched, text, shell_run.as_ref()),
+        Cow::Borrowed,
     );
     // r41: an over-cap result of a line-stream tool is folded by the provider's
     // fast model into the lines that matter, checked verbatim against the
     // source, instead of the blind head+tail cut. The plain-text view is what
-    // the digester reads; the raw bytes stay in the artifact either way, and
-    // `None` keeps the cut exactly as it was.
-    let digest = (truncated.was_truncated || oversized)
-        .then(|| {
-            crate::tool_digest::digest_over_cap(
-                ctx,
-                canonical_ref,
-                input,
-                raw_spill.as_deref().unwrap_or(&compressed.content),
-                global_truncation_config().limit_for(canonical_ref),
-            )
-        })
-        .flatten()
-        .map(|folded| under_the_first_line(folded, shell_run.as_ref()));
-    let mut content = digest.unwrap_or(truncated.content);
-    // CCR retrieve half: tell the model how to get the cut bytes back. Only
-    // when the artifact actually persisted — a store failure must not
-    // advertise an id that cannot be resolved — and only when bytes were
-    // actually withheld (`was_truncated || oversized`). The oversized-but-not-
-    // truncated case (read_file's JSON envelope is exempt from raw truncation)
-    // keeps JSON parseable by embedding the notice as a structured field; the
-    // model-facing compression seam extracts and appends it after rewriting
-    // the body. A compression-only artifact lost nothing the model can miss,
-    // so it stays stored (recoverable via invocation metadata) but silent —
-    // advertising it put ~180 chars of retrieval instructions on every small
-    // bash result.
-    if let Some(artifact_ref) = &artifact {
-        let notice = recovery_notice(&artifact_ref.sha256);
-        if truncated.was_truncated || oversized {
-            // `embed_recovery_notice` splices the notice into a JSON object and
-            // falls back to appending it otherwise, so one branch covers both
-            // shapes. It has to: since r27 an over-cap `read_file` IS truncated
-            // (its `content` field is), and appending raw text after the
-            // envelope would hand the model — and the wire seam's re-parse —
-            // invalid JSON. Every non-JSON result takes the fallback and is
-            // byte-identical to the old append.
-            content = embed_recovery_notice(content, &notice);
-        }
+    // the digester reads, and `None` keeps the cut exactly as it was.
+    let content = crate::tool_digest::digest_over_cap(
+        ctx,
+        canonical_ref,
+        input,
+        raw_spill.as_deref().unwrap_or(&compressed.content),
+        limit,
+    )
+    .map_or(truncated.content, |folded| under_the_first_line(folded, shell_run.as_ref()));
+    // CCR retrieve half: tell the model how to get the cut bytes back, unless
+    // they could not be kept — a store failure must not advertise an id that
+    // cannot be resolved.
+    match crate::artifacts::keep_cut_output(artifact_dir, &whole) {
+        // `embed_recovery_notice` splices the notice into a JSON object and
+        // falls back to appending it otherwise, so one call covers both
+        // shapes: an over-cap skill keeps its envelope (its `prompt` field is
+        // what was cut), and raw text after that envelope would hand the model
+        // — and the wire seam's re-parse — invalid JSON. Every non-JSON result
+        // takes the fallback.
+        Some(sha256) => embed_recovery_notice(content, &recovery_notice(&sha256)),
+        None => content,
     }
-    let returned_chars = content.chars().count();
-    let metadata = ToolResultMetadata {
-        output_chars: truncated.original_len.max(returned_chars),
-        returned_chars,
-        truncated: truncated.was_truncated,
-        artifact,
-    };
-    ctx.record_tool_invocation(
-        invocation.finish(successful_result(metadata), gateway::epoch_millis_now()),
-    );
-    content
 }
 
 /// The tools whose result the model reads as text made from the envelope: a
@@ -491,6 +421,31 @@ pub(crate) fn finish_successful_tool_output(
 fn is_read_as_text(canonical_ref: &str) -> bool {
     use core_types::tool_names::CoreTool;
     CoreTool::of(canonical_ref).is_some_and(|tool| !matches!(tool, CoreTool::Read | CoreTool::Bash))
+}
+
+/// The whole of a result as lines `retrieve_tool_output` can give by number:
+/// what a run printed, a search's rows. In the JSON that carries them each is
+/// one string on one line, and a call that named lines got all of the JSON: 64
+/// of the 163 such calls in the 30 days to 2026-12-24.
+fn uncut_text<'a>(
+    enriched: &'a str,
+    text: Option<&'a str>,
+    run: Option<&runtime::BashCommandOutput>,
+) -> Cow<'a, str> {
+    text.map(Cow::Borrowed)
+        .or_else(|| run.and_then(runtime::BashCommandOutput::printed).map(Cow::Owned))
+        .unwrap_or(Cow::Borrowed(enriched))
+}
+
+/// Whether a run's result holds all it printed, so its text is measured as
+/// the model reads it: not the JSON around it, where a line break and a quote
+/// are two characters each. 921 runs in the 14 days to 2026-12-24 were cut
+/// though their text fit, and 321 of them went to the fast model first.
+///
+/// Not a run whose middle only its spill holds, and not a shell read the read
+/// tool answered: the text of that one is shortened later, as any read's is.
+fn holds_all_it_printed(run: &runtime::BashCommandOutput) -> bool {
+    run.raw_output_path.is_none() && runtime::split_dedicated_read(&run.stdout).is_none()
 }
 
 /// The run a `bash` result holds; `None` for every other tool.
@@ -521,7 +476,7 @@ fn under_the_first_line(folded: String, run: Option<&runtime::BashCommandOutput>
 fn recovery_notice(sha256: &str) -> String {
     format!(
         "[full output preserved — call retrieve_tool_output {{\"sha256\": \"{sha256}\"}}; \
-         window large outputs with offset/limit (0-based lines)]"
+         window large outputs with offset/limit (offset: the first line, counted from 1)]"
     )
 }
 
@@ -544,17 +499,6 @@ fn embed_recovery_notice(content: String, notice: &str) -> String {
 /// not leak a worker thread/subprocess or stall every write/edit indefinitely.
 /// 5 s is generous for any single-file format.
 const AUTO_FORMAT_BUDGET_MS: u64 = 5_000;
-
-/// Whether any instrumentation probe is currently staged in the context. Used
-/// to suppress in-place auto-formatting that would corrupt a debugger's probe
-/// snippet before it can be reverted. Only the debugger sub-agent stages probes,
-/// so this is always false for the main session.
-fn file_has_staged_probe(ctx: &ToolContext) -> bool {
-    !ctx.probe_sink
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty()
-}
 
 /// Resolve the file that post-write enrichment should inspect/format.
 ///
@@ -640,23 +584,15 @@ fn patched_file_paths(raw_output: &str) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// Auto-format and collect LSP diagnostics for one file a tool just wrote.
+/// Auto-format one file a tool just wrote.
 fn enrich_written_file(
     ctx: &ToolContext,
     path: &str,
     enrichment: &mut FileEnrichment,
     format_file: impl FnOnce(&str) -> Option<FormatOutcome>,
 ) {
-    // Auto-format rewrites the file in place. While an instrumentation probe is
-    // staged (debugger debug-mode), skip it: a reformat (e.g. rustfmt re-indenting
-    // or line-splitting a column-0 `/*ZO_PROBE*/` line) would shift the probe's
-    // bytes out from under `ToolContext::revert_probes`, which strips the exact
-    // inserted snippet — leaving the marker stranded in the diff. Probes are
-    // reverted at run end, so formatting resumes after the debug window. Only the
-    // debugger sub-agent can stage probes, so the main session is unaffected. LSP
-    // diagnostics below only READ the file, so they still run.
     let target = Path::new(path);
-    if !file_has_staged_probe(ctx) && auto_format::formatter_for_path(target).is_some() {
+    if auto_format::formatter_for_path(target).is_some() {
         let written = std::fs::read(target);
         let refresh_observation = match format_file(path) {
             Some(FormatOutcome::Finished(result)) => {
@@ -707,37 +643,9 @@ fn enrich_written_file(
             file_tools::record_file_observation(&ctx.file_reads, path);
         }
     }
-
-    if !ctx.lsp.is_empty() {
-        let diagnostics = std::fs::read_to_string(path).map_or_else(
-            |_| ctx.lsp.get_diagnostics(path),
-            |text| {
-                ctx.lsp
-                    .sync_and_collect_diagnostics(path, &text, Duration::from_millis(500))
-            },
-        );
-        if !diagnostics.is_empty() {
-            let diag_lines: Vec<String> = diagnostics
-                .iter()
-                .take(10)
-                .map(|d| {
-                    format!(
-                        "  {}:{}: [{}] {}",
-                        d.line, d.character, d.severity, d.message
-                    )
-                })
-                .collect();
-            enrichment.notices.push(format!(
-                "--- LSP Diagnostics ({} issue{}) ---\n{}",
-                diagnostics.len(),
-                if diagnostics.len() == 1 { "" } else { "s" },
-                diag_lines.join("\n")
-            ));
-        }
-    }
 }
 
-/// Attach file enrichment (auto-format / LSP feedback) to a tool's `raw_output`
+/// Attach file enrichment (auto-format feedback) to a tool's `raw_output`
 /// without breaking JSON-shaped results.
 ///
 /// `write_file`/`edit_file` return a JSON object whose fields the TUI
@@ -747,7 +655,7 @@ fn enrich_written_file(
 /// string and drew a phantom `? · +0 -0` even though the edit succeeded. When
 /// the output is a JSON object we fold the feedback into a `toolFeedback`
 /// field — the output stays parseable for the renderer while the model still
-/// sees the formatter/diagnostic text. Non-object output (e.g. an error
+/// sees the formatter's text. Non-object output (e.g. an error
 /// already shaped as text) falls back to the readable text trailer.
 fn fold_enrichment_into_output(raw_output: String, enrichment: &FileEnrichment) -> String {
     if enrichment.notices.is_empty() {
@@ -1126,8 +1034,8 @@ mod patched_file_paths_tests {
 
 #[cfg(test)]
 mod auto_format_guard_tests {
-    use super::{enrichment_target_path, file_has_staged_probe, maybe_enrich_file_tool_result, FileEnrichment};
-    use crate::context::{Probe, ToolContext};
+    use super::{enrichment_target_path, FileEnrichment};
+    use crate::context::ToolContext;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1140,24 +1048,6 @@ mod auto_format_guard_tests {
             "zo-tools-{name}-{}-{unique}",
             std::process::id()
         ))
-    }
-
-    fn stage_probe(ctx: &ToolContext, path: std::path::PathBuf, snippet: &str) {
-        ctx.probe_sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Probe {
-                path,
-                snippet: snippet.to_string(),
-            });
-    }
-
-    #[test]
-    fn file_has_staged_probe_reflects_the_sink() {
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        assert!(!file_has_staged_probe(&ctx), "empty sink → false");
-        stage_probe(&ctx, "x.rs".into(), "\n/*ZO_PROBE:1*/ x");
-        assert!(file_has_staged_probe(&ctx), "staged probe → true");
     }
 
     #[test]
@@ -1221,32 +1111,6 @@ mod auto_format_guard_tests {
             "enrichment must normalize `..` even when an intermediate path segment is missing"
         );
         let _ = std::fs::remove_dir_all(&workspace);
-    }
-
-    #[test]
-    fn enrich_skips_autoformat_while_a_probe_is_staged() {
-        // A staged probe must suppress in-place formatting so the probe's bytes
-        // survive for revert (rustfmt would reflow a column-0 marker line). With
-        // no LSP configured the enrich step then adds nothing and returns the raw
-        // output, leaving the file untouched — deterministic regardless of whether
-        // a formatter is installed.
-        let path = unique_temp_path("fmt").with_extension("rs");
-        let misformatted = "fn   f( ){let x=1;}\n"; // rustfmt would rewrite this
-        std::fs::write(&path, misformatted).expect("write fixture");
-
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-        stage_probe(&ctx, path.clone(), "\n/*ZO_PROBE:1*/ //p");
-
-        let input = serde_json::json!({ "path": path.to_string_lossy() });
-        let out = maybe_enrich_file_tool_result(&ctx, "edit_file", &input, "RAW".to_string());
-
-        assert_eq!(out, "RAW", "no enrichment while a probe is staged");
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            misformatted,
-            "file left unformatted while a probe is staged"
-        );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1507,8 +1371,8 @@ mod auto_format_guard_tests {
     /// envelope cut mid-string. The old path char-truncated the envelope
     /// (`chars().take(30_000)`), storing invalid JSON, which then made the wire
     /// compressor fail-open so the outline never fired. This reproduces the
-    /// exact dispatch combination (truncate → recovery-notice embed) and then
-    /// the wire seam, asserting both invariants.
+    /// truncation dispatch does and then the wire seam, asserting both
+    /// invariants.
     ///
     /// r27 changed what "not cut mid-string" is achieved BY: the envelope is no
     /// longer exempt from the cap, its `content` FIELD is shortened and the
@@ -1555,8 +1419,8 @@ mod auto_format_guard_tests {
             "fixture must exceed the truncation ceiling"
         );
 
-        // Dispatch step 1: truncation caps the envelope's BODY, never the
-        // envelope, so the stored JSON stays parseable.
+        // Truncation caps the envelope's BODY, never the envelope, so the
+        // stored JSON stays parseable.
         let truncated =
             truncate_tool_output(&envelope, "read_file", &TruncationConfig::default());
         assert!(
@@ -1571,29 +1435,18 @@ mod auto_format_guard_tests {
         assert!(body.starts_with("fn item_0() {"), "the head survives");
         assert!(body.ends_with("}\n"), "the tail survives");
 
-        // Dispatch step 2: the recovery notice is embedded as a structured
-        // field, keeping the content valid JSON even though it WAS truncated.
-        let stored = super::embed_recovery_notice(
-            truncated.content,
-            &super::recovery_notice(
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            ),
-        );
-        serde_json::from_str::<serde_json::Value>(&stored)
-            .expect("stored output with recovery notice must remain valid JSON");
-
         // Wire seam: because the stored JSON is valid, the compressor can parse
         // it and emit the outline view (full file structure, deep bodies elided
         // with re-read instructions) instead of failing open.
-        let wired = wire_tool_output(&stored, "read_file", false, runtime::context_compression::WireRewrite::Full);
+        let wired = wire_tool_output(&truncated.content, "read_file", false, runtime::context_compression::WireRewrite::Full);
         let preview: String = wired.chars().take(200).collect();
         assert!(
             wired.contains("[file:outline]"),
             "the wire view must be the outline, got: {preview}"
         );
         assert!(
-            wired.contains("retrieve_tool_output"),
-            "the wire view must still tell the model how to recover full bytes"
+            wired.contains("re-read a narrower window"),
+            "the wire view must still tell the model how to get the rest"
         );
     }
 
@@ -1638,16 +1491,125 @@ mod auto_format_guard_tests {
         assert!(artifact_dir.join(sha).exists(), "artifact notice must resolve");
     }
 
-    /// A small, complete output loses no bytes to compression, so the model
-    /// must not pay ~180 chars of recovery instructions for it — while the
-    /// artifact itself stays stored (recovery remains possible through the
-    /// invocation metadata, it is just not advertised).
+    /// A run is as long as the text the model reads of it, not as the JSON
+    /// that carries the text.
     #[test]
-    fn small_bash_dispatch_stores_artifact_without_advertising_recovery() {
+    fn a_run_whose_text_fits_the_cap_is_kept_whole() {
+        use runtime::context_compression::{wire_tool_output, WireRewrite};
+
+        let artifact_dir = unique_temp_path("bash-text-fits");
+        // The bash call spawns from the process cwd, which the tests that
+        // move it change only while they hold `env_lock` (t-47231).
+        let _guard = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctx = crate::ToolContext::new();
+        let command = "i=0; while [ $i -lt 1300 ]; do printf '\"row\" %04d\\n' \"$i\"; i=$((i+1)); done";
+        let input = serde_json::json!({ "command": command, "timeout": 20000 });
+
+        let content = super::execute_tool_with_context_and_artifact_dir(
+            &ctx,
+            None,
+            "bash",
+            &input,
+            Some(&artifact_dir),
+        )
+        .expect("bash dispatch succeeds");
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+
+        let cap = super::global_truncation_config().limit_for("bash");
+        assert!(content.chars().count() > cap, "the envelope is past the cap: {}", content.len());
+        let run: runtime::BashCommandOutput =
+            serde_json::from_str(&content).expect("the result is still the run's own");
+        assert_eq!(run.stdout.lines().count(), 1300, "with every line");
+        let shown = wire_tool_output(&content, "bash", false, WireRewrite::Full);
+        assert!(shown.chars().count() <= cap && shown.contains("\"row\" 0650\n"), "{shown}");
+        assert!(!shown.contains("retrieve_tool_output"), "nothing is missing from it");
+    }
+
+    /// What was cut can be asked for by line: a run is kept as what it printed,
+    /// not as the JSON that carried it, and a read is read again.
+    #[test]
+    fn a_cut_result_is_kept_as_lines() {
+        let folder = unique_temp_path("kept-as-lines");
+        let kept_in = folder.join("artifacts");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let kept = |content: &str| {
+            std::fs::read_to_string(kept_in.join(extract_notice_sha(content))).expect("the notice resolves")
+        };
+        // The bash call spawns from the process cwd, which the tests that
+        // move it change only while they hold `env_lock` (t-47231).
+        let _guard = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctx = crate::ToolContext::new();
+        let ask = |tool: &str, input: serde_json::Value| {
+            super::execute_tool_with_context_and_artifact_dir(&ctx, None, tool, &input, Some(&kept_in))
+                .expect("the tool succeeds")
+        };
+
+        // Each stream fits in memory, so no spill holds them; both pass the cap.
+        let command = "i=0; while [ $i -lt 900 ]; do printf 'out %04d detail\n' \"$i\"; printf 'err %04d detail\n' \"$i\" >&2; i=$((i+1)); done";
+        let run = kept(&ask("bash", serde_json::json!({ "command": command, "timeout": 20000 })));
+        let lines: Vec<&str> = run.lines().collect();
+        assert_eq!((lines.len(), lines[449]), (1801, "out 0449 detail"));
+        assert_eq!((lines[900], lines[901]), ("── stderr ──", "err 0000 detail"));
+
+        // The read starts past the file's first line, where a kept copy of it
+        // would count its lines as no one else does.
+        let path = folder.join("rows.txt");
+        let rows: Vec<String> = (1..=2_600).map(|n| format!("row {n:04} of a file")).collect();
+        std::fs::write(&path, rows.join("\n")).expect("rows");
+        let read = |window: serde_json::Value| {
+            let content = ask("read_file", window);
+            assert!(!content.contains("retrieve_tool_output"), "one way back: {content}");
+            serde_json::from_str::<runtime::ReadFileOutput>(&content).expect("a read").file
+        };
+        let cut = read(serde_json::json!({ "path": path, "offset": 701 }));
+        assert!(cut.content_truncated && cut.start_line == 701);
+        assert!(cut.notice.is_some_and(|note| note.contains("re-read a narrower window with offset/limit")));
+        let again = read(serde_json::json!({ "path": path, "offset": 1200, "limit": 2 }));
+        assert_eq!(again.content.trim_end(), "row 1200 of a file\nrow 1201 of a file");
+        assert_eq!(std::fs::read_dir(&kept_in).expect("the store").count(), 1, "the run alone is kept");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A read whose text fits is not told that a rest was kept: its envelope is
+    /// past the cap only by the quotes and line breaks JSON writes twice.
+    #[test]
+    fn a_read_that_was_not_cut_does_not_say_it_was() {
+        let folder = unique_temp_path("read-text-fits");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let path = folder.join("rows.txt");
+        std::fs::write(&path, "\"row\" \"and\" \"x\"\n".repeat(1_700)).expect("rows");
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        let content = super::execute_tool_with_context_and_artifact_dir(
+            &ctx,
+            None,
+            "read_file",
+            &serde_json::json!({ "path": path }),
+            Some(&folder.join("artifacts")),
+        )
+        .expect("the read succeeds");
+        let _ = std::fs::remove_dir_all(&folder);
+
+        let cap = super::global_truncation_config().limit_for("read_file");
+        assert!(content.chars().count() > cap, "the envelope is past the cap: {}", content.len());
+        let read: runtime::ReadFileOutput = serde_json::from_str(&content).expect("a read");
+        assert_eq!(read.file.content.lines().count(), 1_700);
+        assert!(!content.contains("retrieve_tool_output"), "nothing was withheld");
+    }
+
+    /// A result that was only made shorter for the wire lost nothing, so no
+    /// copy of it is kept and the model is told of none. 176,964 of the 185,127
+    /// files kept in the 30 days to 2026-12-24 were such copies, each written
+    /// to the disk before the result went out, and no one was told their ids.
+    #[test]
+    fn a_result_that_was_not_cut_leaves_no_file() {
         use runtime::context_compression::{wire_tool_output, WireRewrite};
 
         let artifact_dir = unique_temp_path("bash-small-artifacts");
-        std::fs::create_dir_all(&artifact_dir).expect("create artifact dir");
         // The bash call spawns from the process cwd, which the tests that
         // move it change only while they hold `env_lock` (t-47231).
         let _guard = crate::tests::env_lock()
@@ -1668,21 +1630,14 @@ mod auto_format_guard_tests {
         assert!(content.contains("waited"));
         assert!(
             !content.contains("retrieve_tool_output"),
-            "compression-only result must not advertise recovery: {content}"
+            "nothing was cut, so there is nothing to ask for: {content}"
         );
         let model_view = wire_tool_output(&content, "bash", false, WireRewrite::Full);
         assert!(
             !model_view.contains("retrieve_tool_output"),
-            "wire view must not resurface a compression-only notice: {model_view}"
+            "nor does the wire's view say so: {model_view}"
         );
-        let artifacts: Vec<_> = std::fs::read_dir(&artifact_dir)
-            .expect("read artifact dir")
-            .collect();
-        assert_eq!(
-            artifacts.len(),
-            1,
-            "compression-only artifact must still be stored"
-        );
+        assert!(!artifact_dir.exists(), "and no copy is kept");
     }
 
     #[test]

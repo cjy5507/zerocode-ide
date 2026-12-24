@@ -4,11 +4,10 @@
 //! `build_provider_client`): the model catalog the person edits is asked
 //! first, then the providers the person declared themselves, then the name.
 //! Whatever asks "is this the session's provider?" — the fast model a probe
-//! may ask, the family a helper's model must belong to, the verifier that
-//! stays on the session's provider — has to read in that order and give the
-//! same answer, down to *which* built-in provider it is. An answer that only
-//! tells "a person's own" from "built-in" and then reads the name sends a
-//! session the catalog put on Google to `OpenAI`'s fast model.
+//! may ask, the family a helper's model must belong to — has to read in that
+//! order and give the same answer, down to *which* built-in provider it is.
+//! An answer that only tells "a person's own" from "built-in" and then reads
+//! the name sends a session the catalog put on Google to `OpenAI`'s fast model.
 //!
 //! [`ModelHome`] is that one reading. It names no model and builds no client.
 //!
@@ -128,8 +127,7 @@ impl Held {
     ///
     /// A model held to a provider of the person's own gets a client at that
     /// provider or none ([`ProviderClient::for_own_provider`]). Built from
-    /// the name, as it was until v1.1.150, a helper on the session's model —
-    /// or the split of a request, where that provider names no fast model —
+    /// the name, as it was until v1.1.150, a helper on the session's model
     /// went to the built-in provider the name reads as once the provider's
     /// row was gone from `providers`.
     ///
@@ -198,22 +196,6 @@ pub fn held(model: &str) -> Option<Held> {
         .iter()
         .find(|(running, _)| running == model)
         .map(|(_, held)| held.clone())
-}
-
-/// The login the session is on at `home`: the one login its clients there
-/// are pinned to. `None` where it holds no client there, where none of them
-/// pins a login, and where two of them pin different ones — nothing then
-/// says which of the two the session is on at that provider, in whatever
-/// order they were built. No file is read.
-#[must_use]
-pub fn held_login_at(home: &ModelHome) -> Option<AuthRoute> {
-    let held = held_now();
-    let mut pins = held
-        .iter()
-        .filter(|(_, held)| held.home.is_where(home) && held.auth_route != AuthRoute::Auto)
-        .map(|(_, held)| held.auth_route);
-    let first = pins.next()?;
-    pins.all(|pin| pin == first).then_some(first)
 }
 
 /// Nothing is held: the process runs no session. For a test that held one.
@@ -502,44 +484,5 @@ mod tests {
         assert_eq!(held("zq-held-next"), by(&own(), AuthRoute::Auto));
         assert_eq!(held("zq-held-session"), None);
         assert_eq!(held("zq-held-turn"), None);
-    }
-
-    /// The login the session is on at a provider is the one its clients
-    /// there agree on, whichever was built last; two that differ say nothing.
-    #[test]
-    fn the_login_a_session_is_on_at_a_provider_is_the_one_its_clients_there_agree_on() {
-        let _lock = crate::test_env_lock();
-        let _clean = NoSession;
-        let at = |home: &ModelHome, auth_route: AuthRoute| Held { home: home.clone(), catalog_provider: None, auth_route };
-        let google = ModelHome::BuiltIn(ProviderKind::Google);
-        let openai = ModelHome::BuiltIn(ProviderKind::OpenAi);
-        forget_session();
-        assert_eq!(held_login_at(&google), None, "nothing runs");
-
-        hold_session("zq-login-session", at(&google, AuthRoute::ApiKey));
-        assert_eq!(held_login_at(&google), Some(AuthRoute::ApiKey));
-        assert_eq!(held_login_at(&openai), None, "no client there");
-        assert_eq!(held_login_at(&own()), None);
-        assert_eq!(held_login_at(&ModelHome::Unknown), None, "two unknown models share nothing");
-
-        // A leg on any login beside it pins nothing, and one on the same login agrees.
-        hold("zq-login-leg", at(&google, AuthRoute::Auto));
-        assert_eq!(held_login_at(&google), Some(AuthRoute::ApiKey));
-        hold("zq-login-leg", at(&google, AuthRoute::ApiKey));
-        assert_eq!(held_login_at(&google), Some(AuthRoute::ApiKey));
-        // A leg at another provider is that provider's.
-        hold("zq-login-elsewhere", at(&openai, AuthRoute::OAuth));
-        assert_eq!(held_login_at(&google), Some(AuthRoute::ApiKey));
-        assert_eq!(held_login_at(&openai), Some(AuthRoute::OAuth));
-
-        // Two logins at one provider: neither, whichever was put in last.
-        hold("zq-login-leg", at(&google, AuthRoute::OAuth));
-        assert_eq!(held_login_at(&google), None);
-        hold("zq-login-session", at(&google, AuthRoute::ApiKey));
-        assert_eq!(held_login_at(&google), None, "the session's own client built again changes the order, not the answer");
-
-        // A session on any login pins nothing.
-        hold_session("zq-login-next", at(&google, AuthRoute::Auto));
-        assert_eq!(held_login_at(&google), None);
     }
 }

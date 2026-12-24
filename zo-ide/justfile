@@ -1,7 +1,5 @@
 # zo-ide 게이트 — 파이프 없이 종료코드를 그대로 본다.
-# 부모 Zo 프로세스의 실제 TeamInbox store를 어떤 레시피에도 물려주지 않는다.
 # `unexport`와 recipe `env`는 shell이 아니라 just가 처리하므로 Windows/Unix에서 같다.
-unexport ZO_TEAM_INBOX_STORE
 # Match pre-handin: the colour captures are for a standalone terminal, not
 # the host window that adjusts its own palette.
 unexport TERM_PROGRAM

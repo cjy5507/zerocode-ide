@@ -22,7 +22,7 @@ bytes = "1"
 # the window's wire follows, in a crate both cargo workspaces compile.
 jev-socket = { path = "../../../crates/jev-socket" }
 # The window's price table, at the top of this repository — one crate both
-# cargo workspaces compile, so the plan scorer and the window's token scanners
+# cargo workspaces compile, so zo's cost rows and the window's token scanners
 # cannot come to disagree about what a turn cost (t-4290).
 model-prices = { path = "../../../crates/model-prices" }
 reqwest.workspace = true
@@ -54,6 +54,8 @@ http = "1"
 # so the shared `CredentialEnvIsolation` helper no longer hand-rolls a timestamp
 # path plus manual `remove_dir_all`. Uses the workspace-pinned version.
 tempfile.workspace = true
+# `start_paused`, for a test of a limit in seconds that does not wait them.
+tokio = { workspace = true, features = ["test-util"] }
 # One test in a child process of its own: the stall tests set the process
 # environment, so each runs in its own process and they run side by side
 # (t-136206). The same helper serves the tools crate's tests.

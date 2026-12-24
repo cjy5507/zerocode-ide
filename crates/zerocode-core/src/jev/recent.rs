@@ -34,7 +34,7 @@ pub const CONFIDENCE: LedgerKey = LedgerKey {
     canonical: "confidence",
     also: &[],
 };
-/// The routing judgment's answer: one choice per axis (`complexity`, `risk`,
+/// zo's step judgment's answer: one choice per axis (`complexity`, `risk`,
 /// `intent`), each an object with its own `choice`.
 pub const JUDGMENT: LedgerKey = LedgerKey {
     canonical: "jev",
@@ -57,7 +57,7 @@ pub const FOLLOWED: LedgerKey = LedgerKey {
     also: &[],
 };
 
-/// The keys under an axis of a routing judgment that name its choice.
+/// The key under an axis of a step judgment that names its choice.
 const AXIS_CHOICE: &str = "choice";
 
 /// Every key this module reads that `summary` does not, so a contract can
@@ -109,7 +109,7 @@ pub struct Decision {
     /// The request's own facts, by the row's key names ([`ASKED_KEYS`]).
     pub asked: Map<String, Value>,
     /// What it answered: a word ([`CHOSEN`]), an object of axis → choice
-    /// (routing), an object of what moved (recall), or `Null`.
+    /// (a step judgment), an object of what moved (recall), or `Null`.
     pub answered: Value,
     pub confidence: Option<f64>,
     /// Whether the answer was acted on ([`applied_of`]).
@@ -215,7 +215,7 @@ fn asked_facts(row: &Value) -> Map<String, Value> {
     facts
 }
 
-/// What the row answered, in the shape its seat wrote: a word, the routing
+/// What the row answered, in the shape its seat wrote: a word, a step's
 /// axes' choices, or what recall moved. `Null` when it answered nothing a
 /// screen can name.
 fn answered_of(row: &Value) -> Value {

@@ -44,6 +44,42 @@ fn recording_and_acting_ask_the_same_question_but_only_acting_applies() {
         );
     }
 }
+/// What became of a work is written after its question, so the file mostly
+/// ends on a row that has no outcome word: the last question is read past it.
+#[test]
+fn the_last_question_is_read_past_what_became_of_its_work() {
+    for (mode, applies) in [("shadow", false), ("on", true)] {
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::serving("HTTP/1.1 200 OK", answer(), 0);
+        let wire = wire(&home, &endpoint, mode);
+        let path = crate::systemone::ledger_of(&wire, &SUMMON_DIFFICULTY).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let question = json!({"at": 5, "dispatch": "dp-1", "outcome": "answered"});
+        let became = json!({"at": 9, "dispatch": "dp-1", difficulty::outcomes::KEY: {}});
+        std::fs::write(&path, format!("{question}\n{became}\n")).unwrap();
+        let read = judgment_on(&wire);
+        assert_eq!(
+            (read.applies, read.last_outcome.as_deref(), read.last_at_ms),
+            (applies, Some("answered"), Some(5)),
+            "{mode}"
+        );
+    }
+}
+
+/// All of Jev switched off leaves the seat's own word at `on`: the list says
+/// that the seat is off.
+#[test]
+fn a_switched_off_jev_shows_the_seat_off() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("settings.json");
+    let root = zerocode_core::jev::fixtures::selected(json!({"smart": {
+        SUMMON_DIFFICULTY.setting: "on", "jev": {"workspaces": ["*"], "enabled": false}
+    }}));
+    std::fs::write(&settings, root.to_string()).unwrap();
+    let read = judgment_on(&Wire::at("http://127.0.0.1:9", "test-key", Some(settings)));
+    assert_eq!((read.mode.as_str(), read.applies), ("off", false));
+}
+
 #[test]
 fn deadline_and_schema_failures_supply_no_applied_effort() {
     for (body, hold) in [

@@ -12,7 +12,7 @@ use zerocode_core::jev::summary::{
 };
 use zerocode_core::jev::{JEV_USES, count};
 
-use super::{Wire, observed};
+use super::Wire;
 
 /// Which records an answer was read from: this machine's records of the
 /// current provider, not one project's.
@@ -118,7 +118,7 @@ pub fn read(wire: &Wire, now_ms: i64) -> LatestRequest {
                 Reason::RecordsUnreadable,
             );
         };
-        for row in observed(&ledger, rows) {
+        for row in rows {
             let Some(outcome) = asked_something(&row) else {
                 continue;
             };

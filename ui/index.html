@@ -5140,11 +5140,6 @@
              or counted as a control; `typesafe_settings.rs` holds the list to
              the table. -->
         <template id="jev-features">
-          <div data-jev-feature="routing">
-            <span data-jev-name data-i18n="settings.typesafe.shadow">모델 선택 판단</span>
-            <span data-jev-summary data-i18n="settings.typesafe.shadowSummary">과업의 난이도·위험도·의도와 몇 가지 사실을 판단합니다. 켜면 확신하는 판단을 과업에 맞는 모델을 고르는 데 반영합니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.shadowHint">과업 설명을 읽고 한 번의 요청으로 난이도와 위험도(각각 네 단계), 의도(열 가지 중 하나), 가장 어려운 부분에 필요한 생각의 종류, 사실 여섯 가지(먼저 계획할 일인지, 화면을 봐야 하는지, 측정해야 하는지, 코드를 고치는지, 사람에게 먼저 물을 것이 있는지, 앞선 일을 가리키는지)를 판단합니다. 켜면 확신하는 판단만 모델 고르기에 반영하고(확신이 높으면 난이도를 한 단계까지 올리거나 내리고, 중간이면 올리기만 합니다), 확신하지 못하거나 오류가 나거나 1.5초 안에 응답이 없으면 기존 방식으로 고릅니다. 보내는 것은 과업 설명 앞 2,000자와 이전 시도가 실패했는지 여부뿐이고, api.typesafe.ai로 갑니다. 보내기는 동의한 폴더(settings.json의 smart.jev.workspaces)에서만 하며, 비밀번호·키일 수 있는 줄은 보내기 전에 가립니다. 정확도는 기존 방식이 같은 과업에 내린 판단, 그리고 그 턴이 실제로 한 일(도구 호출·고친 파일·띄운 에이전트)과 견주어 잽니다.</p>
-          </div>
           <div data-jev-feature="recall">
             <span data-jev-name data-i18n="settings.typesafe.recall">기억 검색 순서</span>
             <span data-jev-summary data-i18n="settings.typesafe.recallSummary">기억 검색이 찾은 메모가 지금 요청에 얼마나 맞는지 판단합니다. 켜면 맞는 메모부터 읽고 관련 없는 메모는 뺍니다.</span>
@@ -5198,12 +5193,12 @@
           <div data-jev-feature="summon_difficulty">
             <span data-jev-name data-i18n="settings.typesafe.summon_difficulty">워커 모델·사고 깊이</span>
             <span data-jev-summary data-i18n="settings.typesafe.summon_difficultySummary">과업 난이도로 워커의 모델과 사고 깊이를 고릅니다. 자동 적용 전에는 판단을 기록합니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.summon_difficultyHint">같은 난이도에서 실제 실행한 선택의 첫 시도 성공률과 재작업, 토큰, 시간을 비교합니다. 영수증과 코디 착지를 확인하며, 측정하지 못한 값은 비워 둡니다. 명시한 모델과 사고 깊이는 보존합니다.</p>
+            <p data-jev-hint data-i18n="settings.typesafe.summon_difficultyHint">같은 난이도에서 실제 실행한 선택의 첫 시도 성공률과 재작업, 토큰, 시간을 비교합니다. 워커가 보고한 커밋이나 파일을 코디가 합치거나, 합칠 것이 없는 일을 코디가 확인하면 성공입니다. 측정하지 못한 값은 비워 둡니다. 명시한 모델과 사고 깊이는 보존합니다.</p>
           </div>
           <div data-jev-feature="summon_model">
             <span data-jev-name data-i18n="settings.typesafe.summon_model">워커 모델 고르기</span>
             <span data-jev-summary data-i18n="settings.typesafe.summon_modelSummary">모델을 정하지 않고 부른 워커가 그 일에 맞는 모델로 뜨게, 오늘 쓸 수 있는 모델 가운데서 고릅니다. 새 모델도 알아서 후보에 들어갑니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.summon_modelHint">워커를 모델 없이 부를 때, 그 에이전트가 오늘 받는 모델 목록(zo가 공급자에게서 받아 온 목록)에서 이 일에 맞는 모델을 고릅니다. 사고 깊이는 난이도 판단이 정하고, 고른 모델이 받는 범위 안으로 맞춥니다. 보내는 것은 과업 제목과 사양 앞 400자, 모델마다 등급·사고 깊이·새로 나왔는지·사용 한도·이 기계에서 끝낸 일의 성적입니다. 판단할 근거가 없으면 기권하고 난이도별 기본 모델이 뜹니다. 기록이 적은 새 모델은 쉬운 일과 보통 일의 네 번에 한 번 먼저 써 보고, 그 결과가 다음 판단의 근거가 됩니다. 명시한 모델과 설정에 직접 적은 모델은 바꾸지 않습니다. 정확도는 고른 모델로 실제 실행한 일이 첫 시도에 끝났는지로 잽니다.</p>
+            <p data-jev-hint data-i18n="settings.typesafe.summon_modelHint">워커를 모델 없이 부를 때, 그 에이전트가 오늘 받는 모델 목록(zo가 공급자에게서 받아 온 목록)에서 이 일에 맞는 모델을 고릅니다. 사고 깊이도 이 판단이 모델과 함께 고르고, 설정에 직접 적은 사고 깊이가 있으면 그것을 따릅니다. 보내는 것은 과업 제목과 사양 앞 400자, 모델마다 등급·사고 깊이·새로 나왔는지·사용 한도·이 기계에서 끝낸 일의 성적입니다. 판단할 근거가 없으면 기권하고 난이도별 기본 모델이 뜹니다. 기록이 적은 새 모델은 쉬운 일과 보통 일의 네 번에 한 번 먼저 써 보고, 그 결과가 다음 판단의 근거가 됩니다. 명시한 모델과 설정에 직접 적은 모델은 바꾸지 않습니다. 정확도는 고른 모델로 실제 실행한 일이 첫 시도에 끝났는지로 잽니다.</p>
           </div>
           <div data-jev-feature="effort">
             <span data-jev-name data-i18n="settings.typesafe.effort">워커 사고 깊이 조절</span>
@@ -5213,22 +5208,12 @@
           <div data-jev-feature="step_effort">
             <span data-jev-name data-i18n="settings.typesafe.step_effort">단계별 사고 깊이 조절</span>
             <span data-jev-summary data-i18n="settings.typesafe.step_effortSummary">zo가 한 턴 안의 단계마다 얼마나 깊이 생각할지 판단합니다. 켜면 막힌 단계에서는 더, 평범한 단계에서는 덜 생각합니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.step_effortHint">zo의 한 턴 안에서 요청마다 사고 깊이(추론 노력)를 조절합니다. 기존 규칙이 직전 도구 호출들(읽기만 했는지, 같은 호출을 반복했는지, 시험이 실패했는지)을 보고 다음 요청의 깊이를 한두 단계 올리거나 내리고, 규칙이 확신하지 못하는 단계와 다섯 단계마다 한 번만 판단을 요청합니다. 보내는 것은 모델 선택 판단과 같은 턴 앞 2,000자와 숫자 한 줄뿐입니다. 설정하지 않으면 규칙만 돌아가며 기록하고 아무것도 보내지 않습니다.</p>
-          </div>
-          <div data-jev-feature="compaction">
-            <span data-jev-name data-i18n="settings.typesafe.compaction">대화 압축 시 내용 선별</span>
-            <span data-jev-summary data-i18n="settings.typesafe.compactionSummary">대화를 요약하기 전에 오래된 도구 결과가 남은 일에 아직 필요한지 판단합니다. 켜면 필요 없는 결과를 요약에서 뺍니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.compactionHint">zo가 문맥이 차서 대화를 요약할 때, 최근 부분 밖의 도구 결과 블록마다 남은 목표에 아직 필요한지 한꺼번에 판단을 요청합니다. 켜면 필요 없다고 본 블록을 요약 입력에서 빼되, 원문은 먼저 볼트에 보관해 session_recall로 다시 읽을 수 있습니다. 보내는 것은 마지막 요청 앞 2,000자, 마지막 응답 앞 1,000자, 블록마다 도구 이름·입력 앞 240자·출력 앞 320바이트이며, 응답이 제때 오지 않은 블록은 그대로 둡니다. 「기록만」은 뺐을 블록만 기록하고 요약은 그대로 둡니다. 정확도는 뺀 블록을 다섯 턴 안에 다시 읽었는지로 잽니다.</p>
+            <p data-jev-hint data-i18n="settings.typesafe.step_effortHint">zo의 한 턴 안에서 요청마다 사고 깊이(추론 노력)를 조절합니다. 기존 규칙이 직전 도구 호출들(읽기만 했는지, 같은 호출을 반복했는지, 시험이 실패했는지)을 보고 다음 요청의 깊이를 한두 단계 올리거나 내리고, 규칙이 확신하지 못하는 단계와 다섯 단계마다 한 번만 판단을 요청합니다. 보내는 것은 턴 앞 2,000자와 숫자 한 줄뿐입니다. 설정하지 않으면 규칙만 돌아가며 기록하고 아무것도 보내지 않습니다.</p>
           </div>
           <div data-jev-feature="agent_tool">
             <span data-jev-name data-i18n="settings.typesafe.agent_tool">에이전트용 판단 도구</span>
             <span data-jev-summary data-i18n="settings.typesafe.agent_toolSummary">워커와 에이전트가 예/아니오·고르기·점수 매기기를 자기 모델 대신 Jev에 맡깁니다. 켜면 그 답을 에이전트에게 돌려줍니다.</span>
             <p data-jev-hint data-i18n="settings.typesafe.agent_toolHint">zo의 Jev 도구와 zo jev ask|choose|score 명령이 이 기능입니다. 에이전트가 스스로 부를 때만 판단을 요청하고, 제품이 대신 부르는 일은 없습니다. 보내는 것은 에이전트가 적은 질문·맥락·선택지·수준·항목뿐이며, 각각 앞 2,000자로 자르고 비밀처럼 보이는 줄은 지웁니다. 「기록만」에서는 답을 기록만 하고 에이전트에게 넘기지 않아 무엇을 얼마나 묻는지 먼저 볼 수 있고, 켜면 답을 넘깁니다. 채점할 정답이 없어 자동으로 적용되지 않고, 건수·토큰·지연만 셉니다.</p>
-          </div>
-          <div data-jev-feature="project_rules">
-            <span data-jev-name data-i18n="settings.typesafe.project_rules">프로젝트 규칙 점검</span>
-            <span data-jev-summary data-i18n="settings.typesafe.project_rulesSummary">턴이 끝나면 등록된 프로젝트 지침과 작업 근거를 대조합니다. 켜면 확인할 규칙을 다음 턴에 한 번 전달합니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.project_rulesHint">원문과 해시가 확인된 규칙만 점검하며, 지침이 바뀌면 정의를 다시 준비할 때까지 적용하지 않습니다. 확정적으로 검사할 항목은 코드로 확인하고, 해석이 필요한 규칙만 Jev에 묻습니다. 보내는 것은 해당 규칙, 요청·작업 근거·최종 응답의 제한된 부분입니다. 기록만 하는 모드에서는 알림을 전달하지 않으며, 판단이 오지 않거나 근거가 부족하면 위반으로 단정하지 않습니다.</p>
           </div>
           <div data-jev-feature="custom">
             <span data-jev-name data-i18n="settings.typesafe.custom">내가 만든 판단</span>
@@ -5245,20 +5230,10 @@
             <span data-jev-summary data-i18n="settings.typesafe.branchingSummary">휴대폰 자동 조작에서 누를 후보가 둘 이상일 때, 후보마다 눌러 본 결과 화면 중 목표에 가장 가까운 것을 판단합니다. 켜면 그 후보로 진행합니다.</span>
             <p data-jev-hint data-i18n="settings.typesafe.branchingHint">휴대폰 자동 조작은 번호가 붙은 컨트롤 하나를 골라 누릅니다. 그 판단이 둘 이상의 후보에 무게를 두면, 이 기능은 Android 에뮬레이터 스냅샷으로 기기 상태를 저장하고, 상위 후보 두 개를 차례로 눌러 각각 어떤 화면으로 이어지는지 읽은 뒤 기기를 되돌리고, 어느 결과가 목표에 가장 가까운지 판단을 요청합니다. 켜면 실제로 저장·시도·되돌리기를 하고 판단한 후보를 누릅니다. 「기록만」은 직접 시도하지 않고 후보의 동작만으로 무엇을 골랐을지 기록합니다. 보내는 것은 목표, 기기의 플랫폼과 이름, 누르기 전 화면의 컨트롤 목록, 후보마다 누른 컨트롤 한 줄과 이어진 화면의 컨트롤 목록(최대 12줄)·화면이 바뀌었는지이며, 화면 그림은 보내지 않습니다. 시간이 모자라거나, iOS처럼 스냅샷이 없거나, 응답이 늦거나 확신이 낮으면 지금처럼 첫 후보를 한 번 누르고, 사람의 확인이 필요한 단계에서는 비교하지 않습니다. 정확도는 고른 후보로 다음 화면까지 나아갔는지로 잽니다.</p>
           </div>
-          <div data-jev-feature="challenger">
-            <span data-jev-name data-i18n="settings.typesafe.challenger">새 모델 시험</span>
-            <span data-jev-summary data-i18n="settings.typesafe.challengerSummary">새로 나온 모델에게 다섯 번에 한 번 같은 설계를 물어, 이름을 가린 채 지금 모델과 비교합니다. 켜면 새 모델이 더 나은 역할부터 모델을 바꿉니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.challengerHint">공급자가 새 모델을 내면 이름표는 최신을 따라가지만, 그것이 지금 모델보다 나은지는 아무도 확인하지 않습니다 — 쓰이지 않으면 근거가 쌓이지 않고, 근거가 없으면 영영 쓰이지 않기 때문입니다. 이 기능은 구현·빠른 작업·탐색 역할의 시도 다섯 번 중 한 번, 지금 모델이 실행할 설계를 새 모델에게도 물어 둘을 이름 없이 비교합니다. 실행은 언제나 지금 모델의 설계로 하고, 보내는 것은 요청 한 문단과 설계 두 개뿐입니다. 검증·리뷰·릴리즈·결제·운영처럼 지켜야 하는 흐름과 재시도·인계는 고르지 않고, 하루 비교 비용은 그날 지출의 10분의 1을 넘지 않습니다. 「기록만」은 비교 결과만 기록하고, 「항상 적용」은 사람이 직접 켜는 것이며, 「자동」은 비교 결과가 충분히 쌓이고 새 모델의 신뢰 하한이 지금 모델의 성적을 넘은 뒤에만 그 역할의 모델을 바꾸고, 넘지 못하면 스스로 되돌립니다. 끝까지 해냈다는 사실만으로는 이겼다고 보지 않습니다.</p>
-          </div>
           <div data-jev-feature="claim">
             <span data-jev-name data-i18n="settings.typesafe.claim">완료 주장 확인</span>
             <span data-jev-summary data-i18n="settings.typesafe.claimSummary">답의 완료·검사 통과 주장을 이 턴의 도구 결과와 대조해 기록합니다.</span>
             <p data-jev-hint data-i18n="settings.typesafe.claimHint">마지막 답에서 완료·통과 주장을 최대 여덟 개 골라, 이 턴에 실행한 명령과 결과에서 근거 줄만 판단합니다. 실행하지 않은 명령이나 실패한 검사는 코드가 먼저 가릅니다. 보내는 글은 주장마다 최대 400자와 도구 출력의 선택된 줄 최대 2 KiB입니다. 현재는 기록만 하며 답과 r43 되묻기를 바꾸지 않습니다. 다음 사람 말이 「안 됐다」로 시작하는지를 결과 표식으로 기록하고, 음성 표본과 기준선보다 나은 정확도가 쌓여야 자동 적용이 가능합니다. 보내기는 동의한 폴더에서만 하고 비밀일 수 있는 줄은 보류합니다.</p>
-          </div>
-          <div data-jev-feature="file_pick">
-            <span data-jev-name data-i18n="settings.typesafe.file_pick">고칠 파일 미리 알리기</span>
-            <span data-jev-summary data-i18n="settings.typesafe.file_pickSummary">코드 요청에서 검색·최근 편집·코드 그래프로 후보를 모아 다시 정렬합니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.file_pickHint">구현·디버깅 요청에 최대 30개 파일 경로와 첫 설명 줄(200바이트)을 보냅니다. 파일마다 하나씩, 후보가 하나라도 맞는지도 따로 묻습니다. 확신도가 0.7보다 낮으면 안내를 생략합니다. 「기록만」은 안내 없이 답과 실제 편집된 파일을 기록합니다. 「자동」은 실제 편집 파일을 라벨로 삼아 최근 편집 순서보다 나은 근거가 쌓인 뒤 안내합니다. 파일 본문은 보내지 않습니다.</p>
           </div>
           <div data-jev-feature="command_guard">
             <span data-jev-name data-i18n="settings.typesafe.command_guard">되돌릴 수 없는 명령 살피기</span>
@@ -7290,39 +7265,6 @@
             <code id="worker-models-next-words"></code>
           </div>
           <div class="settings-status" id="orch-models-status" role="status" aria-live="polite"></div>
-        </div>
-        <!-- The gate in front of the routing seat.
-             `smart.autoClassifier` decides how a spawn's difficulty is read,
-             whether the chat probe is called (the probing word only), and
-             whether the routing feature is asked at all (every word but
-             `off`, t-6346). The four words and the coupling are
-             `zerocode_core::jev`'s (`ClassifierMode`, `ClassifierRow.reaches`,
-             `ClassifierRow.gates`); this card spells neither — its choices
-             are built from what `typesafe_settings` answers
-             (`paintClassifierChoices`). -->
-        <div class="settings-card" id="route-classifier-card">
-          <div class="orch-head">
-            <span class="orch-mark"><svg class="icon" aria-hidden="true"><use href="#i-workflow"></use></svg></span>
-            <div class="orch-title-box">
-              <div class="orch-title-row">
-                <h3 class="orch-title" id="route-classifier-title" data-i18n="settings.classifier.title">난이도 판정 방식</h3>
-              </div>
-              <p class="orch-note" data-i18n="settings.classifier.everySession">워커 소환뿐 아니라 zo 세션의 매 턴 모델 고르기에도 적용됩니다.</p>
-            </div>
-          </div>
-          <div class="route-classifier-choices" id="route-classifier-choices" role="radiogroup" aria-labelledby="route-classifier-title"></div>
-          <!-- Under any word but `off`: whether the feature this classifier
-               gates is asked as well, as it stands now (`paintClassifierGate`). -->
-          <p class="settings-hint" id="route-classifier-seat" hidden></p>
-          <!-- Shown by `paintClassifierGate` when the feature this
-               classifier gates asks while the classifier is off: its
-               mode is one nothing can reach (`ClassifierRow.reaches`). Which feature that is, is
-               the backend's answer (`classifier.gates`). -->
-          <p class="settings-notice settings-notice--row" id="route-classifier-unreachable" data-jev-unreachable
-             data-i18n="settings.typesafe.routingUnreachable" hidden>
-            판정 방식이 「끔」이라 「모델 선택 판단」은 판단을 요청하지 않습니다. 「끔」이 아닌 방식을 고르면 요청합니다.
-          </p>
-          <div class="settings-status" id="route-classifier-status" role="status" aria-live="polite"></div>
         </div>
         <!-- 조율자가 띄우는 에이전트를 어디에 담을지. 기본은 꺼짐 —
              프로세스를 네 개 더 띄우는 기능은 사람이 켜는 것이지 발견하는

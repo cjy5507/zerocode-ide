@@ -1,8 +1,8 @@
 use super::{
     ResponsesSseParser, ResponsesStreamState, build_responses_request, completed_response_from_sse,
-    build_responses_request_for_session, cache_reasoning_for_call, crosses_restart_commit_boundary,
+    build_responses_request_for_session, crosses_restart_commit_boundary,
     de_escalated_effort, deescalated_recovery_request, parse_responses_response, reasoning_effort,
-    reasoning_for_call, reasoning_replay_from_output, remove_reasoning_for_call, responses_tool,
+    reasoning_replay_from_output, responses_tool,
 };
 use crate::providers::should_restart;
 use crate::error::ApiError;
@@ -370,15 +370,6 @@ fn an_assistant_turns_text_blocks_reach_the_input_a_blank_line_apart() {
 #[allow(clippy::too_many_lines)]
 #[test]
 fn mixed_assistant_text_tool_calls_and_outputs_keep_responses_order() {
-    cache_reasoning_for_call(
-        "",
-        "call_order_b",
-        vec![json!({
-            "type": "reasoning",
-            "id": "rs_order_b",
-            "encrypted_content": "OPAQUE-ORDER-B"
-        })],
-    );
     let body = build_responses_request(
         &request(
             vec![
@@ -403,7 +394,9 @@ fn mixed_assistant_text_tool_calls_and_outputs_keep_responses_order() {
                         },
                     ],
                     thought_signature: None,
-                    reasoning_replay: None,
+                    reasoning_replay: Some(json!([{"call_id": "call_order_b", "items": [
+                        {"type": "reasoning", "id": "rs_order_b", "encrypted_content": "OPAQUE-ORDER-B"}
+                    ]}])),
                 },
                 InputMessage {
                     role: "user".into(),
@@ -473,8 +466,6 @@ fn mixed_assistant_text_tool_calls_and_outputs_keep_responses_order() {
         input[5]["output"],
         json!("{\"matches\":2}\n[image image/png]")
     );
-
-    remove_reasoning_for_call("", "call_order_b");
 }
 
 #[test]
@@ -1147,159 +1138,78 @@ fn ingest_maps_text_item_to_block_events() {
     ));
 }
 
-/// Codex CLI parity: reasoning items completed by `output_item.done` are
-/// cached under the following `function_call`'s `call_id`, and the next
-/// request's input replays them (encrypted content intact) immediately
-/// before that call's `function_call` item. Without the replay, the
-/// stateless Codex backend loses all reasoning continuity across turns —
-/// the measured gpt-5.5 quality gap versus codex desktop.
+/// An answer goes back item for item as the model made it: its reasoning where it
+/// stood around the words and the calls, the words under their `phase`. From the
+/// first difference on, the API takes every later reasoning item out of the input.
 #[test]
-fn reasoning_items_round_trip_into_next_request() {
-    let session_id = "session-rt1";
-    let mut state = ResponsesStreamState::new("gpt-5.5".to_string()).with_session_id(session_id);
-    // A reasoning item completes, then the tool call it preceded.
-    let _ = state.ingest(&json!({
-        "type":"response.output_item.added","output_index":0,
-        "item":{"type":"reasoning"}
-    }));
-    let _ = state.ingest(&json!({
-        "type":"response.output_item.done","output_index":0,
-        "item":{"type":"reasoning","id":"rs_1",
-                "encrypted_content":"OPAQUE-BLOB",
-                "summary":[]}
-    }));
-    let _ = state.ingest(&json!({
-        "type":"response.output_item.added","output_index":1,
-        "item":{"type":"function_call","call_id":"call_rt1","name":"read"}
-    }));
-    let _ = state.ingest(&json!({
-        "type":"response.output_item.done","output_index":1,
-        "item":{"type":"function_call","call_id":"call_rt1","name":"read",
-                "arguments":"{}"}
-    }));
+fn an_answer_goes_back_in_the_order_and_the_phase_it_was_made_in() {
+    let thought = |id: &str| json!({"type": "reasoning", "id": id, "encrypted_content": id});
+    let said = |text: &str, phase: &str| {
+        json!({"type": "message", "role": "assistant", "phase": phase,
+               "content": [{"type": "output_text", "text": text}]})
+    };
+    let call = |id: &str| {
+        json!({"type": "function_call", "call_id": id, "name": "read", "arguments": "{}"})
+    };
+    let made = [
+        thought("rs_1"),
+        said("I read both files.", "commentary"),
+        thought("rs_2"),
+        call("c1"),
+        call("c2"),
+        thought("rs_3"),
+        said("They agree, so the third.", "commentary"),
+        call("c3"),
+        said("And the last.", "commentary"),
+        call("c4"),
+        thought("rs_4"),
+        said("All four agree.", "final_answer"),
+    ];
+    let response =
+        parse_responses_response(&json!({"id": "resp_1", "output": made}), "gpt-5.6-sol");
+    let mut answer = assistant_history_entry(&response);
+    answer.reasoning_replay = answer.reasoning_replay.as_ref().map(through_session_json);
+    let body = build_responses_request(
+        &request(vec![InputMessage::user_text("go"), answer], None, None),
+        "i",
+        true,
+    );
+    assert_eq!(body["input"].as_array().expect("input array")[1..], made[..]);
 
-    // The cache holds the full reasoning item for that call id.
-    let cached =
-        reasoning_for_call(session_id, "call_rt1").expect("reasoning cached for the call");
-    assert_eq!(cached.len(), 1);
-    assert_eq!(cached[0]["encrypted_content"], json!("OPAQUE-BLOB"));
-
-    // Rebuilding the request from zo's provider-agnostic history (which
-    // only carries the ToolUse) replays the reasoning item right before
-    // the function_call input item.
-    let request = request(
-        vec![
-            InputMessage::user_text("do the thing"),
-            InputMessage {
-                role: "assistant".into(),
-                content: vec![InputContentBlock::ToolUse {
-                    id: "call_rt1".into(),
-                    name: "read".into(),
-                    input: json!({"path":"x"}),
-                                    cache_control: None,
-                }],
-                thought_signature: None,
-                reasoning_replay: None,
-            },
-            InputMessage {
-                role: "user".into(),
-                content: vec![InputContentBlock::ToolResult {
-                    tool_use_id: "call_rt1".into(),
-                    content: vec![],
-                    is_error: false,
-                                    cache_control: None,
-                }],
-                thought_signature: None,
-                reasoning_replay: None,
-            },
-        ],
-        None,
-        None,
-    );
-    let body = build_responses_request_for_session(&request, "i", true, session_id);
-    let input = body["input"].as_array().expect("input array");
-    let reasoning_pos = input
-        .iter()
-        .position(|item| item["type"] == json!("reasoning"))
-        .expect("reasoning item replayed into input");
-    let call_pos = input
-        .iter()
-        .position(|item| item["type"] == json!("function_call"))
-        .expect("function_call present");
-    assert_eq!(
-        input[reasoning_pos]["encrypted_content"],
-        json!("OPAQUE-BLOB")
-    );
-    assert!(
-        reasoning_pos < call_pos,
-        "reasoning must precede its function_call"
-    );
-
-    // An unknown call id replays nothing.
-    assert!(reasoning_for_call(session_id, "call_unknown").is_none());
-    // Re-recording the same id replaces, not duplicates.
-    cache_reasoning_for_call(
-        session_id,
-        "call_rt1",
-        vec![json!({"type":"reasoning","id":"rs_2"})],
-    );
-    let replaced = reasoning_for_call(session_id, "call_rt1").expect("still cached");
-    assert_eq!(replaced.len(), 1);
-    assert_eq!(replaced[0]["id"], json!("rs_2"));
+    // A live stream names the same items one by one, and its last frame lists none.
+    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string());
+    for (index, item) in made.iter().enumerate() {
+        state.ingest(&json!({
+            "type": "response.output_item.done", "output_index": index, "item": item
+        }));
+    }
+    let last = json!({"type": "response.completed", "response": {"id": "resp_1", "output": []}});
+    let streamed = state.ingest(&last).into_iter().find_map(|event| match event {
+        StreamEvent::MessageDelta(delta) => delta.delta.reasoning_replay,
+        _ => None,
+    });
+    assert_eq!(streamed, response.reasoning_replay);
 }
 
-/// Root-fix determinism: a message-attached `reasoning_replay` payload makes
-/// `build_responses_request` reproducible regardless of the process-wide
-/// cache's state — two calls with the same history produce byte-identical
-/// requests, and growing an *unrelated* session's cache by 300 entries in
-/// between changes nothing (the cache fallback is never consulted when the
-/// attached field is present).
+/// Words without their `phase` cost the reasoning of every later answer, so an
+/// answer that did not think keeps the phase of its words too.
 #[test]
-fn deterministic_replay_from_attached_field_is_unaffected_by_other_session_cache_growth() {
-    let assistant = InputMessage {
-        role: "assistant".into(),
-        content: vec![InputContentBlock::ToolUse {
-            id: "call_det".into(),
-            name: "read".into(),
-            input: json!({"path": "x"}),
-                    cache_control: None,
-        }],
-        thought_signature: None,
-        reasoning_replay: Some(json!([
-            {"call_id": "call_det", "items": [
-                {"type": "reasoning", "id": "rs_det", "encrypted_content": "OPAQUE-DET"}
-            ]}
-        ])),
-    };
-    let req = request(
-        vec![InputMessage::user_text("go"), assistant],
-        None,
-        None,
-    );
-
-    let body1 = build_responses_request_for_session(&req, "i", true, "session-det");
-    let body2 = build_responses_request_for_session(&req, "i", true, "session-det");
-    assert_eq!(body1, body2);
+fn an_answer_that_did_not_think_keeps_the_phase_of_its_words() {
+    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string());
+    state.ingest(&json!({
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": {"type": "message", "role": "assistant", "phase": "final_answer",
+                 "content": [{"type": "output_text", "text": "Done."}]}
+    }));
+    let last = json!({"type": "response.completed", "response": {"id": "resp_1", "output": []}});
+    let streamed = state.ingest(&last).into_iter().find_map(|event| match event {
+        StreamEvent::MessageDelta(delta) => delta.delta.reasoning_replay,
+        _ => None,
+    });
     assert_eq!(
-        body1.to_string(),
-        body2.to_string(),
-        "identical history must produce byte-identical request JSON"
-    );
-
-    // Grow a completely unrelated session's cache well past its own cap.
-    for i in 0..300 {
-        cache_reasoning_for_call(
-            "session-other",
-            &format!("call_other_{i}"),
-            vec![json!({"type": "reasoning", "id": format!("rs_other_{i}")})],
-        );
-    }
-
-    let body3 = build_responses_request_for_session(&req, "i", true, "session-det");
-    assert_eq!(
-        body1.to_string(),
-        body3.to_string(),
-        "unrelated session cache growth must not perturb a request using the attached field"
+        streamed,
+        Some(json!([{"turn_final": true, "items": [], "phase": "final_answer"}]))
     );
 }
 
@@ -1402,30 +1312,6 @@ fn reasoning_replay_wire_input_is_append_only_as_history_grows() {
             "history growth must never mutate earlier wire input (n={n})"
         );
     }
-}
-
-/// Session scoping (Stage A defense line): a session's cached reasoning
-/// entry survives a different session pushing 300 entries of its own — the
-/// old process-wide FIFO cache would have evicted it.
-#[test]
-fn session_scoped_cache_isolates_unrelated_sessions() {
-    cache_reasoning_for_call(
-        "session-a",
-        "call_a",
-        vec![json!({"type": "reasoning", "id": "rs_a"})],
-    );
-
-    for i in 0..300 {
-        cache_reasoning_for_call(
-            "session-b",
-            &format!("call_b_{i}"),
-            vec![json!({"type": "reasoning", "id": format!("rs_b_{i}")})],
-        );
-    }
-
-    let cached = reasoning_for_call("session-a", "call_a")
-        .expect("session A's entry must survive session B's 300 pushes");
-    assert_eq!(cached[0]["id"], json!("rs_a"));
 }
 
 #[test]
@@ -1898,6 +1784,19 @@ fn the_system_text_opens_the_input_and_instructions_hold_only_the_contract() {
 }
 
 #[test]
+fn a_cached_count_is_never_more_than_the_prompt() {
+    let usage = json!({"input_tokens":4,"output_tokens":2,"input_tokens_details":{"cached_tokens":9}});
+    let parsed = super::parse_responses_response(&json!({"id":"resp_9","output":[],"usage":usage}), "gpt-5.5");
+    assert_eq!((parsed.usage.input_tokens, parsed.usage.cache_read_input_tokens), (0, 4));
+    let mut state = ResponsesStreamState::new("gpt-5.5".to_string());
+    let events = state.ingest(&json!({"type":"response.completed","response":{"usage":usage}}));
+    let StreamEvent::MessageDelta(event) = &events[0] else {
+        panic!("expected message delta, got {:?}", events[0]);
+    };
+    assert_eq!((event.usage.input_tokens, event.usage.cache_read_input_tokens), (0, 4));
+}
+
+#[test]
 fn parses_non_stream_output_to_message_response() {
     let value = json!({
         "id":"resp_9",
@@ -1908,7 +1807,7 @@ fn parses_non_stream_output_to_message_response() {
         "usage":{"input_tokens":4,"output_tokens":2,
             "input_tokens_details":{"cached_tokens":3}}
     });
-    let response = super::parse_responses_response(&value, "gpt-5.5", "");
+    let response = super::parse_responses_response(&value, "gpt-5.5");
     assert_eq!(response.id, "resp_9");
     assert_eq!(response.content.len(), 2);
     assert!(matches!(
@@ -1930,10 +1829,9 @@ fn parses_non_stream_output_to_message_response() {
 
 /// The true non-streaming `send_message` path (`parse_responses_response`)
 /// assembles `MessageResponse.reasoning_replay` from the same `output` array
-/// walk the streaming completed-response path uses, and records the entry in
-/// the session-scoped cache fallback too.
+/// walk the streaming completed-response path uses.
 #[test]
-fn parses_non_stream_output_populates_reasoning_replay_and_caches_it() {
+fn parses_non_stream_output_populates_reasoning_replay() {
     let value = json!({
         "id":"resp_10",
         "output":[
@@ -1942,7 +1840,7 @@ fn parses_non_stream_output_populates_reasoning_replay_and_caches_it() {
         ],
         "usage":{"input_tokens":1,"output_tokens":1}
     });
-    let response = super::parse_responses_response(&value, "gpt-5.5", "session-ns");
+    let response = super::parse_responses_response(&value, "gpt-5.5");
     let replay = response
         .reasoning_replay
         .expect("non-streaming response must carry the assembled reasoning replay");
@@ -1952,10 +1850,6 @@ fn parses_non_stream_output_populates_reasoning_replay_and_caches_it() {
             {"type": "reasoning", "id": "rs_ns", "encrypted_content": "OPAQUE-NS"}
         ]}])
     );
-
-    // The same entry lands in the session-scoped cache fallback.
-    let cached = reasoning_for_call("session-ns", "c_ns").expect("cached under its session");
-    assert_eq!(cached[0]["encrypted_content"], json!("OPAQUE-NS"));
 }
 
 #[test]
@@ -2083,6 +1977,14 @@ fn a_request_at_high_effort_or_below_has_no_lower_effort_to_ask_at() {
         request.effort = effort;
         assert!(deescalated_recovery_request(&request).is_none(), "{model} {effort:?}");
     }
+    // A band is judged by the rung that goes out, not by its top.
+    let easy = banded_request("gpt-5.6-luna", "hi");
+    assert_eq!(build_responses_request(&easy, "i", true)["reasoning"]["effort"], json!("xhigh"));
+    assert!(deescalated_recovery_request(&easy).is_none());
+    let hard = banded_request("gpt-5.6-luna", "please refactor this module");
+    let last = deescalated_recovery_request(&hard).expect("a harder ask goes out above the floor");
+    assert_eq!(build_responses_request(&hard, "i", true)["reasoning"]["effort"], json!("max"));
+    assert_eq!(build_responses_request(&last, "i", true)["reasoning"]["effort"], json!("xhigh"));
 }
 
 /// The notice of the last try names the effort that goes out, the floor of
@@ -2818,10 +2720,16 @@ async fn scripted_responses_backend(
     use tokio::io::AsyncWriteExt;
 
     for reply in script {
-        let Ok((mut socket, _)) = listener.accept().await else {
-            return;
+        // A connection given up before it asked anything is not a request.
+        let (mut socket, request) = loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let request = read_http_request(&mut socket).await;
+            if !request.is_empty() {
+                break (socket, request);
+            }
         };
-        let request = read_http_request(&mut socket).await;
         bodies.lock().expect("bodies lock").push(request);
         let Some(body) = reply else {
             drop(socket);
@@ -2866,6 +2774,17 @@ async fn drive_scripted_request(
     script: Vec<Option<&'static str>>,
     notices: &SceneNotices,
 ) -> (Vec<StreamEvent>, Option<ApiError>, Vec<String>) {
+    drive_scripted_request_within(super::MAX_RESTART_WALLCLOCK, request, restarts, script, notices).await
+}
+
+/// [`drive_scripted_request`] with `ceiling` for the restarts of one failure.
+async fn drive_scripted_request_within(
+    ceiling: std::time::Duration,
+    request: &MessageRequest,
+    restarts: u32,
+    script: Vec<Option<&'static str>>,
+    notices: &SceneNotices,
+) -> (Vec<StreamEvent>, Option<ApiError>, Vec<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2875,13 +2794,14 @@ async fn drive_scripted_request(
         bodies.clone(),
     ));
 
-    let client = super::ChatGptBackendClient::new("token", None)
+    let mut client = super::ChatGptBackendClient::new("token", None)
         .with_base_url(format!("http://{addr}"))
         .with_retry_policy(
             restarts,
             std::time::Duration::from_millis(1),
             std::time::Duration::from_millis(1),
         );
+    client.max_restart_wallclock = ceiling;
     let sink = notices.clone();
     let mut stream = client
         .stream_message(request)
@@ -3189,6 +3109,52 @@ async fn a_nameless_failure_lowers_the_effort_once_last_and_says_so() {
     assert!(!notices[0].label.contains("effort"), "{notices:?}");
     assert_eq!(notices[1].label, "no reason given; last try at high effort");
     assert_eq!((notices[1].attempt, notices[1].max_attempts), (2, 2));
+}
+
+/// The restarts end by their ceiling as well as by their count: the last try
+/// is made then too, and it is the last there too.
+#[tokio::test]
+async fn the_last_try_is_made_when_time_ends_the_restarts() {
+    for (last, failed) in [(LAST_TRY_FRAMES, false), (UNATTRIBUTED_FAILURE_FRAME, true)] {
+        let (events, failure, bodies) = drive_scripted_request_within(
+            std::time::Duration::ZERO,
+            &top_effort_request(),
+            7,
+            vec![Some(UNATTRIBUTED_FAILURE_FRAME), Some(last), Some(LAST_TRY_FRAMES)],
+            &SceneNotices::default(),
+        )
+        .await;
+        assert_eq!(failure.is_some(), failed, "{failure:?}");
+        assert_eq!(surfaced_text(&events, "answered at last"), !failed, "{events:?}");
+        let efforts: Vec<_> = bodies.iter().map(|raw| sent_effort(raw)).collect();
+        assert_eq!(efforts, [json!("xhigh"), json!("high")]);
+    }
+}
+
+/// With images, the request goes out once without them and once more at a lower
+/// effort, still without them. A failure that names a code is not one without a
+/// reason: no lower effort answers it.
+#[tokio::test]
+async fn the_last_try_follows_the_images_and_only_a_failure_without_a_reason() {
+    const NAMED_FAILURE_FRAME: &str = concat!(
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_x\",\"status\":\"failed\",",
+        "\"error\":{\"code\":\"server_error\",\"message\":null}}}\n\n",
+    );
+    let request = MessageRequest {
+        messages: vec![screenshot_tool_result(1_200_000)],
+        ..top_effort_request()
+    };
+    for (frame, sent) in [
+        (UNATTRIBUTED_FAILURE_FRAME, vec![("xhigh", true), ("xhigh", false), ("high", false)]),
+        (NAMED_FAILURE_FRAME, vec![("xhigh", true), ("xhigh", false)]),
+    ] {
+        let (_events, failure, bodies) =
+            drive_scripted_request(&request, 0, vec![Some(frame); 5], &SceneNotices::default()).await;
+        assert!(matches!(failure, Some(ApiError::RetriesExhausted { .. })), "{failure:?}");
+        let seen: Vec<_> = bodies.iter().map(|raw| (sent_effort(raw), raw.contains("SHEDMARKER"))).collect();
+        let sent: Vec<_> = sent.into_iter().map(|(effort, images)| (json!(effort), images)).collect();
+        assert_eq!(seen, sent);
+    }
 }
 
 /// The last try is the last, whether the backend refuses it too or drops its
@@ -3800,8 +3766,8 @@ fn sse_fold_rebuilds_output_from_text_deltas() {
     // Codex runs with `store: false`: the terminal frame arrives with
     // `"output": []` and the answer exists only in the delta events. Returning
     // that frame as-is produced a well-formed response with NO content, which
-    // is what made every `send_message` caller (the routing probe among them)
-    // read a perfectly good reply as malformed.
+    // is what made every `send_message` caller read a perfectly good reply as
+    // malformed.
     let body = concat!(
         "data: {\"type\":\"response.created\"}\n",
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"complexity\\\":\"}\n",
@@ -3817,6 +3783,52 @@ fn sse_fold_rebuilds_output_from_text_deltas() {
         folded["output"][0]["content"][0]["text"],
         json!("{\"complexity\":\"medium\"}"),
         "the streamed deltas must be folded back into `output`"
+    );
+}
+
+/// The one-shot call against a server that speaks as the backend does: it
+/// refuses a body that does not stream, and its terminal frame leaves the
+/// answer out. A parse of a canned body alone met neither.
+#[tokio::test]
+async fn a_one_shot_call_streams_and_reads_the_answer_its_terminal_frame_left_out() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let asked = read_http_request(&mut socket).await;
+        let body = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"kept \"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"whole\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[],",
+            "\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
+        );
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(body.as_bytes()).await.unwrap();
+        socket.flush().await.unwrap();
+        asked
+    });
+
+    let client = super::ChatGptBackendClient::new("token", None).with_base_url(format!("http://{addr}"));
+    let answer = client
+        .send_message(&request(vec![InputMessage::user_text("hi")], None, None))
+        .await
+        .expect("the answer is read off the stream");
+
+    let asked = server.await.unwrap();
+    let (_, sent) = asked.split_once("\r\n\r\n").expect("a request with a body");
+    let sent: serde_json::Value = serde_json::from_str(sent).expect("a JSON body");
+    assert_eq!(sent["stream"], json!(true), "the backend refuses a body that does not stream");
+    assert!(
+        matches!(answer.content.as_slice(), [OutputContentBlock::Text { text }] if text == "kept whole"),
+        "{:?}",
+        answer.content
     );
 }
 
@@ -3905,7 +3917,6 @@ fn through_session_json(payload: &serde_json::Value) -> serde_json::Value {
 /// the position they held in the original response.
 #[test]
 fn turn_final_reasoning_replays_before_the_final_assistant_message() {
-    let session = "session-turn-final-text";
     let response = parse_responses_response(
         &json!({
             "id": "resp_1",
@@ -3916,7 +3927,6 @@ fn turn_final_reasoning_replays_before_the_final_assistant_message() {
             ]
         }),
         "gpt-5.6-sol",
-        session,
     );
     assert_eq!(
         response.reasoning_replay,
@@ -3928,7 +3938,7 @@ fn turn_final_reasoning_replays_before_the_final_assistant_message() {
         "a text-ending turn must capture its reasoning"
     );
 
-    let body = build_responses_request_for_session(
+    let body = build_responses_request(
         &request(
             vec![
                 InputMessage::user_text("plan it"),
@@ -3940,7 +3950,6 @@ fn turn_final_reasoning_replays_before_the_final_assistant_message() {
         ),
         "i",
         true,
-        session,
     );
     let input = body["input"].as_array().expect("input array");
     assert_eq!(input[0]["type"], json!("message"), "user turn");
@@ -3962,13 +3971,12 @@ fn turn_final_reasoning_replays_before_the_final_assistant_message() {
 /// the pre-change behaviour — no turn-final entry exists to add.
 #[test]
 fn tool_call_only_turn_encodes_byte_identically() {
-    let session = "session-turn-final-toolonly";
     let output = vec![
         json!({"type": "reasoning", "id": "rs_a", "encrypted_content": "OPAQUE-A"}),
         json!({"type": "function_call", "call_id": "call_a", "name": "read",
                "arguments": "{\"path\":\"a.rs\"}"}),
     ];
-    let payload = reasoning_replay_from_output(&output, session);
+    let payload = reasoning_replay_from_output(&output);
     assert_eq!(
         payload,
         Some(json!([
@@ -3990,25 +3998,14 @@ fn tool_call_only_turn_encodes_byte_identically() {
         thought_signature: None,
         reasoning_replay: payload,
     };
-    let body = build_responses_request_for_session(
+    let body = build_responses_request(
         &request(vec![InputMessage::user_text("go"), assistant], None, None),
         "i",
         true,
-        session,
     );
     let input = body["input"].as_array().expect("input array");
-    // Compared as `Value`, not as a serialized string. Object key order is not
-    // part of the wire contract — it is decided by whether `serde_json`'s
-    // `preserve_order` feature is on, and that is set by *feature unification*,
-    // not by this crate: `agent-client-protocol` enables it, so every build that
-    // links `acp` (which includes the shipped `zo` binary and any
-    // `cargo test --workspace` run) gets insertion-ordered maps, while
-    // `cargo test -p api` alone gets `BTreeMap`'s alphabetical order. A
-    // hard-coded string therefore pinned the one ordering production never uses
-    // and made this test pass or fail based on which crates were in the build
-    // graph. `Value` equality ignores key order while still pinning exactly what
-    // this test is about: the item sequence, and that no item gained, lost, or
-    // shifted a field.
+    // Compared as `Value`: object key order is no part of the wire contract, and
+    // which one `serde_json` writes depends on the crates in the build.
     assert_eq!(
         serde_json::Value::Array(input.clone()),
         json!([
@@ -4020,8 +4017,6 @@ fn tool_call_only_turn_encodes_byte_identically() {
         ]),
         "tool-only encoding must carry exactly the legacy items and fields"
     );
-
-    remove_reasoning_for_call(session, "call_a");
 }
 
 /// Mixed turn — reasoning A, `function_call`, reasoning B, final text: A replays
@@ -4029,7 +4024,6 @@ fn tool_call_only_turn_encodes_byte_identically() {
 /// group is emitted twice.
 #[test]
 fn mixed_turn_replays_each_reasoning_group_exactly_once() {
-    let session = "session-turn-final-mixed";
     let response = parse_responses_response(
         &json!({
             "id": "resp_mixed",
@@ -4043,7 +4037,6 @@ fn mixed_turn_replays_each_reasoning_group_exactly_once() {
             ]
         }),
         "gpt-5.6-sol",
-        session,
     );
     assert_eq!(
         response.reasoning_replay,
@@ -4058,7 +4051,7 @@ fn mixed_turn_replays_each_reasoning_group_exactly_once() {
         "each reasoning group is attributed to exactly one anchor"
     );
 
-    let body = build_responses_request_for_session(
+    let body = build_responses_request(
         &request(
             vec![
                 InputMessage::user_text("go"),
@@ -4069,7 +4062,6 @@ fn mixed_turn_replays_each_reasoning_group_exactly_once() {
         ),
         "i",
         true,
-        session,
     );
     let input = body["input"].as_array().expect("input array");
     // The replayed prefix reproduces the original response order exactly.
@@ -4086,23 +4078,17 @@ fn mixed_turn_replays_each_reasoning_group_exactly_once() {
         .map(|item| item["id"].as_str().unwrap_or_default())
         .collect();
     assert_eq!(reasoning_ids, vec!["rs_a", "rs_b"]);
-
-    remove_reasoning_for_call(session, "call_m");
 }
 
 /// The payload survives the session file's embedded-JSON-text representation:
 /// a resumed session still replays the turn-final items.
 #[test]
 fn turn_final_replay_survives_the_session_json_round_trip() {
-    let session = "session-turn-final-roundtrip";
-    let payload = reasoning_replay_from_output(
-        &[
-            json!({"type": "reasoning", "id": "rs_rt", "encrypted_content": "OPAQUE-RT"}),
-            json!({"type": "message", "role": "assistant",
-                   "content": [{"type": "output_text", "text": "answer"}]}),
-        ],
-        session,
-    )
+    let payload = reasoning_replay_from_output(&[
+        json!({"type": "reasoning", "id": "rs_rt", "encrypted_content": "OPAQUE-RT"}),
+        json!({"type": "message", "role": "assistant",
+               "content": [{"type": "output_text", "text": "answer"}]}),
+    ])
     .expect("text-ending turn captures a payload");
 
     let assistant = InputMessage {
@@ -4114,11 +4100,10 @@ fn turn_final_replay_survives_the_session_json_round_trip() {
         thought_signature: None,
         reasoning_replay: Some(through_session_json(&payload)),
     };
-    let body = build_responses_request_for_session(
+    let body = build_responses_request(
         &request(vec![InputMessage::user_text("q"), assistant], None, None),
         "i",
         true,
-        session,
     );
     let input = body["input"].as_array().expect("input array");
     assert_eq!(input[1]["type"], json!("reasoning"));
@@ -4127,12 +4112,12 @@ fn turn_final_replay_survives_the_session_json_round_trip() {
     assert_eq!(input[2]["type"], json!("message"));
 }
 
-/// Old-schema payload (`call_id`-only entries, written by a build that predates
-/// turn-final capture) still replays per-call, and the absent turn-final entry
-/// is simply a no-op rather than an error.
+/// Old-schema payload (`call_id`-only entries, written by a build that kept only
+/// the reasoning between a call's words and the call) still replays per call,
+/// behind the words, and the absent turn-final entry is simply a no-op rather
+/// than an error.
 #[test]
 fn legacy_call_id_only_payload_still_replays_per_call() {
-    let session = "session-turn-final-legacy";
     let legacy = through_session_json(&json!([
         {"call_id": "call_legacy", "items": [
             {"type": "reasoning", "id": "rs_legacy", "encrypted_content": "OPAQUE-LEGACY"}
@@ -4141,6 +4126,10 @@ fn legacy_call_id_only_payload_still_replays_per_call() {
     let assistant = InputMessage {
         role: "assistant".into(),
         content: vec![
+            InputContentBlock::Text {
+                text: "I look first".into(),
+                cache_control: None,
+            },
             InputContentBlock::ToolUse {
                 id: "call_legacy".into(),
                 name: "read".into(),
@@ -4155,22 +4144,22 @@ fn legacy_call_id_only_payload_still_replays_per_call() {
         thought_signature: None,
         reasoning_replay: Some(legacy),
     };
-    let body = build_responses_request_for_session(
+    let body = build_responses_request(
         &request(vec![InputMessage::user_text("go"), assistant], None, None),
         "i",
         true,
-        session,
     );
     let input = body["input"].as_array().expect("input array");
-    assert_eq!(input[1]["type"], json!("reasoning"));
-    assert_eq!(input[1]["id"], json!("rs_legacy"));
-    assert_eq!(input[2]["type"], json!("function_call"));
-    assert_eq!(input[2]["call_id"], json!("call_legacy"));
-    assert_eq!(input[3]["type"], json!("message"));
-    assert_eq!(input[3]["role"], json!("assistant"));
+    assert_eq!(input[1]["type"], json!("message"));
+    assert_eq!(input[2]["type"], json!("reasoning"));
+    assert_eq!(input[2]["id"], json!("rs_legacy"));
+    assert_eq!(input[3]["type"], json!("function_call"));
+    assert_eq!(input[3]["call_id"], json!("call_legacy"));
+    assert_eq!(input[4]["type"], json!("message"));
+    assert_eq!(input[4]["role"], json!("assistant"));
     assert_eq!(
         input.len(),
-        4,
+        5,
         "no turn-final entry exists, so nothing extra is emitted: {input:?}"
     );
 }
@@ -4183,41 +4172,9 @@ fn legacy_call_id_only_payload_still_replays_per_call() {
 #[test]
 fn reasoning_with_no_following_item_is_never_captured() {
     assert_eq!(
-        reasoning_replay_from_output(
-            &[json!({"type": "reasoning", "id": "rs_dangling"})],
-            "session-turn-final-dangling",
-        ),
+        reasoning_replay_from_output(&[json!({"type": "reasoning", "id": "rs_dangling"})]),
         None
     );
-}
-
-/// Reasoning before a *mid-turn* message (one followed by a tool call) is
-/// dropped rather than misplaced: replay has a single turn-final slot, before
-/// the message flushed at the end of the assistant turn, and this message is
-/// flushed earlier. Dropping matches the pre-change behaviour; emitting it at
-/// the wrong offset would not.
-#[test]
-fn reasoning_before_a_mid_turn_message_is_dropped_not_misplaced() {
-    let session = "session-turn-final-midmessage";
-    let payload = reasoning_replay_from_output(
-        &[
-            json!({"type": "reasoning", "id": "rs_mid"}),
-            json!({"type": "message", "role": "assistant",
-                   "content": [{"type": "output_text", "text": "checking"}]}),
-            json!({"type": "reasoning", "id": "rs_call"}),
-            json!({"type": "function_call", "call_id": "call_mid", "name": "read",
-                   "arguments": "{}"}),
-        ],
-        session,
-    );
-    assert_eq!(
-        payload,
-        Some(json!([
-            {"call_id": "call_mid", "items": [{"type": "reasoning", "id": "rs_call"}]}
-        ])),
-        "only the call-anchored group is captured"
-    );
-    remove_reasoning_for_call(session, "call_mid");
 }
 
 /// The streaming path captures the turn-final group too: it is rebuilt from the
@@ -4225,8 +4182,7 @@ fn reasoning_before_a_mid_turn_message_is_dropped_not_misplaced() {
 /// `message_delta`, the same channel the per-call entries use.
 #[test]
 fn streaming_terminal_frame_carries_the_turn_final_group() {
-    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string())
-        .with_session_id("session-turn-final-stream");
+    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string());
     let events = state.ingest(&json!({
         "type": "response.completed",
         "response": {
@@ -4262,15 +4218,13 @@ fn streaming_terminal_frame_carries_the_turn_final_group() {
 /// This is the shape every real Codex turn has (`store: false`, see
 /// `build_responses_request_for_session`), and reading only the terminal frame
 /// meant the replay fold ran over an empty array on every one of them — so the
-/// attached payload was `None` always, the turn-final leg (which has no cache
-/// fallback by design) never fired even once, and every text-ending turn threw
+/// attached payload was `None` always, and every text-ending turn threw
 /// its reasoning away for the model to re-derive on the next turn. The tests
 /// above could not catch it: they hand-build the populated `output` the live
 /// backend never sends.
 #[test]
 fn a_live_shaped_turn_whose_terminal_frame_is_empty_still_carries_its_reasoning() {
-    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string())
-        .with_session_id("session-empty-terminal-frame");
+    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string());
     state.ingest(&json!({
         "type": "response.output_item.done",
         "output_index": 0,
@@ -4310,8 +4264,7 @@ fn a_live_shaped_turn_whose_terminal_frame_is_empty_still_carries_its_reasoning(
 /// Same live shape, but the turn ends in a tool call rather than text.
 #[test]
 fn a_live_shaped_tool_call_turn_carries_its_per_call_reasoning() {
-    let session = "session-empty-terminal-frame-call";
-    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string()).with_session_id(session);
+    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string());
     state.ingest(&json!({
         "type": "response.output_item.done",
         "output_index": 0,
@@ -4335,7 +4288,7 @@ fn a_live_shaped_tool_call_turn_carries_its_per_call_reasoning() {
             StreamEvent::MessageDelta(delta) => delta.delta.reasoning_replay.clone(),
             _ => None,
         })
-        .expect("the attached payload is what survives a restart; the cache does not");
+        .expect("the attached payload is the only carrier of the reasoning");
     assert_eq!(
         replay,
         json!([
@@ -4344,7 +4297,6 @@ fn a_live_shaped_tool_call_turn_carries_its_per_call_reasoning() {
             ]}
         ])
     );
-    remove_reasoning_for_call(session, "call_live");
 }
 
 /// The shape the LIVE backend actually sends: a terminal frame that is not
@@ -4358,8 +4310,7 @@ fn a_live_shaped_tool_call_turn_carries_its_per_call_reasoning() {
 /// moments earlier on `response.output_item.done`.
 #[test]
 fn a_terminal_frame_without_reasoning_falls_back_to_the_streamed_items() {
-    let session = "session-frame-without-reasoning";
-    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string()).with_session_id(session);
+    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string());
     state.ingest(&json!({
         "type": "response.output_item.done",
         "output_index": 0,
@@ -4397,7 +4348,6 @@ fn a_terminal_frame_without_reasoning_falls_back_to_the_streamed_items() {
             ]}
         ])
     );
-    remove_reasoning_for_call(session, "call_live");
 }
 
 /// A turn that spent its whole budget thinking and produced NOTHING must not
@@ -4410,8 +4360,7 @@ fn a_terminal_frame_without_reasoning_falls_back_to_the_streamed_items() {
 /// naive "just use the streamed items" fallback would have introduced.
 #[test]
 fn a_reasoning_only_turn_claims_no_turn_final_position() {
-    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string())
-        .with_session_id("session-reasoning-only");
+    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string());
     state.ingest(&json!({
         "type": "response.output_item.done",
         "output_index": 0,
@@ -4442,8 +4391,7 @@ fn a_reasoning_only_turn_claims_no_turn_final_position() {
 /// rule `completed_response_from_sse` follows for the answer text.
 #[test]
 fn a_populated_terminal_frame_is_authoritative_over_the_streamed_items() {
-    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string())
-        .with_session_id("session-authoritative-frame");
+    let mut state = ResponsesStreamState::new("gpt-5.6-sol".to_string());
     // A streamed frame the terminal snapshot then contradicts: only the
     // snapshot's item may appear in the payload.
     state.ingest(&json!({
@@ -4672,8 +4620,8 @@ async fn websocket_transport_streams_the_same_events_and_ends_at_the_terminal_fr
     assert!(create["input"].is_array(), "the HTTP body rides the frame: {create}");
 }
 
-/// Under `auto` only an https backend takes the socket, and only until a
-/// handshake has failed in this process; `ws` forces it, `sse` refuses it.
+/// Under `auto` only an https backend takes the socket, and only until it is
+/// given up in this process; `ws` forces it, `sse` refuses it.
 #[test]
 fn the_websocket_is_wanted_for_https_under_auto_and_follows_the_knob() {
     use super::websocket::Transport;
@@ -4688,7 +4636,7 @@ fn the_websocket_is_wanted_for_https_under_auto_and_follows_the_knob() {
     assert!(https.websocket_wanted(), "auto + https");
     assert!(!http.websocket_wanted(), "auto + http stays on SSE (mocks, proxies)");
     super::WEBSOCKET_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(!https.websocket_wanted(), "one failed handshake turns the session to SSE");
+    assert!(!https.websocket_wanted(), "a socket given up turns the session to SSE");
     super::WEBSOCKET_FALLBACK.store(false, std::sync::atomic::Ordering::Relaxed);
     let forced = super::ChatGptBackendClient::new("token", None)
         .with_base_url("http://127.0.0.1:1/responses")
@@ -4698,6 +4646,22 @@ fn the_websocket_is_wanted_for_https_under_auto_and_follows_the_knob() {
         .with_base_url("https://chatgpt.com/backend-api/codex/responses")
         .with_transport(Transport::Sse);
     assert!(!refused.websocket_wanted(), "refused");
+}
+
+/// A network that is away takes both roads with it and comes back for both.
+/// A session that lost it for a moment sent the whole conversation with every
+/// request from then on.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_lost_network_does_not_end_the_websocket_for_the_session() {
+    let _guard = env_lock();
+    super::WEBSOCKET_FALLBACK.store(false, std::sync::atomic::Ordering::Relaxed);
+    let client = super::ChatGptBackendClient::new("token", None)
+        .with_base_url("https://127.0.0.1:1/responses")
+        .with_transport(super::websocket::Transport::Auto);
+    let request = request(vec![InputMessage::user_text("hi")], None, None);
+    assert!(client.open_transport(&request, false).await.is_err(), "nothing listens there");
+    assert!(client.websocket_wanted(), "the next request tries the socket again");
 }
 
 /// A forced socket whose handshake fails is the error it met — no silent

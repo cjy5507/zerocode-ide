@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::registry_io;
 use crate::secure_fs::Durability;
-use crate::TaskPacket;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,10 +43,10 @@ impl TaskStatus {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
-    /// Generic work: team tasks, and the `TaskCreate` / task-packet records an
-    /// earlier zo made. This is the serde
-    /// default so registries written before task kinds existed remain generic
-    /// and can never be mistaken for live operating-system processes.
+    /// A record an earlier zo made for work that was no process: team tasks,
+    /// `TaskCreate`, task packets, `CronRunDue`. Nothing makes one now. This is
+    /// the serde default so registries written before task kinds existed remain
+    /// generic and can never be mistaken for live operating-system processes.
     #[default]
     Generic,
     BackgroundProcess,
@@ -58,16 +57,18 @@ pub struct Task {
     pub task_id: String,
     pub prompt: String,
     pub description: Option<String>,
-    pub task_packet: Option<TaskPacket>,
     pub status: TaskStatus,
     pub created_at: u64,
     pub updated_at: u64,
-    pub messages: Vec<TaskMessage>,
+    /// What the `TaskUpdate` of an earlier zo noted on a task. Nothing adds to
+    /// it or reads it; the key is still written because those versions give up
+    /// on a whole registry file in which one task has no `messages`.
+    #[serde(default)]
+    pub messages: Vec<serde_json::Value>,
     pub output: String,
     /// Process exit code; absent for signals, unknown exits, and generic tasks.
     #[serde(default)]
     pub exit_code: Option<i32>,
-    pub team_id: Option<String>,
     #[serde(default)]
     pub kind: TaskKind,
     /// Foreground session that launched a background process. Missing IDs fail
@@ -82,13 +83,6 @@ pub struct Task {
     /// stamped write, so legacy entries reconcile correctly.
     #[serde(default)]
     pub rev: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskMessage {
-    pub role: String,
-    pub content: String,
-    pub timestamp: u64,
 }
 
 /// Invoked (outside the registry lock) when a task reaches a terminal status,
@@ -407,8 +401,6 @@ pub const BACKGROUND_TASK_LIMITS: BackgroundTaskLimits = BackgroundTaskLimits {
 };
 pub const BACKGROUND_TASK_STORE_DIR: &str = "tasks";
 
-const MAX_TASK_MESSAGES: usize = 256;
-const MAX_TASK_OUTPUT_BYTES: usize = 1024 * 1024;
 #[cfg(test)]
 const MAX_TASK_REGISTRY_ENTRIES: usize = 8;
 #[cfg(not(test))]
@@ -523,11 +515,12 @@ impl TaskRegistry {
         }
     }
 
-    pub fn create(&self, prompt: &str, description: Option<&str>) -> Task {
+    /// A record of no process, as an earlier zo made them.
+    #[cfg(test)]
+    fn create(&self, prompt: &str, description: Option<&str>) -> Task {
         self.create_task(
             prompt.to_owned(),
             description.map(str::to_owned),
-            None,
             TaskKind::Generic,
             None,
         )
@@ -548,7 +541,6 @@ impl TaskRegistry {
         let task = self.create_task(
             prompt.to_owned(),
             description.map(str::to_owned),
-            None,
             TaskKind::BackgroundProcess,
             session_id.clone(),
         );
@@ -588,7 +580,6 @@ impl TaskRegistry {
         &self,
         prompt: String,
         description: Option<String>,
-        task_packet: Option<TaskPacket>,
         kind: TaskKind,
         session_id: Option<String>,
     ) -> Task {
@@ -607,14 +598,12 @@ impl TaskRegistry {
                 task_id: task_id.clone(),
                 prompt,
                 description,
-                task_packet,
                 status: TaskStatus::Created,
                 created_at: ts,
                 updated_at: ts,
                 messages: Vec::new(),
                 output: String::new(),
                 exit_code: None,
-                team_id: None,
                 kind,
                 session_id,
                 rev,
@@ -687,28 +676,6 @@ impl TaskRegistry {
         self.live_background_processes.finished(task_id);
     }
 
-    pub fn update(&self, task_id: &str, message: &str) -> Result<Task, String> {
-        let mut inner = lock_recovered(&self.inner);
-        let (result, persisted) = self.commit_mutation_status(&mut inner, |inner| {
-            let rev = inner.bump_revision();
-            let task = inner
-                .tasks
-                .get_mut(task_id)
-                .ok_or_else(|| format!("task not found: {task_id}"))?;
-
-            task.messages.push(TaskMessage {
-                role: String::from("user"),
-                content: message.to_owned(),
-                timestamp: now_secs(),
-            });
-            trim_task_messages(task);
-            task.updated_at = now_secs();
-            task.rev = rev;
-            Ok(task.clone())
-        });
-        fold_persistence(result, persisted)
-    }
-
     pub(crate) fn capture_background_output(
         &self,
         task_id: &str,
@@ -766,8 +733,7 @@ impl TaskRegistry {
                 task.output.push_str(TASK_OUTPUT_TRUNCATED_PREFIX);
             }
             task.output.push_str(output);
-            let limit = if task.kind == TaskKind::BackgroundProcess { BACKGROUND_TASK_LIMITS.tail_bytes } else { MAX_TASK_OUTPUT_BYTES };
-            trim_task_output_to(&mut task.output, limit);
+            trim_task_output_to(&mut task.output, BACKGROUND_TASK_LIMITS.tail_bytes);
             task.updated_at = now_secs();
             task.rev = rev;
             Ok(())
@@ -830,22 +796,6 @@ impl TaskRegistry {
             }
         }
         Ok(())
-    }
-
-    pub fn assign_team(&self, task_id: &str, team_id: &str) -> Result<(), String> {
-        let mut inner = lock_recovered(&self.inner);
-        let (result, persisted) = self.commit_mutation_status(&mut inner, |inner| {
-            let rev = inner.bump_revision();
-            let task = inner
-                .tasks
-                .get_mut(task_id)
-                .ok_or_else(|| format!("task not found: {task_id}"))?;
-            task.team_id = Some(team_id.to_owned());
-            task.updated_at = now_secs();
-            task.rev = rev;
-            Ok(())
-        });
-        fold_persistence(result, persisted)
     }
 
     #[must_use]
@@ -971,13 +921,6 @@ fn fold_persistence<T>(result: Result<T, String>, persisted: Result<(), String>)
     match result {
         Err(error) => Err(error),
         Ok(value) => persisted.map(|()| value),
-    }
-}
-
-fn trim_task_messages(task: &mut Task) {
-    let excess = task.messages.len().saturating_sub(MAX_TASK_MESSAGES);
-    if excess > 0 {
-        task.messages.drain(0..excess);
     }
 }
 
@@ -1109,7 +1052,6 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Created);
         assert_eq!(task.prompt, "Do something");
         assert_eq!(task.description.as_deref(), Some("A test task"));
-        assert_eq!(task.task_packet, None);
 
         let fetched = registry.get(&task.task_id).expect("task should exist");
         assert_eq!(fetched.task_id, task.task_id);
@@ -1310,18 +1252,6 @@ mod tests {
     }
 
     #[test]
-    fn updates_task_with_messages() {
-        let registry = TaskRegistry::new_in_memory();
-        let task = registry.create("Messageable", None);
-        let updated = registry
-            .update(&task.task_id, "Here's more context")
-            .expect("update should succeed");
-        assert_eq!(updated.messages.len(), 1);
-        assert_eq!(updated.messages[0].content, "Here's more context");
-        assert_eq!(updated.messages[0].role, "user");
-    }
-
-    #[test]
     fn appends_and_retrieves_output() {
         let registry = TaskRegistry::new_in_memory();
         let task = registry.create("Output task", None);
@@ -1337,67 +1267,25 @@ mod tests {
     }
 
     #[test]
-    fn update_keeps_only_recent_task_messages() {
-        let registry = TaskRegistry::new_in_memory();
-        let task = registry.create("Message cap task", None);
-
-        for index in 0..(MAX_TASK_MESSAGES + 5) {
-            registry
-                .update(&task.task_id, &format!("message {index}"))
-                .expect("update should succeed");
-        }
-
-        let fetched = registry.get(&task.task_id).expect("task should exist");
-        assert_eq!(fetched.messages.len(), MAX_TASK_MESSAGES);
-        assert_eq!(fetched.messages[0].content, "message 5");
-        let expected_last = format!("message {}", MAX_TASK_MESSAGES + 4);
-        assert_eq!(
-            fetched
-                .messages
-                .last()
-                .map(|message| message.content.as_str()),
-            Some(expected_last.as_str())
-        );
-    }
-
-    #[test]
     fn append_output_keeps_recent_tail_with_truncation_notice() {
         let registry = TaskRegistry::new_in_memory();
         let task = registry.create("Large output task", None);
-        let output = "한".repeat((MAX_TASK_OUTPUT_BYTES / "한".len()) + 100);
+        let output = "한".repeat((BACKGROUND_TASK_LIMITS.tail_bytes / "한".len()) + 100);
 
         registry
             .append_output(&task.task_id, &output)
             .expect("append should succeed");
 
         let stored = registry.output(&task.task_id).expect("output should exist");
-        assert!(stored.len() <= MAX_TASK_OUTPUT_BYTES);
+        assert!(stored.len() <= BACKGROUND_TASK_LIMITS.tail_bytes);
         assert!(stored.starts_with(TASK_OUTPUT_TRUNCATED_PREFIX));
         assert!(stored.ends_with('한'));
-    }
-
-    #[test]
-    fn assigns_team_and_removes_task() {
-        let registry = TaskRegistry::new_in_memory();
-        let task = registry.create("Team task", None);
-        registry
-            .assign_team(&task.task_id, "team_abc")
-            .expect("assign should succeed");
-
-        let fetched = registry.get(&task.task_id).unwrap();
-        assert_eq!(fetched.team_id.as_deref(), Some("team_abc"));
-
-        let removed = registry.remove(&task.task_id);
-        assert!(removed.is_some());
-        assert!(registry.get(&task.task_id).is_none());
-        assert!(registry.is_empty());
     }
 
     #[test]
     fn rejects_operations_on_missing_task() {
         let registry = TaskRegistry::new_in_memory();
         assert!(registry.stop("nonexistent").is_err());
-        assert!(registry.update("nonexistent", "msg").is_err());
         assert!(registry.output("nonexistent").is_err());
         assert!(registry.append_output("nonexistent", "data").is_err());
         assert!(registry
@@ -1510,10 +1398,8 @@ mod tests {
         // then
         assert!(task.task_id.starts_with("task_"));
         assert_eq!(task.description, None);
-        assert_eq!(task.task_packet, None);
         assert!(task.messages.is_empty());
         assert!(task.output.is_empty());
-        assert_eq!(task.team_id, None);
     }
 
     #[test]
@@ -1526,19 +1412,6 @@ mod tests {
 
         // then
         assert!(removed.is_none());
-    }
-
-    #[test]
-    fn assign_team_rejects_missing_task() {
-        // given
-        let registry = TaskRegistry::new_in_memory();
-
-        // when
-        let result = registry.assign_team("missing", "team_123");
-
-        // then
-        let error = result.expect_err("missing task should be rejected");
-        assert_eq!(error, "task not found: missing");
     }
 
     #[test]
@@ -1614,11 +1487,11 @@ mod tests {
             "task_id": "legacy",
             "prompt": "old task",
             "description": null,
-            "task_packet": null,
+            "task_packet": {"objective": "a packet of an earlier zo"},
             "status": "running",
             "created_at": 1,
             "updated_at": 1,
-            "messages": [],
+            "messages": [{"role": "user", "content": "a note", "timestamp": 1}],
             "output": "",
             "team_id": null
         }))
@@ -1626,6 +1499,9 @@ mod tests {
 
         assert_eq!(task.kind, TaskKind::Generic);
         assert_eq!(task.session_id, None);
+        // An earlier zo needs the key to read the file, so it goes back as it came.
+        let written = serde_json::to_value(&task).expect("a task serializes");
+        assert_eq!(written["messages"][0]["content"], "a note");
     }
 
     #[test]

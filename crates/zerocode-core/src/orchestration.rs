@@ -12962,6 +12962,47 @@ impl Ledger {
         Some(id)
     }
 
+    /// The models of `agent` that their provider refuses now, each by the name
+    /// `canonical` gives it: the newest word about the model here is a failed
+    /// turn whose error refuses it ([`turn_was_refused`]), and not a letter a
+    /// worker on it wrote. It says whether a model answers, never how well it
+    /// works: another failure, a silence, a coordinator's stop and a closed
+    /// terminal say nothing either way. Only zo and Codex name the error of a
+    /// failed turn, so no other agent's model is ever here. And a refusal ends
+    /// by itself, when a wall that names no reset would ([`wall_stands_until`]).
+    #[must_use]
+    pub fn refused_models(
+        &self,
+        agent: &str,
+        now_ms: i64,
+        canonical: impl Fn(&str) -> String,
+    ) -> std::collections::BTreeSet<String> {
+        let mut newest = std::collections::BTreeMap::<String, (i64, bool)>::new();
+        for run in &self.runs {
+            let recent = |told: &&Message| now_ms < wall_stands_until(told.created_ms, None);
+            for told in run.messages.iter().filter(recent) {
+                let refused = told.kind == MessageKind::TurnFailed;
+                let model = if refused {
+                    refusal_of(agent, &told.body)
+                } else {
+                    // A letter no seat wrote only wears the worker's address.
+                    let own = told.from.strip_prefix(WORKER_ADDRESS_PREFIX);
+                    own.filter(|_| told.author_seat.is_some())
+                        .and_then(|id| run.worker(id))
+                        .filter(|worker| worker.agent == agent)
+                        .and_then(|worker| worker.model.clone())
+                };
+                if let Some(model) = model {
+                    let word = (told.created_ms, refused);
+                    let last = newest.entry(canonical(&model)).or_insert(word);
+                    *last = word.max(*last);
+                }
+            }
+        }
+        newest.retain(|_, (_, refused)| *refused);
+        newest.into_keys().collect()
+    }
+
     /// Notify coordinators about workers the window has observed as stalled.
     ///
     /// The host supplies only worker ids and the first quiet stamp. The ledger
@@ -19764,6 +19805,9 @@ struct PairPlan {
     /// being one in so many.
     summonses: usize,
     asked: Option<crate::summon_model::ModelAsk>,
+    /// The agent's models that are refused now ([`Ledger::refused_models`]):
+    /// not asked about, not tried, and passed over on the ladder.
+    refused: std::collections::BTreeSet<String>,
 }
 
 impl PairPlan {
@@ -19775,7 +19819,8 @@ impl PairPlan {
     fn challenge_turn(&self) -> bool {
         self.facts.as_ref().is_some_and(|facts| {
             self.rows_ahead.iter().any(|row| {
-                crate::summon_model::challenger(row, &facts.records, self.summonses).is_some()
+                crate::summon_model::challenger(row, &facts.records, self.summonses)
+                    .is_some_and(|tried| !self.refused.contains(&tried.model))
             })
         })
     }
@@ -19852,6 +19897,12 @@ fn pair_plan(
             .flatten()
             .filter(|first| written.iter().all(|each| *each == Some(*first)))
     };
+    let refused = ledger.refused_models(agent, now_ms, |model| {
+        let lineup = facts.as_ref().map(|facts| &facts.lineup);
+        lineup
+            .map_or(model, |held| held.canonical(model))
+            .to_string()
+    });
     let asked = facts.as_ref().and_then(|facts| {
         let mut options = crate::summon_model::options(
             agent,
@@ -19866,6 +19917,7 @@ fn pair_plan(
             },
             now_ms,
         );
+        options.retain(|option| !refused.contains(&option.id));
         if let Some(bound) = request_effort {
             crate::summon_model::bind_effort(&mut options, |_| bound.to_string());
         } else if let Some(bound) = person_bound {
@@ -19888,6 +19940,7 @@ fn pair_plan(
         facts,
         summonses,
         asked,
+        refused,
     }
 }
 
@@ -20430,6 +20483,47 @@ fn kept_worker_model(
 /// failure — a provider's whole answer is not a notice.
 pub const TURN_FAILED_WORDS: usize = 200;
 
+/// The statuses a provider refuses an account or a model with, which the next
+/// request meets again: a login, a plan, a ban, a model it does not serve, and
+/// a quota or rate wall.
+const REFUSED_STATUSES: [&str; 5] = ["401", "402", "403", "404", "429"];
+
+/// The same refusals where the error says them in words: a provider's own two,
+/// zo's three about an Antigravity account (zo-ide
+/// `api/src/providers/antigravity.rs`), and its two about a login that is gone
+/// or was never there (`api/src/error.rs`).
+const REFUSED_WORDS: [&str; 7] = [
+    "rate_limit",
+    "usage limit",
+    "TOS_VIOLATION",
+    "requires sign-in",
+    "Check the selected account and model",
+    "auth error",
+    "credentials",
+];
+
+/// Whether `error`, what a failed turn ended on, is its provider refusing the
+/// account or the model, and not a stumble — which most failed turns are: of
+/// the 144 Codex told here by 2026-12-24, 117 were a connection that dropped.
+/// A status counts as a whole word, so a token count or a request id that
+/// holds its digits is none.
+#[must_use]
+pub fn turn_was_refused(error: &str) -> bool {
+    error
+        .split(|one: char| !one.is_ascii_alphanumeric())
+        .any(|word| REFUSED_STATUSES.contains(&word))
+        || REFUSED_WORDS.iter().any(|said| error.contains(said))
+}
+
+/// The model a [`MessageKind::TurnFailed`] notice's `body` says `agent`'s
+/// provider refused; `None` for another agent's and for any other failure.
+fn refusal_of(agent: &str, body: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let model = body["model"].as_str()?;
+    let refused = body["agent"] == agent && turn_was_refused(body["error"].as_str()?);
+    refused.then(|| model.to_string())
+}
+
 /// Fixed `turn_failed` error prefix when a zo worker exhausted empty-answer
 /// retries without producing assistant content. Deliberately distinct from
 /// transient provider-error patterns so `--on-transient-error resume` never
@@ -20603,7 +20697,7 @@ const DIALS_FROM_FACTS: &str = "facts";
 /// time.
 const DIALS_FROM_NONE: &str = "none";
 /// `dials.unjudged.why`: the difficulty question was never asked (its
-/// switch off, or every dial named).
+/// switch off, or the model named).
 const UNJUDGED_NOT_ASKED: &str = "not_asked";
 /// `dials.unjudged.why`: the question was answered, and the answer was only
 /// recorded.
@@ -20643,7 +20737,7 @@ fn seat_unjudged(seat: &str, outcome: Option<&str>) -> serde_json::Value {
     let says = match (why, status, Refused::from_token(why)) {
         (UNJUDGED_NOT_ASKED, _, _) => {
             format!(
-                "No {seat} judgment: it was not asked (its switch is off, or the summons named every dial)."
+                "No {seat} judgment: it was not asked (its switch is off, its answers are only recorded, or the summons left it nothing to choose)."
             )
         }
         (UNJUDGED_NOT_APPLIED, _, _) => {
@@ -20689,6 +20783,8 @@ fn seat_unjudged(seat: &str, outcome: Option<&str>) -> serde_json::Value {
 pub struct SummonJudgment {
     /// The seat's mode word (`off`, `shadow`, `on`, `auto`).
     pub mode: String,
+    /// Whether an answer runs now, by that mode and the seat's own record.
+    pub applies: bool,
     /// The last recorded question's outcome word; `None` when none is
     /// recorded.
     pub last_outcome: Option<String>,
@@ -20700,6 +20796,9 @@ const DIALS_FROM_REQUEST: &str = "request";
 /// `dials.modelFrom`: a challenger's turn tried a model with too little
 /// record here (`summon_model::challenger`).
 const DIALS_FROM_CHALLENGE: &str = "challenge";
+/// `dials.modelFrom`: the model of the difficulty's row is refused now
+/// (`refusedModels`), and the next harder row's ran in its place.
+const DIALS_FROM_NEXT_ROW: &str = "next-row";
 /// `dials.modelFrom`: no row, no lineup and no answer named a model, so the
 /// agent's own CLI launched with its default; `dials.why.effortRule`: nobody
 /// chose an effort, so none went on the command line (t-74181).
@@ -22172,9 +22271,9 @@ const WORKER_ONE_CHECKOUT_CONTEXT: &str = "Keep one checkout per task: a checkou
 const WORKER_PLAIN_REPORT_CONTEXT: &str = "What you write for a person to read — the summary, a report, a notice — follows the `plain-report` skill. Put the result first, write one fact in a sentence, give every number a unit, and use no codebase metaphors.";
 
 /// The sentence that sends a worker to `zerocode-find` before it reads code
-/// it does not know (t-14869): the file pick seat, called by the agent
-/// itself, in place of the reads a worker spends finding its files — a
-/// note that only mentioned such a tool was used 0 times in 22 (t-14656).
+/// it does not know (t-14869): a search the agent calls itself, in place of
+/// the reads a worker spends finding its files — a note that only mentioned
+/// such a tool was used 0 times in 22 (t-14656).
 fn worker_find_context() -> String {
     format!(
         "Before your first read of code you do not know yet, run `{} <what you are about to change or debug>`: it lists the files most likely involved, each with its first comment line, so you start from them instead of searching.",
@@ -25200,18 +25299,40 @@ fn plan_inner(
                         crate::cli_models::Ids::Preview
                     };
                     row["models"] = crate::cli_models::json(spec.id, models.as_ref(), now_ms, ids);
+                    // The models their provider refuses now, as they were
+                    // launched: a summons that names one is held to it, so
+                    // whoever is about to name one reads it here.
+                    let refused = if seen.is_none_or(|row| row.installed) {
+                        ledger.refused_models(spec.id, now_ms, str::to_string)
+                    } else {
+                        std::collections::BTreeSet::new()
+                    };
+                    if !refused.is_empty() {
+                        row["refusedModels"] = serde_json::json!(refused);
+                    }
                     row
                 })
                 .collect();
             // Whether summonses are being judged now, and why not (t-45961):
-            // the difficulty seat's mode and its last recorded outcome, and
-            // what a summons nobody judged runs instead.
+            // the difficulty seat's mode, whether its answers run, how its
+            // last question ended, and what a summons nobody judged runs
+            // instead. A seat whose answers run, and whose last question was
+            // answered or is still to come, leaves nothing unjudged; an
+            // answer below its act line is told by that summons's own dials.
             let judgment = launcher.summon_judgment().map(|seat| {
+                use crate::jev::{JevMode, door};
+                let last = seat.last_outcome.as_deref();
+                // Whether the seat is off is its mode's to say: the last
+                // question says only what it met then.
+                let off = seat.mode == JevMode::Off.key();
+                let met = last.filter(|word| !off && *word != door::Refused::Off.token());
+                let judged = seat.applies && met.is_none_or(|word| word == door::ANSWERED_OUTCOME);
                 serde_json::json!({
                     "mode": seat.mode,
-                    "lastOutcome": seat.last_outcome,
+                    "applies": seat.applies,
+                    "lastOutcome": last,
                     "lastAtMs": seat.last_at_ms,
-                    "unjudged": unjudged_reason(seat.last_outcome.as_deref()),
+                    "unjudged": (!judged).then(|| unjudged_reason(met)),
                     "unjudgedRuns": crate::summon_difficulty::UNJUDGED_DIFFICULTY,
                 })
             });
@@ -25404,7 +25525,7 @@ fn plan_inner(
                 let assign = match crate::summon_choice::ask(&look, &summon_options) {
                     Some(agent) => crate::summon_assign::AssignAsk {
                         agent: Some(agent),
-                        difficulty: ((effort.is_none() || model.is_none())
+                        difficulty: (model.is_none()
                             && open
                             && summon_options
                                 .iter()
@@ -25466,8 +25587,9 @@ fn plan_inner(
                 model,
                 effort,
             } = pinned;
-            let asks_difficulty =
-                (effort.is_none() || model.is_none()) && open && takes_difficulty(&agent);
+            // The difficulty picks a row, and a row fills an open model only:
+            // a summons that names its model waits on no answer.
+            let asks_difficulty = model.is_none() && open && takes_difficulty(&agent);
             // The agent the gate left is the agent the joined request planned
             // for, or the plan is made again for the one it left.
             let (plan, mut receipts) = match ridden {
@@ -25494,10 +25616,11 @@ fn plan_inner(
             };
             let challenge_turn = plan.challenge_turn();
             let PairPlan {
+                rows_ahead,
                 facts,
                 summonses,
                 asked: model_asked,
-                ..
+                refused,
             } = plan;
             // One request, one wall: a late or broken reply leaves every
             // dial to its default. A summons that left the agent open asked
@@ -25550,6 +25673,7 @@ fn plan_inner(
                         .and_then(|row| {
                             crate::summon_model::challenger(row, &facts.records, summonses)
                         })
+                        .filter(|challenge| !refused.contains(&challenge.model))
                         .cloned();
                     (
                         model_asked.clone(),
@@ -25591,6 +25715,20 @@ fn plan_inner(
                 }
                 _ => None,
             };
+            // A row whose model is refused now gives way to the next harder
+            // row's that is not. Where there is none the row stands.
+            let model_pick = model_pick.or_else(|| {
+                let row = model_turn.as_ref().and(profile.as_ref())?;
+                row.model
+                    .as_ref()
+                    .filter(|model| refused.contains(*model))?;
+                rows_ahead
+                    .iter()
+                    .skip_while(|ahead| ahead.difficulty != row.difficulty)
+                    .filter_map(|ahead| ahead.model.clone())
+                    .find(|model| !refused.contains(model))
+                    .map(|model| (model, None, DIALS_FROM_NEXT_ROW))
+            });
             // What the reply says about the dials the coordinator left open:
             // the difficulty and who chose it, where the model came from, and
             // what else today's lineup offers at that difficulty (t-14437).
@@ -25683,8 +25821,12 @@ fn plan_inner(
                     // was not asked, did not answer, or its answer was only
                     // recorded — the evaluation reads it beside the pair. A
                     // challenger's turn is a pick of its own, and `modelFrom`
-                    // says so; it is not the seat going unasked.
-                    "modelUnjudged": (model.is_none() && model_pick.is_none()).then(|| seat_unjudged(
+                    // says so; it is not the seat going unasked. A harder
+                    // row's model in the place of a refused one is no pick.
+                    "modelUnjudged": (model.is_none() && matches!(
+                        model_pick,
+                        None | Some((_, _, DIALS_FROM_NEXT_ROW))
+                    )).then(|| seat_unjudged(
                         "model",
                         receipts.model.as_ref().and_then(|row| row["outcome"].as_str()),
                     )),
@@ -26017,7 +26159,8 @@ fn plan_inner(
             // pair at the hard difficulty, the row's own model rather than a
             // pick in its place, or the request named that pair whole. With
             // no effort on the row, a summons that merely names its model
-            // ran no row.
+            // ran no row; and a row that names neither dial ran nothing: the
+            // agent's CLI chose.
             let baseline_high = launcher
                 .difficulty_profile(
                     &agent,
@@ -26027,24 +26170,36 @@ fn plan_inner(
                 .ok()
                 .flatten()
                 .is_some_and(|hard| {
+                    let names_a_dial = hard.model.is_some() || hard.effort.is_some();
                     let same_pair = model == hard.model && effort == hard.effort;
                     let row_ran = model_pick.is_none()
                         && profile
                             .as_ref()
                             .is_some_and(|row| row.difficulty == hard.difficulty);
                     let named_whole = model_was_pinned && hard.effort.is_some();
-                    same_pair && (row_ran || named_whole)
+                    names_a_dial && same_pair && (row_ran || named_whole)
                 });
             prepared_worker_start.model_shadow = said.and(model_shadow);
+            let picked_from = model_pick.as_ref().map(|(_, _, from)| *from);
             prepared_worker_start.difficulty_shadow =
                 said.map(|_| crate::summon_difficulty::Shadow {
                     look: difficulty_look,
                     teacher_effort,
                     baseline_high,
                     receipt: difficulty_receipt.map(|mut receipt| {
-                        if model.is_none() && effort_from != DIALS_FROM_PERSON {
-                            // The chosen row supplied neither launch dial.
+                        let supplied = model.is_some() || effort_from == DIALS_FROM_PERSON;
+                        if profile.is_none()
+                            || !supplied
+                            || picked_from == Some(DIALS_FROM_NEXT_ROW)
+                        {
+                            // The answer's row supplied neither launch dial: the
+                            // summons named its model, the row held none, or its
+                            // model gave way to a harder row's.
                             receipt["applied"] = serde_json::json!(false);
+                        }
+                        if picked_from == Some(DIALS_FROM_CHALLENGE) {
+                            // A trial's outcome grades no answer.
+                            receipt[crate::summon_model::CHALLENGE_KEY] = serde_json::json!(true);
                         }
                         receipt
                     }),
@@ -26146,6 +26301,10 @@ fn plan_inner(
                         "model": model,
                         "effort": effort,
                         "dials": dials,
+                        // The agent's models whose provider refuses them now,
+                        // said whichever one runs: a named model and the
+                        // person's row are launched as written.
+                        "refusedModels": (!refused.is_empty()).then_some(&refused),
                         "launchNotice": launch_notice,
                         // The disk's word on a `--worktree` cut: `null` when
                         // it had nothing to say, the arithmetic when live

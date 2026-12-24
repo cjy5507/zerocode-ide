@@ -289,12 +289,13 @@ pub(in crate::session) async fn drive_render_stream(
     live_client: Arc<dyn runtime::AsyncApiClient>,
     input: String,
     images: Vec<(String, String)>,
-    // 배너가 이미 말한 모델 — 이제 이 함수는 쓰지 않는다. 호출부(plain_session)
-    // 를 건드리지 않으려고 자리만 남겨 뒀다.
+    // 세션이 고른 이름. 새 대화에서는 별칭(`anthropic-latest`)이다.
     model: &str,
     sink: RenderSink,
     prompter: Arc<dyn runtime::permission::PermissionPrompter>,
 ) -> Option<Result<runtime::TurnSummary, TurnAborted>> {
+    // 도구와 문맥 기준은 이름에서 모델의 계열과 값을 읽으므로 별칭을 풀어 준다.
+    let model = &api::resolve_model_alias(model);
     rt.tool_executor_mut()
         .tool_registry_mut()
         .context()
@@ -335,7 +336,7 @@ where
     // codex 패인에는 그런 줄이 없다 — 배너가 이미 모델을 말했고, 턴마다
     // 되풀이할 이유도 없다. 렌더러에서 문자열로 숨기는 대신 근원에서 뺀다.
     let raced = {
-        let turn = rt.run_turn_streaming_maybe_deep(input, images, render_tx, prompter);
+        let turn = rt.run_turn_streaming_to_end(input, images, render_tx, prompter);
         let forward = async {
             while let Some(block) = render_rx.recv().await {
                 pending = Some(block);
@@ -472,10 +473,7 @@ pub(crate) mod tests {
             turn_output_tokens,
             auto_compaction: None,
             microcompact: None,
-            deep_verification: None,
             verification_issues: Vec::new(),
-            deep_verifier_parse: None,
-            deep_verifier_model: None,
             budget_exhausted: None,
             unanswered_attempts: None,
         }

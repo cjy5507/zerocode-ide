@@ -1,15 +1,13 @@
 //! The Jev seats asked of the agents in this window's panes: the two tool
 //! guards (t-10916) — what a pane's agent is about to run, ran and read — and
-//! the completion claim and file pick seats (t-11349) — what it says its turn
-//! finished, and which files the person's request needed. Each moment its
-//! hooks carry ([`zerocode_core::hook_guard::moments`]) is put to its seat
-//! with the questions zo asks ([`zerocode_core::jev::tool_guard`],
-//! [`zerocode_core::jev::claim`], [`zerocode_core::jev::file_pick`]), and
-//! hindsight's label on what became of each is filed where zo files its own:
-//! the guards' in the machine's one ledger per seat ([`systemone::ledger_of`]),
-//! the claim and file pick seats' in the ledger zo keeps for the pane's own
-//! folder ([`systemone::project_ledger_of`]) — one series, one judge, one
-//! standing with zo's.
+//! the completion claim seat (t-11349) — what it says its turn finished. Each
+//! moment its hooks carry ([`zerocode_core::hook_guard::moments`]) is put to
+//! its seat with the questions zo asks ([`zerocode_core::jev::tool_guard`],
+//! [`zerocode_core::jev::claim`]), and hindsight's label on what became of
+//! each is filed where zo files its own: the guards' in the machine's one
+//! ledger per seat ([`systemone::ledger_of`]), the claim seat's in the ledger
+//! zo keeps for the pane's own folder ([`systemone::project_ledger_of`]) —
+//! one series, one judge, one standing with zo's.
 //!
 //! # Nothing waits, nothing is decided
 //!
@@ -38,9 +36,8 @@
 //! began the turn. A turn's end settles what its facts settle through the
 //! same entries zo's books hold ([`CommandWaiting::settle_turn`]); a block
 //! is settled by the calls that start after it, once one of them comes back.
-//! A turn's file pick waits on its answer and on the files the turn's edits
-//! wrote, and is settled when the turn ends; a turn's claims wait on their
-//! verdict and on the person's next prompt ([`ClaimWaiting::label`]).
+//! A turn's claims wait on their verdict and on the person's next prompt
+//! ([`ClaimWaiting::label`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -50,14 +47,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use zerocode_core::AgentKind;
-use zerocode_core::file_find::{self, FindAsk};
-use zerocode_core::hook_guard::tally::{self, TurnTally};
 use zerocode_core::hook_guard::{self, Asking, Moment, PANE_SEATS, Sees};
 use zerocode_core::jev::claim::{self, ClaimCheckRow, ClaimWaiting, CodeVerdict, Evidence};
 use zerocode_core::jev::door::{ANSWERED_OUTCOME, Memo};
-use zerocode_core::jev::file_pick::{
-    self, CandidateBatch, FilePickAsk, FilePickCandidate, FilePickRow,
-};
 use zerocode_core::jev::summary::CONTROL;
 use zerocode_core::jev::tool_guard::{
     ASKED_AFTER, ASKED_BEFORE, Asked, CommandGuardRow, CommandWaiting, HostFraming, TextSource,
@@ -65,16 +57,15 @@ use zerocode_core::jev::tool_guard::{
     command_state, confidence_of, shelve, squeezed, task_line_of, text_questions, text_state,
 };
 use zerocode_core::jev::{
-    CLAIM, COMMAND_GUARD, COMMAND_GUARD_FLAG_FLOOR_PERMILLE, FILE_PICK, FILE_PICK_CANDIDATE_CAP,
-    FILE_PICK_HINT_FILE_CAP, JevMode, JevUse, ROUTE_USE_FALLBACK, Run, TOOL_TEXT_GUARD,
-    TOOL_TEXT_INSTRUCTED_FLOOR_PERMILLE, choice, fingerprint_of, memo, noul, task_fingerprint,
+    CLAIM, COMMAND_GUARD, COMMAND_GUARD_FLAG_FLOOR_PERMILLE, JevMode, JevUse, ROUTE_USE_FALLBACK,
+    Run, TOOL_TEXT_GUARD, TOOL_TEXT_INSTRUCTED_FLOOR_PERMILLE, choice, fingerprint_of, memo, noul,
+    task_fingerprint,
 };
 use zerocode_core::transcript::SaidAt;
 
 use crate::systemone::{self, SCHEMA, Wire, request_body};
 
 mod decisions;
-mod project_rules;
 
 /// What the two guards differ in, as this file asks them.
 struct Guard {
@@ -95,11 +86,7 @@ const TEXT: Guard = Guard {
 
 /// The wall one question of `seat`'s waits for its answer — the seat's own.
 fn deadline_of(seat: &JevUse) -> Duration {
-    Duration::from_millis(if seat.id == zerocode_core::jev::PROJECT_RULES.id {
-        zerocode_core::jev::project_rules::REQUEST_DEADLINE_MS
-    } else {
-        seat.apply_deadline_ms.unwrap_or_default()
-    })
+    Duration::from_millis(seat.apply_deadline_ms.unwrap_or_default())
 }
 
 /* ---- which seats are asked ------------------------------------------------------ */
@@ -211,14 +198,6 @@ pub(crate) struct Pane {
     /// The folder the pane works in — the project a command's folder is
     /// judged against, and the name a row files its project under.
     pub worktree: PathBuf,
-    /// Whether the pane is a worker the window summoned, with its dispatch
-    /// open: where a seat that speaks at a turn's start may act first
-    /// (t-14869). The person's own panes are recorded only.
-    pub worker: bool,
-    /// The prompt as the bridge read it for a turn's brief, by fingerprint
-    /// ([`prompt_key`]) — `None` where the event carries no prompt the
-    /// bridge reads.
-    pub prompt_key: Option<String>,
     /// The launch the hook's knock says it belongs to; empty from an older
     /// script. A line a decision earned waits for this launch alone.
     pub launch: String,
@@ -285,42 +264,6 @@ impl ClaimEntry {
     }
 }
 
-/// A turn's file pick, waiting on its answer and on the files its turn's
-/// edits wrote.
-#[derive(Debug)]
-struct PickWaiting {
-    judged: u64,
-    /// The answered request's row, the folder it was asked from — its
-    /// physical path — and the ledger it was filed in.
-    asked: Option<(Value, PathBuf, PathBuf)>,
-    /// The files its turn's edits wrote, once the turn ended.
-    edited: Option<Vec<String>>,
-    /// The calls its turn looked around with before its first edit, once the
-    /// turn ended ([`TurnTally::explore_before_first_edit`]).
-    looked: Option<usize>,
-}
-
-impl PickWaiting {
-    /// Its label, once both halves are in ([`file_pick::label_row`]): the
-    /// edits read under the folder's physical path, or under `handed` — the
-    /// spelling the pane was handed, which an agent may name its files by.
-    fn label(&self, handed: &Path, at: u64) -> Option<Filed> {
-        let ((row, root, ledger), edited) = (self.asked.as_ref()?, self.edited.as_ref()?);
-        let label = file_pick::label_row(
-            row,
-            self.judged,
-            &file_pick::edited_fingerprints(&[root.as_path(), handed], edited),
-            self.looked,
-            at,
-        );
-        Some(Filed {
-            seat: &FILE_PICK,
-            ledger: Some(ledger.clone()),
-            row: serde_json::to_value(label).ok()?,
-        })
-    }
-}
-
 /// What one pane's agent has asked about and done that waits on hindsight.
 #[derive(Debug, Default)]
 struct PaneBook {
@@ -346,31 +289,18 @@ struct PaneBook {
     steps: Vec<Step>,
     /// How a call its payload names no id for is named.
     unnamed: u64,
-    /// The turns the book has seen end: what a turn's claim and file pick
-    /// are named by.
+    /// The turns the book has seen end: what a turn's claim is named by.
     turns: u64,
     /// The turn's finished calls, as a claim may cite them — gathered while
     /// the claim seat is asked, and dropped when the turn ends.
     evidence: Vec<Evidence<String>>,
-    /// The files this session's edits wrote, newest first: the recent-edit
-    /// order a file pick is held against, and a source of its candidates.
-    edited: Vec<String>,
     /// The files this turn's edits wrote.
     turn_edited: Vec<String>,
     /// Turns' claims waiting on their verdict and the person's next prompt.
     claims: Vec<ClaimEntry>,
-    /// Turns' file picks waiting on their answer and their turn's edits.
-    picks: Vec<PickWaiting>,
-    /// The turn's calls, as its ruler counts them (t-14869).
-    tally: TurnTally,
-    /// What the turn's brief waits on, in a summoned worker's pane.
-    briefing: Option<Briefing>,
-    /// The pane as its hooks last said it: what `zerocode-find` asks from.
+    /// The pane as its hooks last said it: whose session a knock for the
+    /// decisions' lines is held against.
     pane: Option<Pane>,
-    /// The picks `zerocode-find` asked this turn.
-    finds: u64,
-    /// Rows of the turns counted and not yet written.
-    counted: Vec<Value>,
     /// The shell calls the person's decisions were asked before this turn,
     /// each by its id when its payload named one and by its command.
     decided_calls: Vec<(Option<String>, String)>,
@@ -382,35 +312,6 @@ struct PaneBook {
     /// without reading a file.
     folder: Option<decisions::KnownFolder>,
 }
-
-/// A turn's file pick as its brief waits on it (t-14869): the prompt the
-/// bridge read, by [`prompt_key`], the pick it asked, when the waiting brief
-/// gives up, and what there is to say.
-#[derive(Debug)]
-struct Briefing {
-    key: String,
-    judged: u64,
-    until: Option<Instant>,
-    said: Said,
-}
-
-/// Where a turn's brief stands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Said {
-    /// The question is out.
-    Asking,
-    /// Its line, offered to the waiting brief.
-    Ready(String),
-    /// The brief took the line.
-    Taken,
-    /// Nothing to say.
-    Nothing,
-}
-
-/// How often a brief and the question it waits on look at each other's
-/// word: a tenth of the pane's median trip from a prompt to its file pick's
-/// answer (96 ms over 102 rows, 2026-09-29).
-const BRIEF_POLL: Duration = Duration::from_millis(10);
 
 /// How the book names a call its payload named none, before its count.
 const UNNAMED: &str = "unnamed-";
@@ -424,8 +325,8 @@ impl PaneBook {
         })
     }
 
-    /// The name the turn under way is asked under — its claim's and its
-    /// file pick's: the book's owner and the turns it has seen end.
+    /// The name the turn under way's claim is asked under: the book's owner
+    /// and the turns it has seen end.
     fn attempt(&self) -> String {
         format!(
             "{:016x}",
@@ -437,7 +338,6 @@ impl PaneBook {
 /// A question to ask off the hook loop.
 #[derive(Debug, Clone)]
 enum Question {
-    ProjectRules(project_rules::Turn),
     /// The person's own decisions at one of their points.
     Decisions(decisions::Asked),
     Command {
@@ -463,14 +363,6 @@ enum Question {
         judged: u64,
         said: SaidAt,
         evidence: Vec<Evidence<String>>,
-    },
-    /// A turn's file pick: the person's request, and the files this
-    /// session's edits wrote before it, newest first.
-    FilePick {
-        judged: u64,
-        attempt: String,
-        request: String,
-        edited: Vec<String>,
     },
 }
 
@@ -535,15 +427,7 @@ fn read_hook(
     else {
         return;
     };
-    let mut moments = hook_guard::moments_parsed(envelope.agent, &event, &payload, asking);
-    // The turn's ruler rides the file pick seat: its label reads the count.
-    if asking.file_pick {
-        moments.extend(
-            tally::tallied_parsed(envelope.agent, &event, &payload)
-                .into_iter()
-                .map(Moment::Tally),
-        );
-    }
+    let moments = hook_guard::moments_parsed(envelope.agent, &event, &payload, asking);
     if moments.is_empty() {
         return;
     }
@@ -565,8 +449,6 @@ fn read_hook(
         agent: envelope.agent,
         session,
         worktree: PathBuf::from(&envelope.worktree_id),
-        worker: summoned(term),
-        prompt_key: zerocode_hookd::turn_prompt(envelope).map(|prompt| prompt_key(&prompt)),
         launch: envelope.launch_token.clone(),
     };
     drop(note_deciding(
@@ -629,7 +511,6 @@ pub(crate) fn note_deciding(
 ) -> Vec<JoinHandle<()>> {
     let mut questions = Vec::new();
     let mut labels: Vec<Filed> = Vec::new();
-    let counted;
     {
         let mut held = guards.lock().unwrap_or_else(PoisonError::into_inner);
         let owner = pane.owner();
@@ -653,10 +534,8 @@ pub(crate) fn note_deciding(
                 &mut labels,
             );
         }
-        counted = std::mem::take(&mut book.counted);
     }
     record_labels(wire, labels, now_ms);
-    record_turns(wire, counted);
     questions
         .into_iter()
         .filter_map(|question| {
@@ -684,50 +563,13 @@ fn file(
 ) {
     match moment {
         Moment::Prompt(words) => {
-            // What the turn before left: its file pick is settled on the
-            // files its edits wrote so far, and the answer before this
-            // prompt is graded by what the person opened it with.
-            settle_picks(book, pane, at, labels);
-            count_turn(book, pane, at);
+            // The answer before this prompt is graded by what the person
+            // opened it with.
             if let Some(failure) = claim::next_person_failed(&words) {
                 grade_claims(book, failure, at, labels);
             }
             book.turn_edited.clear();
             book.evidence.clear();
-            let asks_pick = asking.file_pick && file_pick::is_code_edit_intent(&words);
-            let attempt = book.attempt();
-            let judged = task_fingerprint(&attempt, FILE_PICK.id);
-            book.briefing = pane
-                .prompt_key
-                .clone()
-                .filter(|_| pane.worker)
-                .map(|key| Briefing {
-                    key,
-                    judged,
-                    until: None,
-                    said: if asks_pick {
-                        Said::Asking
-                    } else {
-                        Said::Nothing
-                    },
-                });
-            if asks_pick && !book.picks.iter().any(|pick| pick.judged == judged) {
-                shelve(
-                    &mut book.picks,
-                    PickWaiting {
-                        judged,
-                        asked: None,
-                        edited: None,
-                        looked: None,
-                    },
-                );
-                questions.push(Question::FilePick {
-                    judged,
-                    attempt,
-                    request: words.clone(),
-                    edited: book.edited.clone(),
-                });
-            }
             book.task = task_line_of(&words);
             book.persons = squeezed(&words);
             book.decided_calls.clear();
@@ -743,7 +585,7 @@ fn file(
                     .push((call_id.clone(), tool.clone(), words.clone()));
             }
             for path in paths {
-                note_edit(book, path);
+                shelve(&mut book.turn_edited, path);
             }
         }
         Moment::CommandAbout(call) => {
@@ -926,11 +768,8 @@ fn file(
                 decide_step(book, step, at, labels);
             }
         }
-        Moment::Tally(told) => book.tally.take(told),
         Moment::TurnEnded { stopped, said } => {
             end_turn(book, stopped, at, labels);
-            settle_picks(book, pane, at, labels);
-            count_turn(book, pane, at);
             let edited = std::mem::take(&mut book.turn_edited);
             let evidence = std::mem::take(&mut book.evidence);
             book.decided_calls.clear();
@@ -946,77 +785,31 @@ fn file(
                         .map(Question::Decisions),
                 );
             }
-            if let Some(said) = said {
-                if !stopped && asking.project_rules {
-                    questions.push(Question::ProjectRules(project_rules::Turn {
-                        id: book.attempt(),
-                        at,
-                        task: book.persons.clone(),
-                        edited,
-                        said: said.clone(),
-                        evidence: evidence.clone(),
-                    }));
-                }
-                if asking.claim {
-                    let judged = task_fingerprint(&book.owner, &book.attempt());
-                    shelve(
-                        &mut book.claims,
-                        ClaimEntry {
-                            waiting: ClaimWaiting {
-                                judged,
-                                verdict: None,
-                                failure: None,
-                                confidence: None,
-                                compared: false,
-                            },
-                            ledger: None,
+            if let Some(said) = said
+                && asking.claim
+            {
+                let judged = task_fingerprint(&book.owner, &book.attempt());
+                shelve(
+                    &mut book.claims,
+                    ClaimEntry {
+                        waiting: ClaimWaiting {
+                            judged,
+                            verdict: None,
+                            failure: None,
+                            confidence: None,
+                            compared: false,
                         },
-                    );
-                    questions.push(Question::Claim {
-                        judged,
-                        said,
-                        evidence,
-                    });
-                }
+                        ledger: None,
+                    },
+                );
+                questions.push(Question::Claim {
+                    judged,
+                    said,
+                    evidence,
+                });
             }
             book.turns += 1;
         }
-    }
-}
-
-/// An edit wrote `path`: the turn's, and this session's newest.
-fn note_edit(book: &mut PaneBook, path: String) {
-    book.edited.retain(|held| *held != path);
-    book.edited.insert(0, path.clone());
-    book.edited.truncate(FILE_PICK_CANDIDATE_CAP);
-    shelve(&mut book.turn_edited, path);
-}
-
-/// A turn ended, or the next one began: every file pick still waiting on its
-/// turn's edits has them now, and each whose answer is in is labeled.
-fn settle_picks(book: &mut PaneBook, pane: &Pane, at: u64, labels: &mut Vec<Filed>) {
-    for pick in &mut book.picks {
-        if pick.edited.is_none() {
-            pick.edited = Some(book.turn_edited.clone());
-            pick.looked = book.tally.explore_before_first_edit();
-        }
-    }
-    for pick in extract(&mut book.picks, |pick| {
-        pick.asked.is_some() && pick.edited.is_some()
-    }) {
-        labels.extend(pick.label(&pane.worktree, at));
-    }
-}
-
-/// A turn ended, or the next one began: its ruler's row is kept to be
-/// written, and the next turn is counted from nothing.
-fn count_turn(book: &mut PaneBook, pane: &Pane, at: u64) {
-    let tally = std::mem::take(&mut book.tally);
-    if let Some(row) = tally
-        .row(at, pane.agent.slug(), pane.place())
-        .and_then(|row| serde_json::to_value(row).ok())
-    {
-        book.counted.push(row);
     }
 }
 
@@ -1169,20 +962,6 @@ fn record_labels(wire: &Wire, labels: Vec<Filed>, now_ms: i64) {
     }));
 }
 
-/// Write the turns counted, off the hook loop, in the ledger beside the
-/// seats' ([`tally::PANE_TURNS_LEDGER`]).
-fn record_turns(wire: &Wire, rows: Vec<Value>) {
-    let Some(ledger) = rows
-        .first()
-        .and_then(|_| systemone::requests_file(wire, tally::PANE_TURNS_LEDGER))
-    else {
-        return;
-    };
-    drop(std::thread::spawn(move || {
-        systemone::append_rows(&ledger, &rows);
-    }));
-}
-
 /* ---- the turn's brief (t-14869) --------------------------------------------------- */
 
 /// One voice in a turn's brief (t-24298): what it has to tell the agent in
@@ -1192,13 +971,10 @@ fn record_turns(wire: &Wire, rows: Vec<Value>) {
 pub(crate) type BriefContributor = fn(&zerocode_hookd::TurnBriefAsk, usize) -> Option<String>;
 
 /// The voices a turn's brief is made of, in the order the agent reads them:
-/// the person's selection first, then likely files and project-rule advice.
-const BRIEF_CONTRIBUTORS: &[BriefContributor] = &[
-    crate::tree_selection::brief_line,
-    file_pick_line,
-    project_rules::brief_line,
-    decisions::brief_line,
-];
+/// the person's selection first, then the lines the person's decisions
+/// earned.
+const BRIEF_CONTRIBUTORS: &[BriefContributor] =
+    &[crate::tree_selection::brief_line, decisions::brief_line];
 
 /// What separates two voices in a brief: a blank line, the way the bridge
 /// itself sets the vault's block apart from the contract.
@@ -1268,23 +1044,6 @@ pub(crate) fn compose_brief(
     (!brief.is_empty()).then_some(brief)
 }
 
-/// The file pick seat's voice: its likely files, while it acts for a
-/// summoned worker's pane, when they fit the room it is handed.
-fn file_pick_line(ask: &zerocode_hookd::TurnBriefAsk, room: usize) -> Option<String> {
-    if !STANDING.asking().file_pick {
-        return None;
-    }
-    let term = crate::hooks::term_of_pane_key(&ask.pane_key)?;
-    brief_for(
-        &GUARDS,
-        &Wire::of_this_machine(),
-        term,
-        summoned(term),
-        ask,
-        room,
-    )
-}
-
 /// The window's answer to a turn's brief, installed on the bridge.
 pub(crate) struct PaneBrief;
 
@@ -1296,14 +1055,6 @@ impl zerocode_hookd::TurnBrief for PaneBrief {
             zerocode_hookd::TURN_BRIEF_CHAR_CAP,
         )
     }
-
-    fn needs_receipt(&self, text: &str) -> bool {
-        zerocode_core::jev::project_rules::window_receipt(text).is_some()
-    }
-
-    fn delivered(&self, ask: &zerocode_hookd::TurnBriefAsk, text: &str) -> std::io::Result<()> {
-        project_rules::delivered(ask, text)
-    }
 }
 
 /// The window's answer to an agent's tool boundary, installed on the bridge:
@@ -1314,131 +1065,6 @@ impl zerocode_hookd::BoundaryLines for PaneBoundaryLines {
     fn take(&self, pane_key: &str, launch_token: &str) -> Option<String> {
         decisions::take_for_the_tool_boundary(pane_key, launch_token)
     }
-}
-
-/// Whether `term`'s pane holds a worker the window summoned, its dispatch
-/// still open — read off the board's snapshot of the ledger, which takes no
-/// lock the ledger's actor holds and reads no file.
-fn summoned(term: u32) -> bool {
-    crate::orchestration::ledger_states_by_term()
-        .get(&term)
-        .is_some_and(|seated| seated.work_ended_ms.is_none())
-}
-
-/// The name a prompt goes by between the bridge and the books: the
-/// fingerprint of the words the bridge read for a turn's brief
-/// ([`zerocode_hookd::turn_prompt`]), which
-/// both read off the same envelope.
-pub(crate) fn prompt_key(prompt: &str) -> String {
-    fingerprint_of(prompt)
-}
-
-/// What a turn's start says of the file pick seat in `term`'s pane: the
-/// likely files its one question selected, while the seat acts for a
-/// summoned worker's pane (`worker`) — waited for within the ask's wall and
-/// the seat's own, whichever is shorter. Nothing for the person's panes, a
-/// seat that records, an answer that abstained, came late or was refused.
-pub(crate) fn brief_for(
-    guards: &'static Mutex<Guards>,
-    wire: &Wire,
-    term: u32,
-    worker: bool,
-    ask: &zerocode_hookd::TurnBriefAsk,
-    room: usize,
-) -> Option<String> {
-    if !worker {
-        return None;
-    }
-    let wall = ask.wall.min(deadline_of(&FILE_PICK));
-    let until = Instant::now() + wall;
-    let root = Path::new(&ask.worktree);
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    if !systemone::applies_in_project(wire, &FILE_PICK, &root) {
-        return None;
-    }
-    let key = prompt_key(&ask.prompt);
-    loop {
-        {
-            let mut held = guards.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(briefing) = held
-                .panes
-                .get_mut(&term)
-                .and_then(|book| book.briefing.as_mut())
-                .filter(|briefing| briefing.key == key)
-            {
-                briefing.until.get_or_insert(until);
-                match &briefing.said {
-                    // A pick that does not fit the room the voices before it
-                    // left is not said — and is not recorded as said.
-                    Said::Ready(line) if line.chars().count() > room => {
-                        briefing.said = Said::Nothing;
-                        return None;
-                    }
-                    Said::Ready(line) => {
-                        let line = line.clone();
-                        briefing.said = Said::Taken;
-                        return Some(line);
-                    }
-                    Said::Taken | Said::Nothing => return None,
-                    Said::Asking => {}
-                }
-            }
-        }
-        if Instant::now() >= until {
-            return None;
-        }
-        std::thread::sleep(BRIEF_POLL);
-    }
-}
-
-/// Offer `line` — the turn's file pick, in the seat's words — to the brief
-/// waiting on the pick `judged` names in `pane`, and say whether it took it
-/// before giving up. Nothing to offer, or no brief waiting by the time the
-/// answer is in, and nothing is said.
-fn offer_brief(
-    guards: &'static Mutex<Guards>,
-    pane: &Pane,
-    judged: u64,
-    line: Option<String>,
-) -> bool {
-    let until = {
-        let mut held = guards.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(briefing) = briefing_of(&mut held, pane.term, judged) else {
-            return false;
-        };
-        match (line, briefing.until) {
-            (Some(line), Some(until)) if briefing.said == Said::Asking => {
-                briefing.said = Said::Ready(line);
-                until
-            }
-            _ => {
-                briefing.said = Said::Nothing;
-                return false;
-            }
-        }
-    };
-    loop {
-        std::thread::sleep(BRIEF_POLL);
-        let mut held = guards.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(briefing) = briefing_of(&mut held, pane.term, judged) else {
-            return false;
-        };
-        if briefing.said == Said::Taken {
-            return true;
-        }
-        if Instant::now() >= until {
-            briefing.said = Said::Nothing;
-            return false;
-        }
-    }
-}
-
-/// The briefing of `term`'s pane that waits on the pick `judged` names.
-fn briefing_of(held: &mut Guards, term: u32, judged: u64) -> Option<&mut Briefing> {
-    held.panes
-        .get_mut(&term)
-        .and_then(|book| book.briefing.as_mut())
-        .filter(|briefing| briefing.judged == judged)
 }
 
 /* ---- the questions --------------------------------------------------------------- */
@@ -1458,7 +1084,6 @@ fn ask(
         .map(|session| wire.for_origin(&format!("{}/session", pane.agent.slug()), session));
     let wire = scoped.as_ref().unwrap_or(wire);
     match question {
-        Question::ProjectRules(turn) => project_rules::check(wire, pane, &turn),
         // The decisions' requests carry no seat's review origin: they ride
         // the wire zo's decisions ride.
         Question::Decisions(asked) => decisions::ask(guards, unscoped, pane, decided, asked),
@@ -1467,12 +1092,6 @@ fn ask(
             said,
             evidence,
         } => ask_claim(guards, wire, pane, judged, said, &evidence),
-        Question::FilePick {
-            judged,
-            attempt,
-            request,
-            edited,
-        } => ask_file_pick(guards, wire, pane, judged, attempt, request, &edited),
         guarded => ask_guard(guards, wire, pane, guarded),
     }
 }
@@ -1484,10 +1103,7 @@ fn ask_guard(guards: &'static Mutex<Guards>, wire: &Wire, pane: &Pane, question:
     let (guard, judged) = match &question {
         Question::Command { judged, .. } => (&COMMAND, *judged),
         Question::Text { judged, .. } => (&TEXT, *judged),
-        Question::Claim { .. }
-        | Question::FilePick { .. }
-        | Question::ProjectRules(_)
-        | Question::Decisions(_) => return,
+        Question::Claim { .. } | Question::Decisions(_) => return,
     };
     let (mode, _) = systemone::standing_in(wire, guard.seat, Run::Fresh);
     let Some(ledger) = systemone::ledger_of(wire, guard.seat).filter(|_| mode.asks()) else {
@@ -1584,10 +1200,7 @@ fn ask_guard(guards: &'static Mutex<Guards>, wire: &Wire, pane: &Pane, question:
                 rubric,
             )
         }
-        Question::Claim { .. }
-        | Question::FilePick { .. }
-        | Question::ProjectRules(_)
-        | Question::Decisions(_) => return,
+        Question::Claim { .. } | Question::Decisions(_) => return,
     };
     if let Some(mut row) = row {
         systemone::stamp_route(&mut row, route.as_deref());
@@ -1708,326 +1321,6 @@ fn ask_claim(
     );
 }
 
-/// Ask a turn's file pick: the files the window's own search finds for the
-/// request's words, beside the files this session's edits wrote, put to the
-/// seat in one batch ([`file_pick::questions`]), and file what came of it —
-/// the row in the ledger zo keeps for the pane's folder, and, when it was
-/// answered, the request its turn's edits will grade. In a summoned worker's
-/// pane, while the seat acts for its project, the files it selected are
-/// offered to the turn's brief.
-fn ask_file_pick(
-    guards: &'static Mutex<Guards>,
-    wire: &Wire,
-    pane: &Pane,
-    judged: u64,
-    attempt: String,
-    request: String,
-    edited: &[String],
-) {
-    let mode = FILE_PICK.mode_in_run(&wire.settings_root(), Run::Fresh);
-    let root = pane.root();
-    let Some(ledger) =
-        systemone::project_ledger_of(wire, &FILE_PICK, &root).filter(|_| mode.asks())
-    else {
-        offer_brief(guards, pane, judged, None);
-        settle_pick(guards, wire, pane, judged, None);
-        return;
-    };
-    let (batch, candidate_elapsed_ms) = candidates(&root, &request, edited);
-    let (mut row, selected, rubric) = put_pick(
-        wire,
-        pane,
-        mode,
-        &PickAsk {
-            judged,
-            attempt,
-            request,
-            batch: &batch,
-            candidate_elapsed_ms,
-        },
-    );
-    // Said at the turn's start only in a summoned worker's pane, while the
-    // seat acts for its project, and only when the brief took it in time.
-    let acting = pane.worker && systemone::applies_in_project(wire, &FILE_PICK, &root);
-    let line = selected
-        .filter(|_| acting)
-        .and_then(|selected| file_pick::hint(&selected))
-        .map(|hint| hint.text);
-    row.applied = offer_brief(guards, pane, judged, line);
-    row.noted = row.applied;
-    file_pick_row(guards, wire, pane, judged, &row, (root, ledger, rubric));
-}
-
-/// A pick to put to the seat: its name and turn, the words, and the
-/// candidates found for them.
-struct PickAsk<'a> {
-    judged: u64,
-    attempt: String,
-    request: String,
-    batch: &'a CandidateBatch,
-    candidate_elapsed_ms: u64,
-}
-
-/// The candidates for `request` in `root` — the window's own search for its
-/// words beside the files `edited` (this session's, newest first) that are
-/// still there — and how long finding them took.
-fn candidates(root: &Path, request: &str, edited: &[String]) -> (CandidateBatch, u64) {
-    let began = Instant::now();
-    let search = searched(root, &file_pick::search_terms(request));
-    let recent: Vec<String> = edited
-        .iter()
-        .filter_map(|path| file_pick::workspace_relative_path(root, Path::new(path)))
-        .filter(|path| root.join(path).is_file())
-        .collect();
-    let batch = CandidateBatch {
-        files: file_pick::interleave(root, &[&search, &recent]),
-        recent_paths: recent,
-        search_candidates: search.len(),
-        graph_candidates: 0,
-    };
-    (
-        batch,
-        u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
-    )
-}
-
-/// Put one pick to the seat, as `mode` reads it: its row, not yet written,
-/// and — when the reply read — the files it selected, most likely first.
-fn put_pick(
-    wire: &Wire,
-    pane: &Pane,
-    mode: JevMode,
-    ask: &PickAsk<'_>,
-) -> (FilePickRow, Option<Vec<String>>, Option<u32>) {
-    let scoped = pane
-        .session
-        .as_deref()
-        .map(|session| wire.for_origin(&format!("{}/session", pane.agent.slug()), session));
-    let wire = scoped.as_ref().unwrap_or(wire);
-    let batch = ask.batch;
-    let asked = FilePickAsk {
-        attempt: ask.attempt.clone(),
-        session_id: pane.owner(),
-        request: ask.request.clone(),
-    };
-    let mut row = FilePickRow::of_batch(
-        u64::try_from(crate::usage_runtime::epoch_ms_now()).unwrap_or_default(),
-        &asked,
-        batch,
-        ask.candidate_elapsed_ms,
-    );
-    row.judged = ask.judged;
-    row.from = pane.asker();
-    row.pane = pane.place();
-    let questions = file_pick::questions(&batch.files, noul::question);
-    let (trip, answered) = put(
-        wire,
-        &FILE_PICK,
-        &pane.root(),
-        file_pick::state(&asked.request, &batch.files),
-        &questions,
-        |answers| {
-            file_pick::read_answers_naming(&batch.files, answers)
-                .map(|readings| (answers.clone(), readings))
-                .map_err(|(question, refusal)| format!("{question}: {}", refusal.token()))
-        },
-    );
-    row.outcome = trip.outcome;
-    row.elapsed_ms = trip.elapsed_ms;
-    row.requests = trip.requests;
-    row.redacted_lines = trip.redacted_lines;
-    row.model = trip.model;
-    row.input_tokens = trip.input_tokens;
-    row.output_tokens = trip.output_tokens;
-    row.cached = trip.cached;
-    row.rejected = trip.rejected;
-    let selected = answered.map(|(value, readings)| {
-        row.answers = Some(file_pick::probabilities(readings));
-        row.ranked_paths = file_pick::rank_candidates(&batch.files, &value)
-            .iter()
-            .map(|path| fingerprint_of(path))
-            .collect();
-        let selected = file_pick::select_candidates(&batch.files, &value);
-        row.selected_paths = selected.iter().map(|path| fingerprint_of(path)).collect();
-        row.route_use = mode.key().to_string();
-        selected
-    });
-    (row, selected, trip.decision_rubric)
-}
-
-/// Write a pick's row in the pane's project ledger (`at`: the folder it was
-/// asked from and the ledger), and hand the book what came of it: an
-/// answered pick waits on its turn's edits for its label.
-fn file_pick_row(
-    guards: &'static Mutex<Guards>,
-    wire: &Wire,
-    pane: &Pane,
-    judged: u64,
-    row: &FilePickRow,
-    at: (PathBuf, PathBuf, Option<u32>),
-) {
-    let Ok(mut value) = serde_json::to_value(row) else {
-        settle_pick(guards, wire, pane, judged, None);
-        return;
-    };
-    let (root, ledger, rubric) = at;
-    systemone::stamp_decision_rubric(&mut value, rubric);
-    systemone::record_rows(
-        &FILE_PICK,
-        &ledger,
-        std::slice::from_ref(&value),
-        crate::usage_runtime::epoch_ms_now(),
-    );
-    let answered = (row.outcome == ANSWERED_OUTCOME).then_some((value, root, ledger));
-    settle_pick(guards, wire, pane, judged, answered);
-}
-
-/* ---- zerocode-find (t-14869) ------------------------------------------------------ */
-
-/// The window's answer to `zerocode-find`.
-pub(crate) struct PaneFind;
-
-impl zerocode_hookd::FileFind for PaneFind {
-    fn find(&self, ask: FindAsk) -> Result<String, String> {
-        find_in(&GUARDS, &Wire::of_this_machine(), &ask)
-    }
-}
-
-/// Answer one `zerocode-find` from `ask`'s pane (t-14869): the candidates a
-/// turn's start would find for its words, listed in today's order — or, in a
-/// summoned worker's pane while the seat acts for its project, the ones the
-/// seat selected. While the seat asks, the pick is put to it as a turn's is
-/// and its row names the agent and the moment ([`file_find::ASKED`]); a pick
-/// that does not act is asked beside the answer, never before it. The pick
-/// waits on its turn's edits for its label.
-///
-/// # Errors
-/// When neither the pane nor the shell says which folder to look in.
-pub(crate) fn find_in(
-    guards: &'static Mutex<Guards>,
-    wire: &Wire,
-    ask: &FindAsk,
-) -> Result<String, String> {
-    let term = ask.pane.as_deref().and_then(crate::hooks::term_of_pane_key);
-    let held_pane = {
-        let held = guards.lock().unwrap_or_else(PoisonError::into_inner);
-        term.and_then(|term| held.panes.get(&term))
-            .and_then(|book| Some((book.pane.clone()?, book.edited.clone())))
-    };
-    let root = match (&held_pane, &ask.cwd) {
-        (Some((pane, _)), _) => pane.root(),
-        (None, Some(cwd)) => Path::new(cwd)
-            .canonicalize()
-            .map_err(|error| error.to_string())?,
-        (None, None) => return Err(file_find::USAGE.to_string()),
-    };
-    let edited = held_pane
-        .as_ref()
-        .map(|(_, edited)| edited.clone())
-        .unwrap_or_default();
-    let (batch, candidate_elapsed_ms) = candidates(&root, &ask.request, &edited);
-    let today: Vec<FilePickCandidate> = batch
-        .files
-        .iter()
-        .take(FILE_PICK_HINT_FILE_CAP)
-        .cloned()
-        .collect();
-    let mode = FILE_PICK.mode_in_run(&wire.settings_root(), Run::Fresh);
-    let Some((pane, ledger)) = held_pane.map(|(pane, _)| pane).and_then(|pane| {
-        let ledger = systemone::project_ledger_of(wire, &FILE_PICK, &root)
-            .filter(|_| mode.asks() && !batch.files.is_empty())?;
-        Some((pane, ledger))
-    }) else {
-        return Ok(file_find::listing(&today));
-    };
-    let Some((judged, attempt)) = shelve_find(guards, &pane) else {
-        return Ok(file_find::listing(&today));
-    };
-    let acting = pane.worker && systemone::applies_in_project(wire, &FILE_PICK, &root);
-    let pick = PickAsk {
-        judged,
-        attempt,
-        request: ask.request.clone(),
-        batch: &batch,
-        candidate_elapsed_ms,
-    };
-    if !acting {
-        let wire = wire.clone();
-        let files = batch.clone();
-        let request = pick.request.clone();
-        let attempt = pick.attempt.clone();
-        drop(
-            std::thread::Builder::new()
-                .name("jev-file-find".to_string())
-                .spawn(move || {
-                    let pick = PickAsk {
-                        judged,
-                        attempt,
-                        request,
-                        batch: &files,
-                        candidate_elapsed_ms,
-                    };
-                    let (mut row, _, rubric) = put_pick(&wire, &pane, mode, &pick);
-                    row.moment = Some(file_find::ASKED.to_string());
-                    file_pick_row(guards, &wire, &pane, judged, &row, (root, ledger, rubric));
-                }),
-        );
-        return Ok(file_find::listing(&today));
-    }
-    let (mut row, selected, rubric) = put_pick(wire, &pane, mode, &pick);
-    row.moment = Some(file_find::ASKED.to_string());
-    let chosen: Vec<FilePickCandidate> = selected
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|path| batch.files.iter().find(|file| file.path == *path).cloned())
-        .collect();
-    row.applied = !chosen.is_empty();
-    row.noted = row.applied;
-    file_pick_row(guards, wire, &pane, judged, &row, (root, ledger, rubric));
-    Ok(file_find::listing(if chosen.is_empty() {
-        &today
-    } else {
-        &chosen
-    }))
-}
-
-/// Shelve a pick asked by `zerocode-find` in `pane`'s book, named apart from
-/// its turn's own pick and from every other asked in the turn, to wait on
-/// the turn's edits: its name and its turn's.
-fn shelve_find(guards: &'static Mutex<Guards>, pane: &Pane) -> Option<(u64, String)> {
-    let mut held = guards.lock().unwrap_or_else(PoisonError::into_inner);
-    let book = held.panes.get_mut(&pane.term)?;
-    book.finds += 1;
-    let attempt = book.attempt();
-    let judged = task_fingerprint(
-        &format!("{attempt}{}{}", file_find::ASKED, book.finds),
-        FILE_PICK.id,
-    );
-    shelve(
-        &mut book.picks,
-        PickWaiting {
-            judged,
-            asked: None,
-            edited: None,
-            looked: None,
-        },
-    );
-    Some((judged, attempt))
-}
-
-/// The files the window's own project search finds for `terms` in `root` —
-/// each file that names a term, the ones that name more of them first
-/// ([`crate::project_search::files_naming`]), at most the seat's candidate
-/// cap; under the search's own deadline (`ExplorerPolicy`).
-fn searched(root: &Path, terms: &[String]) -> Vec<String> {
-    crate::project_search::files_naming(
-        root,
-        terms,
-        FILE_PICK_CANDIDATE_CAP,
-        &crate::explorer_policy::ExplorerPolicy::default(),
-    )
-}
-
 /// What one request's trip through the door came to — the facts every row
 /// the window writes for a pane carries, whatever its seat.
 #[derive(Debug, Default)]
@@ -2039,7 +1332,6 @@ struct Trip {
     redacted_lines: u32,
     model: Option<String>,
     input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
     request_bytes: Option<usize>,
     cached: bool,
     rejected: Option<String>,
@@ -2091,7 +1383,6 @@ fn put<R>(
         request_bytes: (answered.request_bytes > 0).then_some(answered.request_bytes),
         cached,
         input_tokens: answered.spent.input_tokens,
-        output_tokens: answered.spent.output_tokens,
         route: answered.spent.route.clone(),
         ..Trip::default()
     };
@@ -2260,40 +1551,6 @@ fn settle_claim(
             let at = u64::try_from(crate::usage_runtime::epoch_ms_now()).unwrap_or_default();
             let entry = book.claims.remove(at_entry);
             labels.extend(entry.label(at));
-        }
-    }
-    record_labels(wire, labels, crate::usage_runtime::epoch_ms_now());
-}
-
-/// The file pick `judged` names came back `answered` — its row, the folder
-/// it was asked from and the ledger it went to — or unanswered, which takes
-/// it out of the book: only an answered request is graded. Labeled now when
-/// its turn's edits are already in.
-fn settle_pick(
-    guards: &'static Mutex<Guards>,
-    wire: &Wire,
-    pane: &Pane,
-    judged: u64,
-    answered: Option<(Value, PathBuf, PathBuf)>,
-) {
-    let mut labels = Vec::new();
-    {
-        let mut held = guards.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(book) = held.panes.get_mut(&pane.term) else {
-            return;
-        };
-        let Some(at_entry) = book.picks.iter().position(|pick| pick.judged == judged) else {
-            return;
-        };
-        if answered.is_none() {
-            book.picks.remove(at_entry);
-            return;
-        }
-        book.picks[at_entry].asked = answered;
-        if book.picks[at_entry].edited.is_some() {
-            let at = u64::try_from(crate::usage_runtime::epoch_ms_now()).unwrap_or_default();
-            let pick = book.picks.remove(at_entry);
-            labels.extend(pick.label(&pane.worktree, at));
         }
     }
     record_labels(wire, labels, crate::usage_runtime::epoch_ms_now());

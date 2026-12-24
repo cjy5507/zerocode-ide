@@ -1,8 +1,6 @@
-//! What a turn READ, as the seats' hindsight labels read it: the one place
-//! a tool call is turned into the path it opened, so the recall seat (which
-//! asks whether the note it put first was read) and the compaction seat
-//! (which asks whether a dropped block's file was read again) cannot answer
-//! the same question two ways.
+//! What a turn READ, as the recall seat's hindsight label reads it: the path
+//! a tool call opened, so the label can say whether the note the seat put
+//! first was read.
 
 /// Only the dedicated reader, or a shell command the existing dispatcher
 /// proves equivalent to it, witnesses a read. An edit or a path substring

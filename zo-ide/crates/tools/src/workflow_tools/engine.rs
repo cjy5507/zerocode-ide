@@ -225,8 +225,8 @@ pub(crate) struct RunOptions<'a> {
     /// when the spec sets `isolation:"worktree"`; `None` (or an absent provider
     /// under that isolation) runs without isolation and the engine notes it.
     pub worktree: Option<&'a dyn WorktreeProvider>,
-    /// Live-progress sink. When set, the engine emits a topology event at every
-    /// phase / round / spawn boundary so the TUI can draw a live workflow tree.
+    /// Progress sink. When set, the engine emits a topology event at every
+    /// phase / round / spawn boundary, which the run's log keeps.
     /// `None` (the default) makes every emit a no-op — offline tests and the
     /// resume path pay nothing.
     pub progress: Option<&'a dyn ProgressSink>,

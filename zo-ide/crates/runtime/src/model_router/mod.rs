@@ -12,11 +12,8 @@ mod calibration;
 mod completion;
 mod decision;
 mod inventory;
-mod learned;
 mod outcome;
-mod plan;
 mod policy;
-mod probe;
 mod selector;
 mod target;
 mod tiering;
@@ -26,15 +23,9 @@ mod tests;
 
 pub use attempt::{spawn_attempt_key, turn_attempt_key};
 pub use inventory::{
-    ListPrice, ModelDescriptor, ModelInventory, ModelSource, UsableModelInventory, MICRO_USD_PER_USD, RELEASE_RANKS_PER_MAJOR,
+    ListPrice, ModelDescriptor, ModelInventory, UsableModelInventory, MICRO_USD_PER_USD, RELEASE_RANKS_PER_MAJOR,
 };
 pub use tiering::{classify_model_tiers, stronger_by_class_or_price, ImplRung, ModelBand, ModelTierAssignment};
-pub use plan::{
-    choose_plan, plan_candidates, plan_evidence_from_records, score_plan,
-    CacheState as PlanCacheState, ChoiceReason,
-    CostBreakdown, CostTerm, ModelOption, ModelPrice, PlanCandidate, PlanChoice, PlanCohort, PlanContext,
-    PlanEstimate, PlanEvidence, PlanEvidenceRecords, PlanPriors, ScoredPlan, SwitchTrigger, VerifyMode,
-};
 pub use accuracy::{
     orchestration_accuracy, read_orchestration_accuracy, AccuracyReport, ACCURACY_MIN_DECISIVE,
 };
@@ -43,43 +34,32 @@ pub use agent_route::{
 };
 pub use completion::{completion_ceiling_for, completion_loop_step, CompletionStep};
 pub use decision::{
-    axis_metrics, decision_questions, decision_request, judged_axes, routing_questions, routing_request,
-    routing_state, validate_decision, validate_routing, LevelReading, OptionReading, RoutingFacts,
-    RoutingReading,
-    AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict,
-    CALIBRATION_BINS, PROBABILITY_SUM_TOLERANCE,
+    validate_decision, AxisReading, DecisionRejection, DecisionVerdict, RubricAxis, COMPLEXITY_AXIS,
+    INTENT_AXIS, RISK_AXIS,
 };
-pub use learned::{learned_rate, LearnedSpecialtyEntry, LearnedSpecialtyHint};
 pub use outcome::{
-    is_terminal_outcome_status, read_route_outcomes, read_route_outcomes_since,
-    record_route_outcome, resolve_verdict_basis, route_outcome_log_path,
+    is_terminal_outcome_status, read_route_outcomes,
+    record_route_outcome, route_outcome_log_path,
     summarize_decisions_by_kind, summarize_route_outcomes,
     summarize_route_outcomes_with_canonicalizer, verify_metrics, weakest_decision_kind,
-    weighted_feedback_hint_for_route_key, DecisionKind, DecisionOutcomeStat, PlanShape,
+    weighted_feedback_hint_for_route_key, DecisionKind, DecisionOutcomeStat,
     RouteOutcomeBucket, RouteOutcomeRecord, RouteOutcomeSummary, VerdictBasis, VerdictSubject,
-    VerifyMetrics, RouteTaxCall, CONFIDENT_DECISIVE_SAMPLES, ROUTE_TAX_ROUTE_KEY,
-    OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED, SEAT_SAMPLE_SOURCE,
+    VerifyMetrics, CONFIDENT_DECISIVE_SAMPLES,
+    OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED,
 };
 pub use policy::{
-    deep_tier_model_matches, default_deep_tier_models, default_difficulty_tier, dynamic_deep_tier_models,
+    default_difficulty_tier, dynamic_deep_tier_models,
     escalate_complexity, exploration_slot_for_route,
-    implementation_escalation_allowed, implementation_route_model_allowed, is_deep_tier_model, is_reserved_orchestrator_model,
+    implementation_escalation_allowed, implementation_route_model_allowed, is_reserved_orchestrator_model,
     recommended_effort_for,
-    route_model, route_model_fallback_candidates, EffortCeiling, FreshnessPolicy, LaneRouteMetadata, ModelCapability, ModelStatus,
-    ModelTier, RouteAudit, RouteAutoClassifierMode, RouteConfidence, RouteContextNeed,
-    RouteDecision, RouteDecisionSource, RouteDiversityNeed, RouteFeedbackHint,
-    RouteOutputNeed, RoutePolicyContext, RouteRequest, RouterMode, RouteShapeKind,
-    RouteSignalSource, RouteTaskComplexity, RouteTaskKind, RouteTaskRisk, RouteToolNeed,
-    RouteVerificationNeed, SmartPolicy, TiersProvenance, REPOSITORY_PIN_NOT_APPLIED,
+    route_model, route_model_fallback_candidates, EffortCeiling, FreshnessPolicy, ModelCapability, ModelStatus,
+    ModelTier, RouteAudit, RouteContextNeed,
+    RouteDecision, RouteDecisionSource, RouteFeedbackHint,
+    RoutePolicyContext, RouteRequest, RouteTaskComplexity, RouteTaskRisk, RouteToolNeed,
+    RouteVerificationNeed, SmartPolicy, TiersProvenance,
 };
 pub use calibration::{
     ComplexityCalibration, CALIBRATION_FAILURE_SHARE, CALIBRATION_MIN_SAMPLES,
-};
-pub use probe::{
-    fuse_probe_assessment, parse_probe_response, probe_prompt, rubric_task_text, rubric_task_whole,
-    ProbeAssessment, ProbeFusion, ProbeFusionEffect, RouteAssessmentProvenance, RouteTaskIntent, RubricAxis,
-    COMPLEXITY_AXIS, CONFIDENCE_AXIS, DECISION_RUBRIC_VERSION, INTENT_AXIS, RISK_AXIS,
-    ROUTING_RUBRIC, RUBRIC_TASK_CHAR_CAP,
 };
 pub use selector::{RoleOverride, RoleSelector};
 pub use target::{

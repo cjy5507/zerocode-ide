@@ -30,8 +30,9 @@
 //!   row says which release it was ([`Row::written_superseded`]). A summons
 //!   that names its own `--model` runs it as named.
 //! - A model without a band is offered only at the lowest difficulty: nothing
-//!   says it can carry more. A folded model — unlisted, or an older release
-//!   of its own line — is nobody's choice.
+//!   says it can carry more. A model of the person's own connections is
+//!   offered at none and runs where they write it. A folded model — unlisted,
+//!   or an older release of its own line — is nobody's choice.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -152,10 +153,12 @@ impl LiveModel {
 
     /// The difficulties this model is offered at: its rungs; the top band
     /// (which plans and verifies) and a second band without a rung at the
-    /// highest; anything else — no band at all included — at the lowest.
+    /// highest; anything else — no band at all included — at the lowest. A
+    /// model of the person's own connections at none: the list says nothing of
+    /// what it can do (one may only read pictures) or what it costs.
     #[must_use]
     pub fn difficulties(&self) -> BTreeSet<&'static str> {
-        if self.folded() {
+        if self.folded() || self.connection {
             return BTreeSet::new();
         }
         let mut at: BTreeSet<&'static str> =
@@ -603,7 +606,7 @@ pub enum Source {
     Person,
     /// Today's lineup, by the model's rung.
     Lineup,
-    /// The CLI selects its own model when the row only supplies an effort.
+    /// The CLI selects its own model: the row names none.
     CliDefault,
     /// The agent's own default: nobody wrote this row, and the agent's
     /// catalog row names the model a summons that names nothing runs
@@ -670,6 +673,7 @@ pub struct Row {
     /// stands, and this says where the model would bring it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort_clamped: Option<Clamp>,
+    /// What else the lineup offers here, for a challenger's turn to try.
     pub candidates: Vec<Candidate>,
     /// What runs here once the person's row is cleared — the agent's own
     /// default ([`Source::Agent`]), else the lineup's pair; `None` when there
@@ -754,7 +758,10 @@ fn effort_on(model: Option<&LiveModel>, wanted: String) -> (String, Option<Clamp
 
 /// Every difficulty `agent` has a row at, read against today's lineup — and
 /// with no lineup read, only the rows the person wrote and the agent's own
-/// default: no model of ours stands in for the list (t-125871).
+/// default: no model of ours stands in for the list (t-125871). A lineup
+/// that holds a model and offers none at a difficulty still has that row,
+/// which names no model, so the person has a cell to write one in; one of
+/// folded models alone (zo holds no login for the provider) has none.
 ///
 /// # Errors
 /// A person's row that cannot launch ([`super::written_launchable`]).
@@ -861,6 +868,9 @@ fn build(
             }
             None => match auto.clone() {
                 Some(auto) => auto,
+                None if lineup.is_some_and(|held| held.models.iter().any(|m| !m.folded())) => {
+                    written_pick(&Written::default(), None, lineup)
+                }
                 None => continue,
             },
         };
@@ -1708,18 +1718,9 @@ mod tests {
         let today = lineup(&[old, gone]);
         let rows = read(&Value::Null, Some(&today), None);
         assert!(
-            rows.iter()
-                .all(|row| row.model.as_deref() != Some("model-old")),
-            "a superseded model is nobody's default: {rows:?}"
+            rows.is_empty(),
+            "folded models are nobody's default and nobody's choice: {rows:?}"
         );
-        for row in &rows {
-            assert!(
-                row.candidates
-                    .iter()
-                    .all(|c| c.model != "model-old" && c.model != "model-d"),
-                "folded models are nobody's choice: {row:?}"
-            );
-        }
         // Without any lineup there is no row nobody wrote: no model of ours
         // stands in for the list, and the agent's CLI runs its default.
         assert!(read(&Value::Null, None, None).is_empty());
@@ -1807,6 +1808,7 @@ mod tests {
         assert!(!picks[0].connection);
         assert_eq!(picks[1].provider, "custom-a");
         assert!(picks[1].connection);
+        assert!(picks[1].fits.is_empty(), "it is offered nowhere by itself");
         assert!(!picks[1].efforts_known);
         assert_eq!(
             picks[1].efforts,
@@ -1821,6 +1823,50 @@ mod tests {
         );
         assert_eq!(all.standing("model-a"), Standing::Listed);
         assert_eq!(all.standing("model-none"), Standing::Missing);
+    }
+
+    /// Nothing ranks a connection's model, so no row, no challenger's turn and
+    /// no question takes one by itself; it runs where the person wrote it, and
+    /// a list of nothing else still has the cells to write it in.
+    #[test]
+    fn a_connections_model_runs_only_where_it_is_written() {
+        let connections =
+            json!([{"name": "custom-a", "models": ["custom-a/model-x"], "usable": true}]);
+        let all = Lineup::from_catalog_all(&json!({
+            "models": [
+                {"provider": "claude", "id": "model-a", "band": "rest", "rungs": ["easy"]},
+                {"provider": "claude", "id": "model-b", "band": "rest", "rungs": []},
+            ],
+            "customProviders": connections,
+        }))
+        .unwrap();
+        let read = rows(&Value::Null, "zo", Some(&all), None, NOW).unwrap();
+        assert_eq!(offered(&read, "model-b"), [LOW]);
+        assert!(offered(&read, "custom-a/model-x").is_empty(), "{read:?}");
+        let asked = crate::summon_model::options(
+            "zo",
+            &all,
+            None,
+            &BTreeMap::new(),
+            &["high"],
+            |_| None,
+            NOW,
+        );
+        let ids: Vec<&str> = asked.iter().map(|option| option.id.as_str()).collect();
+        assert_eq!(ids, ["model-a", "model-b"]);
+        let written = settings(json!({"zo": {LOW: {"model": "custom-a/model-x"}}}));
+        let read = rows(&written, "zo", Some(&all), None, NOW).unwrap();
+        assert_eq!(row(&read, LOW).model.as_deref(), Some("custom-a/model-x"));
+        let alone = Lineup::from_catalog_all(&json!({"customProviders": connections})).unwrap();
+        let read = rows(&Value::Null, "zo", Some(&alone), None, NOW).unwrap();
+        assert_eq!(read.len(), LADDER.len(), "{read:?}");
+        for row in &read {
+            assert_eq!(
+                (row.model.as_deref(), row.from, row.candidates.len()),
+                (None, Source::CliDefault, 0),
+                "the command line's own model runs"
+            );
+        }
     }
 
     /// A row may leave either field to the lineup (the settings screen's

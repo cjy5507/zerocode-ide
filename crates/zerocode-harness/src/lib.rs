@@ -73,7 +73,6 @@ pub mod method {
     pub const INFO: &str = "session.info";
     pub const RUN_TURN: &str = "session.run_turn";
     pub const SUBSCRIBE: &str = "session.subscribe";
-    pub const UNSUBSCRIBE: &str = "session.unsubscribe";
     pub const STEER: &str = "session.steer";
     pub const CANCEL_TURN: &str = "session.cancel_turn";
     pub const PERMISSION_RESPOND: &str = "permission.respond";
@@ -220,46 +219,6 @@ pub fn classify(line: &str) -> Result<Incoming, HarnessError> {
     })
 }
 
-/// The first thing a person asked, dug out of a `session.subscribe` history.
-///
-/// The shape the server actually sends is `{ "role", "text" }` per entry, with
-/// `role` one of `system | user | assistant | tool` — read from its own
-/// `HistoryEntry`, which is crate-private to it. Since we cannot import that
-/// type, this reads **tolerantly** rather than deserializing into a mirror of
-/// it: the same stance the frame handling takes, and for the same reason. A
-/// shape we have not seen must degrade to "no name yet", never to an error.
-///
-/// Filtering on the role is what makes it right rather than merely working. A
-/// transcript usually opens with the system prompt, so taking entry zero would
-/// name every session after the prompt they all share.
-#[must_use]
-pub fn first_question_in(history: &Value) -> Option<String> {
-    history.as_array()?.iter().find_map(question_in_entry)
-}
-
-fn question_in_entry(entry: &Value) -> Option<String> {
-    if let Some(text) = entry.as_str() {
-        return non_empty(text);
-    }
-    let object = entry.as_object()?;
-    // Only when the entry names a role at all: an unlabelled history is still
-    // usable, and refusing it would leave every session showing its id.
-    if let Some(role) = object.get("role").and_then(Value::as_str)
-        && role != "user"
-    {
-        return None;
-    }
-    ["text", "content", "input", "message", "prompt"]
-        .iter()
-        .find_map(|key| object.get(*key).and_then(Value::as_str))
-        .and_then(non_empty)
-}
-
-fn non_empty(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
 /// A connected session server.
 pub struct Client {
     reader: BufReader<OwnedReadHalf>,
@@ -371,33 +330,6 @@ impl Client {
             json!({ "id": session_id, "boundary": boundary }),
         )
         .await
-    }
-
-    /// Leave a session's fan-out. Frames from other clients stop arriving; the
-    /// session itself is untouched.
-    ///
-    /// # Errors
-    ///
-    /// [`HarnessError::Rpc`] if the server refuses, or [`HarnessError::Io`] if
-    /// the connection is already gone.
-    pub async fn unsubscribe(&mut self, session_id: &str) -> Result<Value, HarnessError> {
-        self.call(method::UNSUBSCRIBE, json!({ "id": session_id }))
-            .await
-    }
-
-    /// Subscribe and report what the session should be **called** — the first
-    /// thing asked in it, or `None` when nobody has asked anything yet.
-    ///
-    /// Uses the hydration snapshot rather than a separate call, so naming a
-    /// session costs nothing beyond the subscribe a lane needs anyway.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`Client::subscribe`] returns. A history whose shape we do not
-    /// recognise is `Ok(None)`, not an error — see [`first_question_in`].
-    pub async fn session_name(&mut self, session_id: &str) -> Result<Option<String>, HarnessError> {
-        let hydrated = self.subscribe(session_id, true).await?;
-        Ok(hydrated.get("history").and_then(first_question_in))
     }
 
     /// Read the next line the server pushes with no request outstanding.

@@ -9,21 +9,18 @@ pub mod auto_format;
 pub mod background_log;
 mod bash;
 pub mod bash_validation;
-mod bootstrap;
 mod compact;
 mod config;
 pub mod context_compression;
 mod conversation;
 pub use conversation::step_rubric_words;
-pub use conversation::claim_check;
 mod convert_messages;
 pub mod desk_guard;
 pub mod file_neighbours;
-pub mod file_pick;
 pub mod file_ops;
 pub mod file_read_registry;
 pub mod file_search;
-pub mod git_snapshot;
+mod git_root;
 pub mod helper_activity;
 #[cfg(test)]
 mod hook_test_shell;
@@ -32,7 +29,6 @@ pub mod image_guard;
 pub mod jev_score;
 mod jsonl_log;
 pub mod kill_guard;
-pub mod lsp_client;
 pub mod live_output;
 mod mcp;
 mod mcp_client;
@@ -75,10 +71,8 @@ pub mod skill_rank;
 pub mod skill_repeat;
 pub mod skill_sources;
 pub mod skills;
-pub mod stale_branch;
 pub mod subagent_panes;
 pub mod summary_compression;
-pub mod task_packet;
 pub mod task_registry;
 pub mod team_cron_registry;
 #[cfg(test)]
@@ -122,17 +116,10 @@ pub fn available_disk_bytes(dir: &std::path::Path) -> Option<u64> {
 pub fn low_disk_warning(dir: &std::path::Path) -> Option<String> {
     bash::low_disk_warning(dir)
 }
-pub use bootstrap::{BootstrapPhase, BootstrapPlan};
-pub use compact::relevance as compaction_relevance;
-pub use file_pick::{FilePickAsk, FilePickHint, FilePickSeat, FILE_PICK_NOTE_PREFIX};
 pub use tool_guard::{CommandAsk, CommandRan, HostFraming, TextAsk, TextGuard, TextSource, ToolGuardSeat};
-pub use compact::relevance::{
-    BlockHead, CompactionAsk, CompactionJudgment, CompactionSeat, COMPACTION_RUBRIC_VERSION,
-};
 pub use compact::{
     apply_compaction, compact_session, compact_session_with, compaction_system_prompt,
     edited_file_paths, estimate_session_tokens, format_compact_summary,
-    heal_cleared_tool_results,
     get_compact_continuation_message, is_edit_result_tool, is_pre_clear_original_of,
     microcompact_clearable_estimate, microcompact_quote, microcompact_session, prepare_compaction,
     result_envelope,
@@ -168,10 +155,10 @@ pub use config::{
     slot_holds_literal_secret, persons_own_literal_secrets, can_tell_persons_own_settings_file,
     McpLiteralSecret, persons_own_settings_secrets, PersonsOwnSettingsSecrets, SkippedSettingsFile,
     forget_local_file, is_recorded_local_file_kind, local_file_recorded, remember_local_file,
-    write_local_settings_for_a_tool, local_settings_record_stamp, LocalSettingsWrite, LOCAL_RECORD_FILE,
+    write_local_settings_for_a_tool, LocalSettingsWrite, LOCAL_RECORD_FILE,
     RECORDED_LOCAL_FILES,
 };
-pub use conversation::{adjustable_mode_skip, is_fan_out_tool, ModelSwitch, SteeringObserver, SteeringQueue, SwitchObserver, WindowNotices};
+pub use conversation::{adjustable_mode_skip, is_fan_out_tool, SteeringObserver, SteeringQueue, WindowNotices};
 pub use conversation::{
     step_questions, step_request, step_state, EffortStep,
     RungMove, StepAsk, StepAskContext, StepBatch, StepDecision, StepEffortConfig,
@@ -180,22 +167,20 @@ pub use conversation::{
     ROUTINE_STEPS_FOR_LIGHTER, STEP_JUDGMENT_EVERY, STEP_ROW_KIND, STEP_RUBRIC_VERSION,
     STRONG_STEPS_FOR_HEAVIER,
 };
-pub use conversation::{PRELUDE_FANNED_OUT_REMINDER, ROUTE_HINT_REMINDER_PREFIX};
 pub use conversation::{
     AgentNotification, AgentNotificationInbox, AgentNotificationKind,
 };
 pub use conversation::{
     auto_compaction_tail_budget, auto_compaction_threshold_for_model, auto_compaction_threshold_from_env, bash_result_exited_zero, MICROCOMPACT_MIN_OUTPUT_BYTES,
-    detect_check_command, format_kilo_tokens, COMPACTION_SUMMARY_DEADLINE,
+    format_kilo_tokens, COMPACTION_SUMMARY_DEADLINE,
     declare_attendance, declare_classifier_fallback, declared_attendance,
     declared_classifier_fallback, env_deadline_extension, env_turn_budgets,
     final_assistant_text, ClassifierFallback,
     flush_pending_tool_events, prompt_cache_record_to_event, record_non_anthropic_prompt_cache_usage, record_non_anthropic_usage_beside_turn, push_output_block, push_refusal_category, redacted_thinking_data_to_string, refusal_category_of, response_to_events, ApiClient, ApiRequest,
     AssistantEvent, AsyncApiClient, Attendance, AutoCompactionEvent, BudgetExhausted,
-    ConcurrentDispatchFn, ConcurrentResultDispatchFn, ConversationRuntime, DeepGateConfig, DeepMode, ManualCompaction,
-    DeepOutcome, ExecContract, PromptCacheEvent, ProviderStateBlob, RuntimeError, StaticToolExecutor,
-    ResolvedToolCall, StreamingTurnError, ToolError, ToolExecutionResult, ToolExecutor, ToolTextKind, TurnSummary, AUTO_RETRY_MARKER,
-    DEEP_EXEC_MARKER, DEEP_PLAN_MARKER, DEEP_VERIFY_MARKER,
+    ConcurrentDispatchFn, ConcurrentResultDispatchFn, ConversationRuntime, ManualCompaction,
+    PromptCacheEvent, ProviderStateBlob, RuntimeError, StaticToolExecutor,
+    ResolvedToolCall, StreamingTurnError, ToolError, ToolExecutionResult, ToolExecutor, ToolTextKind, TurnSummary,
     DEFAULT_STREAMING_CHANNEL_CAPACITY, DEFAULT_TURN_DEADLINE_SECS,
     COMPLETION_RECEIPT_LEAD, COMPLETION_RECEIPT_SEPARATOR, DEFAULT_TURN_INPUT_TOKEN_BUDGET,
     DEFAULT_TURN_OUTPUT_TOKEN_BUDGET, STEERING_ECHO_PREFIX,
@@ -219,8 +204,8 @@ pub use picture_budget::{
 };
 pub use core_types::{format_usd, pricing_for_model};
 pub use core_types::{
-    ContentBlock, ConversationMessage, CouncilOutcome, IncrementalSseParser, JsonError, JsonValue,
-    LaneEvent, LaneEventBlocker, LaneEventName, LaneEventStatus, LaneFailureClass, MemoryEntry,
+    ContentBlock, ConversationMessage, IncrementalSseParser, JsonError, JsonValue,
+    LaneEvent, LaneEventName, LaneEventStatus, LaneFailureClass, MemoryEntry,
     MemoryHit, MemoryRetriever, MessageRole, ModelPricing, OutputTokensDetails, Session,
     SessionCompaction, SessionError, SessionFork, SseEvent, TokenUsage, UsageTracker,
 };
@@ -237,10 +222,7 @@ pub use hooks::{
     HookAbortOrigin, HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter,
     HookRunResult, HookRunner,
 };
-pub use mcp::{
-    mcp_server_signature, mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp,
-    scoped_mcp_config_hash, unwrap_ccr_proxy_url,
-};
+pub use mcp::{mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp};
 pub use mcp_client::{
     McpClientAuth, McpClientBootstrap, McpClientTransport, McpManagedProxyTransport,
     McpRemoteTransport, McpSdkTransport, McpStdioTransport,
@@ -273,46 +255,32 @@ pub use model_router::{
     orchestration_accuracy,
     preferred_agent_for_route, read_orchestration_accuracy,
     classify_model_tiers, ListPrice,
-    deep_tier_model_matches, default_deep_tier_models, default_difficulty_tier,
+    default_difficulty_tier,
     dynamic_deep_tier_models,
     exploration_slot_for_route, ImplRung, ModelBand, ModelTierAssignment, stronger_by_class_or_price,
-    fuse_probe_assessment, implementation_route_model_allowed, is_deep_tier_model,
+    implementation_route_model_allowed,
     is_reserved_orchestrator_model,
-    is_terminal_outcome_status, parse_probe_response, probe_prompt, ComplexityCalibration,
-    ProbeAssessment, ProbeFusion, ProbeFusionEffect, RouteAssessmentProvenance, RouteTaskIntent,
-    rubric_task_text, rubric_task_whole, RubricAxis, COMPLEXITY_AXIS, CONFIDENCE_AXIS, DECISION_RUBRIC_VERSION,
-    INTENT_AXIS, RISK_AXIS, ROUTING_RUBRIC, RUBRIC_TASK_CHAR_CAP,
-    axis_metrics, decision_questions, decision_request, judged_axes, routing_questions, routing_request,
-    routing_state, validate_decision, validate_routing, LevelReading, OptionReading, RoutingFacts,
-    RoutingReading,
-    AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict,
-    CALIBRATION_BINS, PROBABILITY_SUM_TOLERANCE,
+    is_terminal_outcome_status, ComplexityCalibration,
+    validate_decision, AxisReading, DecisionRejection, DecisionVerdict, RubricAxis,
     read_route_outcomes,
-    SEAT_SAMPLE_SOURCE,
     record_route_outcome,
     recommended_effort_for,
     route_model, route_model_fallback_candidates,
-    resolve_verdict_basis, route_outcome_log_path, summarize_decisions_by_kind,
+    route_outcome_log_path, summarize_decisions_by_kind,
     summarize_route_outcomes, summarize_route_outcomes_with_canonicalizer, verify_metrics,
     weakest_decision_kind, weighted_feedback_hint_for_route_key, AccuracyReport, AgentRouteStat,
     BuiltinSubagentProfile, CompletionStep, DecisionKind,
-    PlanShape, RouteTaxCall, ROUTE_TAX_ROUTE_KEY,
     OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED,
-    choose_plan, plan_candidates, plan_evidence_from_records, score_plan, ChoiceReason,
-    CostBreakdown, CostTerm, ModelOption,
-    ModelPrice, PlanCacheState, PlanCandidate, PlanChoice, PlanCohort, PlanContext, PlanEstimate, PlanEvidence,
-    PlanPriors, ScoredPlan, SwitchTrigger, VerifyMode,
-    DecisionOutcomeStat, EffortCeiling, FreshnessPolicy, LaneRouteMetadata,
-    learned_rate, LearnedSpecialtyEntry, LearnedSpecialtyHint, VerdictBasis, VerdictSubject, VerifyMetrics,
+    DecisionOutcomeStat, EffortCeiling, FreshnessPolicy,
+    VerdictBasis, VerdictSubject, VerifyMetrics,
     ACCURACY_MIN_DECISIVE, CONFIDENT_DECISIVE_SAMPLES,
     ModelCapability, ModelDescriptor, ModelInventory, ModelStatus, ModelTier, RoleOverride,
-    RoleSelector, RouteAudit, RouteAutoClassifierMode, RouteConfidence, RouteContextNeed,
-    RouteDecision, RouteDecisionSource, RouteDiversityNeed, RouteFeedbackHint,
-    RouteOutputNeed, RouteOutcomeBucket, RouteOutcomeRecord, RouteOutcomeSummary,
-    RoutePolicyContext, RouteRequest, RouteRole, RouteShapeKind, RouteSignalSource,
-    RouteTaskComplexity, RouteTaskKind, RouteTaskRisk, RouteToolNeed, RouteVerificationNeed,
-    RouterMode, RoutingTarget, SmartPolicy, SubagentProfileId, SubagentProfileKind, TiersProvenance,
-    REPOSITORY_PIN_NOT_APPLIED,
+    RoleSelector, RouteAudit, RouteContextNeed,
+    RouteDecision, RouteDecisionSource, RouteFeedbackHint,
+    RouteOutcomeBucket, RouteOutcomeRecord, RouteOutcomeSummary,
+    RoutePolicyContext, RouteRequest, RouteRole,
+    RouteTaskComplexity, RouteTaskRisk, RouteToolNeed, RouteVerificationNeed,
+    RoutingTarget, SmartPolicy, SubagentProfileId, SubagentProfileKind, TiersProvenance,
 };
 pub use memory::{
     load_lexical_memory_retriever, load_memory_retriever, parse_memory_index,
@@ -336,16 +304,13 @@ pub use permissions::{
     PermissionRequest, ReadOnlyHold, RuleToolName, TemporaryAllowGrant,
 };
 pub use prompt::{
-    discover_all_skills, discover_skills, load_system_prompt, load_system_prompt_for_main,
+    discover_all_skills, load_system_prompt, load_system_prompt_for_main,
     load_system_prompt_for_main_with_mode, load_system_prompt_for_main_with_mode_and_reach,
-    output_style, prepend_bullets, skill_body, skill_search_roots,
+    output_style, prepend_bullets, skill_body, skill_description, skill_search_roots,
     split_system_with_identity, teaches_clarifying_questions, ContextFile, ProjectContext,
     PromptBuildError, PromptMode, PromptToolReach,
-    render_reminders, SkillIndexEntry, SkillInvocationMode, SkillsIndexRoad,
-    SystemPromptBuilder,
-    ReminderCandidate, SKILLS_INDEX_HEADING, SKILL_INDEX_BUDGET_TOKENS, MAX_REMINDER_LINES,
-    MAX_REMINDER_TOKENS,
-    REMINDERS_SECTION_HEADING, REMINDER_LINE_PREFIX,
+    SkillIndexEntry, SkillInvocationMode, SkillsIndexRoad,
+    SystemPromptBuilder, SKILLS_INDEX_HEADING, SKILL_INDEX_BUDGET_TOKENS,
     PROJECT_INSTRUCTIONS_HEADING, SCOPED_INSTRUCTIONS_HEADING,
     frontier_model_name, retarget_prompt_model, CLAUDE_CODE_IDENTITY,
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY, delegation_first_line, DELEGATION_HEADING,
@@ -368,9 +333,6 @@ pub use skill_range::SkillRange;
 pub mod commit_ledger;
 pub mod turn_trace;
 pub use turn_trace::{TurnOutcome, TurnRecord};
-
-pub use stale_branch::{check_freshness, BranchFreshness};
-pub use task_packet::TaskPacket;
 
 /// Env flag enabling per-phase turn timing logs (set to any value).
 pub const PROFILE_TURN_ENV: &str = "ZO_PROFILE_TURN";
@@ -435,6 +397,10 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
         // the test. Cleared once, here, so hermeticity is a property of the lock
         // rather than something each test has to remember.
         std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+        // Nor the model list a zo hands what it starts, the build line's jobs
+        // among them: a test reads the shipped rows unless it declares its own.
+        std::env::remove_var(api::MODEL_CONTEXT_WINDOWS_ENV);
+        std::env::remove_var(api::MODEL_EFFORT_CEILINGS_ENV);
         std::sync::Mutex::new(())
     })
     .lock()

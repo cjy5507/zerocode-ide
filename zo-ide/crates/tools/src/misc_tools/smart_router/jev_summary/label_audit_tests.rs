@@ -18,9 +18,8 @@ use zerocode_core::jev::summary::{
     self, wilson_lower, ConfidenceTally, AGREED, AT, BASELINE_AGREED, LABEL, NOT_COMPARED, REQUESTS, WILSON_Z_95,
 };
 use zerocode_core::jev::{
-    Band, JevUse, AGENT_TOOL, CLAIM, COMMAND_GUARD, COMPACTION, CUSTOM_DECISIONS, FILE_PICK, JEV_USES, NOTIFY,
-    PLACEMENT, PLACEMENT_SEEN_DWELL_MS, RECALL, ROUTING, SKILLS, SKILL_SUGGESTION, STALL, SUMMON, TOOL_TEXT_GUARD,
-    ZO_STEP_EFFORT,
+    Band, JevUse, AGENT_TOOL, CLAIM, COMMAND_GUARD, CUSTOM_DECISIONS, JEV_USES, NOTIFY, PLACEMENT,
+    PLACEMENT_SEEN_DWELL_MS, RECALL, SKILLS, SKILL_SUGGESTION, STALL, SUMMON, TOOL_TEXT_GUARD, ZO_STEP_EFFORT,
 };
 use zerocode_core::{notify_call, orchestration, stall_cause, step_effort, worker_placement};
 
@@ -35,14 +34,14 @@ const OUT_ENV: &str = "ZEROCODE_LABEL_AUDIT_OUT";
 
 /// The seats filed under a project's state (`shadow_ledger_path`, each
 /// writer's `*_FILE` is its seat's `ledger`): zo's tools write them there, and
-/// the window writes its panes' completion claims and file picks beside them
-/// (zo itself asks no completion claim since t-146106); every other seat's
-/// ledger is the window's, under the zo home's `jev/`. A name alone is not a seat:
+/// the window writes its panes' completion claims beside them (zo itself asks
+/// none since t-146106); every other seat's ledger is the window's, under the
+/// zo home's `jev/`. A name alone is not a seat:
 /// zo's step governor wrote the window effort seat's file name before it had
 /// a ledger of its own.
-const ZO_WRITES: [&JevUse; 12] = [
-    &ROUTING, &RECALL, &SKILLS, &SKILL_SUGGESTION, &ZO_STEP_EFFORT, &COMPACTION, &AGENT_TOOL, &CLAIM,
-    &FILE_PICK, &COMMAND_GUARD, &TOOL_TEXT_GUARD, &CUSTOM_DECISIONS,
+const ZO_WRITES: [&JevUse; 9] = [
+    &RECALL, &SKILLS, &SKILL_SUGGESTION, &ZO_STEP_EFFORT, &AGENT_TOOL, &CLAIM, &COMMAND_GUARD, &TOOL_TEXT_GUARD,
+    &CUSTOM_DECISIONS,
 ];
 
 /// Marks counted one way.

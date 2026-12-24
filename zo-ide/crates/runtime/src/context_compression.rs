@@ -174,8 +174,7 @@ pub fn wire_tool_output(
 
 /// The uncached wire transform: strip any recovery notice, compress the body,
 /// then re-append the notice and what the conversation wrote after the result.
-/// Only the wire compacts named envelopes; doing so at dispatch would store a
-/// recovery artifact for mere indentation.
+/// Only the wire compacts named envelopes.
 fn compress_wire_view(output: &str, tool_name: &str, rewrite: WireRewrite) -> String {
     let (envelope, after) = split_envelope(output);
     let (body, recovery_notice) = take_recovery_notice(envelope);
@@ -548,8 +547,10 @@ fn push_skill(
     if let Some(args) = skill.get("args").and_then(|v| v.as_str()) {
         let _ = writeln!(view, "[args] {args}");
     }
+    // Word by word: a file folds a long description over lines.
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some(description) = skill.get("description").and_then(|v| v.as_str()) {
-        if !prompt.contains(description) {
+        if !words(prompt).contains(&words(description)) {
             let _ = writeln!(view, "[description] {description}");
         }
     }
@@ -856,8 +857,8 @@ fn push_added_run(out: &mut String, run: &mut usize, added: AddedLines) {
     };
 }
 
-/// Preserve the enrichment feedback (`toolFeedback`: auto-format + LSP
-/// diagnostics) that `fold_enrichment_into_output` folds into the envelope.
+/// Preserve the enrichment feedback (`toolFeedback`: what the auto-format did)
+/// that `fold_enrichment_into_output` folds into the envelope.
 fn append_tool_feedback(out: &mut String, obj: &serde_json::Map<String, serde_json::Value>) {
     if let Some(feedback) = obj.get("toolFeedback").and_then(|v| v.as_str()) {
         if !feedback.trim().is_empty() {
@@ -937,7 +938,7 @@ fn compress_read_file(
             // Non-code files have no reliable outline structure, but the lossless
             // unwrap is unbounded — a large .log/.json would flood the wire. Keep
             // a bounded head+tail and name the exact re-read window so nothing is
-            // lost (full bytes also stay recoverable via the artifact store).
+            // lost.
             return CompressionOutcome::pick_smaller(raw, bounded);
         }
     }
@@ -993,17 +994,17 @@ fn bounded_text_view(file: &crate::file_ops::TextFilePayload) -> Option<String> 
 /// marker (r27), every line after it sits at a different offset — and a marker
 /// naming the WRONG window is worse than one naming none, because the model
 /// re-reads and silently gets other lines. So a capped body gets the pointer
-/// that is still true: the artifact holds the whole thing.
+/// that is still true: the file, read again in a narrower window.
 fn elision_pointer(
     file: &crate::file_ops::TextFilePayload,
     first_elided: usize,
     elided: usize,
 ) -> String {
     if file.content_truncated {
-        return "body already shortened; call retrieve_tool_output for the full file".to_string();
+        return format!("body already shortened; re-read a narrower window with {READ} offset/limit");
     }
     format!(
-        "re-read: {READ} {} offset={first_elided} limit={elided}, or call retrieve_tool_output",
+        "re-read: {READ} {} offset={first_elided} limit={elided}",
         file.file_path
     )
 }
@@ -1069,8 +1070,7 @@ fn outline_view(file: &crate::file_ops::TextFilePayload) -> Option<String> {
         let _ = writeln!(
             out,
             "[file:outline] {} · {} lines · body already shortened, then deep bodies elided — \
-             call retrieve_tool_output for the full file, or re-read a narrower window with \
-             {READ} offset/limit",
+             re-read a narrower window with {READ} offset/limit",
             file.file_path, file.total_lines
         );
     } else {
@@ -1098,9 +1098,9 @@ fn outline_view(file: &crate::file_ops::TextFilePayload) -> Option<String> {
         let count = idx - run_start;
         if file.content_truncated {
             // Line arithmetic is off once the body itself was cut, so the
-            // marker states the size and points at the artifact instead of
-            // naming a window that does not exist (see `elision_pointer`).
-            let _ = writeln!(out, "    ⟨{count} lines elided · retrieve_tool_output⟩");
+            // marker states the size alone instead of naming a window that
+            // does not exist (see `elision_pointer`).
+            let _ = writeln!(out, "    ⟨{count} lines elided⟩");
         } else {
             let _ = writeln!(
                 out,
@@ -1821,7 +1821,7 @@ mod tests {
         let content = "fn main() { println!(\"hi\"); }\n".repeat(80);
         let mut raw = read_file_envelope("/ws/a.rs", &content);
         raw.push_str(
-            "\n[full output preserved — call retrieve_tool_output {\"sha256\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}; window large outputs with offset/limit (0-based lines)]",
+            "\n[full output preserved — call retrieve_tool_output {\"sha256\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}; window large outputs with offset/limit (offset: the first line, counted from 1)]",
         );
 
         let wired = wire_tool_output(&raw, "read_file", false, WireRewrite::Full);
@@ -1839,7 +1839,7 @@ mod tests {
         let mut value: serde_json::Value =
             serde_json::from_str(&read_file_envelope("/ws/a.rs", &content)).expect("json");
         value["recoveryNotice"] = serde_json::Value::String(
-            "[full output preserved — call retrieve_tool_output {\"sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}; window large outputs with offset/limit (0-based lines)]".to_string(),
+            "[full output preserved — call retrieve_tool_output {\"sha256\": \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}; window large outputs with offset/limit (offset: the first line, counted from 1)]".to_string(),
         );
         let raw = serde_json::to_string_pretty(&value).expect("json");
 
@@ -2601,7 +2601,7 @@ mod tests {
             ("formatRestoreFailed", serde_json::json!(true)),
             (
                 "toolFeedback",
-                serde_json::json!("--- LSP Diagnostics (1 issue) ---\n  5:5: [error] mismatch"),
+                serde_json::json!("[format-timeout] rustfmt timed out after 5000 ms. File left as sent."),
             ),
             ("userModified", serde_json::json!(true)),
             ("replaceAll", serde_json::json!(true)),
@@ -2619,13 +2619,15 @@ mod tests {
             let raw = serde_json::to_string_pretty(&obj).unwrap();
             let out = compress_tool_output(&raw, "edit_file", None);
             assert!(out.was_compressed, "case {key}");
-            assert!(!out.content.contains("as sent"), "case {key}");
+            // No line of the edit is folded into a mark. The words of the mark
+            // will not do here: the formatter's own notice says "as sent" too.
+            assert!(!out.content.contains("+⟨"), "case {key}");
             assert!(
                 out.content.contains("+    let first_value = compute_one();\n"),
                 "case {key}"
             );
             if key == "toolFeedback" {
-                assert!(out.content.contains("5:5: [error] mismatch"));
+                assert!(out.content.contains("[format-timeout] rustfmt timed out after 5000 ms."));
             }
         }
     }
@@ -2858,8 +2860,8 @@ mod tests {
              naming a window here would send the model to other lines"
         );
         assert!(
-            out.content.contains("retrieve_tool_output"),
-            "so the marker must point at what is still true"
+            out.content.contains("re-read a narrower window"),
+            "so the view must point at what is still true"
         );
     }
 
@@ -3190,6 +3192,22 @@ mod tests {
                 "[skill] second-brain · /Users/dev/.zo/skills/second-brain/SKILL.md · global-zo\n[args] ingest raw\n{body}"
             )
         );
+    }
+
+    /// A description its file folds over lines is not sent a second time
+    /// either.
+    #[test]
+    fn a_folded_description_is_stated_once() {
+        let raw = pretty(&serde_json::json!({
+            "skill": "plain-report",
+            "path": "/Users/dev/.zo/skills/plain-report/SKILL.md",
+            "description": "Write a report a person can read.",
+            "origin": "global-zo",
+            "prompt": skill_body("plain-report", ">-\n  Write a report\n  a person can read."),
+        }));
+        let wired = wire_tool_output(&raw, "Skill", false, WireRewrite::Full);
+        assert!(wired.starts_with("[skill] plain-report"), "{wired}");
+        assert!(!wired.contains("[description]"), "{wired}");
     }
 
     /// The view is built from named fields. An envelope carrying a field this

@@ -1,5 +1,12 @@
+use std::path::Path;
+
+use runtime::permission_enforcer::PermissionEnforcer;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::context::ToolContext;
+use crate::error::ToolError;
+use crate::file_tools::{enforce_write_lease, prepare_guarded_file_write, record_file_observation};
 
 // --- Input/Output structs ---
 
@@ -34,27 +41,31 @@ pub(crate) struct NotebookEditOutput {
     pub(crate) cell_type: Option<NotebookCellType>,
     pub(crate) language: String,
     pub(crate) edit_mode: String,
-    pub(crate) error: Option<String>,
     pub(crate) notebook_path: String,
-    pub(crate) original_file: String,
-    pub(crate) updated_file: String,
 }
 
 // --- Execution ---
 
+/// Change one cell, behind everything `write_file` passes: the lease another
+/// agent may hold, the project's boundary, the read that comes first, and the
+/// copy a rewind puts back.
 pub(crate) fn execute_notebook_edit(
     input: NotebookEditInput,
-) -> Result<NotebookEditOutput, String> {
-    let path = std::path::PathBuf::from(&input.notebook_path);
-    if path.extension().and_then(|ext| ext.to_str()) != Some("ipynb") {
-        return Err(String::from(
+    enforcer: Option<&PermissionEnforcer>,
+    ctx: &ToolContext,
+) -> Result<NotebookEditOutput, ToolError> {
+    if Path::new(&input.notebook_path).extension().and_then(|ext| ext.to_str()) != Some("ipynb") {
+        return Err(ToolError::Execution(String::from(
             "File must be a Jupyter notebook (.ipynb file).",
-        ));
+        )));
     }
+    enforce_write_lease(ctx, &input.notebook_path)?;
+    let (target, path) =
+        prepare_guarded_file_write(ctx, enforcer, "NotebookEdit", &input.notebook_path)?;
 
-    let original_file = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let original = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let mut notebook: serde_json::Value =
-        serde_json::from_str(&original_file).map_err(|error| error.to_string())?;
+        serde_json::from_str(&original).map_err(|error| error.to_string())?;
     let language = notebook
         .get("metadata")
         .and_then(|metadata| metadata.get("kernelspec"))
@@ -99,9 +110,10 @@ pub(crate) fn execute_notebook_edit(
         &new_source,
     )?;
 
-    let updated_file =
-        serde_json::to_string_pretty(&notebook).map_err(|error| error.to_string())?;
-    std::fs::write(&path, &updated_file).map_err(|error| error.to_string())?;
+    let updated = serde_json::to_string_pretty(&notebook).map_err(|error| error.to_string())?;
+    std::fs::write(&path, updated).map_err(|error| error.to_string())?;
+    ctx.record_workspace_checkpoint_write(&path);
+    record_file_observation(&ctx.file_reads, &target);
 
     Ok(NotebookEditOutput {
         new_source,
@@ -109,10 +121,7 @@ pub(crate) fn execute_notebook_edit(
         cell_type: resolved_cell_type,
         language,
         edit_mode: format_notebook_edit_mode(edit_mode),
-        error: None,
-        notebook_path: path.display().to_string(),
-        original_file,
-        updated_file,
+        notebook_path: target,
     })
 }
 

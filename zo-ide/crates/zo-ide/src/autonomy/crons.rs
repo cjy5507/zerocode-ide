@@ -1,6 +1,6 @@
 //! Cron records as autonomous turns.
 //!
-//! The registry the `CronCreate` / `CronList` / `CronRunDue` tools write is
+//! The registry the `CronCreate` / `CronDelete` / `CronList` tools keep is
 //! [`runtime::team_cron_registry::CronRegistry`], shared through the tool
 //! context and persisted per working directory. This module is the other
 //! half the tools used to say did not exist: the session's idle-time driver
@@ -10,7 +10,7 @@
 //!
 //! A due run is recorded through the registry's cross-process transaction
 //! before the turn opens, so two sessions in the same directory fire one
-//! minute once, and `CronRunDue` — the by-hand path — sees it as already run.
+//! minute once.
 
 use runtime::team_cron_registry::CronRegistry;
 
@@ -46,7 +46,7 @@ pub fn next_wakeup(registry: &CronRegistry, now_unix_ms: u64) -> Option<u64> {
 
 /// The first due cron with its run recorded — the one turn to open now.
 /// A cron another process recorded first is skipped; missed minutes coalesce
-/// to the latest one, as the by-hand `CronRunDue` already promised.
+/// to the latest one.
 #[must_use]
 pub fn dispatch_due(registry: &CronRegistry, now_unix_ms: u64) -> Option<CronTurn> {
     let now = now_unix_ms / 1_000;

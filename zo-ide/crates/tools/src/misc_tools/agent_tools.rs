@@ -27,7 +27,7 @@ pub(crate) use self::fork::{is_fork_type, pending_tool_uses};
 use core_types::helper_run::HelperRun;
 use self::agent_runtime::allowed_tools_for_resolved;
 #[cfg(test)]
-use self::agent_runtime::{inherited_lsp, subagent_hook_context};
+use self::agent_runtime::subagent_hook_context;
 use self::completion::{notify_agent_completion, reset_agent_completion};
 use self::custom::{load_custom_agent, CustomAgent};
 pub use self::labels::agent_store_dir;
@@ -115,8 +115,7 @@ use serde::{Deserialize, Serialize};
 use api::resolve_model_alias;
 use super::{epoch_seconds_now, mvp_tool_specs, ToolError};
 use runtime::{
-    lsp_client::LspRegistry, ContentBlock, LaneEvent, LaneEventBlocker, PermissionMode,
-    PermissionPolicy, RuntimeHookConfig,
+    ContentBlock, LaneEvent, PermissionMode, PermissionPolicy, RuntimeHookConfig,
 };
 
 pub(crate) use self::agent_runtime::SubagentToolExecutor;
@@ -126,21 +125,19 @@ pub use self::completion::{
     clear_background_agent, is_background_agent, mark_background_agent,
     background_task_completion, notify_background_task_completion,
     register_agent_completion_channel, wait_for_agent_completions,
-    wait_for_agent_completions_cancellable,
-    wait_for_agent_completions_until_done, AgentCompletion, AGENT_MESSAGE_STATUS,
+    wait_for_agent_completions_cancellable, AgentCompletion, AGENT_MESSAGE_STATUS,
     AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
-    provider_error_class_from_completion, provider_error_class_metadata,
+    provider_error_class_metadata,
 };
 pub(crate) use self::completion::{BackgroundTaskSession, background_task_session_id, wait_for_next_agent_completions};
 pub(crate) use self::completion::{hand_agent_to_background, MainMessageReceipt};
 #[cfg(test)]
 pub(crate) use self::completion::{
-    clear_agent_completion_channel_for_tests, inject_completion_for_tests,
+    clear_agent_completion_channel_for_tests,
     lock_completion_store_for_tests, publish_agent_completion_for_tests,
 };
 pub(crate) use self::manifest::{
-    AgentActivitySnapshot, agent_activity_snapshot_by_id, classify_lane_failure,
-    persist_agent_terminal_state,
+    AgentActivitySnapshot, agent_activity_snapshot_by_id, persist_agent_terminal_state,
 };
 pub(crate) use self::provider_client::{
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
@@ -152,7 +149,7 @@ pub(crate) use self::rate_limit::{
 use self::spawn::spawn_agent_job;
 pub(crate) use self::spawn::AgentJob;
 pub(crate) use self::subagent_profile::{
-    implementation_task, resolve_subagent_type, same_provider_family, supports_file_edits,
+    implementation_task, same_provider_family, supports_file_edits,
 };
 use self::subagent_profile::{
     agent_role_prompt, build_agent_system_prompt, smart_routed_model_selection, AgentModelSelection,
@@ -230,24 +227,6 @@ pub(crate) struct AgentInput {
     /// from tool input — the fan-out sets it for every member.
     #[serde(skip)]
     pub one_shot: bool,
-    /// The plan shape this spawn is part of, when the HOST laid it out: the
-    /// prelude's read-only lanes, or the width of a fan-out the model asked
-    /// for. Never set from tool input — like [`Self::one_shot`], only a
-    /// host/fan-out caller that knows the layout sets it.
-    ///
-    /// `None` is not "unknown": a spawn nobody laid out IS one delegation, and
-    /// the outcome recorder reads it as `PlanShape::Delegate`. The width lives
-    /// only where the caller counted it, so no reader has to re-count lanes
-    /// off the agent store.
-    #[serde(skip)]
-    pub plan_shape: Option<runtime::PlanShape>,
-    /// Set when this spawn IS the routing tax rather than work: the fan-out
-    /// decomposition call. Its outcome row is then filed as the tax
-    /// (`RouteOutcomeRecord::route_tax`) instead of as a subagent route, so
-    /// the cost of deciding is counted once, in the one place that counts it,
-    /// and never teaches the router that `classifier` is a good route.
-    #[serde(skip)]
-    pub route_tax: Option<runtime::RouteTaxCall>,
     /// Per-call provider-request concurrency ceiling from the flat
     /// `SpawnMultiAgent` `concurrency` argument. Threaded to the adaptive rate
     /// governor so a tighter value actually caps real API concurrency (it used
@@ -298,8 +277,7 @@ pub(crate) struct AgentInput {
     #[serde(skip)]
     pub prior_failures: u32,
     /// Why the Smart router picked this agent's model (role, selector, and
-    /// score adjustments), plus the dispatch-inferred agent type when one was
-    /// auto-selected. Stamped onto the manifest so the TUI can show the
+    /// score adjustments). Stamped onto the manifest so the TUI can show the
     /// decision instead of leaving auto-routing opaque. Hidden from tool input.
     #[serde(skip)]
     pub route_reason: Option<String>,
@@ -347,14 +325,6 @@ pub(crate) struct AgentInput {
     /// provenance/visibility as [`Self::route_role`].
     #[serde(skip)]
     pub route_source: Option<String>,
-    /// What the routing probe said its OWN confidence was (`"low"` |
-    /// `"medium"` | `"high"`), or `None` when no probe arrived — same
-    /// provenance/visibility as [`Self::route_role`]. Kept for every ARRIVED
-    /// probe, including the `low` ones fusion discards, because
-    /// [`Self::route_source`] already says whether a probe informed the route
-    /// and cannot distinguish a declined probe from no probe.
-    #[serde(skip)]
-    pub route_probe_confidence: Option<String>,
     /// The ATTEMPT of the worker member this agent's route need judges (Phase
     /// 4 verdict channel — planner-bound reviewer→worker pairing): that
     /// worker's manifest as it stood when this verifier was BOUND to it, so
@@ -364,8 +334,8 @@ pub(crate) struct AgentInput {
     /// (t-3959). A TRUSTED, host-resolved value: the Smart router smuggles
     /// the worker's `name` (`__zo_route_judged_agent`, computed by
     /// `smart_router::apply::planner_bound_judged_agent_names` before any
-    /// agent id exists), and `run_spawn_multi_agent_with_timeout_and_hooks`
-    /// resolves that name to the worker spawned earlier in the SAME batch
+    /// agent id exists), and `run_spawn_multi_agent` resolves that name to
+    /// the worker spawned earlier in the SAME batch
     /// before building this input; the verify-by-default loop binds its
     /// verifier to the implementer attempt that just finished. Hidden from
     /// tool input; `None` when this agent has no recognized judged worker
@@ -408,18 +378,19 @@ pub(crate) struct AgentInput {
 /// diagnosis.  Keep these separate from the presentation-oriented manifest
 /// fields (`currentTool`, `outputTail`, ...): a transport heartbeat is proof of
 /// life, not proof that the delegated task is progressing.
+///
+/// The whole object also goes to the model, in the live brief of a batch member
+/// that timed out ([`agent_live_brief`]). The stop clears the phase before that
+/// brief is read, so `retry_cause`, `quiet_notice_count` and `reconnect_count`
+/// are what still says why the helper was stuck, though no code names them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct AgentActivityTelemetry {
     pub(crate) stream_open_at: Option<u64>,
-    pub(crate) first_provider_event_at: Option<u64>,
-    pub(crate) last_transport_at: Option<u64>,
-    pub(crate) quiet_stream_since_at: Option<u64>,
     pub(crate) last_reasoning_at: Option<u64>,
     pub(crate) first_task_action_at: Option<u64>,
     pub(crate) last_task_progress_at: Option<u64>,
     pub(crate) effective_effort: Option<String>,
-    pub(crate) thinking_budget_tokens: Option<u32>,
     pub(crate) retry_cause: Option<String>,
     pub(crate) quiet_notice_count: u32,
     pub(crate) reconnect_count: u32,
@@ -432,14 +403,10 @@ pub(crate) struct AgentActivityTelemetry {
 impl AgentActivityTelemetry {
     fn is_empty(&self) -> bool {
         self.stream_open_at.is_none()
-            && self.first_provider_event_at.is_none()
-            && self.last_transport_at.is_none()
-            && self.quiet_stream_since_at.is_none()
             && self.last_reasoning_at.is_none()
             && self.first_task_action_at.is_none()
             && self.last_task_progress_at.is_none()
             && self.effective_effort.is_none()
-            && self.thinking_budget_tokens.is_none()
             && self.retry_cause.is_none()
             && self.quiet_notice_count == 0
             && self.reconnect_count == 0
@@ -488,8 +455,7 @@ pub(crate) struct AgentOutput {
     )]
     pub(crate) resolved_model: Option<String>,
     /// Why the Smart router picked the initial `model` (role/selector/score
-    /// summary), or which agent type dispatch auto-selected when model routing
-    /// was skipped. Runtime fallback transitions append their provenance here.
+    /// summary). Runtime fallback transitions append their provenance here.
     #[serde(
         rename = "routeReason",
         default,
@@ -517,12 +483,6 @@ pub(crate) struct AgentOutput {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) route_source: Option<String>,
-    #[serde(
-        rename = "routeProbeConfidence",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) route_probe_confidence: Option<String>,
     /// Names of the prior agents whose deliverables were injected into this
     /// agent's prompt as shared context (information-topology `sees` edges),
     /// in declaration order after dedupe. Durable so the topology is
@@ -563,10 +523,13 @@ pub(crate) struct AgentOutput {
     #[serde(rename = "completedAt", skip_serializing_if = "Option::is_none")]
     pub(crate) completed_at: Option<String>,
     /// Epoch-seconds stamp of the most recent completion publication for the
-    /// CURRENT `run_generation` (cleared on resume). A terminal manifest
-    /// without this stamp is the "died without delivering a result"
-    /// signature that made today's silent-death incident undiagnosable
-    /// post-mortem. Best-effort: publication never fails on a stamp error.
+    /// CURRENT `run_generation` (cleared on resume). No code reads it; a person
+    /// does, after the fact: completions live in memory, so a terminal manifest
+    /// without this stamp is the only mark on disk of a helper that died
+    /// without handing over its answer. The stamp does not say the answer was
+    /// read: a run without a screen stamps at publication, whether or not
+    /// anything there collects it. Best-effort: publication never fails on a
+    /// stamp error.
     #[serde(
         rename = "completionPublishedAt",
         default,
@@ -575,8 +538,6 @@ pub(crate) struct AgentOutput {
     pub(crate) completion_published_at: Option<String>,
     #[serde(rename = "laneEvents", default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) lane_events: Vec<LaneEvent>,
-    #[serde(rename = "currentBlocker", skip_serializing_if = "Option::is_none")]
-    pub(crate) current_blocker: Option<LaneEventBlocker>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
     /// Per-turn output-token counts captured from `AssistantEvent::Usage`.
@@ -811,24 +772,13 @@ pub fn runs_on_the_helper_model(route_source: Option<&str>, route_reason: Option
         && route_reason.is_some_and(|reason| reason.starts_with(HELPER_ROUTE_REASON))
 }
 
-/// Whether `explicit_subagent_type` resolves to a file-based custom agent
+/// Whether `subagent_type` resolves to a file-based custom agent
 /// definition that declares its own `model:` frontmatter. A session-default
 /// helper model must respect a custom agent's own declared model, while custom
 /// agents without `model:` still keep their tools/permissions/prompt and
 /// inherit the session helper model.
-pub(crate) fn custom_agent_declares_model(
-    explicit_subagent_type: Option<&str>,
-    description: &str,
-    prompt: &str,
-) -> bool {
-    let Some(raw) = explicit_subagent_type
-        .map(str::trim)
-        .filter(|kind| !kind.is_empty())
-    else {
-        return false;
-    };
-    let (_resolved, custom) =
-        resolve_subagent_type_and_custom_agent(Some(raw), description, prompt);
+pub(crate) fn custom_agent_declares_model(subagent_type: Option<&str>) -> bool {
+    let (_resolved, custom) = resolve_subagent_type_and_custom_agent(subagent_type);
     custom
         .and_then(|agent| agent.model)
         .is_some_and(|model| !model.trim().is_empty())
@@ -838,18 +788,15 @@ pub(crate) fn custom_agent_declares_model(
 /// facts the session's helper model never overrides. One reading for every
 /// delegation road (`Agent`, each `SpawnMultiAgent` member, a `Workflow` agent).
 pub(crate) struct DelegatedCall<'a> {
-    /// The call's `subagent_type` as written: a fork runs on its parent.
+    /// The call's `subagent_type` as written: a fork runs on its parent, and a
+    /// custom agent is looked up by it.
     pub subagent_type: Option<&'a str>,
-    /// The type to look a custom agent up by — `None` when zo inferred it.
-    pub explicit_subagent_type: Option<&'a str>,
     /// An explicit launch agent (`agent`).
     pub agent: Option<&'a str>,
     /// An explicit model the call names.
     pub model: Option<&'a str>,
     /// An effort the call names; it wins over the helper's.
     pub effort: Option<&'a str>,
-    pub description: &'a str,
-    pub prompt: &'a str,
 }
 
 /// The session helper's model and effort for `call`, or `None` when the call
@@ -870,7 +817,7 @@ pub(crate) fn helper_route_for(
         || is_fork_type(call.subagent_type)
         || external_agent
         || named(call.model)
-        || custom_agent_declares_model(call.explicit_subagent_type, call.description, call.prompt)
+        || custom_agent_declares_model(call.subagent_type)
     {
         return None;
     }
@@ -887,7 +834,6 @@ pub(crate) fn helper_route_for(
 /// auto-routing and probes).
 pub(crate) fn apply_helper_model_to_agent_input(
     input: &mut AgentInput,
-    explicit_subagent_type: Option<&str>,
     helper: &crate::HelperModel,
 ) -> bool {
     if input.route_model.as_deref().is_some_and(|model| !model.trim().is_empty()) {
@@ -895,12 +841,9 @@ pub(crate) fn apply_helper_model_to_agent_input(
     }
     let call = DelegatedCall {
         subagent_type: input.subagent_type.as_deref(),
-        explicit_subagent_type,
         agent: input.launch.agent.as_deref(),
         model: input.model.as_deref(),
         effort: input.launch.effort.as_deref(),
-        description: &input.description,
-        prompt: &input.prompt,
     };
     let Some((model, effort)) = helper_route_for(helper, &call) else {
         return false;
@@ -1062,8 +1005,8 @@ fn normalized_agent_model(model: &str) -> String {
 /// fallback without touching agent code.
 const DEFAULT_AGENT_MODEL: &str = api::ANTHROPIC_LATEST_MODEL_ALIAS;
 /// Env override applied to *every* sub-agent model before any provider routing.
-/// Exposed crate-wide so the fan-out decomposer can base its structured-output
-/// decision on the same effective model the spawn will actually run (BUG-R15).
+/// Exposed crate-wide so a caller can ask about the model the spawn will
+/// actually run on (BUG-R15).
 pub(crate) const AGENT_MODEL_ENV: &str = "ZO_AGENT_MODEL";
 
 /// The `run_generation` stamped on a *freshly spawned* agent manifest. A resume
@@ -1086,10 +1029,10 @@ static AGENT_CANCEL_SIGNALS: OnceLock<Mutex<HashMap<(String, u64), runtime::Hook
 
 // --- Execution ---
 
+/// The harness a call's `subagent_type` names, and the file that defines it
+/// when it is a custom one. A call that names none gets `general-purpose`.
 pub(crate) fn resolve_subagent_type_and_custom_agent(
     explicit: Option<&str>,
-    description: &str,
-    prompt: &str,
 ) -> (String, Option<CustomAgent>) {
     let explicit_subagent_type = explicit.map(str::trim).filter(|token| !token.is_empty());
     let explicit_custom_agent = explicit_subagent_type.and_then(load_custom_agent);
@@ -1098,7 +1041,7 @@ pub(crate) fn resolve_subagent_type_and_custom_agent(
             .expect("explicit custom agent requires a token")
             .to_string()
     } else {
-        resolve_subagent_type(explicit, description, prompt)
+        normalize_subagent_type(explicit)
     };
     let custom_agent = explicit_custom_agent.or_else(|| load_custom_agent(&resolved_subagent_type));
     (resolved_subagent_type, custom_agent)
@@ -1120,11 +1063,7 @@ fn refuse_unreadable_definition(subagent_type: Option<&str>) -> Result<(), ToolE
 /// Whether the agent's own file holds it to a tool list, permission rules or a
 /// mode below full access, or cannot be read, so that nobody knows.
 fn limited_by_its_file(input: &AgentInput) -> bool {
-    let (_, agent) = resolve_subagent_type_and_custom_agent(
-        input.subagent_type.as_deref(),
-        &input.description,
-        &input.prompt,
-    );
+    let (_, agent) = resolve_subagent_type_and_custom_agent(input.subagent_type.as_deref());
     custom::unreadable_definition(input.subagent_type.as_deref()).is_some()
         || agent.is_some_and(|agent| {
             agent.tools.is_some()
@@ -1140,12 +1079,9 @@ fn limited_by_its_file(input: &AgentInput) -> bool {
 /// keeps its native executor; an explicit ledger choice still goes to the
 /// ledger, which refuses it without substitution.
 pub(crate) fn takes_the_ledger(input: &AgentInput) -> bool {
-    let internal_classifier = input.subagent_type.as_deref() == Some("classifier")
-        && input.tool_call_id.is_none() && !input.workflow_member && input.launch.agent.is_none();
     let explicit = input.launch.agent.is_some()
         || input.launch.effort.is_some() || input.launch.worktree.is_some();
     ledger::available()
-        && !internal_classifier
         && (explicit
             || input.parent_permission_mode.is_none_or(|mode| mode == PermissionMode::DangerFullAccess)
                 && !limited_by_its_file(input))
@@ -1164,22 +1100,6 @@ pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<Strin
         })
 }
 
-/// The mode one spawn actually runs in: the launch's mode, except for the
-/// `classifier` micro-prompt (fan-out decomposition and triage) — a one-shot
-/// `StructuredOutput` answer with no workspace tools and nothing a person
-/// would watch, so a pane for it is a pane for nothing. Inline always. Pure,
-/// so the rule is a test rather than an environment.
-#[must_use]
-pub(crate) fn spawn_mode_for(
-    mode: runtime::subagent_panes::SubagentMode,
-    subagent_type: Option<&str>,
-) -> runtime::subagent_panes::SubagentMode {
-    if subagent_type == Some("classifier") {
-        return runtime::subagent_panes::SubagentMode::Inline;
-    }
-    mode
-}
-
 /// Start one sub-agent, in whichever world this launch runs them.
 ///
 /// THE one place the two executors are chosen between. Both build the same
@@ -1191,23 +1111,21 @@ pub(crate) fn spawn_mode_for(
 pub(crate) fn execute_agent_with_parent_model_and_hooks(
     input: AgentInput,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
 ) -> Result<AgentOutput, ToolError> {
     if takes_the_ledger(&input) {
-        return ledger::execute(input, parent_model, parent_lsp, hook_config);
+        return ledger::execute(input, parent_model, hook_config);
     }
     if input.launch.agent.as_deref().is_some_and(|agent| agent != "zo")
         || input.launch.effort.is_some() || input.launch.worktree.is_some() {
         return Err(ledger::unavailable_launch());
     }
-    match spawn_mode_for(runtime::subagent_panes::mode(), input.subagent_type.as_deref()) {
+    match runtime::subagent_panes::mode() {
         runtime::subagent_panes::SubagentMode::Panes => {
             execute_agent_with_spawn_and_parent_model_and_hooks(
                 input,
                 panes::spawn_pane_job,
                 parent_model,
-                parent_lsp,
                 hook_config,
             )
         }
@@ -1216,7 +1134,6 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
                 input,
                 spawn_agent_job,
                 parent_model,
-                parent_lsp,
                 hook_config,
             )
         }
@@ -1234,12 +1151,10 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
 pub(crate) fn execute_agent_blocking(
     input: AgentInput,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
     turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<(AgentOutput, Option<AgentCompletion>), ToolError> {
-    let manifest =
-        execute_agent_with_parent_model_and_hooks(input, parent_model, parent_lsp, hook_config)?;
+    let manifest = execute_agent_with_parent_model_and_hooks(input, parent_model, hook_config)?;
     let completion = wait_for_blocking_agent(
         &manifest.agent_id,
         super::SPAWN_MULTI_AGENT_WAIT_TIMEOUT,
@@ -1277,14 +1192,13 @@ pub(crate) fn execute_agent_with_spawn<F>(
 where
     F: FnOnce(AgentJob) -> Result<(), ToolError> + Send,
 {
-    execute_agent_with_spawn_and_parent_model(input, spawn_fn, None, None)
+    execute_agent_with_spawn_and_parent_model(input, spawn_fn, None)
 }
 
 pub(crate) fn execute_agent_with_spawn_and_parent_model<F>(
     input: AgentInput,
     spawn_fn: F,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
 ) -> Result<AgentOutput, ToolError>
 where
     F: FnOnce(AgentJob) -> Result<(), ToolError> + Send,
@@ -1293,7 +1207,6 @@ where
         input,
         spawn_fn,
         parent_model,
-        parent_lsp,
         None,
     )
 }
@@ -1376,7 +1289,6 @@ pub(crate) fn execute_agent_with_spawn_and_parent_model_and_hooks<F>(
     mut input: AgentInput,
     spawn_fn: F,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
 ) -> Result<AgentOutput, ToolError>
 where
@@ -1406,10 +1318,9 @@ where
     ensure_agent_store_writable(&output_dir)?;
     let output_file = output_dir.join(format!("{agent_id}.md"));
     let manifest_file = output_dir.join(format!("{agent_id}.json"));
-    // Resolve the harness: an explicit type is normalized; an absent/empty
-    // type is inferred from the task so the model gets the best-fit harness
-    // automatically. A non-built-in type may resolve to a file-based custom
-    // agent definition (`.zo/agents/<name>.md`).
+    // Resolve the harness: a named type is normalized, and a call that names
+    // none is `general-purpose`. A non-built-in type may resolve to a
+    // file-based custom agent definition (`.zo/agents/<name>.md`).
     // A fork (t-2875) is not a harness of its own: it inherits the parent
     // conversation the session host published, and no `.zo/agents/fork.md`
     // can shadow the word. Where nobody published one — a fan-out member, a
@@ -1433,11 +1344,7 @@ where
         (fork::FORK_SUBAGENT_TYPE.to_string(), None)
     } else {
         refuse_unreadable_definition(input.subagent_type.as_deref())?;
-        resolve_subagent_type_and_custom_agent(
-            input.subagent_type.as_deref(),
-            &input.description,
-            &input.prompt,
-        )
+        resolve_subagent_type_and_custom_agent(input.subagent_type.as_deref())
     };
     let (smart_policy, person_deep_models) = super::smart_router::live_agent_model_policy();
     let same_model = |left: &str, right: &str| super::canonicalize_route_model_id(left) == super::canonicalize_route_model_id(right);
@@ -1500,7 +1407,7 @@ where
     if let Some(effort) = route_effort.filter(|_| route_is_person_pin) {
         thinking_budget_tokens = Some(effort.preset_budget_tokens());
     }
-    let requested_model = if input.launch.selected { input.launch.model(&input) } else { requested_agent_model(
+    let requested_model = if input.launch.selected { input.model.clone().or_else(|| input.launch.model(&input)) } else { requested_agent_model(
         input.model.as_deref(),
         custom_agent
             .as_ref()
@@ -1666,7 +1573,6 @@ where
         route_complexity: input.route_complexity.clone(),
         route_risk: input.route_risk.clone(),
         route_source: input.route_source.clone(),
-        route_probe_confidence: input.route_probe_confidence.clone(),
         sees: sees_names,
         model: Some(model),
         status: String::from("running"),
@@ -1680,7 +1586,6 @@ where
         completed_at: None,
         completion_published_at: None,
         lane_events: vec![LaneEvent::started(epoch_seconds_now())],
-        current_blocker: None,
         error: None,
         token_history: Vec::new(),
         current_tool: None,
@@ -1692,7 +1597,6 @@ where
         last_activity_at: None,
         activity: AgentActivityTelemetry {
             effective_effort: route_effort.map(|effort| effort.label().to_string()),
-            thinking_budget_tokens,
             fallback_models: route_fallback_models.clone(),
             ..AgentActivityTelemetry::default()
         },
@@ -1750,8 +1654,8 @@ where
 
     // The job is built BEFORE the manifest is written so the harness it
     // resolves can be digested onto the manifest (t-2513 §2.1/§2.4): one
-    // `harness.json` per child, read back by a resume instead of re-derived,
-    // and one digest every reader can compare. The harness FILE itself and
+    // `harness.json` per child, read back by a resume instead of re-derived.
+    // The digest covers the parent's MCP route, which the file leaves out. The harness FILE itself and
     // the resume snapshot are stored only after the executor holds the job
     // (`materialise_agent_resume_files`, t-2902).
     let mut job = AgentJob {
@@ -1770,15 +1674,9 @@ where
             custom_agent.as_ref().and_then(|agent| agent.permission_mode),
         ),
         cwd: input.cwd,
-        // Shared into the sub-agent's context only when it runs in the parent
-        // cwd (see [`build_agent_runtime`]); cloned here so it crosses into the
-        // spawned job. An empty registry is harmless downstream.
-        lsp: parent_lsp.cloned(),
         schema: input.schema,
         workflow_member: input.workflow_member,
         one_shot: input.one_shot,
-        plan_shape: input.plan_shape,
-        route_tax: input.route_tax,
         // Read HERE, while the launching turn is still the session's live
         // attempt: a background agent can outlive its turn, and reading at
         // record time would credit whichever turn happened to be running when
@@ -1937,12 +1835,10 @@ pub(crate) struct Resumed {
     pub(crate) harness: ResumedHarness,
 }
 
-#[allow(clippy::too_many_arguments)] // the resuming host's handles ride beside the registry, as in `resume_agent_with_spawn`
 pub(crate) fn resume_agent_with_message(
     registry: Option<std::sync::Arc<AgentRegistry>>,
     manifest: &AgentOutput,
     message: &str,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<PermissionMode>,
@@ -1960,7 +1856,6 @@ pub(crate) fn resume_agent_with_message(
             registry,
             manifest,
             message,
-            parent_lsp,
             hook_config,
             mcp_passthrough,
             parent_permission_mode,
@@ -1971,7 +1866,6 @@ pub(crate) fn resume_agent_with_message(
             registry,
             manifest,
             message,
-            parent_lsp,
             hook_config,
             mcp_passthrough,
             parent_permission_mode,
@@ -1986,7 +1880,6 @@ fn resume_agent_with_spawn<F>(
     registry: Option<std::sync::Arc<AgentRegistry>>,
     manifest: &AgentOutput,
     message: &str,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<PermissionMode>,
@@ -2012,11 +1905,8 @@ where
     // Re-resolve the harness exactly like a fresh spawn — either to USE it
     // (`refresh_harness`, or no stored copy) or to COMPARE it against the
     // stored copy and say `stale` when the definition moved underneath.
-    let (resolved_subagent_type, custom_agent) = resolve_subagent_type_and_custom_agent(
-        manifest.subagent_type.as_deref(),
-        &manifest.description,
-        message,
-    );
+    let (resolved_subagent_type, custom_agent) =
+        resolve_subagent_type_and_custom_agent(manifest.subagent_type.as_deref());
     // Resume rebuilds the harness on the model the agent was spawned onto, so
     // the resumed prompt names the same model the original run did.
     let mut fresh_allowed_tools =
@@ -2132,12 +2022,9 @@ where
         permission_rules,
         permission_mode,
         cwd: snapshot.cwd,
-        lsp: parent_lsp.cloned(),
         schema: snapshot.schema,
         workflow_member: false,
         one_shot: false,
-        plan_shape: None,
-        route_tax: None,
         // A resume is a new attempt at the same agent, served by whichever
         // turn asked for it.
         parent_attempt: served_turn_attempt(next_manifest.parent_session_id.as_deref()),
@@ -2383,7 +2270,7 @@ fn zo_pids_in_ps_listing(listing: &str) -> std::collections::HashSet<u32> {
 // NOTE: there is deliberately no "steer every running agent" broadcast here.
 // A mid-turn user message is addressed to the MAIN conversation (CC parity);
 // reaching a specific agent is an explicit act — the agents viewer's message
-// box (Alt+A → m → `send_agent_message`) or the model relaying via
+// box (Alt+A → m → `send_agent_message_for_session`) or the model relaying via
 // `SendMessage`. The old broadcast made workers act on asides meant for the
 // main model (live report: a model-choice remark steered a running agent).
 
@@ -2614,8 +2501,8 @@ fn external_stop_owns_completion(emit_completion: bool, transitioned: bool) -> b
 fn stopped_completion(manifest: AgentOutput, reason: String) -> AgentCompletion {
     // The person's stop hands its parent what the helper had done so far: the
     // streamed tail is the only place that work lives once a helper is stopped
-    // (its output file holds status boilerplate). The stops the model and the
-    // turn's own Esc make keep the notice they always sent.
+    // (its output file holds status boilerplate). Any other stop keeps the
+    // notice it always sent.
     let result = StopReason::from_words(&reason)
         .and_then(|_| agent_partial_result(&manifest.manifest_file));
     AgentCompletion {
@@ -2671,7 +2558,7 @@ fn schedule_external_stop_fallback(manifest: AgentOutput, reason: String) {
 /// new has to be threaded from the host down to a spawn. An unstamped
 /// manifest (a bare harness) or a session that declared no attempt yields
 /// `None`, and the spawn record simply names no parent — never a guess.
-pub(crate) fn served_turn_attempt(parent_session_id: Option<&str>) -> Option<String> {
+fn served_turn_attempt(parent_session_id: Option<&str>) -> Option<String> {
     let session_id = parent_session_id.map(str::trim).filter(|id| !id.is_empty())?;
     let attempt = api::attempt_for_session(session_id);
     (!attempt.is_empty()).then_some(attempt)
@@ -3052,29 +2939,29 @@ pub(crate) fn message_main_from_agent(agent_id: &str, name: &str, text: String) 
     completion::notify_agent_message(completion::agent_message_notice(agent_id, name, text))
 }
 
-/// Tools every non-trivial sub-agent gets on top of its role set.
-///
-/// `SendMessage` is here for the AGENT→MAIN edge only: a sub-agent's copy is
-/// hard-restricted to `to: "main"` in `run_send_message`, so it can push a
-/// finding or a blocking question to the parent conversation mid-run but can
-/// neither steer a sibling nor resume a terminal agent (the full tool stays
-/// custom-list-only). `classifier` is excluded: it answers in one reply with no
-/// tool loop, so it has no mid-run to report from.
 /// The role policy is shared by tool advertisement and the carried harness.
 pub(crate) fn inspection_shell_for_subagent(kind: &str) -> bool {
     ["Explore", "Plan", "deep-research"].contains(&kind)
 }
 
-const SUBAGENT_UPSTREAM_TOOLS: &[&str] = &["SendMessage"];
+/// Tools every built-in sub-agent gets on top of its role set.
+///
+/// `SendMessage` is here for the AGENT→MAIN edge only: a sub-agent's copy is
+/// hard-restricted to `to: "main"` in `run_send_message`, so it can push a
+/// finding or a blocking question to the parent conversation mid-run but can
+/// neither steer a sibling nor resume a terminal agent (the full tool stays
+/// custom-list-only). `send_to_user` is on no role's list: a helper inside the
+/// parent's process has no screen, and the tool would only answer it with its
+/// own text.
+///
+/// `retrieve_tool_output` is the call a cut result names. It gives back a kept
+/// output by its id, and reads nothing else.
+const SUBAGENT_COMMON_TOOLS: &[&str] = &["SendMessage", "retrieve_tool_output"];
 
 #[allow(clippy::too_many_lines)] // a flat per-role tool table, clearer unsplit
 pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
     let tools = match subagent_type {
-        // One-shot classification (fan-out triage / decomposition): answers in
-        // a single reply, so it needs no tools beyond the forced
-        // StructuredOutput on the Anthropic path.
-        "classifier" => vec!["StructuredOutput"],
-        "Explore" => vec![
+        "Explore" | "zo-guide" => vec![
             "read_file",
             "glob_search",
             "grep_search",
@@ -3096,7 +2983,6 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "Skill",
             "TodoWrite",
             "StructuredOutput",
-            "send_to_user",
         ],
         "Verification" => vec![
             "bash",
@@ -3108,7 +2994,6 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "TodoWrite",
             "StructuredOutput",
-            "send_to_user",
             "PowerShell",
         ],
         // Read-only critique: reads code and runs git/inspection via bash, but
@@ -3123,18 +3008,13 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "TodoWrite",
             "StructuredOutput",
-            "send_to_user",
         ],
-        // Reproduce → root-cause → fix: needs the full edit + run toolset, plus
-        // `InstrumentLog` for throwaway tracing that auto-reverts at run end and
-        // `DebugHypothesis` to track root-cause guesses across iterations.
+        // Reproduce → root-cause → fix: needs the full edit + run toolset.
         "debugger" => vec![
             "bash",
             "read_file",
             "write_file",
             "edit_file",
-            "InstrumentLog",
-            "DebugHypothesis",
             "glob_search",
             "grep_search",
             "WebFetch",
@@ -3142,7 +3022,6 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "TodoWrite",
             "StructuredOutput",
-            "send_to_user",
             "REPL",
             "PowerShell",
         ],
@@ -3157,7 +3036,6 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "TodoWrite",
             "StructuredOutput",
-            "send_to_user",
             "REPL",
             "NotebookEdit",
         ],
@@ -3172,19 +3050,7 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "TodoWrite",
             "StructuredOutput",
-            "send_to_user",
             "PowerShell",
-        ],
-        "zo-guide" => vec![
-            "read_file",
-            "glob_search",
-            "grep_search",
-            "WebFetch",
-            "WebSearch",
-            "ToolSearch",
-            "Skill",
-            "StructuredOutput",
-            "send_to_user",
         ],
         "statusline-setup" => vec![
             "bash",
@@ -3209,23 +3075,16 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "NotebookEdit",
             "Sleep",
-            "send_to_user",
             "Config",
             "StructuredOutput",
             "REPL",
             "PowerShell",
         ],
     };
-    let classifier = subagent_type == "classifier";
     tools
         .into_iter()
         .chain(inspection_shell_for_subagent(subagent_type).then_some("bash"))
-        .chain(
-            SUBAGENT_UPSTREAM_TOOLS
-                .iter()
-                .copied()
-                .filter(|_| !classifier),
-        )
+        .chain(SUBAGENT_COMMON_TOOLS.iter().copied())
         .map(str::to_string)
         .collect()
 }
@@ -3324,117 +3183,6 @@ mod subagent_image_tests {
         assert!(exec.take_pending_images().is_empty());
 
         let _ = std::fs::remove_file(&path);
-    }
-}
-
-#[cfg(test)]
-mod subagent_lsp_tests {
-    use super::{inherited_lsp, LspRegistry};
-    use runtime::lsp_client::LspServerStatus;
-    use std::collections::BTreeSet;
-    use std::path::Path;
-
-    #[test]
-    fn with_lsp_shares_the_live_parent_registry() {
-        // The wiring is only valuable if the sub-agent sees the SAME live servers
-        // as the parent, so the edit/write enrich path can surface their
-        // diagnostics. Prove it shares the Arc, not a snapshot: a server
-        // registered AFTER the share is visible through the executor's context.
-        let registry = LspRegistry::new();
-        let exec = crate::tests::subagent_executor_outside_cwd_windows(BTreeSet::new()).with_lsp(registry.clone());
-        assert!(exec.context.lsp.is_empty(), "starts empty");
-
-        registry.register("rust", LspServerStatus::Connected, None, vec![]);
-        assert!(
-            !exec.context.lsp.is_empty(),
-            "sub-agent observes a server registered on the shared parent registry"
-        );
-    }
-
-    #[test]
-    fn a_fresh_subagent_has_no_lsp() {
-        // Without `with_lsp` (the isolated / no-parent path) the context LSP is
-        // empty, so the enrich gate (`!ctx.lsp.is_empty()`) is correctly skipped.
-        let exec = crate::tests::subagent_executor_outside_cwd_windows(BTreeSet::new());
-        assert!(exec.context.lsp.is_empty());
-    }
-
-    #[test]
-    fn inherited_lsp_is_shared_only_for_a_non_isolated_agent() {
-        let registry = LspRegistry::new();
-        // Non-isolated (cwd None): inherits the parent registry.
-        assert!(inherited_lsp(None, Some(registry.clone())).is_some());
-        // Isolated (cwd Some): must NOT inherit — the parent's servers are rooted
-        // in the parent tree and LSP URIs resolve against the process cwd, so an
-        // isolated worktree agent would sync/read the wrong tree.
-        assert!(inherited_lsp(Some(Path::new("/wt")), Some(registry)).is_none());
-        // No parent registry: nothing to share, isolated or not.
-        assert!(inherited_lsp(None, None).is_none());
-    }
-}
-
-#[cfg(test)]
-mod subagent_instrument_tests {
-    use runtime::ToolExecutor;
-    use std::collections::BTreeSet;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn subagent_instrument_log_probe_is_reverted_at_run_end() {
-        // The debugger sub-agent inserts a probe through the executor, and
-        // `revert_probes` (called at run completion in `run_agent_job`) strips it
-        // byte-for-byte — proving the executor's context is the very one
-        // `InstrumentLog` wrote to, so the auto-revert wiring is not dead code.
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("zo-g23-sub-{unique}.rs"));
-        let original = "fn f() {\n    work();\n}\n";
-        std::fs::write(&path, original).expect("write fixture");
-
-        let mut allowed = BTreeSet::new();
-        allowed.insert("InstrumentLog".to_string());
-        let mut exec = crate::tests::subagent_executor_outside_cwd_windows(allowed);
-
-        let input = serde_json::json!({
-            "path": path.to_string_lossy(),
-            "anchor": "work();",
-            "statement": "eprintln!(\"reached f\");",
-        })
-        .to_string();
-        let out = exec
-            .execute("InstrumentLog", &input)
-            .expect("InstrumentLog runs for an allowed sub-agent");
-        assert!(out.contains("ZO_PROBE"), "marker reported: {out}");
-        assert!(
-            std::fs::read_to_string(&path)
-                .expect("read")
-                .contains("ZO_PROBE"),
-            "probe inserted into the file",
-        );
-
-        assert_eq!(exec.revert_probes(), 1, "one probe reverted at run end");
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            original,
-            "file restored byte-for-byte",
-        );
-        // Idempotent: a second revert finds an empty ledger.
-        assert_eq!(exec.revert_probes(), 0);
-
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn instrument_log_is_denied_for_a_subagent_without_it() {
-        // A sub-agent whose allow-list omits InstrumentLog cannot call it, so the
-        // probe path is unreachable outside the debugger.
-        let mut exec = crate::tests::subagent_executor_outside_cwd_windows(BTreeSet::new());
-        let err = exec
-            .execute("InstrumentLog", "{}")
-            .expect_err("InstrumentLog must be gated by the allow-list");
-        assert!(err.to_string().contains("not enabled"), "reason: {err}");
     }
 }
 
@@ -3821,7 +3569,6 @@ mod agent_manifest_tests {
             None,
             None,
             None,
-            None,
             false,
             |_job: AgentJob| -> Result<(), ToolError> { unreachable!("must not spawn") },
         )
@@ -3851,7 +3598,6 @@ mod agent_manifest_tests {
             None,
             &manifest,
             "now check the token refresh path too",
-            None,
             None,
             None,
             None,
@@ -3924,7 +3670,6 @@ mod agent_manifest_tests {
             None,
             &manifest,
             "continue from the preserved context",
-            None,
             None,
             None,
             None,

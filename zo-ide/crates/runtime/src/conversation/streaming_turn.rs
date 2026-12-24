@@ -852,15 +852,9 @@ where
         &mut self,
         user_input: String,
         images: Vec<(String, String)>,
-        internal_subturn: bool,
     ) -> Result<(u32, usize), StreamingTurnError> {
-        if !internal_subturn {
-            self.tool_executor.begin_user_turn();
-            self.run_user_prompt_submit_for_streaming_user_entry(&user_input)?;
-        }
-        // A public turn is its own first leg; an internal subturn is another
-        // leg inside the words its turn took (deep mode).
-        self.turn_clock.leg_began();
+        self.tool_executor.begin_user_turn();
+        self.run_user_prompt_submit_for_streaming_user_entry(&user_input)?;
         // Before the user message is pushed — see `begin_attempt`.
         self.begin_attempt();
         self.record_turn_started(&user_input);
@@ -893,13 +887,9 @@ where
         self.heuristic_stop_nudges = 0;
         self.progress_marker_at_last_signal = 0;
         self.full_compactions_this_turn = 0;
-        self.begin_step_effort_turn(internal_subturn);
-        // Fold refusal history only at a PUBLIC boundary. Internal subturns are
-        // additional legs of the same user turn and must not double-count it.
-        if !internal_subturn {
-            self.fold_finished_refusal_turn();
-            self.refusal_compaction = None;
-        }
+        self.begin_step_effort_turn(false);
+        self.fold_finished_refusal_turn();
+        self.refusal_compaction = None;
         // Reset the per-leg refusal override before deciding whether the
         // session cooldown should re-arm it below.
         self.refusal_fallback_model = None;
@@ -913,30 +903,21 @@ where
         self.refusal_images_asked_for_turn = false;
         self.refusal_compaction_used = false;
         // Reset the per-turn quota fallback, pre-arming onto it when the session
-        // is still inside a recorded quota-dry cooldown (applies to internal
-        // subturns too — a quota-dry session applies to every leg). See
+        // is still inside a recorded quota-dry cooldown. See
         // [`Self::begin_turn_quota_fallback`].
         self.begin_turn_quota_fallback();
-        // Escalation freshness: keep a freshly-installed confidence-cascade
-        // escalation for THIS turn, drop a stale one from a prior turn.
-        // Internal deep-lane subturns run inside the escalated turn and are
-        // exempt. See [`Self::begin_turn_escalation`].
-        self.begin_turn_escalation(internal_subturn);
+        // The step governor's move ended with its turn. See
+        // [`Self::begin_turn_escalation`].
+        self.begin_turn_escalation(false);
         // Refusal-dry sees the would-be wire model only after the ordinary
-        // refusal reset and quota/escalation state have settled. It applies to
-        // every leg, even though only public begins fold the streak above.
+        // refusal reset and quota/escalation state have settled.
         self.begin_turn_refusal_fallback();
-        // A fresh PUBLIC user turn (not an internal deep-lane subturn) is genuine
-        // new intent: reset the cross-turn re-read tally so legitimately
-        // re-reading the same file across separate user-driven turns never
-        // accumulates into a false cross-turn stop. Internal subturns
-        // (auto-continuation) deliberately KEEP the tally so their own re-read
-        // loop — the one this guard exists to catch — still trips it.
-        if !internal_subturn {
-            self.cross_turn_tool_fingerprints.clear();
-            self.cross_turn_tool_repetition_pending_hard_stop_fps.clear();
-            self.cross_turn_tool_repetition_hard_stop_fps.clear();
-        }
+        // A user turn is genuine new intent: reset the cross-turn re-read tally
+        // so legitimately re-reading the same file across separate user-driven
+        // turns never accumulates into a false cross-turn stop.
+        self.cross_turn_tool_fingerprints.clear();
+        self.cross_turn_tool_repetition_pending_hard_stop_fps.clear();
+        self.cross_turn_tool_repetition_hard_stop_fps.clear();
         // NOTE: `consecutive_microcompacts` is intentionally NOT reset here — it
         // is a cross-turn thrash signal that must survive turn boundaries — see
         // `begin_turn_once`.
@@ -1166,21 +1147,10 @@ where
         prompter: Arc<dyn AsyncPermissionPrompter>,
     ) -> Result<TurnSummary, StreamingTurnError> {
         let result = self
-            .run_turn_streaming_with_images_inner(user_input, images, render_tx, prompter, false)
+            .run_turn_streaming_with_images_inner(user_input, images, render_tx, prompter)
             .await;
-        self.finish_turn_seats();
+        self.finish_skill_suggestion_turn();
         result
-    }
-
-    pub(crate) async fn run_internal_subturn_streaming_with_images(
-        &mut self,
-        user_input: impl Into<String>,
-        images: Vec<(String, String)>,
-        render_tx: mpsc::Sender<RenderBlock>,
-        prompter: Arc<dyn AsyncPermissionPrompter>,
-    ) -> Result<TurnSummary, StreamingTurnError> {
-        self.run_turn_streaming_with_images_inner(user_input, images, render_tx, prompter, true)
-            .await
     }
 
     #[allow(clippy::too_many_lines)] // cohesive streaming-turn core: ingest → stream → tool-loop → settle, one scope
@@ -1190,16 +1160,13 @@ where
         images: Vec<(String, String)>,
         render_tx: mpsc::Sender<RenderBlock>,
         prompter: Arc<dyn AsyncPermissionPrompter>,
-        internal_subturn: bool,
     ) -> Result<TurnSummary, StreamingTurnError> {
         let id_gen = BlockIdGen::default();
         let user_input = user_input.into();
         // The words a decline just stood on, again (t-57512): there is nothing
         // to ask, so the turn sends nothing, records nothing and runs no hook,
-        // and says why in one line. Pictures, or a leg a turn runs inside
-        // itself, make another request.
-        if !internal_subturn
-            && images.is_empty()
+        // and says why in one line. Pictures make another request.
+        if images.is_empty()
             && self.repeats_a_standing_decline(&user_input, super::fallback::TurnLoop::Streaming)
         {
             let _ = render_tx
@@ -1212,11 +1179,9 @@ where
             return Ok(self.standing_repeat_summary());
         }
         // Baseline token count + pre-turn message index for rollback (see
-        // [`Self::begin_streaming_turn`]). Internal deep-lane subturns carry
-        // program-generated prompts, so they preserve the pre-A1 streaming
-        // lifecycle behavior: no TurnStart or UserPromptSubmit policy.
+        // [`Self::begin_streaming_turn`]).
         let (turn_start_output_tokens, message_count_before) =
-            self.begin_streaming_turn(user_input, images, internal_subturn)?;
+            self.begin_streaming_turn(user_input, images)?;
         let mut rollback_boundary =
             TurnRollbackBoundary::new(message_count_before, self.session.messages.len());
         // Input-side baseline for the third cost breaker; captured here (after
@@ -1731,8 +1696,8 @@ where
             let text_block_id = id_gen.next();
             // The live-ledger fact the footer keys on: which model this request
             // goes out on, and why — announced before the stream opens, so a
-            // swap (refusal fallback, quota fallback, a deep-gate leg) shows as
-            // it happens instead of after the reply. Each swap's explanation is
+            // swap (refusal fallback, quota fallback) shows as it happens
+            // instead of after the reply. Each swap's explanation is
             // already a `System` row above; this adds no transcript row.
             if let (Some(permit), Some(wire_model)) = (wire_model_permit, wire_model) {
                 permit.send(RenderBlock::WireModel(wire_model));
@@ -1781,18 +1746,15 @@ where
                     // here without ever recording the throttle (quota-view/router
                     // gap).
                     let rate_limit_model = self
-                        .rate_limit_model_for_active_stream()
+                        .effective_request_model()
                         .map(str::to_string);
-                    // How long this stream argues with a capacity wall. A
-                    // deep-gate VERIFY leg answers first and keeps its ranked
-                    // walk's cap; outside one the main turn asks whether it has
-                    // an escape at all, because `decide_quota_escape` below only
+                    // How long this stream argues with a capacity wall. The turn
+                    // asks whether it has an escape at all, because
+                    // `decide_quota_escape` below only
                     // gets to look once this call gives up (t-5499: a 429 with no
                     // reset hint burned the whole 300 s account budget in front
                     // of a fallback that answered in seconds).
-                    let rate_limit_retry_cap = self
-                        .verifier_rate_limit_retry_cap()
-                        .or_else(|| self.main_turn_rate_limit_retry_cap());
+                    let rate_limit_retry_cap = self.main_turn_rate_limit_retry_cap();
                     let mut stream_fut = Box::pin(crate::retry::retry_async_checked(
                         "stream_async",
                         Some(self.hook_abort_signal.flag()),
@@ -1934,7 +1896,7 @@ where
                         } => {
                             // Nothing from the abandoned call is settled: no
                             // assistant message, no iteration record, no
-                            // retry/refusal/quota/deep-gate accounting — the
+                            // retry/refusal/quota accounting — the
                             // branch returns before every one of those.
                             //
                             // Usage is the one honest gap. The provider DOES
@@ -3051,19 +3013,14 @@ where
                 );
 
                 self.learn_declared_mode(tool_name, &effective_input);
-                // What the gates ahead of the policy and a refusal name is the
-                // call a wrapper carries, as the policy judges it.
+                // What a refusal names is the call a wrapper carries, as the
+                // policy judges it.
                 let told_name = ToldCall::of(tool_name, &effective_input).name.into_owned();
                 let mut kill_judgment = None;
                 let permission_outcome = if let Some(outcome) =
                     pre_hook_denial_outcome(&pre_hook_result, &told_name)
                 {
                     outcome
-                } else if let Some(reason) = self.architect_edit_gate_denial(&told_name) {
-                    // Architect contract backstop: a reserved foreground model
-                    // editing directly is redirected to delegation before the
-                    // ordinary permission policy runs.
-                    PermissionOutcome::Deny { reason }
                 } else {
                     // The kill guard reads the processes off this task, as the
                     // pre-hook runs (t-84911): `ps` took up to 9.8 s under a
@@ -3405,11 +3362,8 @@ where
                             self.guard_command(&p.tool_use_id, &p.tool_name, &p.effective_input);
                             self.record_tool_started(iterations, &p.tool_name);
                             let tool_start = std::time::Instant::now();
-                            // Set by the dispatch arm below. A cancelled tool
-                            // must not also fire the "this tool is slow"
-                            // notification: the user just stopped it, and being
-                            // told it was slow a moment later is noise about a
-                            // wait they already ended.
+                            // Set by the dispatch arm below: a cancelled tool
+                            // is recorded as stopped, not as run.
                             let mut tool_was_cancelled = false;
 
                             let (output, kind) = if p.tool_name == "AskUserQuestion" {
@@ -3685,11 +3639,6 @@ where
             // the result invisible to the user.
             let notifications = self.drain_agent_notifications();
             if !notifications.is_empty() {
-                // An isolated VERIFY leg keeps what it folds until it ends: a
-                // leg that joins nothing puts it back in the inbox (t-167947).
-                if self.turn_notices_withheld {
-                    self.leg_notifications.extend_from_slice(&notifications);
-                }
                 let messages = Arc::make_mut(&mut self.session.messages);
                 if let Some(last) = messages.last_mut() {
                     for notification in notifications {

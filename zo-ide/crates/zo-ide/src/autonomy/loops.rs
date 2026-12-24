@@ -299,6 +299,7 @@ impl LoopRegistry {
                 spec.pending = Some(LoopTurnKind::Iteration);
                 spec.next_at_unix_ms = Some(now_unix_ms);
                 spec.pause_reason = None;
+                spec.budget.output_tokens = 0;
                 format!("loop: {} queued now", spec.id)
             }
             LoopCommand::Pause { id } => {
@@ -317,6 +318,8 @@ impl LoopRegistry {
                 spec.pending.get_or_insert(LoopTurnKind::Iteration);
                 spec.next_at_unix_ms = Some(now_unix_ms);
                 spec.pause_reason = None;
+                // Spent, it would buy one turn and pause again.
+                spec.budget.output_tokens = 0;
                 format!("loop: {} resumed", spec.id)
             }
             LoopCommand::Stop { id, all } => {
@@ -662,15 +665,18 @@ impl LoopRegistry {
             .iter()
             .find(|spec| matches!(spec.phase, LoopPhase::Running | LoopPhase::Paused))
             .map(|spec| {
-                let next = spec
-                    .next_at_unix_ms
-                    .map(|at| {
-                        let now = super::scheduler::now_unix_ms();
-                        let clock = crate::status_format::format_reset(at / 1_000, now / 1_000)
-                            .replacen("resets ", "", 1);
-                        format!(" · next {clock}")
-                    })
-                    .unwrap_or_default();
+                let next = if spec.phase == LoopPhase::Paused {
+                    " · paused".to_string()
+                } else {
+                    spec.next_at_unix_ms
+                        .map(|at| {
+                            let now = super::scheduler::now_unix_ms();
+                            let clock = crate::status_format::format_reset(at / 1_000, now / 1_000)
+                                .replacen("resets ", "", 1);
+                            format!(" · next {clock}")
+                        })
+                        .unwrap_or_default()
+                };
                 let quiet = if spec.quiet_streak > 0 {
                     format!(" · quiet ×{}", spec.quiet_streak)
                 } else {
@@ -680,7 +686,8 @@ impl LoopRegistry {
             })
     }
 
-    pub fn pause_for_session_limit(&mut self, reason: &str) -> Result<(), String> {
+    /// Pause every running loop for `reason`; whether there was one.
+    pub fn pause_for_session_limit(&mut self, reason: &str) -> Result<bool, String> {
         let mut changed = false;
         for spec in self
             .ledger
@@ -697,7 +704,7 @@ impl LoopRegistry {
         if changed {
             self.persist().map_err(|error| error.to_string())?;
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn start(
@@ -862,6 +869,9 @@ impl LoopRegistry {
                 0
             };
             spec.pause_reason = reason_of(record);
+            // Its own turns add up between two such schedules; over all of
+            // them stands the session's budget.
+            spec.budget.output_tokens = 0;
             return Ok(format!("{WAKEUP_LABEL}: {} armed · in {delay}s{clamped}", spec.id));
         }
         self.start(
@@ -1584,6 +1594,44 @@ mod tests {
             loops.next_wakeup(),
             Some((1_000 + limits.min_model_wakeup_secs) * 1_000)
         );
+    }
+
+    /// A loop whose own token share was spent could never go on: each resume,
+    /// and each new wakeup, bought one turn and paused again.
+    #[test]
+    fn a_resume_and_a_new_wakeup_begin_the_token_share_again() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let transcript = temp.path().join("s.jsonl");
+        let limits = AutonomyLimits {
+            max_output_tokens: 1,
+            min_model_wakeup_secs: 1,
+            ..AutonomyLimits::default()
+        };
+        let mut loops = LoopRegistry::load(&transcript, false, limits);
+        let spend = |loops: &mut LoopRegistry| {
+            let turn = loops.dispatch_due(u64::MAX, temp.path()).expect("dispatch").expect("due");
+            loops.record_turn(&turn, receipt(), 1_000).expect("record");
+            assert_eq!(loops.phase(&turn.id), Some(LoopPhase::Paused));
+            assert!(loops.status_report(Some(&turn.id)).contains("tokens 1/1"));
+        };
+        let goes_on = |loops: &LoopRegistry, id: &str| {
+            let row = loops.status_report(Some(id));
+            assert!(row.contains("· running ·") && row.contains("tokens 0/1"), "{row}");
+        };
+
+        loops.apply(command("/loop poll CI"), 1_000, temp.path()).expect("start");
+        for again in ["/loop resume", "/loop run"] {
+            spend(&mut loops);
+            assert_eq!(loops.footer_text().as_deref(), Some("loop: dynamic · paused"));
+            loops.apply(command(again), 1_000, temp.path()).expect(again);
+            goes_on(&loops, "loop-1");
+        }
+        loops.apply(command("/loop stop loop-1"), 1_000, temp.path()).expect("stop");
+
+        loops.adopt_wakeups(&[wakeup(1.0, "look", 1)], 1_000).expect("arm");
+        spend(&mut loops);
+        loops.adopt_wakeups(&[wakeup(1.0, "look again", 1)], 1_000).expect("arm again");
+        goes_on(&loops, "loop-2");
     }
 
     #[test]

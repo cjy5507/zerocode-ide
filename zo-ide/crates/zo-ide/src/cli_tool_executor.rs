@@ -173,12 +173,12 @@ pub(crate) fn parse_tool_input_json(
     tool_name: &str,
     input: &str,
 ) -> Result<serde_json::Value, ToolError> {
-    // A no-argument tool (e.g. `Audit`, which takes none) legitimately arrives
+    // A no-argument tool (e.g. `TaskList`, which takes none) legitimately arrives
     // with an empty or whitespace-only argument payload — the model emits no JSON
     // body. `serde_json::from_str("")` then fails with "EOF while parsing a value
-    // at line 1 column 0", rejecting a perfectly valid call (the repeated
-    // `Audit` failures the user hit). Coerce an empty payload to an empty object
-    // so no-arg tools dispatch cleanly, matching CC's tolerance.
+    // at line 1 column 0", rejecting a perfectly valid call. Coerce an empty
+    // payload to an empty object so no-arg tools dispatch cleanly, matching CC's
+    // tolerance.
     if input.trim().is_empty() {
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
@@ -311,10 +311,10 @@ impl ToolExecutor for CliToolExecutor {
         // `CapabilityInvoke` is an address, not a privilege: unwrap it here, at
         // the very top, and re-enter this same function with the inner name.
         // Every gate below — the deny list, `--allowedTools`, the turn
-        // allow-list, MCP routing, the registry's permission enforcer, the plan
-        // gate, the audit ledger — then sees the tool the model actually asked
-        // for, exactly as if it had named it directly. Nothing is re-checked
-        // here, which is the only way this stays correct as those gates change.
+        // allow-list, MCP routing, the registry's permission enforcer — then
+        // sees the tool the model actually asked for, exactly as if it had
+        // named it directly. Nothing is re-checked here, which is the only way
+        // this stays correct as those gates change.
         if tool_name == tools::capability::CAPABILITY_INVOKE {
             let value = parse_tool_input_json(tool_name, input)?;
             let call = tools::capability::unwrap_capability_invoke(&value).map_err(ToolError::new)?;
@@ -467,12 +467,12 @@ mod tests {
             !registry
                 .definitions(None)
                 .iter()
-                .any(|definition| definition.name == "Audit"),
-            "precondition: Audit is deferred"
+                .any(|definition| definition.name == "TaskList"),
+            "precondition: TaskList is deferred"
         );
         let mut executor = CliToolExecutor::new(None, None, registry, None);
         let output = executor
-            .execute("CapabilityInvoke", r#"{"name":"Audit"}"#)
+            .execute("CapabilityInvoke", r#"{"name":"TaskList"}"#)
             .expect("a deferred tool is reachable by name");
         assert!(!output.is_empty());
     }
@@ -518,10 +518,10 @@ mod tests {
 
     #[test]
     fn empty_arguments_coerce_to_empty_object_for_no_arg_tools() {
-        // A no-arg tool like `Audit` arrives with an empty payload; that must
+        // A no-arg tool like `TaskList` arrives with an empty payload; that must
         // dispatch as `{}`, not fail with "EOF while parsing a value".
         for payload in ["", "   ", "\n", "\t "] {
-            let value = parse_tool_input_json("Audit", payload).unwrap_or_else(|error| {
+            let value = parse_tool_input_json("TaskList", payload).unwrap_or_else(|error| {
                 panic!("empty args must coerce, got {error} for {payload:?}")
             });
             assert_eq!(value, serde_json::json!({}));

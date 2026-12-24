@@ -1,25 +1,15 @@
 //! Portable benchmark/eval decision core for the Zo meta-harness.
 //!
-//! Holds the decision state machines — among them the deep-lane plan/verifier
-//! parsing ([`deep_lane`]). Extracted from `core-types` so any crate can reuse
+//! Holds the pure decision rules — among them the turn loops' stop policy
+//! ([`turn_continuity`]). Extracted from `core-types` so any crate can reuse
 //! the logic without depending on `compat-harness`, and so `core-types` stays
 //! a pure shared-types crate.
 
-pub mod deep_lane;
-pub mod loop_fanout;
 pub mod memory;
 pub mod spec_literal;
 pub mod turn_continuity;
 
-// Re-export the pure deep-lane policy seams so runtime and harness code cannot
-// drift into separate accept/retry implementations.
-pub use deep_lane::{
-    decide, decide_with_progress, failures_match, fold_verification_attempt, parse_lens_verifier,
-    parse_verifier, validate_plan, DeepDecision, PlanVerdict, VerificationAttempt, VerifierParse,
-    VerifierVerdict, MAX_SUMMARY_CHARS, REQUIRED_PLAN_SECTIONS,
-};
-pub use loop_fanout::{fold_lens_verdicts, ConsensusPolicy, LensVerdict};
-pub use memory::{cited_targets, LessonKind};
+pub use memory::cited_targets;
 pub use spec_literal::{
     apply_case_fixes, detect_case_mismatched_literals, has_candidate_spec_literals, CaseMismatch,
 };

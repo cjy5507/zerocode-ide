@@ -1,7 +1,5 @@
-//! In-memory registries for Team and Cron lifecycle management.
-//!
-//! Provides TeamCreate/Delete and CronCreate/Delete/List runtime backing
-//! to replace the stub implementations in the tools crate.
+//! The registry of scheduled work: what `CronCreate`, `CronDelete` and
+//! `CronList` write and read, and what an idle session runs from.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -497,7 +495,6 @@ const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 pub struct CronDueEntry {
     pub entry: CronEntry,
     pub due_at: u64,
-    pub next_due_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -759,19 +756,8 @@ fn entry_is_due_at(entry: &CronEntry, timestamp: u64) -> Option<CronDueEntry> {
     let due_at = latest_due_at_between(&entry.schedule, start, end, cron_zone().offset_secs)
         .ok()
         .flatten()?;
-    let mut snapshot = entry.clone();
-    snapshot.last_run_at = Some(due_at);
-    Some(CronDueEntry {
-        entry: entry.clone(),
-        due_at,
-        next_due_at: entry_next_due_at(&snapshot, due_at),
-    })
+    Some(CronDueEntry { entry: entry.clone(), due_at })
 }
-
-#[cfg(test)]
-const MAX_TEAM_REGISTRY_ENTRIES: usize = 4;
-#[cfg(not(test))]
-const MAX_TEAM_REGISTRY_ENTRIES: usize = 256;
 
 #[cfg(test)]
 const MAX_CRON_REGISTRY_ENTRIES: usize = 4;
@@ -787,7 +773,7 @@ pub const CRON_REGISTRY_FILE: &str = "crons.json";
 /// one — spells it from here.
 pub const AUTOMATIC_SCHEDULER_STATUS: &str = "session_idle";
 pub const AUTOMATIC_SCHEDULER_NOTE: &str =
-    "a due cron opens its prompt turn or directly executes its frozen graph in the idle zo session whose working directory owns this registry (schedules match the wall clock of the session's own time zone, named in the receipt); CronRunDue enqueues only prompt crons by hand and leaves graph slots for the idle host";
+    "a due cron opens its prompt turn or directly executes its frozen graph in the idle zo session whose working directory owns this registry (schedules match the wall clock of the session's own time zone, named in the receipt)";
 
 /// What [`CronRegistry::ensure_named`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -810,311 +796,6 @@ impl CronEnsure {
             Self::Unchanged => "unchanged",
             Self::Replaced => "replaced",
         }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Team {
-    pub team_id: String,
-    pub name: String,
-    pub task_ids: Vec<String>,
-    pub status: TeamStatus,
-    pub created_at: u64,
-    pub updated_at: u64,
-    /// Monotonic registry revision at which this team was last written. Drives
-    /// merge conflict resolution instead of the whole-second `updated_at`.
-    /// Defaults to 0 for pre-revision files, which always lose to a stamped
-    /// write.
-    #[serde(default)]
-    pub rev: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TeamStatus {
-    Created,
-    Running,
-    Completed,
-    Deleted,
-}
-
-impl std::fmt::Display for TeamStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Created => write!(f, "created"),
-            Self::Running => write!(f, "running"),
-            Self::Completed => write!(f, "completed"),
-            Self::Deleted => write!(f, "deleted"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct TeamRegistry {
-    /// Poison policy: recover (`lock_recovered`) — same judgment as
-    /// `TaskRegistry`: every write finishes its in-memory mutation before
-    /// the only fallible step (persistence, which swallows IO errors), so
-    /// the map stays consistent at every panic point.
-    inner: Arc<Mutex<TeamInner>>,
-    persistence_path: Arc<Option<PathBuf>>,
-    /// Warn-once latch for persistence failures (see
-    /// [`registry_io::save_registry_inner_warn_once`]); re-armed by a
-    /// successful save.
-    persist_warned: Arc<AtomicBool>,
-    /// Fail-closed persistence latch. Set the first time a persist fails; once
-    /// set, this instance never writes to disk again (mutations stay in memory
-    /// so local reads are truthful, but can never clobber a peer's committed
-    /// state). Recovery is a process restart that reloads from disk.
-    persist_disabled: Arc<AtomicBool>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct TeamInner {
-    teams: HashMap<String, Team>,
-    counter: u64,
-    /// Monotonic revision advanced on every mutation and max-merged across
-    /// processes so committed writes get comparable revisions even within one
-    /// wall-clock second. `#[serde(default)]` keeps pre-revision files loadable.
-    #[serde(default)]
-    revision: u64,
-    /// Removal records: team id → the `revision` at which it was removed or
-    /// pruned, so the merge cannot resurrect a hard deletion. Tombstones are
-    /// unbounded and durable: they are never evicted, because a safe cap would
-    /// require cross-process coordination to prove no arbitrarily-stale peer
-    /// still holds the deleted team. Correctness (no resurrection) is preferred
-    /// over the bounded file growth an eviction cap would give.
-    /// `#[serde(default)]` keeps old files loadable.
-    #[serde(default)]
-    tombstones: HashMap<String, u64>,
-}
-
-impl TeamInner {
-    fn bump_revision(&mut self) -> u64 {
-        self.revision += 1;
-        self.revision
-    }
-
-    fn tombstone(&mut self, team_id: String) {
-        let rev = self.bump_revision();
-        self.tombstones.insert(team_id, rev);
-    }
-}
-
-impl registry_io::MergeInto for TeamInner {
-    /// Fold a concurrently-persisted on-disk copy in so a peer Zo process's
-    /// teams survive this process's rewrite, while keeping hard removals
-    /// authoritative. Order-independent: max revision/counter, union tombstones
-    /// by max revision, keep whichever side of a team carries the newer `rev`
-    /// (ties keep ours), then normalize so no team survives an equal-or-newer
-    /// tombstone and no tombstone outlives a strictly newer re-insertion.
-    fn merge_in(&mut self, on_disk: Self) {
-        self.revision = self.revision.max(on_disk.revision);
-        self.counter = self.counter.max(on_disk.counter);
-        for (id, disk_rev) in on_disk.tombstones {
-            let slot = self.tombstones.entry(id).or_insert(0);
-            *slot = (*slot).max(disk_rev);
-        }
-        for (id, disk_team) in on_disk.teams {
-            match self.teams.get(&id) {
-                Some(mine) if mine.rev >= disk_team.rev => {}
-                _ => {
-                    self.teams.insert(id, disk_team);
-                }
-            }
-        }
-        let tombstones = &self.tombstones;
-        self.teams
-            .retain(|id, team| !matches!(tombstones.get(id), Some(&rev) if rev >= team.rev));
-        let teams = &self.teams;
-        self.tombstones
-            .retain(|id, rev| !matches!(teams.get(id), Some(team) if team.rev > *rev));
-    }
-}
-
-impl TeamRegistry {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_persistence_path(registry_io::default_registry_path("teams.json"))
-    }
-
-    #[must_use]
-    pub fn new_in_memory() -> Self {
-        Self::with_persistence_path(None)
-    }
-
-    #[must_use]
-    pub fn with_persistence_path(path: Option<PathBuf>) -> Self {
-        let inner = path
-            .as_deref()
-            .and_then(registry_io::load_registry_inner::<TeamInner>)
-            .unwrap_or_default();
-        Self {
-            inner: Arc::new(Mutex::new(inner)),
-            persistence_path: Arc::new(path),
-            persist_warned: Arc::default(),
-            persist_disabled: Arc::default(),
-        }
-    }
-
-    pub fn create(&self, name: &str, task_ids: Vec<String>) -> Result<Team, String> {
-        let mut inner = lock_recovered(&self.inner);
-        // Capacity check, counter/revision/id allocation, and insert all happen
-        // INSIDE the transaction, after the merge of the newest disk state, so a
-        // peer process that committed on the same base revision cannot collide:
-        // our counter is incremented off the merged (post-peer) value, yielding
-        // a distinct id and a strictly newer rev.
-        self.commit_mutation(&mut inner, move |inner| {
-            prune_terminal_teams_for_create(inner);
-            if inner.teams.len() >= MAX_TEAM_REGISTRY_ENTRIES {
-                return Err(format!(
-                    "team registry is full (max {MAX_TEAM_REGISTRY_ENTRIES}); delete completed/deleted teams before creating more"
-                ));
-            }
-            inner.counter += 1;
-            let rev = inner.bump_revision();
-            let ts = now_secs();
-            let team_id = format!("team_{:08x}_{}", ts, inner.counter);
-            let team = Team {
-                team_id: team_id.clone(),
-                name: name.to_owned(),
-                task_ids,
-                status: TeamStatus::Created,
-                created_at: ts,
-                updated_at: ts,
-                rev,
-            };
-            inner.teams.insert(team_id, team.clone());
-            Ok(team)
-        })
-    }
-
-    #[must_use]
-    pub fn get(&self, team_id: &str) -> Option<Team> {
-        let inner = lock_recovered(&self.inner);
-        inner.teams.get(team_id).cloned()
-    }
-
-    #[must_use]
-    pub fn list(&self) -> Vec<Team> {
-        let inner = lock_recovered(&self.inner);
-        inner.teams.values().cloned().collect()
-    }
-
-    pub fn delete(&self, team_id: &str) -> Result<Team, String> {
-        let mut inner = lock_recovered(&self.inner);
-        let (result, persisted) = self.commit_mutation_status(&mut inner, |inner| {
-            let rev = inner.bump_revision();
-            let team = inner
-                .teams
-                .get_mut(team_id)
-                .ok_or_else(|| format!("team not found: {team_id}"))?;
-            team.status = TeamStatus::Deleted;
-            team.updated_at = now_secs();
-            team.rev = rev;
-            let snapshot = team.clone();
-            prune_terminal_teams(inner);
-            Ok(snapshot)
-        });
-        fold_persistence(result, persisted)
-    }
-
-    #[must_use]
-    pub fn remove(&self, team_id: &str) -> Option<Team> {
-        let mut inner = lock_recovered(&self.inner);
-        // Remove and tombstone INSIDE the transaction, after the on-disk merge,
-        // so a concurrently-persisted peer copy cannot resurrect this team.
-        self.commit_mutation(&mut inner, |inner| {
-            let removed = inner.teams.remove(team_id);
-            if removed.is_some() {
-                inner.tombstone(team_id.to_string());
-            }
-            removed
-        })
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        let inner = lock_recovered(&self.inner);
-        inner.teams.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Run `mutate` as a persisted transaction: when a persistence path is
-    /// configured, the merge→mutate→write happens under the cross-process lock
-    /// so `mutate` can allocate ids/revisions rebased onto the newest committed
-    /// disk state (see [`registry_io::commit_registry_mutation`]). Without a
-    /// path (in-memory registry) `mutate` runs directly on the held guard.
-    ///
-    /// Best-effort variant used by infallible mutations; the transactional
-    /// rollback in `commit_registry_mutation` still prevents a failed write from
-    /// clobbering a peer on a later commit.
-    fn commit_mutation<R>(
-        &self,
-        inner: &mut TeamInner,
-        mutate: impl FnOnce(&mut TeamInner) -> R,
-    ) -> R {
-        self.commit_mutation_status(inner, mutate).0
-    }
-
-    /// Like [`Self::commit_mutation`] but also returns the persistence status so
-    /// a `Result`-returning method can surface a persistence failure as an error
-    /// instead of a silent success. On failure the in-memory state is rolled
-    /// back.
-    fn commit_mutation_status<R>(
-        &self,
-        inner: &mut TeamInner,
-        mutate: impl FnOnce(&mut TeamInner) -> R,
-    ) -> (R, Result<(), String>) {
-        if let Some(path) = self.persistence_path.as_ref().as_ref() {
-            registry_io::commit_registry_mutation_warn_once_status(
-                "team registry",
-                path,
-                &self.persist_disabled,
-                inner,
-                &self.persist_warned,
-                // A schedule or a team the person armed should outlive a power loss.
-                Durability::Flushed,
-                mutate,
-            )
-        } else {
-            (mutate(inner), Ok(()))
-        }
-    }
-}
-
-fn prune_terminal_teams(inner: &mut TeamInner) {
-    prune_teams_by_status_to(inner, TeamStatus::Deleted, MAX_TEAM_REGISTRY_ENTRIES);
-    prune_teams_by_status_to(inner, TeamStatus::Completed, MAX_TEAM_REGISTRY_ENTRIES);
-}
-
-fn prune_terminal_teams_for_create(inner: &mut TeamInner) {
-    let target_len = MAX_TEAM_REGISTRY_ENTRIES.saturating_sub(1);
-    prune_teams_by_status_to(inner, TeamStatus::Deleted, target_len);
-    prune_teams_by_status_to(inner, TeamStatus::Completed, target_len);
-}
-
-fn prune_teams_by_status_to(inner: &mut TeamInner, status: TeamStatus, target_len: usize) {
-    let excess = inner.teams.len().saturating_sub(target_len);
-    if excess == 0 {
-        return;
-    }
-
-    let mut candidates: Vec<_> = inner
-        .teams
-        .values()
-        .filter(|team| team.status == status)
-        .map(|team| (team.updated_at, team.created_at, team.team_id.clone()))
-        .collect();
-    candidates.sort_unstable();
-    for (_, _, team_id) in candidates.into_iter().take(excess) {
-        inner.teams.remove(&team_id);
-        // Prune is a removal too: tombstone it so the on-disk merge does not
-        // revive a team this process just evicted for overflow.
-        inner.tombstone(team_id);
     }
 }
 
@@ -1157,7 +838,8 @@ impl CronEntry {
 #[derive(Debug, Clone, Default)]
 pub struct CronRegistry {
     /// Poison policy: recover (`lock_recovered`) — same judgment as
-    /// `TaskRegistry`/`TeamRegistry` above.
+    /// `TaskRegistry`: every write finishes its in-memory mutation before the
+    /// only fallible step, so the map stays consistent at every panic point.
     inner: Arc<Mutex<CronInner>>,
     persistence_path: Arc<Option<PathBuf>>,
     /// Warn-once latch for persistence failures (see
@@ -1727,7 +1409,7 @@ impl CronRegistry {
                 &self.persist_disabled,
                 inner,
                 &self.persist_warned,
-                // A schedule or a team the person armed should outlive a power loss.
+                // A schedule the person armed should outlive a power loss.
                 Durability::Flushed,
                 mutate,
             )
@@ -2005,52 +1687,6 @@ mod tests {
         assert_eq!(restored.list(false)[0].cron_id, first.cron_id);
     }
 
-    // ── Team tests ──────────────────────────────────────
-
-    #[test]
-    fn creates_and_retrieves_team() {
-        let registry = TeamRegistry::new_in_memory();
-        let team = registry
-            .create("Alpha Squad", vec!["task_001".into(), "task_002".into()])
-            .expect("create team");
-        assert_eq!(team.name, "Alpha Squad");
-        assert_eq!(team.task_ids.len(), 2);
-        assert_eq!(team.status, TeamStatus::Created);
-
-        let fetched = registry.get(&team.team_id).expect("team should exist");
-        assert_eq!(fetched.team_id, team.team_id);
-    }
-
-    #[test]
-    fn lists_and_deletes_teams() {
-        let registry = TeamRegistry::new_in_memory();
-        let t1 = registry.create("Team A", vec![]).expect("create team A");
-        let t2 = registry.create("Team B", vec![]).expect("create team B");
-
-        let all = registry.list();
-        assert_eq!(all.len(), 2);
-
-        let deleted = registry.delete(&t1.team_id).expect("delete should succeed");
-        assert_eq!(deleted.status, TeamStatus::Deleted);
-
-        // Team is still listable (soft delete)
-        let still_there = registry.get(&t1.team_id).unwrap();
-        assert_eq!(still_there.status, TeamStatus::Deleted);
-
-        // Hard remove
-        let _ = registry.remove(&t2.team_id);
-        assert_eq!(registry.len(), 1);
-    }
-
-    #[test]
-    fn rejects_missing_team_operations() {
-        let registry = TeamRegistry::new_in_memory();
-        assert!(registry.delete("nonexistent").is_err());
-        assert!(registry.get("nonexistent").is_none());
-    }
-
-    // ── Cron tests ──────────────────────────────────────
-
     #[test]
     fn creates_and_retrieves_cron() {
         let registry = CronRegistry::new_in_memory();
@@ -2198,6 +1834,34 @@ mod tests {
     }
 
     #[test]
+    fn a_due_cron_is_recorded_once_and_a_disabled_one_is_never_due() {
+        // Monday 2024-01-01 as a person writes it: a schedule is read against
+        // the host's own zone, so these are the instants of that wall clock
+        // wherever this runs.
+        let offset = cron_zone().offset_secs;
+        let nine = instant_secs(1_704_099_600, offset);
+        let five_past_nine = instant_secs(1_704_099_900, offset);
+        let registry = CronRegistry::new_in_memory();
+        let cron = |schedule: &str| {
+            registry.create_at(schedule, "a prompt", None, nine - 3600).expect("create cron").cron_id
+        };
+        let at_nine = cron("0 9 * JAN MON");
+        let at_ten = cron("0 10 * JAN MON");
+        let disabled = cron("0 9 * JAN MON");
+        registry.disable(&disabled).expect("disable cron");
+
+        let due = registry.due_at(five_past_nine);
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!(due[0].entry.cron_id, at_nine);
+        assert_eq!(due[0].due_at, nine, "the minute it was due, not the minute somebody looked");
+        assert!(registry.record_due_run_at(&at_nine, nine).expect("the run is recorded"));
+        assert!(!registry.record_due_run_at(&at_nine, nine).expect("one minute counts once"));
+        assert!(registry.due_at(five_past_nine).is_empty());
+        let runs = |id: &str| registry.get(id).expect("cron").run_count;
+        assert_eq!([runs(&at_nine), runs(&at_ten), runs(&disabled)], [1, 0, 0]);
+    }
+
+    #[test]
     fn accepts_supported_vixie_cron_subset() {
         let registry = CronRegistry::new_in_memory();
         for schedule in [
@@ -2301,144 +1965,6 @@ mod tests {
         assert!(registry.disable("nonexistent").is_err());
         assert!(registry.record_run("nonexistent").is_err());
         assert!(registry.get("nonexistent").is_none());
-    }
-
-    #[test]
-    fn team_status_display_all_variants() {
-        // given
-        let cases = [
-            (TeamStatus::Created, "created"),
-            (TeamStatus::Running, "running"),
-            (TeamStatus::Completed, "completed"),
-            (TeamStatus::Deleted, "deleted"),
-        ];
-
-        // when
-        let rendered: Vec<_> = cases
-            .into_iter()
-            .map(|(status, expected)| (status.to_string(), expected))
-            .collect();
-
-        // then
-        assert_eq!(
-            rendered,
-            vec![
-                ("created".to_string(), "created"),
-                ("running".to_string(), "running"),
-                ("completed".to_string(), "completed"),
-                ("deleted".to_string(), "deleted"),
-            ]
-        );
-    }
-
-    #[test]
-    fn new_team_registry_is_empty() {
-        // given
-        let registry = TeamRegistry::new_in_memory();
-
-        // when
-        let teams = registry.list();
-
-        // then
-        assert!(registry.is_empty());
-        assert_eq!(registry.len(), 0);
-        assert!(teams.is_empty());
-    }
-
-    #[test]
-    fn team_remove_nonexistent_returns_none() {
-        // given
-        let registry = TeamRegistry::new_in_memory();
-
-        // when
-        let removed = registry.remove("missing");
-
-        // then
-        assert!(removed.is_none());
-    }
-
-    #[test]
-    fn team_len_transitions() {
-        // given
-        let registry = TeamRegistry::new_in_memory();
-
-        // when
-        let alpha = registry.create("Alpha", vec![]).expect("create alpha");
-        let beta = registry.create("Beta", vec![]).expect("create beta");
-        let after_create = registry.len();
-        let _ = registry.remove(&alpha.team_id);
-        let after_first_remove = registry.len();
-        let _ = registry.remove(&beta.team_id);
-
-        // then
-        assert_eq!(after_create, 2);
-        assert_eq!(after_first_remove, 1);
-        assert_eq!(registry.len(), 0);
-        assert!(registry.is_empty());
-    }
-
-    #[test]
-    fn team_registry_prunes_deleted_records_first() {
-        let registry = TeamRegistry::new_in_memory();
-        let active = registry.create("active", vec![]).expect("create active");
-
-        for i in 0..(MAX_TEAM_REGISTRY_ENTRIES + 2) {
-            let team = registry
-                .create(&format!("deleted {i}"), vec![])
-                .expect("create deleted team");
-            registry
-                .delete(&team.team_id)
-                .expect("delete should succeed");
-        }
-
-        assert!(registry.len() <= MAX_TEAM_REGISTRY_ENTRIES);
-        assert!(
-            registry.get(&active.team_id).is_some(),
-            "non-deleted team must not be pruned"
-        );
-    }
-
-    #[test]
-    fn team_registry_prunes_completed_records_after_deleted() {
-        let registry = TeamRegistry::new_in_memory();
-        let active = registry.create("active", vec![]).expect("create active");
-        let mut completed_ids = Vec::new();
-
-        for i in 0..(MAX_TEAM_REGISTRY_ENTRIES + 2) {
-            let team = registry
-                .create(&format!("completed {i}"), vec![])
-                .expect("create completed team");
-            completed_ids.push(team.team_id.clone());
-            {
-                let mut inner = lock_recovered(&registry.inner);
-                inner.teams.get_mut(&team.team_id).unwrap().status = TeamStatus::Completed;
-                prune_terminal_teams(&mut inner);
-            }
-        }
-
-        assert!(registry.len() <= MAX_TEAM_REGISTRY_ENTRIES);
-        assert!(registry.get(&active.team_id).is_some());
-        assert!(
-            completed_ids.iter().any(|id| registry.get(id).is_none()),
-            "old completed teams should be eligible for pruning"
-        );
-    }
-
-    #[test]
-    fn team_registry_rejects_create_when_all_entries_are_live() {
-        let registry = TeamRegistry::new_in_memory();
-        for i in 0..MAX_TEAM_REGISTRY_ENTRIES {
-            registry
-                .create(&format!("live {i}"), vec![])
-                .expect("create live team");
-        }
-
-        let error = registry
-            .create("overflow", vec![])
-            .expect_err("all-live registry should reject new teams");
-
-        assert_eq!(registry.len(), MAX_TEAM_REGISTRY_ENTRIES);
-        assert!(error.contains("team registry is full"));
     }
 
     #[test]
@@ -2590,23 +2116,6 @@ mod tests {
     }
 
     #[test]
-    fn persists_teams_to_disk_when_configured() {
-        let root = std::env::temp_dir().join(format!("team-registry-test-{}", now_secs()));
-        let path = root.join("teams.json");
-        let registry = TeamRegistry::with_persistence_path(Some(path.clone()));
-        let created = registry
-            .create("Durable Team", vec!["task_1".into()])
-            .expect("create durable team");
-
-        let restored = TeamRegistry::with_persistence_path(Some(path.clone()));
-        let fetched = restored.get(&created.team_id).expect("team should reload");
-        assert_eq!(fetched.name, "Durable Team");
-        assert_eq!(fetched.task_ids, vec!["task_1"]);
-
-        fs::remove_dir_all(root).expect("cleanup temp dir");
-    }
-
-    #[test]
     fn persisted_invalid_crons_are_disabled_on_load() {
         let root = std::env::temp_dir().join(format!(
             "cron-registry-invalid-load-test-{}-{}",
@@ -2711,67 +2220,6 @@ mod tests {
     }
 
     #[test]
-    fn removed_team_is_not_resurrected_by_on_disk_merge() {
-        let root = std::env::temp_dir().join(format!("team-remove-nores-{}", unique_suffix()));
-        let path = root.join("teams.json");
-
-        // A prior process persisted this team to disk.
-        let writer = TeamRegistry::with_persistence_path(Some(path.clone()));
-        let created = writer.create("resurrect?", Vec::new()).expect("create team");
-        drop(writer);
-
-        // Load that on-disk copy, then hard-remove. The remove's read/merge/
-        // write reloads the on-disk copy that still holds the team; a plain
-        // union merge would revive it.
-        let remover = TeamRegistry::with_persistence_path(Some(path.clone()));
-        assert!(remover.get(&created.team_id).is_some());
-        assert!(remover.remove(&created.team_id).is_some());
-        drop(remover);
-
-        let reloaded = TeamRegistry::with_persistence_path(Some(path.clone()));
-        assert!(
-            reloaded.get(&created.team_id).is_none(),
-            "removed team was resurrected from disk"
-        );
-
-        fs::remove_dir_all(root).expect("cleanup temp dir");
-    }
-
-    #[test]
-    fn pruned_teams_are_not_resurrected_by_on_disk_merge() {
-        let root = std::env::temp_dir().join(format!("team-prune-nores-{}", unique_suffix()));
-        let path = root.join("teams.json");
-
-        let registry = TeamRegistry::with_persistence_path(Some(path.clone()));
-        // Overflow the deleted-team cap so the oldest deleted teams are pruned.
-        let mut ids = Vec::new();
-        for i in 0..(MAX_TEAM_REGISTRY_ENTRIES + 4) {
-            let team = registry
-                .create(&format!("team {i}"), Vec::new())
-                .expect("create team");
-            registry.delete(&team.team_id).expect("soft delete team");
-            ids.push(team.team_id);
-        }
-        let pruned: Vec<String> = ids
-            .iter()
-            .filter(|id| registry.get(id).is_none())
-            .cloned()
-            .collect();
-        assert!(!pruned.is_empty(), "expected some teams to be pruned");
-        drop(registry);
-
-        let reloaded = TeamRegistry::with_persistence_path(Some(path.clone()));
-        for id in &pruned {
-            assert!(
-                reloaded.get(id).is_none(),
-                "pruned team {id} was resurrected from disk"
-            );
-        }
-
-        fs::remove_dir_all(root).expect("cleanup temp dir");
-    }
-
-    #[test]
     fn deleted_cron_is_not_resurrected_by_on_disk_merge() {
         let root = std::env::temp_dir().join(format!("cron-delete-nores-{}", unique_suffix()));
         let path = root.join("crons.json");
@@ -2835,48 +2283,12 @@ mod tests {
     }
 
     #[test]
-    fn two_team_registries_on_same_base_create_distinct_ids() {
-        let root = std::env::temp_dir().join(format!("team-concurrent-create-{}", unique_suffix()));
-        let path = root.join("teams.json");
-
-        // A and B both open the SAME on-disk registry with no prior state, so
-        // they share the same base revision (0) and same counter (0). Before the
-        // fix, both minted `team_<ts>_1` in the same second — an id collision
-        // that silently collapsed the two creates into one on reload. The create
-        // now allocates its counter/revision INSIDE the cross-process lock, after
-        // merging the peer's committed write, so B rebases onto A's counter.
-        let a = TeamRegistry::with_persistence_path(Some(path.clone()));
-        let b = TeamRegistry::with_persistence_path(Some(path.clone()));
-
-        let team_a = a.create("alpha", Vec::new()).expect("A create team");
-        let team_b = b.create("bravo", Vec::new()).expect("B create team");
-
-        assert_ne!(
-            team_a.team_id, team_b.team_id,
-            "concurrent creates on the same base produced a colliding team id"
-        );
-
-        // Both survive a fresh reload from disk: neither create was overwritten.
-        let reloaded = TeamRegistry::with_persistence_path(Some(path.clone()));
-        assert!(
-            reloaded.get(&team_a.team_id).is_some(),
-            "team A was lost by a same-base concurrent create"
-        );
-        assert!(
-            reloaded.get(&team_b.team_id).is_some(),
-            "team B was lost by a same-base concurrent create"
-        );
-
-        fs::remove_dir_all(root).expect("cleanup temp dir");
-    }
-
-    #[test]
     fn two_cron_registries_on_same_base_create_distinct_ids() {
         let root = std::env::temp_dir().join(format!("cron-concurrent-create-{}", unique_suffix()));
         let path = root.join("crons.json");
 
-        // Same interleaving as the team case: A and B share base revision 0 and
-        // counter 0 and both create in the same second.
+        // A and B share base revision 0 and counter 0 and both create in the same
+        // second.
         let a = CronRegistry::with_persistence_path(Some(path.clone()));
         let b = CronRegistry::with_persistence_path(Some(path.clone()));
 
@@ -2967,41 +2379,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_peer_cannot_resurrect_a_removed_team_after_many_removals() {
-        // Tombstones are unbounded and durable: no volume of later removals can
-        // age out a team's tombstone, so a stale peer holding the removed team on
-        // disk cannot revive it.
-        let root = std::env::temp_dir().join(format!("team-tomb-resurrect-{}", unique_suffix()));
-        let path = root.join("teams.json");
-
-        let live = TeamRegistry::with_persistence_path(Some(path.clone()));
-        let victim = live.create("victim", Vec::new()).expect("create victim");
-        let victim_id = victim.team_id.clone();
-
-        let stale = TeamRegistry::with_persistence_path(Some(path.clone()));
-        assert!(stale.get(&victim_id).is_some(), "stale peer must see the victim");
-
-        live.remove(&victim_id).expect("remove victim");
-        for i in 0..(MAX_TEAM_REGISTRY_ENTRIES * 4) {
-            let t = live.create(&format!("filler {i}"), Vec::new()).expect("create filler");
-            live.remove(&t.team_id).expect("remove filler");
-        }
-        assert!(live.get(&victim_id).is_none(), "victim removed from live");
-
-        // The stale peer performs any persisting mutation, re-merging disk; the
-        // durable tombstone must keep the victim dead.
-        let _ = stale.create("stale-write", Vec::new());
-
-        let reloaded = TeamRegistry::with_persistence_path(Some(path.clone()));
-        assert!(
-            reloaded.get(&victim_id).is_none(),
-            "a removed team was resurrected by a stale peer after many removals"
-        );
-
-        fs::remove_dir_all(root).expect("cleanup temp dir");
-    }
-
-    #[test]
     fn stale_peer_cannot_resurrect_a_deleted_cron_after_many_deletions() {
         let root = std::env::temp_dir().join(format!("cron-tomb-resurrect-{}", unique_suffix()));
         let path = root.join("crons.json");
@@ -3028,49 +2405,6 @@ mod tests {
         assert!(
             reloaded.get(&victim_id).is_none(),
             "a deleted cron was resurrected by a stale peer after many deletions"
-        );
-
-        fs::remove_dir_all(root).expect("cleanup temp dir");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn failed_team_create_and_remove_stay_truthful_locally_and_never_reach_disk() {
-        // Best-effort team API contract under fail-closed persistence: create
-        // returns a Team visible locally; remove returns Some and actually
-        // removes locally; neither reaches disk, so a peer is never clobbered.
-        let root = std::env::temp_dir().join(format!("team-failclosed-{}", unique_suffix()));
-        let path = root.join("teams.json");
-
-        let peer = TeamRegistry::with_persistence_path(Some(path.clone()));
-        let peer_team = peer.create("peer", Vec::new()).expect("peer create");
-        let peer_id = peer_team.team_id.clone();
-        drop(peer);
-
-        let reg = TeamRegistry::with_persistence_path(Some(path.clone()));
-        make_registry_path_unwritable(&path);
-
-        let created = reg.create("local", Vec::new()).expect("create returns a team");
-        assert!(
-            reg.get(&created.team_id).is_some(),
-            "a failed team create must still be visible locally"
-        );
-        let removed = reg.remove(&created.team_id);
-        assert!(removed.is_some(), "remove must report the removed team");
-        assert!(
-            reg.get(&created.team_id).is_none(),
-            "a failed team remove must still remove locally"
-        );
-        restore_registry_path(&path);
-
-        let reloaded = TeamRegistry::with_persistence_path(Some(path.clone()));
-        assert!(
-            reloaded.get(&peer_id).is_some(),
-            "a peer's committed team was clobbered by a latched instance"
-        );
-        assert!(
-            reloaded.get(&created.team_id).is_none(),
-            "a latched instance's memory-only team must never reach disk"
         );
 
         fs::remove_dir_all(root).expect("cleanup temp dir");

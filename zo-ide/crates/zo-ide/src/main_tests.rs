@@ -10,9 +10,14 @@
 
 use std::path::{Path, PathBuf};
 
-/// The crates whose words reach a person: `zo` itself and the provider layer
-/// whose errors a turn prints.
-const MESSAGE_SOURCES: &[&str] = &["src", "../api/src"];
+/// The crates whose words reach a person or a model: `zo` itself, the provider
+/// layer whose errors a turn prints, and what the runtime and the tools say.
+const MESSAGE_SOURCES: &[&str] =
+    &["src", "../api/src", "../runtime/src", "../tools/src", "../commands/src", "../core-types/src"];
+
+/// Words that look like advice to run a command and are not: the prompt says
+/// this one does not exist, and a test's own `cmd` script sets a variable.
+const NOT_ADVICE: &[&str] = &["`zo agent-list` is not a command", "<nul set /p "];
 
 #[test]
 fn no_message_names_a_command_this_build_lacks() {
@@ -26,7 +31,8 @@ fn no_message_names_a_command_this_build_lacks() {
     for file in &files {
         let text = std::fs::read_to_string(file).expect("a source file reads");
         for literal in string_literals(shipped_part(&text)) {
-            for command in named_commands(&literal) {
+            let advice = NOT_ADVICE.iter().fold(literal.clone(), |text, words| text.replace(words, ""));
+            for command in named_commands(&advice) {
                 if !exists(&command) {
                     let shown: String = literal.chars().take(100).collect();
                     missing.push(format!("{}: {command:?} in {shown:?}", file.display()));

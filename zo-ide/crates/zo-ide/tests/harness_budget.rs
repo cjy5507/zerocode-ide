@@ -7,11 +7,11 @@
 //! remains an experiment because the pinned coding surface does not fit it.
 //!
 //! What is measured here is the SHIPPED harness — the built-in system sections
-//! and the wire tool advertisement, in an empty workspace with provider skill
-//! discovery neutralized. A user's skills, CLAUDE.md and memory index are
-//! theirs, not the product's, so they are held out — every home the global
-//! config chain reads (`ZO_CONFIG_HOME`, `ZO_HOME`, `HOME`) points at one empty
-//! temp dir; `zo --prompt-input` in a real repo reports the whole bill.
+//! and the wire tool advertisement, in an empty workspace. A user's skills,
+//! CLAUDE.md and memory index are theirs, not the product's, so they are held
+//! out — every home the global config chain reads (`ZO_CONFIG_HOME`, `ZO_HOME`,
+//! `HOME`) points at one empty temp dir; `zo --prompt-input` in a real repo
+//! reports the whole bill.
 //!
 //! One measurement, shared: every test here would otherwise set and clear the
 //! same process-global env vars while the others read them.
@@ -35,13 +35,9 @@ fn shipped_by_provider() -> &'static [(api::ProviderKind, PromptInput)] {
     MEASURED.get_or_init(|| {
         let home = tempfile::tempdir().expect("temp home");
         let workspace = tempfile::tempdir().expect("temp workspace");
-        // A bare workspace AND a neutralized provider catalog: what the product
-        // ships, with nothing of the developer's machine in it. Without the
-        // provider vars the skill index reads external user catalogs, which do
-        // not belong in this product-owned gate.
+        // A bare workspace: what the product ships, with nothing of the
+        // developer's machine in it.
         std::env::set_var(core_types::paths::ZO_CONFIG_HOME_ENV, home.path());
-        std::env::set_var("ZO_CLAUDE_HOME", "");
-        std::env::set_var("ZO_CODEX_HOME", "");
         // The global config chain is ALL of `ZO_CONFIG_HOME` → `ZO_HOME` →
         // `~/.zo` (`core_types::paths::zo_global_config_roots`), not the first
         // hit, so a temp `ZO_CONFIG_HOME` alone still leaves the developer's
@@ -69,8 +65,6 @@ fn shipped_by_provider() -> &'static [(api::ProviderKind, PromptInput)] {
             })
             .collect();
         std::env::remove_var(core_types::paths::ZO_CONFIG_HOME_ENV);
-        std::env::remove_var("ZO_CLAUDE_HOME");
-        std::env::remove_var("ZO_CODEX_HOME");
         restore_env("HOME", previous_home);
         restore_env(core_types::paths::ZO_HOME_ENV, previous_zo_home);
         measured
@@ -328,8 +322,6 @@ fn every_tool_taken_off_the_wire_is_still_reachable_by_name() {
         "SpawnMultiAgent",
         "ListAgents",
         "PushNotification",
-        "EnterPlanMode",
-        "ExitPlanMode",
         "ExitPlanModeV2",
         "Workflow",
         "session_recall",

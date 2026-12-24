@@ -116,6 +116,39 @@ fn a_rule_under_claude_codes_name_meets_zos_tool() {
     ));
 }
 
+/// A plan is submitted from plan mode, which is read-only. Under Claude Code's
+/// name the call is judged as zo's own submission, made directly or through the
+/// wrapper, and goes through; a write in the same session stays refused.
+#[test]
+fn a_plan_submitted_under_claude_codes_name_goes_through_in_plan_mode() {
+    let submission = core_types::tool_names::PLAN_SUBMISSION;
+    let AssistantTurn::Content { message, .. } = build_assistant_message(vec![
+        call("t1", "ExitPlanMode", r#"{"plan":"1. Read"}"#),
+        call("t2", "CapabilityInvoke", r#"{"name":"ExitPlanMode","input":{"plan":"1. Read"}}"#),
+        call("t3", "Write", r#"{"file_path":"a.rs","content":""}"#),
+        AssistantEvent::MessageStop,
+    ]) else {
+        panic!("expected an assistant message");
+    };
+    let policy = PermissionPolicy::new(PermissionMode::ReadOnly)
+        .with_tool_requirement(submission, PermissionMode::ReadOnly)
+        .with_tool_requirement(CoreTool::Write.handler(), PermissionMode::WorkspaceWrite);
+    let judged: Vec<(&str, bool)> = message
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { name, input, .. } => {
+                Some((name.as_str(), policy.authorize(name, input, None) == PermissionOutcome::Allow))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        judged,
+        vec![(submission, true), ("CapabilityInvoke", true), (CoreTool::Write.handler(), false)]
+    );
+}
+
 /// What zo says about a refused call — the reason the model reads, the line
 /// the person reads — names the tool the way the model called it, not the
 /// handler it is stored under.

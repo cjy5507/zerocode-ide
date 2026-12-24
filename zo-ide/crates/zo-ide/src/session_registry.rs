@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use runtime::session::TranscriptHead;
+use runtime::session_control::{
+    format_missing_session_reference, format_no_managed_sessions, is_session_reference_alias,
+    LEGACY_SESSION_EXTENSION, PRIMARY_SESSION_EXTENSION,
+};
 
 use crate::session::{ManagedSessionSummary, SessionHandle};
-use crate::{
-    format_missing_session_reference, format_no_managed_sessions,
-    LEGACY_SESSION_EXTENSION, PRIMARY_SESSION_EXTENSION, SESSION_REFERENCE_ALIASES,
-};
 /// 세션 저장 위치. 대화형이든 `zo -p` 든 zo 는 늘 **프로젝트 스토어**에 쓴다
 /// (`~/.zo/projects/<slug>/sessions`). `ZO_SESSION_ROOT` 로 명시 루트에 고정할 수 있다.
 ///
@@ -69,10 +69,7 @@ pub(crate) fn ephemeral_session_handle_in(session_id: &str, root: &Path) -> Sess
 pub(crate) fn resolve_session_reference(
     reference: &str,
 ) -> Result<SessionHandle, Box<dyn std::error::Error>> {
-    if SESSION_REFERENCE_ALIASES
-        .iter()
-        .any(|alias| reference.eq_ignore_ascii_case(alias))
-    {
+    if is_session_reference_alias(reference) {
         let latest = latest_managed_session()?;
         return Ok(SessionHandle {
             id: latest.id,
@@ -124,9 +121,8 @@ fn named_session_path(name: &str) -> Result<Option<PathBuf>, Box<dyn std::error:
 
 // The canonical sidecar filter lives in `runtime::session_control` so serve
 // rehydration, session listing, and `resume latest` all exclude the same
-// non-transcript companions (`.vault.jsonl`, `.rot-<ts>.jsonl`, `.todos.json`,
-// `.prefs.json`). Re-exported here rather than duplicated so the two paths can
-// never drift apart.
+// non-transcript companions. Re-exported here rather than duplicated so the two
+// paths can never drift apart.
 use runtime::session_control::is_managed_session_file;
 
 fn recent_session_candidates(
@@ -176,7 +172,7 @@ pub(crate) fn list_managed_sessions_limited(
     let mut seen = std::collections::HashSet::new();
     for (path, modified) in recent_session_candidates(None)? {
         let session = session_summary(path, modified);
-        if !session.has_user_input || session.id.ends_with(".system-prompt") || !seen.insert(session.id.clone()) {
+        if !session.has_user_input || !seen.insert(session.id.clone()) {
             continue;
         }
         sessions.push(session);
@@ -216,7 +212,7 @@ fn search_session_summaries_inner(
             if !is_managed_session_file(&path) { continue; }
             let modified = entry.metadata()?.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |time| time.as_millis());
             let row = session_summary(path, modified);
-            if !row.has_user_input || row.id.ends_with(".system-prompt") { continue; }
+            if !row.has_user_input { continue; }
             let cwd = crate::resume::load_session_cwd(&row.path);
             if cwd_filter.is_some_and(|filter| cwd.as_deref() != Some(filter)) { continue; }
             if exact_name && row.name.as_deref().map(str::to_lowercase).as_deref() != Some(query.as_str()) { continue; }

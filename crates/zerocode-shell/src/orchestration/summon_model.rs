@@ -45,7 +45,8 @@ pub(super) fn answered(
             row[model::EFFORT_KEY] = json!(pick.chosen.as_ref().map(|(_, effort)| effort));
             row["confidence"] = json!(pick.confidence);
             row["probabilities"] = json!(pick.probabilities);
-            // `abstain` leaves the ladder's default: an answer, never an act.
+            // No majority for a model leaves the ladder's default, as `abstain`
+            // does: an answer, never an act.
             row["applied"] = json!(
                 pick.chosen.is_some()
                     && crate::systemone::applies(wire, &SUMMON_MODEL)

@@ -1,8 +1,7 @@
 //! What the Jev seats a pane's work is put to — the two tool guards
-//! (`crate::jev::tool_guard`, t-10916), the completion claim seat
-//! (`crate::jev::claim`) and the file pick seat (`crate::jev::file_pick`,
-//! t-11349) — can see of an agent's work through the hooks this window
-//! installs for it.
+//! (`crate::jev::tool_guard`, t-10916) and the completion claim seat
+//! (`crate::jev::claim`, t-11349) — can see of an agent's work through the
+//! hooks this window installs for it.
 //!
 //! One layer over the events [`crate::hook`] already reads, in the moments the
 //! seats ask and grade at ([`Moment`], [`moments`]): a shell command about to
@@ -33,7 +32,7 @@ use crate::agent::{ALL_AGENTS, AgentKind};
 use crate::hook::{self, HookState, Phase, Tool};
 use crate::jev::claim::{self, Evidence};
 use crate::jev::tool_guard::{MCP_TOOL_PREFIX, TextSource, WRITTEN_WORDS_KEYS};
-use crate::jev::{CLAIM, COMMAND_GUARD, FILE_PICK, JevUse, PROJECT_RULES, TOOL_TEXT_GUARD};
+use crate::jev::{CLAIM, COMMAND_GUARD, JevUse, TOOL_TEXT_GUARD};
 use crate::payload::HookPayload;
 use crate::transcript::SaidAt;
 
@@ -57,21 +56,16 @@ pub enum Unseen {
     NoPromptEvent,
     /// Neither a call's nor a turn's end says the person stopped it.
     NoStopFlag,
-    /// Its hooks come, but no answer of theirs was measured to carry context
-    /// to the model at a turn's start (t-14869): a seat that speaks then is
-    /// recorded for its panes, never said.
-    NoContextRoad,
 }
 
 impl Unseen {
     /// Every reason, in the order a reader lists them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::OwnRuntime,
         Self::NoHooks,
         Self::NoEventBefore,
         Self::NoPromptEvent,
         Self::NoStopFlag,
-        Self::NoContextRoad,
     ];
 
     /// The word a row names this reason by.
@@ -83,7 +77,6 @@ impl Unseen {
             Self::NoEventBefore => "no_event_before",
             Self::NoPromptEvent => "no_prompt_event",
             Self::NoStopFlag => "no_stop_flag",
-            Self::NoContextRoad => "no_context_road",
         }
     }
 
@@ -132,26 +125,12 @@ pub struct Sight {
     /// A turn's end with the agent's answer — its words in the payload, or
     /// the transcript that holds them: where the claim seat asks.
     pub turn_answer: Sees,
-    /// The files an edit or a write is about to change: what a file pick is
-    /// graded on.
+    /// The files an edit or a write is about to change: what a decision at a
+    /// turn's end is lent.
     pub edited_path: Sees,
     /// Where a finished tool's text lives when the common readers do not find
     /// it: JSON pointers into the payload, tried first.
     pub result_at: &'static [&'static str],
-    /// How a skill's load shows in its hooks: only the turn's ruler reads it
-    /// ([`tally`]).
-    pub skill_load: SkillLoad,
-}
-
-/// How an agent's hooks show it loading a skill (t-14869).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkillLoad {
-    /// A tool of its own, by its name as the agent spells it.
-    Tool(&'static str),
-    /// Its shell reads the skill's file ([`tally::SKILL_FILE`]).
-    ReadsSkillFile,
-    /// Nothing of it reaches the window.
-    No(Unseen),
 }
 
 /// Claude's family, as the hooks this window installs report it: every
@@ -168,7 +147,6 @@ const CLAUDE: Sight = Sight {
     turn_answer: Sees::Yes,
     edited_path: Sees::Yes,
     result_at: &["/tool_response/file/content"],
-    skill_load: SkillLoad::Tool("Skill"),
 };
 
 /// An agent whose installed hooks carry every moment in the Claude family's
@@ -177,7 +155,6 @@ const CLAUDE: Sight = Sight {
 const STOPS_ITS_TURN: Sight = Sight {
     stopped_call: Sees::Yes,
     result_at: &[],
-    skill_load: SkillLoad::ReadsSkillFile,
     ..CLAUDE
 };
 
@@ -199,7 +176,6 @@ const fn none(why: Unseen) -> Sight {
         turn_answer: Sees::No(why),
         edited_path: Sees::No(why),
         result_at: &[],
-        skill_load: SkillLoad::No(why),
     }
 }
 
@@ -237,22 +213,6 @@ pub const fn sight(agent: AgentKind) -> Sight {
     }
 }
 
-/// Whether a seat that speaks at a turn's start reaches `agent`'s model
-/// (t-14869): where the catalog measured its prompt hook to take context
-/// ([`AgentKind::hook_additional_context`]) — else why not: its row's own
-/// reason where the window asks it nothing, [`Unseen::NoContextRoad`] where
-/// its hooks come but carry no context there.
-#[must_use]
-pub const fn turn_start_road(agent: AgentKind) -> Sees {
-    if agent.hook_additional_context().is_some() {
-        return Sees::Yes;
-    }
-    match sight(agent).turn_end {
-        Sees::No(why) => Sees::No(why),
-        Sees::Yes => Sees::No(Unseen::NoContextRoad),
-    }
-}
-
 /// Every agent with its row, in the catalog's order — what a dashboard lists.
 #[must_use]
 pub fn sights() -> Vec<(AgentKind, Sight)> {
@@ -278,9 +238,7 @@ pub struct SeatSight {
 /// stopped call for its hindsight; the text guard is asked on a tool's text
 /// and reads the prompt and the turn's end; the claim seat is asked at a
 /// turn's end over its answer, cites the turn's finished calls and is graded
-/// on the person's next prompt; the file pick seat is asked on the person's
-/// prompt and graded on the files the turn's edits wrote once it ends.
-/// `None` for a seat no moment of a pane asks.
+/// on the person's next prompt. `None` for a seat no moment of a pane asks.
 #[must_use]
 pub fn seat_sight(seat: &JevUse, agent: AgentKind) -> Option<SeatSight> {
     let row = sight(agent);
@@ -298,21 +256,6 @@ pub fn seat_sight(seat: &JevUse, agent: AgentKind) -> Option<SeatSight> {
         (row.text, vec![row.prompt, row.turn_end])
     } else if seat.id == CLAIM.id {
         (row.turn_answer, vec![row.prompt, row.after])
-    } else if seat.id == FILE_PICK.id {
-        (
-            row.prompt,
-            vec![row.edited_path, row.turn_end, turn_start_road(agent)],
-        )
-    } else if seat.id == PROJECT_RULES.id {
-        (
-            row.turn_answer,
-            vec![
-                row.prompt,
-                row.after,
-                row.edited_path,
-                turn_start_road(agent),
-            ],
-        )
     } else {
         return None;
     };
@@ -327,31 +270,15 @@ pub fn seat_sight(seat: &JevUse, agent: AgentKind) -> Option<SeatSight> {
     Some(SeatSight { asked, misses })
 }
 
-/// The word an agent's line carries for a seat the window asks of its work
-/// but can only record there ([`seat_says`]).
+/// The word an agent's line carries for a seat the window asks of its work:
+/// the window asks after it has answered the agent's own hook — nothing
+/// waits, nothing is decided there — so whatever the seat answers is
+/// recorded and never said to the agent.
 pub const RECORDED_ONLY: &str = "recorded_only";
-
-/// Whether an answer of `seat`'s, asked of `agent`'s pane by the window, can
-/// reach the agent at all. The window asks the guards and the claim seat
-/// after it has answered the agent's own hook — nothing waits, nothing is
-/// decided there — so whatever they answer is recorded and never said. The
-/// seats that speak at a turn's start ride the brief, where the agent's
-/// prompt hook takes one ([`turn_start_road`]). `false` for a seat no moment
-/// of a pane asks.
-#[must_use]
-pub fn seat_says(seat: &JevUse, agent: AgentKind) -> bool {
-    (seat.id == FILE_PICK.id || seat.id == PROJECT_RULES.id) && turn_start_road(agent).yes()
-}
 
 /// The seats a pane's moments serve, each one the window asks or leaves
 /// off by its own switch.
-pub const PANE_SEATS: [&JevUse; 5] = [
-    &COMMAND_GUARD,
-    &TOOL_TEXT_GUARD,
-    &CLAIM,
-    &FILE_PICK,
-    &PROJECT_RULES,
-];
+pub const PANE_SEATS: [&JevUse; 3] = [&COMMAND_GUARD, &TOOL_TEXT_GUARD, &CLAIM];
 
 /// Which of the seats a pane's moments serve ([`PANE_SEATS`]) are asked now
 /// (t-11349): the one gate before anything of a pane's work is read — a seat
@@ -370,8 +297,6 @@ pub struct Asking {
     pub command: bool,
     pub text: bool,
     pub claim: bool,
-    pub file_pick: bool,
-    pub project_rules: bool,
     /// A person's decision asks before a shell command: the command about
     /// to run ([`Moment::CommandAbout`]) and the prompt's task line.
     pub decision_command: bool,
@@ -382,13 +307,11 @@ pub struct Asking {
 
 impl Asking {
     /// Every seat asked — a reader no switch gates. The decisions' flags are
-    /// left off: they read nothing the seats do not already read.
+    /// left off: beside the seats they add only the files an edit writes.
     pub const ALL: Self = Self {
         command: true,
         text: true,
         claim: true,
-        file_pick: true,
-        project_rules: true,
         decision_command: false,
         decision_turn_end: false,
     };
@@ -403,10 +326,6 @@ impl Asking {
                 asking.text = true;
             } else if seat.id == CLAIM.id {
                 asking.claim = true;
-            } else if seat.id == FILE_PICK.id {
-                asking.file_pick = true;
-            } else if seat.id == PROJECT_RULES.id {
-                asking.project_rules = true;
             }
             asking
         })
@@ -418,8 +337,6 @@ impl Asking {
         (seat.id == COMMAND_GUARD.id && self.command)
             || (seat.id == TOOL_TEXT_GUARD.id && self.text)
             || (seat.id == CLAIM.id && self.claim)
-            || (seat.id == FILE_PICK.id && self.file_pick)
-            || (seat.id == PROJECT_RULES.id && self.project_rules)
     }
 
     /// Whether no seat and no decision is asked.
@@ -428,16 +345,14 @@ impl Asking {
         !(self.command
             || self.text
             || self.claim
-            || self.file_pick
-            || self.project_rules
             || self.decision_command
             || self.decision_turn_end)
     }
 
     /// Whether a turn's answer, its finished calls and its edits are read:
-    /// the claim seat, the project-rules check, or a decision at a turn's end.
+    /// the claim seat, or a decision at a turn's end.
     const fn reads_the_turn(self) -> bool {
-        self.claim || self.project_rules || self.decision_turn_end
+        self.claim || self.decision_turn_end
     }
 }
 
@@ -477,7 +392,7 @@ pub enum Moment {
     },
     /// A call started — any tool: what it carries out, a shell command or the
     /// words an edit writes, for the step after a text; and, for an edit or a
-    /// write while the file pick seat is asked, the files it writes.
+    /// write while a decision asks at a turn's end, the files it writes.
     Started {
         call_id: Option<String>,
         tool: String,
@@ -499,9 +414,6 @@ pub enum Moment {
     /// while the claim seat is asked, where its answer is — the payload's own
     /// words, credentials scrubbed, or the transcript to read them from.
     TurnEnded { stopped: bool, said: Option<SaidAt> },
-    /// What the turn's ruler counts of a call ([`tally::tallied_parsed`]) —
-    /// no seat's question, filed beside the moments of the same event.
-    Tally(tally::Tallied),
 }
 
 /// The kind of text a finished tool handed back, told from its normalized
@@ -586,7 +498,7 @@ pub fn moments_parsed(
                     cwd,
                 }));
             }
-            let paths = if (asking.file_pick || asking.project_rules || asking.decision_turn_end)
+            let paths = if asking.decision_turn_end
                 && row.edited_path.yes()
                 && matches!(activity.verb, Tool::Edit | Tool::Write)
             {
@@ -823,8 +735,6 @@ fn result_text(row: &Sight, tree: &Value) -> Option<String> {
     let scrubbed = crate::clone::scrub_credentials(text.trim());
     (!scrubbed.is_empty()).then(|| scrubbed.chars().take(hook::WORKER_OUTPUT_CHARS).collect())
 }
-
-pub mod tally;
 
 #[cfg(test)]
 mod tests;

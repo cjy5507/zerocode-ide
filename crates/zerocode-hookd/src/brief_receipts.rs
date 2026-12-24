@@ -85,7 +85,6 @@ impl Receipts {
             || ask.agent != key.agent
             || ask.pane_key != key.pane
             || ask.launch_token != key.launch
-            || ask.prompt.len() > 16 * 1024
             || ask.worktree.len() > 16 * 1024
             || ask.session_id.as_ref().is_some_and(|id| id.len() > 2_048)
         {
@@ -143,7 +142,6 @@ mod tests {
             session_id: Some("session".into()),
             supports_receipts: true,
             worktree: "/work/project".into(),
-            prompt: "Continue".into(),
             wall: Duration::from_millis(100),
         }
     }

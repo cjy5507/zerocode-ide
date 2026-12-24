@@ -706,13 +706,14 @@ mod tests {
         let _outputs = crate::tests::Var::set(&held, crate::ARTIFACT_STORE_ENV, &outputs);
 
         EventLogSink::new("first".to_string()).emit(ProgressEvent::SynthesizeEnter);
-        for output in 0..20 {
-            crate::artifacts::store_transformed(None, &format!("output {output}"), false, true)
-                .expect("a cut output is saved");
-        }
+        let saved: Vec<_> = (0..20)
+            .map(|output| {
+                crate::artifacts::keep_cut_output(None, &format!("output {output}")).expect("a cut output is saved")
+            })
+            .collect();
         EventLogSink::new("second".to_string()).emit(ProgressEvent::SynthesizeEnter);
 
-        assert_eq!(fs::read_dir(&outputs).expect("the saved outputs").count(), 20);
+        assert!(saved.iter().all(|output| crate::artifacts::read_artifact(output).is_some()), "every saved output is still there");
         assert_eq!(read_event_log("second").len(), 1, "and the run has its log");
         let _ = fs::remove_dir_all(&dir);
     }

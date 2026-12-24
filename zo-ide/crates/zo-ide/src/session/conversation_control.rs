@@ -55,7 +55,7 @@ fn target(session: &Session, absolute: u32) -> Result<Target, String> {
 }
 
 /// A checkpoint's monotonic index is not a message index. Only an explicit
-/// persisted anchor may connect them; old unanchored files are never guessed.
+/// anchor may connect them; the place of an unanchored one is never guessed.
 fn checkpoint_for(checkpoints: &[tools::WorkspaceCheckpoint], message: u32) -> Result<Option<usize>, String> {
     // One checkpoint spans a model turn. A steer inside that turn cannot
     // restore only the writes after its message without guessing a snapshot.
@@ -77,6 +77,15 @@ fn checkpoint_for(checkpoints: &[tools::WorkspaceCheckpoint], message: u32) -> R
         return Err("conversation-checkpoint-unmapped".into());
     }
     Ok(None)
+}
+
+/// Whether something other than a file tool may have written files in the
+/// chosen turn, when that turn recorded no edit. Its mark is on the checkpoint
+/// before it, which a range that starts at this turn does not hold.
+fn marked_before(checkpoints: &[tools::WorkspaceCheckpoint], message: u32) -> bool {
+    !checkpoints.iter().any(|checkpoint| checkpoint.message_index == Some(message))
+        && checkpoints.iter().rfind(|checkpoint| checkpoint.message_index < Some(message))
+            .is_some_and(|checkpoint| checkpoint.incomplete)
 }
 
 fn can_rewind(session: &Session, target: &Target) -> bool {
@@ -101,15 +110,19 @@ impl PlainSession {
             if *revision != selected.revision { return Err("conversation-preview-stale".into()); }
         }
         let checkpoint = checkpoint_for(&checkpoints, action.message_index());
-        let preview = match &checkpoint {
+        let mut preview = match &checkpoint {
             Ok(Some(index)) => Some(context.preview_workspace_restore(*index).map_err(|error| error.to_string())?),
             _ => None,
         };
+        if let Some(preview) = &mut preview { preview.incomplete_range |= marked_before(&checkpoints, action.message_index()); }
         let conversation_available = can_rewind(snapshot, &selected);
         let file_problem = if self.permission_mode == PermissionMode::ReadOnly {
             Some("conversation-files-read-only")
         } else if checkpoint.is_err() {
             Some("conversation-checkpoint-unmapped")
+        } else if preview.is_none() {
+            // A window that does not know this word shows the one above.
+            Some("conversation-checkpoint-unmapped-no-edits")
         } else if preview.as_ref().is_some_and(|preview| !preview.conflicted.is_empty() || !preview.skipped.is_empty()) {
             Some("conversation-files-conflicted")
         } else { None };
@@ -157,12 +170,7 @@ impl PlainSession {
                     }
                 }
                 if chat {
-                    if let Err(error) = context.retire_workspace_checkpoint_messages(action.message_index()) {
-                        return Ok(Outcome {
-                            response: json!({"kind":"conversation_save_failed","files":restored,"error":error.to_string()}),
-                            replay: false, fork: None,
-                        });
-                    }
+                    context.retire_workspace_checkpoint_messages(action.message_index());
                 }
                 let runtime = self.runtime.try_runtime_mut().ok_or("runtime is not available")?;
                 if chat && runtime.rewind_turns(selected.steps) == 0 {

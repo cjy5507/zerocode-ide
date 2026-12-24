@@ -8,8 +8,8 @@
 //! does is worse than one that says it will not.
 //!
 //! The judgment is pure. What it needs from outside — the window's tally, the
-//! apply stage's own deadline, how often the judgment named what the probe
-//! named, whether labels exist and what they said — is handed in, because
+//! apply stage's own deadline, how often the seat's marks agreed with the
+//! judgment, whether labels exist and what they said — is handed in, because
 //! each of those is owned somewhere else and a judge that went and read them
 //! would be a second copy of all four.
 //!
@@ -18,9 +18,8 @@
 //! person had: the one seat that promotes sat at "labels are needed" for three
 //! days, on a window whose floor its width could not reach. What carries a
 //! seat up now is its own ledger — that it answers, in time, well-formed, and
-//! that when it is asked the same question as the probe it is replacing, it
-//! says what the probe says often enough that applying it changes few routes
-//! (a route-change budget, [`crate::jev::JevUse::agreement_floor_permille`]).
+//! that its marks agree with it often enough
+//! ([`crate::jev::JevUse::agreement_floor_permille`]).
 //! Labels a person did write still outrank that: they are the only evidence
 //! of being right rather than merely the same.
 //!
@@ -30,8 +29,9 @@
 //! the dropped block read again — were carried up by their own ledger
 //! alone, on the reasoning that a thin sample of hindsight falls through the
 //! way thin labels do rather than holding the way the agreement line does.
-//! That let the compaction seat, whose act is a loss the summary never sees
-//! again, reach Applying on twenty answered rows and not one mark. The
+//! That let the compaction seat (removed since), whose act was a loss the
+//! summary never saw again, reach Applying on twenty answered rows and not
+//! one mark. The
 //! sample floor ([`crate::jev::JevUse::agreement_rows_wanted`]) now holds
 //! every seat the same way: until that many marks are in hand the judge says
 //! `too_few_compared`, and answer rate, latency and shape alone never make a
@@ -154,11 +154,6 @@ pub struct Judged {
     /// ([`crate::jev::summary::not_compared_words`], t-9556): the
     /// agreement's `not_compared`, told apart.
     pub not_compared_by: BTreeMap<String, usize>,
-    /// Control rows the agreement was read over beside the window's own —
-    /// the routing seat's probe run once more for a sampled active turn
-    /// ([`crate::jev::summary::CONTROL`]), joined to the window by task.
-    /// Zero for a seat that has no such sample.
-    pub control_rows: usize,
     /// The version the window was read on — the newest the rows name
     /// ([`OnVersion::model`]); `None` for a ledger no row names one in.
     pub model: Option<String>,
@@ -192,18 +187,15 @@ pub struct Judged {
 /// picks out what the seat's row says it does ([`JevUse::names`], t-6877
 /// round 3): an id picks out the one request above the label carrying it;
 /// the fingerprints of the words asked pick out no asking on their own —
-/// the same words asked again carry them again — so a label of the recall,
-/// mention or skills seats grades only the asking made at the time it
-/// names, and a label naming no time grades nothing; and the routing seat's
-/// attempt names a turn, whose several rows stand as one while they agree
-/// on the rubric, the answering version and the side of the series' start.
+/// the same words asked again carry them again — so a label of the recall
+/// or skills seats grades only the asking made at the time it names, and a
+/// label naming no time grades nothing.
 /// Wherever the name and the time could mean two requests, the label grades
 /// neither — the reader guesses none, and never the newest of two. A label
 /// that names no request — none above it, a time no request above it was
 /// asked at, its own request trimmed away — grades nothing; a label of a
 /// seat whose labels name no request grades nothing; and of two labels
-/// naming one request, and one part of it where the seat's labels grade
-/// parts ([`JevUse::label_part`]), the newest counts. The request is the
+/// naming one request the newest counts. The request is the
 /// authority on everything the label inherits: which rubric it belongs to,
 /// and which version answered it — a label spelling a rubric or a version
 /// its request contradicts grades nothing, and a label's own version is
@@ -406,8 +398,8 @@ impl From<&Value> for Rubric {
     }
 }
 
-/// Whether `row` is one a seat was asked — a request, or a control row the
-/// routing seat writes beside a judgment already acted on.
+/// Whether `row` is one a seat was asked — a request, or a control row, which
+/// a seat writes where code settled the question before anything was asked.
 fn is_asked(row: &Value) -> bool {
     asked_something(row).is_some() || is_control_row(row)
 }
@@ -532,10 +524,6 @@ fn series_from(seat: &JevUse, rows: &[Value]) -> usize {
 ///   the same name, and the asking it meant may have been trimmed away with
 ///   another left in its place — and a time two askings share names
 ///   neither.
-/// - [`Naming::Turn`]: the newest, standing for the turn's rows while they
-///   could hand the label nothing different — the same rubric, the same
-///   answering version, the same side of the series' start (`from`). Rows
-///   that disagree could be two turns, and the label grades neither.
 ///
 /// `None` too for a label no request above answers to. The reader guesses
 /// no request, and never the newest of two.
@@ -544,7 +532,6 @@ fn request_of(
     named: &HashMap<Name<'_>, Vec<usize>>,
     rows: &[Value],
     at: usize,
-    from: usize,
 ) -> Option<usize> {
     let label = &rows[at];
     let name = Name::of_label(seat.request_name, label)?;
@@ -571,21 +558,8 @@ fn request_of(
     let mut found = above.iter().copied().filter(|index| {
         when.is_none_or(|when| AT.read(&rows[*index]).and_then(Value::as_i64) == Some(when))
     });
-    let newest = found.next_back()?;
-    match seat.names {
-        Naming::Request | Naming::Words => found.next().is_none().then_some(newest),
-        Naming::Turn => {
-            let inherits = |index: usize| {
-                (
-                    Rubric::of(&rows[index]).version(),
-                    named_version(&rows[index]),
-                    index >= from,
-                )
-            };
-            let one = inherits(newest);
-            found.all(|index| inherits(index) == one).then_some(newest)
-        }
-    }
+    let one = found.next()?;
+    found.next().is_none().then_some(one)
 }
 
 /// `rows` read as `seat`'s current series from its newest answering
@@ -610,10 +584,9 @@ pub fn on_the_newest_version<'rows>(seat: &JevUse, rows: &'rows [Value]) -> OnVe
     }
     // What each row is to the series, by ledger index: asked under the
     // seat's rubric, or grading such a request. The newest label of each
-    // request — of each part of it, where the seat's labels grade parts
-    // ([`JevUse::label_part`]).
+    // request.
     let mut kind: Vec<Option<InSeries>> = vec![None; rows.len()];
-    let mut newest_label: HashMap<(usize, Option<Name<'rows>>), usize> = HashMap::new();
+    let mut newest_label: HashMap<usize, usize> = HashMap::new();
     for (at, row) in rows.iter().enumerate() {
         if TRANSITION.read(row).is_some() {
             continue;
@@ -634,7 +607,7 @@ pub fn on_the_newest_version<'rows>(seat: &JevUse, rows: &'rows [Value]) -> OnVe
         if spelled == Rubric::Malformed {
             continue;
         }
-        let Some(request) = request_of(seat, &named, rows, at, from) else {
+        let Some(request) = request_of(seat, &named, rows, at) else {
             continue;
         };
         let Some(version) = Rubric::of(&rows[request]).version() else {
@@ -664,7 +637,7 @@ pub fn on_the_newest_version<'rows>(seat: &JevUse, rows: &'rows [Value]) -> OnVe
         }
         if request >= from && version == seat.rubric_version {
             kind[at] = Some(InSeries::Grades(request));
-            newest_label.insert((request, Name::of(seat.label_part, row)), at);
+            newest_label.insert(request, at);
         }
     }
     // The copy of the answer's confidence each request's newest label
@@ -672,7 +645,7 @@ pub fn on_the_newest_version<'rows>(seat: &JevUse, rows: &'rows [Value]) -> OnVe
     let mut labelled: HashMap<usize, f64> = HashMap::new();
     for (at, row) in rows.iter().enumerate() {
         if let Some(InSeries::Grades(request)) = kind[at]
-            && newest_label.get(&(request, Name::of(seat.label_part, row))) == Some(&at)
+            && newest_label.get(&request) == Some(&at)
             && let Some(confidence) = answer_confidence(row)
         {
             labelled.insert(request, confidence);
@@ -692,9 +665,8 @@ pub fn on_the_newest_version<'rows>(seat: &JevUse, rows: &'rows [Value]) -> OnVe
                 answer_confidence(row).or_else(|| labelled.get(&at).copied()),
             ),
             Some(InSeries::Grades(request)) => {
-                // Of two labels naming one request and one part of it, the
-                // newest.
-                if newest_label.get(&(request, Name::of(seat.label_part, row))) != Some(&at) {
+                // Of two labels naming one request, the newest.
+                if newest_label.get(&request) != Some(&at) {
                     continue;
                 }
                 // The request's version and confidence; the label's own
@@ -763,11 +735,8 @@ pub fn asked_toward_judgment(seat: &JevUse, rows: &[Value]) -> usize {
 /// ([`on_the_newest_version`]). `None` for a seat the table says never
 /// rises.
 ///
-/// The orchestration seats are judged here, in the process that writes their
-/// rows (the window) and in the counter that shows them (`zo jev summary`),
-/// from one function. zo's routing seat keeps its own reading of agreement —
-/// the probe's answer beside the judgment's, axis by axis — and hands the
-/// rest to the same [`judge`].
+/// A seat is judged here, in the process that writes its rows and in the
+/// counter that shows them (`zo jev summary`), from one function.
 ///
 /// Where the seat stands is the current rubric's ([`standing`]): a standing
 /// earned on one model version is not forgotten by the next, only judged on
@@ -789,20 +758,17 @@ pub fn judge_seat(seat: &JevUse, rows: &[Value]) -> Option<Judged> {
 
 /// The three gates a rise is read on besides the judge's own lines
 /// (t-26584, ②③④), read off one series and one window by [`gates_for`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct Gates {
-    pub calibrating: Calibrating,
-    pub pairs: PairTally,
-    pub bar_reads: bool,
-    pub bundle: Option<Bundle>,
+struct Gates {
+    calibrating: Calibrating,
+    pairs: PairTally,
+    bar_reads: bool,
+    bundle: Option<Bundle>,
 }
 
 /// The gates of `seat` on the series `version` and the window of
 /// `window_wanted` requests the judge reads, for the act `line` it acts
-/// from. One reader: `judge_seat_at` takes its gates here, and so does
-/// every caller that judges a seat on a window of its own.
-#[must_use]
-pub fn gates_for(
+/// from.
+fn gates_for(
     seat: &JevUse,
     version: &OnVersion<'_>,
     rows: &[Value],
@@ -992,7 +958,6 @@ pub fn judge_seat_at(
         window_wanted,
         agreement,
         not_compared_by,
-        control_rows: 0,
         model: version.model.map(str::to_string),
         cut: version.cut.map(str::to_string),
         act_line: line,
@@ -1092,7 +1057,7 @@ pub fn marks_that_can_clear(seat: &JevUse) -> Option<usize> {
 /// Counted from the window and not from the first row, because a judgment
 /// made before the window can be full has only one thing it can say. The
 /// window seats' ledgers are small and the judgments were being spent on it:
-/// of the four judgments this machine's placement, summon and routing seats
+/// of the four judgments three of this machine's seats
 /// had been given in their whole lives by 2026-09-22, three said
 /// `too_few_rows` off a window arithmetic had already decided could not be
 /// full, and placement — 38 rows against a window of 25 — never got another
@@ -1194,23 +1159,18 @@ pub enum Stand {
 /// same walks pressed six times out of six (t-5455).
 pub const SEAT_RECORDING: &str = "seat_recording";
 
-/// How often the judgment named what the probe it would replace named, over
-/// the window's rows where both answered — every judged axis of every such
-/// row is one comparison.
+/// How often the seat's marks agreed with its judgment, over the window's
+/// marks: each mark is one comparison ([`crate::jev::summary::AGREED`]).
 ///
-/// Not evidence of being right: two readers saying the same thing says
-/// nothing about whether either is. It is evidence of something narrower and
-/// enough to act on — that applying the judgment in the probe's place moves
-/// few routes. A seat that agrees with the probe four times in five and
-/// answers in a tenth of the time is a faster probe; one that agrees half the
-/// time is a different router nobody measured. Measured on this machine's 25
-/// answered rows (2026-09-20): 53% over every axis, 77% over the axes the
-/// judgment was at least half sure of.
+/// Where the mark is a second reader's answer it is not evidence of being
+/// right: two readers saying the same thing says nothing about whether either
+/// is. It is evidence of something narrower and enough to act on — that acting
+/// on the judgment in the reader's place changes little.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Agreement {
-    /// Axes compared: rows where both answered, times the judged axes.
+    /// Marks that compared something.
     pub compared: usize,
-    /// Of those, the ones where the judgment's choice was the probe's.
+    /// Of those, the ones that agreed with the judgment.
     pub agreed: usize,
     /// Marks of the seat's cheapest baseline over the same ledger
     /// ([`crate::jev::summary::BASELINE_AGREED`], t-6342).
@@ -1265,15 +1225,15 @@ pub struct Labels {
     pub compared: usize,
     /// Labelled parts of them where the judgment named what the label named.
     pub judgment_right: usize,
-    /// Labelled parts where the probe did.
-    pub probe_right: usize,
+    /// Labelled parts where the reader it would replace did.
+    pub current_right: usize,
 }
 
 impl Labels {
-    /// Whether the judgment is at least as right as the probe it would replace.
+    /// Whether the judgment is at least as right as the reader it would replace.
     #[must_use]
     pub const fn judgment_at_least_as_right(&self) -> bool {
-        self.judgment_right >= self.probe_right
+        self.judgment_right >= self.current_right
     }
 }
 
@@ -1333,7 +1293,7 @@ pub fn person_labels(rows: &[Value], model: Option<&str>, rubric: u32) -> Option
             .iter()
             .filter(|(_, (judgment, _))| *judgment)
             .count(),
-        probe_right: standing.iter().filter(|(_, (_, current))| *current).count(),
+        current_right: standing.iter().filter(|(_, (_, current))| *current).count(),
     })
 }
 
@@ -1347,11 +1307,10 @@ pub struct Evidence<'window> {
     /// The apply stage's deadline in milliseconds — the same constant the
     /// stage falls back on, read and not respelled.
     pub deadline_ms: u64,
-    /// The use's own route-change budget, per thousand: the share of compared
-    /// axes on which the judgment must bound above in naming what the probe
-    /// named.
+    /// The use's own agreement line, per thousand: what the share of marks
+    /// that agreed must bound above.
     pub agreement_floor_permille: u16,
-    /// How often it did, over the window.
+    /// How often they did, over the window.
     pub agreement: Agreement,
     /// How many marks must be in hand before that budget can be read at all
     /// ([`JevUse::agreement_rows_wanted`]); a thinner sample holds
@@ -1425,18 +1384,17 @@ pub enum Line {
     Latency { p95_ms: u64, deadline_ms: u64 },
     /// Replies arrived malformed in the window.
     Schema { rows: usize },
-    /// Too few rows where both the judgment and the probe answered to say
-    /// how often they agree.
+    /// Too few marks that compared something to say how often they agree.
     TooFewCompared { compared: usize, wanted: usize },
     /// The agreed share's lower bound is under the use's route-change budget.
     Agreement {
         bound_permille: u16,
         floor_permille: u16,
     },
-    /// Labels say the probe is righter.
+    /// Labels say the reader the judgment would replace is righter.
     Labels {
         judgment_right: usize,
-        probe_right: usize,
+        current_right: usize,
     },
     /// It fell back this many times in a row while acting.
     Fallbacks { in_a_row: u32 },
@@ -1567,7 +1525,7 @@ fn marks_line(evidence: &Evidence) -> Option<Line> {
     {
         return (!labels.judgment_at_least_as_right()).then_some(Line::Labels {
             judgment_right: labels.judgment_right,
-            probe_right: labels.probe_right,
+            current_right: labels.current_right,
         });
     }
     // The sample floor holds every seat, whatever kind of mark it writes
@@ -1866,28 +1824,12 @@ impl Verdict {
     }
 }
 
-/// The settings key naming the file of labels a person wrote, under the Jev
-/// block ([`crate::jev::door::JEV_SETTINGS_KEY`]) — `smart.jev.labels`.
+/// The settings key that keeps judged requests for a person to review
+/// (`smart.jev.labelDrafts`): each request with its answer, as a case of the
+/// review store (`jev::learning::store`).
 ///
-/// §4 will not raise a seat without labels, so the product has to know where
-/// they live; without this key the rule is a door with no handle, and the
-/// screen's "twenty labels are needed" names nothing a person can act on.
-pub const LABELS_KEY: &str = "labels";
-
-/// The settings key that turns on label drafts (`smart.jev.labelDrafts`).
-///
-/// §4 will not raise a seat until labels say its judgment is at least as right
-/// as the probe's, and the labels join the ledger by a task's fingerprint. But
-/// the ledger carries no words — deliberately — and neither, it turns out, do
-/// the transcripts: on this machine not one of the ten judged tasks could be
-/// matched back to the text it was judged on (measured 2026-09-19). So the
-/// rule had no road to it at all: a person could see that a seat wanted twenty
-/// labels and had nothing to write them against.
-///
-/// With this on, each judged task is drafted where it is asked — the one place
-/// the words are still in hand — for a person to fill the axes in. Off by
-/// default and named for what it does, because it writes their own prompts to
-/// a file, which the ledger beside it goes out of its way not to do.
+/// Off by default, because a case holds the person's own words, which the
+/// ledger beside it goes out of its way not to hold.
 pub const LABEL_DRAFTS_KEY: &str = "labelDrafts";
 
 /// Whether the person asked for label drafts.
@@ -1898,17 +1840,6 @@ pub fn label_drafts_wanted(root: &Value) -> bool {
         .and_then(|jev| jev.get(LABEL_DRAFTS_KEY))
         .and_then(Value::as_bool)
         .unwrap_or(false)
-}
-
-/// The labels file a person named, if they named one.
-#[must_use]
-pub fn labels_path_in(root: &Value) -> Option<&str> {
-    root.get(crate::jev::SMART_SETTINGS_KEY)?
-        .get(crate::jev::door::JEV_SETTINGS_KEY)?
-        .get(LABELS_KEY)?
-        .as_str()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
 }
 
 /// Where `seat` stands: read back from the newest transition its ledger
@@ -1992,8 +1923,8 @@ fn stands_on(seat: &JevUse, row: &Value, start: Stand) -> Option<Stand> {
 /// what a line says (t-6877 round 3, astra R2). An `auto` seat reads
 /// its standing on every turn it is asked about, and a full ledger is
 /// thousands of request rows around a transition or two: parsing every row
-/// cost 35.6 ms at the 8 MiB cap (4,720 routing rows of the second
-/// version, 2026-09-24, t-6346). A request line whose rubric is spelled as
+/// cost 35.6 ms at the 8 MiB cap (4,720 rows,
+/// 2026-09-24, t-6346). A request line whose rubric is spelled as
 /// a plain integer no newer than the seat's — every request line of a
 /// seat's own rubric — is never parsed, which is what keeps the read at the
 /// cost of the transition lines alone on a ledger the seat wrote itself.

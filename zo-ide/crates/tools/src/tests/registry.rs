@@ -149,39 +149,6 @@ fn a_searched_session_recall_runs_through_capability_invoke() {
     fs::remove_dir_all(base).expect("remove recall fixture");
 }
 
-/// A write-tier tool is denied BEFORE dispatch under read-only, and the
-/// gateway records the denial under the right family.
-///
-/// This used to be asserted through the `Cargo` typed action, which has since
-/// been removed — the model reaches cargo and git through `bash`, so the typed
-/// pair was a second spelling of a capability it already had. The property was
-/// never about `Cargo`, though: it is that permission is enforced at the
-/// gateway and the refusal is auditable, so it moves to a tool that stayed.
-
-#[test]
-fn a_write_tier_tool_is_denied_before_dispatch_and_the_denial_is_audited() {
-    let write_file = mvp_tool_specs()
-        .iter()
-        .find(|spec| spec.name == "write_file")
-        .expect("write_file registered");
-    assert_eq!(write_file.required_permission, PermissionMode::WorkspaceWrite);
-
-    let policy = permission_policy_for_mode(PermissionMode::ReadOnly);
-    let registry = crate::tests::builtin_registry_outside_cwd_windows().with_enforcer(PermissionEnforcer::new(policy));
-    let error = registry
-        .execute("write_file", &json!({ "path": "x.txt", "content": "y" }))
-        .expect_err("a write is denied under read-only");
-    assert!(error.to_string().contains("permission denied"), "{error}");
-
-    let invocations = registry.context().tool_invocations();
-    assert_eq!(invocations.len(), 1);
-    assert_eq!(invocations[0].request.family, ToolFamily::File);
-    assert!(matches!(
-        invocations[0].policy_decision,
-        ToolPolicyDecision::Denied { .. }
-    ));
-}
-
 #[test]
 fn exposes_mvp_tools() {
     let names = mvp_tool_specs()
@@ -204,7 +171,6 @@ fn exposes_mvp_tools() {
     assert!(names.contains(&"SendUserMessage"));
     assert!(names.contains(&"Brief"));
     assert!(names.contains(&"SpawnMultiAgent"));
-    assert!(names.contains(&"Council"));
     // Unimplemented orchestration tools are intentionally not exposed to the
     // model: exposing them would advertise behavior the build cannot honor.
     assert!(!names.contains(&"ForkSubagent"));
@@ -219,10 +185,7 @@ fn exposes_mvp_tools() {
     assert!(names.contains(&"WorkflowRuns"));
     assert!(names.contains(&"WorkflowSkillProject"));
     assert!(names.contains(&"Config"));
-    assert!(names.contains(&"EnterPlanMode"));
-    assert!(names.contains(&"ExitPlanMode"));
     assert!(names.contains(&"StructuredOutput"));
-    assert!(names.contains(&"CronRunDue"));
     assert!(names.contains(&"REPL"));
     assert!(names.contains(&"PowerShell"));
     assert!(names.contains(&"SendMessage"));
@@ -488,161 +451,6 @@ fn global_tool_registry_denies_blocked_tool_before_dispatch() {
 }
 
 #[test]
-fn tool_gateway_records_builtin_success_metadata() {
-    let tmp = temp_path("gateway-read-success.txt");
-    fs::write(&tmp, "gateway ok\n").expect("seed temp file");
-    let ctx = crate::tests::tool_context_outside_cwd_windows();
-
-    let output = execute_tool(&ctx, "Read", &json!({ "path": tmp.display().to_string() }))
-        .expect("read_file should succeed");
-
-    assert!(output.contains("gateway ok"));
-    let invocations = ctx.tool_invocations();
-    assert_eq!(invocations.len(), 1);
-    let invocation = &invocations[0];
-    assert_eq!(invocation.request.requested_name, "Read");
-    assert_eq!(invocation.request.tool_name, "read_file");
-    assert_eq!(invocation.request.family, ToolFamily::File);
-    assert!(matches!(
-        invocation.policy_decision,
-        ToolPolicyDecision::NotConfigured
-    ));
-    match &invocation.result {
-        ToolInvocationResult::Succeeded { metadata } => {
-            assert!(metadata.output_chars >= output.chars().count());
-            assert_eq!(metadata.returned_chars, output.chars().count());
-            assert!(!metadata.truncated);
-        }
-        other @ ToolInvocationResult::Failed { .. } => {
-            panic!("expected successful invocation, got {other:?}")
-        }
-    }
-
-    let _ = fs::remove_file(tmp);
-}
-
-#[test]
-fn tool_gateway_records_permission_denials() {
-    let policy = permission_policy_for_mode(PermissionMode::ReadOnly);
-    let registry = crate::tests::builtin_registry_outside_cwd_windows().with_enforcer(PermissionEnforcer::new(policy));
-
-    let error = registry
-        .execute(
-            "write_file",
-            &json!({
-                "path": "blocked.txt",
-                "content": "blocked"
-            }),
-        )
-        .expect_err("write tool should be denied");
-
-    assert!(error.to_string().contains("permission denied"));
-    let invocations = registry.context().tool_invocations();
-    assert_eq!(invocations.len(), 1);
-    let invocation = &invocations[0];
-    assert_eq!(invocation.request.tool_name, "write_file");
-    assert_eq!(invocation.request.family, ToolFamily::File);
-    match &invocation.policy_decision {
-        ToolPolicyDecision::Denied {
-            check,
-            active_mode,
-            required_mode,
-            reason,
-        } => {
-            assert_eq!(*check, ToolPolicyCheck::ToolPermission);
-            assert_eq!(active_mode, "read-only");
-            assert_eq!(required_mode, "workspace-write");
-            assert!(reason.contains("requires workspace-write permission"));
-        }
-        other => panic!("expected denied policy decision, got {other:?}"),
-    }
-    assert!(matches!(
-        &invocation.result,
-        ToolInvocationResult::Failed { .. }
-    ));
-}
-
-#[test]
-fn tool_gateway_records_tool_toggle_denials() {
-    let registry = crate::tests::builtin_registry_outside_cwd_windows()
-        .with_disabled_tools(BTreeSet::from(["WebSearch".to_string()]));
-
-    let error = registry
-        .execute("WebSearch", &json!({ "query": "zo" }))
-        .expect_err("disabled tool should be denied");
-
-    assert!(error.to_string().contains("tool disabled"));
-    let invocations = registry.context().tool_invocations();
-    assert_eq!(invocations.len(), 1);
-    let invocation = &invocations[0];
-    assert_eq!(invocation.request.tool_name, "WebSearch");
-    assert_eq!(invocation.request.family, ToolFamily::Web);
-    assert!(matches!(
-        invocation.policy_decision,
-        ToolPolicyDecision::Denied {
-            check: ToolPolicyCheck::ToolToggle,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn tool_gateway_records_bash_web_and_workflow_families() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let cwd = sandbox_disabled_cwd("gateway-families-cwd");
-    let bash_ctx = ToolContext::new().with_cwd(cwd.clone());
-    execute_tool(
-        &bash_ctx,
-        "bash",
-        &json!({ "command": "printf gateway-bash" }),
-    )
-    .expect("bash should succeed");
-    let bash_invocations = bash_ctx.tool_invocations();
-    assert_eq!(bash_invocations.len(), 1);
-    assert_eq!(bash_invocations[0].request.family, ToolFamily::Bash);
-    assert!(matches!(
-        bash_invocations[0].result,
-        ToolInvocationResult::Succeeded { .. }
-    ));
-    let _ = fs::remove_dir_all(cwd);
-
-    let web_ctx = ToolContext::new();
-    let web_error = execute_tool(
-        &web_ctx,
-        "WebFetch",
-        &json!({ "url": "not a url", "prompt": "summarize" }),
-    )
-    .expect_err("invalid URL should fail before network IO");
-    assert!(web_error.to_string().contains("invalid input"));
-    let web_invocations = web_ctx.tool_invocations();
-    assert_eq!(web_invocations.len(), 1);
-    assert_eq!(web_invocations[0].request.family, ToolFamily::Web);
-    assert!(matches!(
-        web_invocations[0].result,
-        ToolInvocationResult::Failed { .. }
-    ));
-
-    let workflow_ctx = ToolContext::new();
-    let workflow_error = execute_tool(
-        &workflow_ctx,
-        "Workflow",
-        &json!({ "name": "gateway", "phases": [] }),
-    )
-    .expect_err("invalid workflow should fail validation");
-    assert!(workflow_error.to_string().contains("at least one phase"));
-    let workflow_invocations = workflow_ctx.tool_invocations();
-    assert_eq!(workflow_invocations.len(), 1);
-    assert_eq!(workflow_invocations[0].request.family, ToolFamily::Workflow);
-    assert!(matches!(
-        workflow_invocations[0].result,
-        ToolInvocationResult::Failed { .. }
-    ));
-}
-
-#[test]
 fn permission_mode_from_plugin_rejects_invalid_inputs() {
     let unknown_permission =
         permission_mode_from_plugin("admin").expect_err("unknown plugin permission should fail");
@@ -835,47 +643,6 @@ fn a_session_reaches_what_it_advertises_and_the_deferred_tools_behind_its_door()
 }
 
 #[test]
-fn normalize_shell_command_collapses_whitespace_before_lowercasing() {
-    assert_eq!(
-        normalize_shell_command("  cargo   test   --workspace \n --all-targets "),
-        "cargo test --workspace --all-targets"
-    );
-}
-
-#[test]
-fn builtin_registry_hides_lsp_from_public_surface_without_registered_servers() {
-    let registry = crate::tests::builtin_registry_outside_cwd_windows();
-
-    let definitions = registry.definitions(None);
-    assert!(!definitions
-        .iter()
-        .any(|definition| definition.name == "LSP"));
-
-    let search = registry.search("lsp", 5, None, None);
-    assert!(!search.matches.iter().any(|entry| entry == "LSP"));
-}
-
-#[test]
-fn builtin_registry_exposes_lsp_when_server_is_registered() {
-    let context = crate::tests::tool_context_outside_cwd_windows();
-    context.lsp.register(
-        "rust",
-        runtime::lsp_client::LspServerStatus::Connected,
-        None,
-        vec!["hover".into()],
-    );
-    let registry = crate::tests::builtin_registry_outside_cwd_windows().with_context(context);
-
-    let definitions = registry.definitions(None);
-    assert!(definitions
-        .iter()
-        .any(|definition| definition.name == "LSP"));
-
-    let search = registry.search("lsp", 5, None, None);
-    assert!(search.matches.iter().any(|entry| entry == "LSP"));
-}
-
-#[test]
 fn pending_tools_preserve_multiple_streaming_tool_calls_by_index() {
     let mut events = Vec::new();
     let mut pending_tools = BTreeMap::new();
@@ -984,8 +751,9 @@ fn tool_search_respects_disabled_tools_from_context() {
 fn task_read_and_manage_tools_stay_exposed() {
     let specs = mvp_tool_specs();
     let names: Vec<_> = specs.iter().map(|spec| spec.name).collect();
-    assert!(names.contains(&"TaskGet"));
-    assert!(names.contains(&"TaskList"));
+    for tool in ["TaskList", "TaskOutput", "TaskStop"] {
+        assert!(names.contains(&tool), "{tool}");
+    }
 }
 
 /// `PushNotification` is deferred like `ListAgents` (the wire is full and the

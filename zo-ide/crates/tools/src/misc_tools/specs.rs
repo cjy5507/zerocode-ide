@@ -13,8 +13,7 @@ use runtime::PermissionMode;
 use serde_json::json;
 
 use super::{
-    ToolSpec, MAX_COUNCIL_CANDIDATES, MAX_COUNCIL_CANDIDATE_CHARS, MAX_SEND_TO_USER_CHARS,
-    MAX_SPAWN_MULTI_AGENT_AGENTS,
+    ToolSpec, MAX_SEND_TO_USER_CHARS, MAX_SPAWN_MULTI_AGENT_AGENTS,
 };
 
 // --- tool_specs and dispatch ---
@@ -24,7 +23,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "Skill",
-            description: "Load and follow a discovered Zo skill when the user names it or the task clearly requires it.",
+            description: "Load an installed skill by its name and follow it.",
             // A range of a skill rides in `skill` itself — `computer-use#L476-L1070`, the call the
             // note on a skill shortened past 50,000 chars names (`runtime::SkillRange`, t-116290) —
             // since declaring `offset` and `limit` here broke the r49 tool budget (+54 tokens).
@@ -42,7 +41,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "skill_search",
-            description: "Rank every installed skill against the work at hand and return the best ones' full SKILL.md. Use it when the system prompt lists no skills, or when more are installed than it lists.",
+            description: "Rank every installed skill against the work at hand and return the best ones' full SKILL.md. Use it when more are installed than the system prompt lists.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -148,8 +147,8 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                     "name": { "type": "string" },
                     "agent": { "type": "string" },
                     "effort": { "type": "string" },
-                    "worktree": { "type": "boolean", "description": "False = --shared (leader's checkout); the default only for code-reviewer." },
-                    "model": { "type": "string", "description": "Ledger: exact CLI id. Native: inherit the session model; same provider family." },
+                    "worktree": { "type": "boolean", "description": "False = --shared (leader's checkout); the default for read-only roles and outside a git repository." },
+                    "model": { "type": "string", "description": "Only one the person named; omitted, the person's helper model runs, else one is picked for the task. Ledger: exact CLI id. Native: same provider family." },
                     "allow_cross_provider": { "type": "boolean", "description": "For user-requested read-only delegation only." },
                     "background": { "type": "boolean" },
                     "sees": {
@@ -186,7 +185,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ToolSearch",
-            description: "Find deferred tools by `select:Name1,Name2` or keywords. Returns schemas without changing the wire list; batch expected names, then call them via CapabilityInvoke.",
+            description: "Find MCP, plugin and other hidden tools by keywords or `select:Name1,Name2`. Returns their schemas. Run one via CapabilityInvoke; a name you know needs no search.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -199,18 +198,8 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::ReadOnly,
         },
         ToolSpec {
-            name: "Audit",
-            description: "Summarize this session's tool-invocation ledger: how many tools ran, how many the policy allowed / denied / failed, per-family counts, and the reason for every denial. Read-only; takes no arguments.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::ReadOnly,
-        },
-        ToolSpec {
             name: "NotebookEdit",
-            description: "Replace, insert, or delete a cell in a Jupyter notebook.",
+            description: "Replace, insert, or delete a cell of a Jupyter notebook you have read. `cell_id` is the id Read shows beside the cell; without it the last cell is meant. An insert goes after the cell.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -318,7 +307,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             // request is what goes — nothing to summarise, and no schema a
             // deferred load would have to fetch first. Offered only to a
             // session built with an advisor model (`advisorModel`).
-            description: "Ask a stronger advisor model for advice. No input: your whole conversation — this request's instructions, tools, and every call and result so far — goes to the advisor model the person chose, and its advice comes back as the result. Call it before committing to a non-trivial or unfamiliar design, touching hidden state transitions, finalizing risky/multi-file changes, or when stuck after an approach fails, to get concise guidance on hidden invariants, proven patterns, and non-breaking UX/DX/AX tradeoffs; skip it for simple lookups, status checks, or single-command verifications.",
+            description: "Ask the advisor model the person chose for advice. No input: your whole conversation — this request's instructions, tools, and every call and result so far — goes to it, and its advice comes back as the result. Call it before committing to a non-trivial or unfamiliar design, touching hidden state transitions, finalizing risky/multi-file changes, or when stuck after an approach fails, to get concise guidance on hidden invariants, proven patterns, and non-breaking UX/DX/AX tradeoffs; skip it for simple lookups, status checks, or single-command verifications.",
             input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             // Reading the conversation the caller already holds asks for no
             // authority; the advisor's own request calls no tool.
@@ -353,7 +342,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ListAgents",
-            description: "List the sub-agents and teammates THIS session owns, with what each one is and where it is. One row per agent: `id` (what `SendMessage`/`StopAgent` take), `name` (its addressable label), `status`, `execution` — `inline` for a thread of this process, `pane` for a teammate running in a zo of its own — its `pane` when it has one, `lastReceipt` (what the last message to it came to: consumed/queued/rejected), `run_generation`, and `completion_waiting`, which says a finished agent's result is sitting there for `GetAgentCompletion` to collect. Reach for it when you have lost track of what you launched, before spawning something you may already have running, or when a result you expected has not arrived and you want to know whether the agent is still going. It reads the session's own registry, so another session's agents never appear; `format: \"table\"` returns the same rows as compact text instead of JSON.",
+            description: "List the sub-agents and teammates THIS session owns, with what each one is and where it is. One row per agent: `id` (what `SendMessage`/`StopAgent` take), `name` (its addressable label), `status`, `execution` — `inline` for a thread of this process, `pane` for a teammate running in a zo of its own — its `pane` when it has one, `lastReceipt` (what the last message to it came to: consumed/queued/rejected), and `run_generation`. A finished agent's result reaches you by itself; there is nothing to collect. Reach for it when you have lost track of what you launched, before spawning something you may already have running, or when a result you expected has not arrived and you want to know whether the agent is still going. It reads the session's own registry, so another session's agents never appear; `format: \"table\"` returns the same rows as compact text instead of JSON.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -367,7 +356,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "SpawnMultiAgent",
-            description: "Spawn multiple sub-agents in one flat parallel fan-out and collect their results once all finish. Use this for independent research, review, verification, or implementation slices that should run as a real swarm; use `Workflow` instead when phases depend on earlier results. Size the fan-out to the ask, not the session mode: never spawn a swarm or a multi-perspective verification panel for a simple question, a lookup, or a bounded single-file fix — those take zero agents, or at most one. Each entry's `subagent_type` selects that agent's harness (see Agent). Provider requests flow through an adaptive per-provider rate governor that opens with genuine parallelism when headroom is healthy, stays serial during recent rate-limit pressure, ramps while quota has headroom, and backs off on rate limits; optional `concurrency` can only tighten this. Sub-agents inherit the active parent/session model by default; a per-agent `model` is honored inside the same provider family, and read-only cross-family delegation requires `allow_cross_provider: true` only when the user named that model. Implementation stays in the parent's provider and reserved models require the person's launch/settings pin; model-authored flags cannot authorize exceptions. Never substitute a different model when the user named one. The user-level ZO_AGENT_MODEL override still forces one model for every sub-agent. Task difficulty tunes the inherited model's reasoning budget/effort rather than silently switching to a different model.",
+            description: "Spawn multiple sub-agents in one flat parallel fan-out and collect their results once all finish. Use this for independent research, review, verification, or implementation slices that should run as a real swarm; use `Workflow` instead when phases depend on earlier results. Size the fan-out to the ask, not the session mode: never spawn a swarm or a multi-perspective verification panel for a simple question, a lookup, or a bounded single-file fix — those take zero agents, or at most one. Each entry's `subagent_type` selects that agent's harness (see Agent). Provider requests flow through an adaptive per-provider rate governor that opens with genuine parallelism when headroom is healthy, stays serial during recent rate-limit pressure, ramps while quota has headroom, and backs off on rate limits; optional `concurrency` can only tighten this. Omit a member's `model` unless the user named one: the person's helper model runs, else one is picked for the member's task. A per-agent `model` is honored inside the same provider family, and read-only cross-family delegation requires `allow_cross_provider: true` only when the user named that model. Outside ZeroCode, implementation stays in the parent's provider and reserved models require the person's launch/settings pin; model-authored flags cannot authorize exceptions. Never substitute a different model when the user named one. Outside ZeroCode, the user-level ZO_AGENT_MODEL override forces one model for every sub-agent.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -383,9 +372,9 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                                 "name": { "type": "string" },
                                 "agent": { "type": "string", "description": "Exact ZeroCode catalog id; defaults to zo inside ZeroCode." },
                                 "effort": { "type": "string", "description": "Exact ledger launch effort; never substituted." },
-                                "worktree": { "type": "boolean", "description": "Ledger: true cuts a worktree. False sends --shared for the team leader's checkout. Defaults to false for code-reviewer and true otherwise." },
-                                "model": { "type": "string", "description": "Semantic model alias or explicit provider/model pin. Prefer versionless aliases and never infer a concrete release id from stale knowledge." },
-                                "allow_cross_provider": { "type": "boolean", "description": "Read-only delegation only, when the user named a cross-family model. Implementation exceptions require a launch/settings pin." },
+                                "worktree": { "type": "boolean", "description": "Ledger: true cuts a worktree. False sends --shared for the team leader's checkout. Defaults to false for read-only roles and outside a git repository, true otherwise." },
+                                "model": { "type": "string", "description": "Only one the user named, as a semantic alias or explicit provider/model pin; omitted, the person's helper model runs, else one is picked for the task. Prefer versionless aliases and never infer a concrete release id from stale knowledge." },
+                                "allow_cross_provider": { "type": "boolean", "description": "Outside ZeroCode: read-only delegation only, when the user named a cross-family model. Implementation exceptions require a launch/settings pin." },
                                 "sees": {
                                     "type": "array",
                                     "items": { "type": "string" },
@@ -407,34 +396,6 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             }),
             // Like `Agent`: spawning is unprivileged, the members' enforcers
             // are clamped to the parent's active mode (`clamped_spawn_mode`).
-            required_permission: PermissionMode::ReadOnly,
-        },
-        ToolSpec {
-            name: "Council",
-            description: "Compare multiple candidate answers for the same task without exposing candidate source/model identity. Use after fan-out (for example SpawnMultiAgent) to select a self-consistent majority when one exists, or return an honest tie when candidates fail or disagree. Pass each candidate's answer verbatim: when EVERY successful candidate ends its answer with a final `VERDICT: <one line>` line, agreement is judged on those declared verdicts, and otherwise on the full text, which independently written answers almost never match. The verdict is read out of the answer itself — there is no separate field to supply — and the returned `voted_on` reports which basis decided the outcome.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "candidates": {
-                        "type": "array",
-                        "maxItems": MAX_COUNCIL_CANDIDATES,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "text": {
-                                    "type": "string",
-                                    "maxLength": MAX_COUNCIL_CANDIDATE_CHARS
-                                },
-                                "status": { "type": "string" }
-                            },
-                            "required": ["text"],
-                            "additionalProperties": false
-                        }
-                    }
-                },
-                "required": ["candidates"],
-                "additionalProperties": false
-            }),
             required_permission: PermissionMode::ReadOnly,
         },
         ToolSpec {
@@ -462,26 +423,6 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["setting"],
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::WorkspaceWrite,
-        },
-        ToolSpec {
-            name: "EnterPlanMode",
-            description: "Enable a worktree-local planning mode override and remember the previous local setting for ExitPlanMode.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::WorkspaceWrite,
-        },
-        ToolSpec {
-            name: "ExitPlanMode",
-            description: "Clear the worktree-local settings override created by EnterPlanMode (settings-file management; needs write access). NOT the plan-submission tool: while in read-only plan mode, present your plan with ExitPlanModeV2 (deferred; call it by name or via CapabilityInvoke) instead — plan mode is lifted only by the user.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::WorkspaceWrite,
@@ -645,12 +586,12 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "retrieve_tool_output",
-            description: "Recover the FULL original of a tool output that was truncated. When a result ends with a notice naming a sha256 artifact id, call this with that id to read the untruncated output from the local artifact store; narrow large outputs with `offset`/`limit` (a 0-based line window, same semantics as Read).",
+            description: "Recover the FULL original of a tool output that was truncated. When a result ends with a notice naming a sha256 artifact id, call this with that id to read the untruncated output from the local artifact store; narrow large outputs with `offset`/`limit` (a window of lines, counted as Read counts them).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "sha256": { "type": "string", "description": "64-char hex id from the truncation notice" },
-                    "offset": { "type": "integer", "minimum": 0, "description": "0-based first line of the window" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "first line of the window, counted from 1" },
                     "limit": { "type": "integer", "minimum": 1, "description": "maximum lines to return" }
                 },
                 "required": ["sha256"],
@@ -660,7 +601,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "session_recall",
-            description: "Selectively read a PAST conversation (read-only) without resuming it. Two modes: (1) RECALL — pass `session_ref` (a session id, \"latest\"/\"last\"/\"recent\", or \"current\" for THIS session) to read that session, optionally narrowed by a substring `query`, a `role`, a `last_n` tail, and/or a `seq_from`/`seq_to` window; (2) SEARCH — omit `session_ref` and pass `query` to find which prior sessions discussed something, with per-session match counts, optionally restricted to a `since_days`/`before_days` time window. Use \"current\" with a `seq_from`/`seq_to` range to pull back the EXACT raw originals a compaction round sealed to this session's vault (the continuation message names the spans). Returns only the matched excerpt as text and never touches the live transcript.",
+            description: "Selectively read a PAST conversation (read-only) without resuming it. Two modes: (1) RECALL — pass `session_ref` (a session id, \"latest\"/\"last\"/\"recent\", or \"current\" for THIS session) to read that session, optionally narrowed by a substring `query`, a `role`, a `last_n` tail, and/or a `seq_from`/`seq_to` window; (2) SEARCH — omit `session_ref` and pass `query` to find which prior sessions discussed something, with per-session match counts, optionally restricted to a `since_days`/`before_days` time window. Use \"current\" with a `seq_from`/`seq_to` range to pull back the raw originals a compaction round sealed to this session's vault (the continuation message names the spans): the exact words, with a marker for reasoning and a tag for a picture. Every message comes under its number, as in `[user #812]`. Messages too long for one answer together are cut; `seq_from` and `seq_to` set to one number bring that message whole. Returns only the matched excerpt as text and never touches the live transcript.",
             input_schema: json!({
                 "type": "object",
                 "properties": {

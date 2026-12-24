@@ -38,22 +38,16 @@ use std::sync::{Arc, OnceLock};
 use ::api::{EffortLevel, SystemOneQuestion, SystemOneRequest};
 use serde::Serialize;
 use serde_json::{json, Value};
-use zerocode_core::jev::questions::{
-    ROUTING_COMPLEXITY_LEVELS, ROUTING_INTENT_QUESTION, ROUTING_RISK_LEVELS, ROUTING_RISK_QUESTION,
-    ROUTING_STATE_TASK,
-};
 
-use super::deep_gate::{bash_result_exited_zero, command_is_check_shaped};
+use super::turn_loop::{bash_result_exited_zero, command_is_check_shaped};
 use super::repetition::{fingerprint_tool_call, legacy_repetition_call, TOOL_REPETITION_THRESHOLD};
 use super::tool::is_concurrency_safe;
 use super::{ApiClient, ContentBlock, ConversationMessage, ConversationRuntime, ToolExecutor};
 use crate::model_router::{RouteTaskComplexity, RubricAxis, COMPLEXITY_AXIS, INTENT_AXIS, RISK_AXIS};
-use crate::SwitchTrigger;
 
 /// Every this many steps the seat is asked once, signals or no signals — the
 /// `k` of the design: one judgment per five requests keeps the seat's cost
-/// under a fifth of a routing probe per turn while still refreshing the band
-/// inside a long loop.
+/// low while still refreshing the band inside a long loop.
 pub const STEP_JUDGMENT_EVERY: u32 = 5;
 
 /// Strong signals in a row before the governor moves the model a rung up.
@@ -131,7 +125,7 @@ pub struct StepSignals {
     /// Desktop batches in a row, this one included: every call a `Computer`
     /// call and none failed. Not part of the seat's state.
     pub screen_streak: u32,
-    /// The turn's band, as the routing probe or judgment set it.
+    /// The turn's band, as the keyword tables read its words.
     pub band: RouteTaskComplexity,
 }
 
@@ -493,7 +487,7 @@ pub struct StepAskContext<'a> {
     pub step: u32,
     pub why: StepAsk,
     /// The seat's state for the step ([`step_state`]): the turn's own words
-    /// — what the routing judgment reads — and the step's counts.
+    /// and the step's counts.
     pub state: &'a Value,
     pub attempt: &'a str,
 }
@@ -505,28 +499,59 @@ pub struct StepAskContext<'a> {
 /// number for the seat, read from there and not respelled.
 pub const STEP_RUBRIC_VERSION: u32 = zerocode_core::jev::questions::ZO_STEP_EFFORT_RUBRIC_VERSION;
 
-/// The keys of the seat's state: the turn's words, under the routing seat's
-/// own key; the step; and the step's counts.
-const STEP_STATE_KEYS: [&str; 3] = [ROUTING_STATE_TASK, "step", "signals"];
+/// The keys of the seat's state: the turn's words; the step; and the step's
+/// counts.
+const STEP_STATE_KEYS: [&str; 3] = ["task", "step", "signals"];
 
 /// The keys of `signals`: the table's own counts of the batch the step ran.
 const STEP_SIGNAL_KEYS: [&str; 4] = ["batch", "repeats", "errors_in_a_row", "check_red"];
 
 /// What the seat asks of the band — the one answer the governor reads —
-/// whole, and naming every key of the state (t-10010). Version 1 asked the
-/// chat probe's fragment, "how much reasoning/context the task needs end to
-/// end", of a string whose line of counts no question mentioned.
+/// whole, and naming every key of the state (t-10010). Version 1 asked a
+/// fragment, "how much reasoning/context the task needs end to end", of a
+/// string whose line of counts no question mentioned.
 const STEP_COMPLEXITY_QUESTION: &str = "How much work does `task` need from start to finish? `step` is how many steps the turn has taken, and `signals` says how its latest step went: `batch` is the kind of tool calls that step made, `repeats` the most times one of those calls has been made this turn, `errors_in_a_row` how many steps in a row had a tool call fail, and `check_red` whether a test or check command failed.";
 
+/// What each complexity means, in the order the axis offers them.
+const STEP_COMPLEXITY_LEVELS: [&str; 4] = [
+    "A wording change, a one-line fix, or a question answered from what is already known.",
+    "A small change in one place, or a short look at one file or command.",
+    "A change across several files in one part of the product, or an investigation that needs running and reading several things.",
+    "Work across several parts of the product, a new design, or a failure whose cause is unknown.",
+];
+
+const STEP_RISK_QUESTION: &str = "If the work in `task` were done wrong, how much harm could it do before anyone noticed?";
+
+/// What each risk means, in the order the axis offers them.
+const STEP_RISK_LEVELS: [&str; 4] = [
+    "None that lasts: notes, text, or code that does not ship.",
+    "A defect a test or the next run would catch.",
+    "A defect that reaches people or loses work but can be undone.",
+    "Harm that cannot be undone: deleted data, leaked secrets, money moved, security weakened.",
+];
+
+const STEP_INTENT_QUESTION: &str = "What does `task` mainly ask the agent to produce or do?";
+
+/// What each of the router's intents means, in the order the axis offers
+/// them.
+const STEP_INTENT_MEANINGS: [&str; 4] = [
+    "user-visible UI/UX or visual work \u{2014} a page, screen, component's look, layout, \
+     theme, design system",
+    "non-visual code to write or change",
+    "reading, explaining, investigating, reviewing",
+    "anything else",
+];
+
 const _: () = assert!(
-    ROUTING_COMPLEXITY_LEVELS.len() == COMPLEXITY_AXIS.tokens.len()
-        && ROUTING_RISK_LEVELS.len() == RISK_AXIS.tokens.len(),
-    "a routing level stands at each of the router's tokens"
+    STEP_COMPLEXITY_LEVELS.len() == COMPLEXITY_AXIS.tokens.len()
+        && STEP_RISK_LEVELS.len() == RISK_AXIS.tokens.len()
+        && STEP_INTENT_MEANINGS.len() == INTENT_AXIS.tokens.len(),
+    "every token of an axis has its words"
 );
 
-/// The seat's state for one step: the turn's words under the routing seat's
-/// key — the door cuts them there, by that seat's cap — and the step's
-/// counts as fields of their own, which no cut of the words can take
+/// The seat's state for one step: the turn's words — the door cuts them
+/// there, by the seat's cap — and the step's counts as fields of their own,
+/// which no cut of the words can take
 /// (t-10010: version 1 wrote them as a line after the words, and a turn
 /// whose words ran past the cap sent no counts at all).
 #[must_use]
@@ -543,25 +568,22 @@ pub fn step_state(task: &str, step: u32, signals: &StepSignals) -> Value {
     })
 }
 
-/// The seat's questions, built once: the router's three judged axes asked as
+/// The seat's questions, built once: the router's three axes asked as
 /// Choices over the router's own tokens — what the decision reader
-/// (`validate_decision`) reads — and every option in words. Complexity's
-/// and risk's are the routing seat's own levels, a token and a level at the
-/// same place on the same scale as that seat's reading already takes them;
-/// intent's are the router's own descriptions.
+/// (`validate_decision`) reads — and every option in words, a token and its
+/// words at the same place.
 #[must_use]
 pub fn step_questions() -> &'static BTreeMap<String, SystemOneQuestion> {
     static QUESTIONS: OnceLock<BTreeMap<String, SystemOneQuestion>> = OnceLock::new();
     QUESTIONS.get_or_init(|| {
-        let leveled = |axis: &RubricAxis, instructions: &str, levels: &[&'static str]| {
-            let options = axis.tokens.iter().zip(levels).map(|(token, level)| (*token, Some(*level)));
+        let asked = |axis: &RubricAxis, instructions: &str, meanings: &[&'static str]| {
+            let options = axis.tokens.iter().zip(meanings).map(|(token, meaning)| (*token, Some(*meaning)));
             (axis.name.to_string(), SystemOneQuestion::choice(instructions, options))
         };
-        let intents = INTENT_AXIS.tokens.iter().map(|token| (*token, INTENT_AXIS.description(token)));
         BTreeMap::from([
-            leveled(&COMPLEXITY_AXIS, STEP_COMPLEXITY_QUESTION, &ROUTING_COMPLEXITY_LEVELS),
-            leveled(&RISK_AXIS, ROUTING_RISK_QUESTION, &ROUTING_RISK_LEVELS),
-            (INTENT_AXIS.name.to_string(), SystemOneQuestion::choice(ROUTING_INTENT_QUESTION, intents)),
+            asked(&COMPLEXITY_AXIS, STEP_COMPLEXITY_QUESTION, &STEP_COMPLEXITY_LEVELS),
+            asked(&RISK_AXIS, STEP_RISK_QUESTION, &STEP_RISK_LEVELS),
+            asked(&INTENT_AXIS, STEP_INTENT_QUESTION, &STEP_INTENT_MEANINGS),
         ])
     })
 }
@@ -779,13 +801,12 @@ where
         self.step_effort = config.map(StepEffortState::new);
     }
 
-    /// Whether the governor is standing aside: a deep-gate PLAN/VERIFY/EXEC
-    /// leg or a quota-fallback turn runs on a client of its own, with an
-    /// effort of its own, and the governor's reading of the main loop's
-    /// steps says nothing about that wire — the same suppression the
-    /// per-turn model override keeps in `assemble_request`.
+    /// Whether the governor is standing aside: a quota-fallback turn runs on a
+    /// client of its own, with an effort of its own, and the governor's reading
+    /// of the main loop's steps says nothing about that wire — the same
+    /// suppression the per-turn model override keeps in `assemble_request`.
     fn step_effort_stands_aside(&self) -> bool {
-        self.deep_leg_owns_the_wire() || self.cross_fallback_active()
+        self.cross_fallback_active()
     }
 
     /// The effort the next request carries, when the governor applies —
@@ -816,14 +837,6 @@ where
         Some(cap)
     }
 
-    pub(super) fn effective_effort_override(&self) -> Option<u32> {
-        if self.effective_effort_ceiling().is_some() {
-            None
-        } else {
-            self.effort_override
-        }
-    }
-
     pub(super) fn effective_effort_step(&self) -> Option<EffortStep> {
         let step = self.step_effort_for_request()?;
         let Some(cap) = self.effective_effort_ceiling() else {
@@ -833,11 +846,11 @@ where
     }
 
     /// Start a turn: the counters are the turn's own, and the first request
-    /// goes out on the turn's effort — there is no batch to read yet. An
-    /// internal subturn is a leg of the same turn (a deep-gate PLAN or
-    /// VERIFY, an auto-continuation) and keeps the turn's counters.
-    pub(super) fn begin_step_effort_turn(&mut self, internal_subturn: bool) {
-        if internal_subturn {
+    /// goes out on the turn's effort — there is no batch to read yet. A
+    /// Stop-hook continuation is a leg of the same turn and keeps the turn's
+    /// counters.
+    pub(super) fn begin_step_effort_turn(&mut self, continuation: bool) {
+        if continuation {
             return;
         }
         let Some(state) = self.step_effort.as_mut() else {
@@ -915,7 +928,7 @@ where
         let planned = state.plan(wire.as_deref(), &attempt);
         let observer = state.config.observer.clone();
         let seat = state.config.seat.clone();
-        self.apply_step_move(wire.as_deref(), planned.moved_to, planned.return_home);
+        self.apply_step_move(planned.moved_to, planned.return_home);
         if let Some(observer) = observer.as_ref() {
             if let Some(label) = planned.label {
                 observer(&StepEvent::Label(label));
@@ -937,22 +950,11 @@ where
         }
     }
 
-    /// Move the wire model through the runtime's own same-provider override
-    /// — set without the freshness latch, so the next turn's begin clears it
-    /// as it clears any override nobody freshly installed — and tell the
-    /// switch observer, as every other door does.
-    fn apply_step_move(&mut self, wire: Option<&str>, moved_to: Option<String>, return_home: bool) {
-        if let Some(to) = moved_to {
-            if let Some(from) = wire {
-                self.note_model_switch(SwitchTrigger::Step, from, &to);
-            }
-            self.escalation_model_override = Some(to);
-        } else if return_home {
-            let home = self.context_model.clone();
-            if let (Some(from), Some(home)) = (wire, home.as_deref()) {
-                self.note_model_switch(SwitchTrigger::Step, from, home);
-            }
-            self.escalation_model_override = None;
+    /// Move the wire model through the runtime's own same-provider override,
+    /// which the next turn's begin clears.
+    fn apply_step_move(&mut self, moved_to: Option<String>, return_home: bool) {
+        if moved_to.is_some() || return_home {
+            self.escalation_model_override = moved_to;
         }
     }
 }
@@ -1490,19 +1492,17 @@ mod tests {
         );
     }
 
-    /// The seat asks what the decision reader reads — the router's judged
+    /// The seat asks what the decision reader reads — the router's three
     /// axes, each over its own tokens — and every option says what it means
-    /// (t-10010): complexity's and risk's in the routing seat's own levels, a
-    /// token and a level at the same place on the same scale as that seat's
-    /// reading already takes them; intent's in the router's own words.
-    /// Version 1 described two of complexity's four options and none of
-    /// risk's.
+    /// (t-10010), a token and its words at the same place. Version 1
+    /// described two of complexity's four options and none of risk's.
     #[test]
     fn every_option_the_seat_offers_says_what_it_means() {
         use ::api::{SystemOneCriteria, SystemOneQuestionKind};
         let questions = step_questions();
         let asked: Vec<&str> = questions.keys().map(String::as_str).collect();
-        let mut judged: Vec<&str> = crate::model_router::judged_axes().map(|axis| axis.name).collect();
+        let axes = [&COMPLEXITY_AXIS, &RISK_AXIS, &INTENT_AXIS];
+        let mut judged = axes.map(|axis| axis.name);
         judged.sort_unstable();
         assert_eq!(asked, judged, "the axes the decision reader reads");
         let options = |axis: &RubricAxis| {
@@ -1513,7 +1513,7 @@ mod tests {
             };
             criteria.clone()
         };
-        for axis in crate::model_router::judged_axes() {
+        for axis in axes {
             let criteria = options(axis);
             let mut offered: Vec<&str> = criteria.keys().map(String::as_str).collect();
             let mut tokens = axis.tokens.to_vec();
@@ -1528,7 +1528,7 @@ mod tests {
                 );
             }
         }
-        for (axis, levels) in [(&COMPLEXITY_AXIS, ROUTING_COMPLEXITY_LEVELS), (&RISK_AXIS, ROUTING_RISK_LEVELS)] {
+        for (axis, levels) in [(&COMPLEXITY_AXIS, STEP_COMPLEXITY_LEVELS), (&RISK_AXIS, STEP_RISK_LEVELS)] {
             let criteria = options(axis);
             for (token, level) in axis.tokens.iter().zip(levels) {
                 assert_eq!(criteria[*token].as_deref(), Some(level), "{}/{token}", axis.name);
@@ -1538,8 +1538,8 @@ mod tests {
 
     /// The seat asks whole questions of its state (t-10010): every key the
     /// state carries, and every count under `signals`, is named in backticks
-    /// by a question — where version 1 asked fragments of the chat probe's
-    /// prompt that named nothing the state held.
+    /// by a question — where version 1 asked fragments that named nothing the
+    /// state held.
     #[test]
     fn the_seats_questions_name_every_key_of_its_state() {
         let asked: Vec<&str> = step_questions()

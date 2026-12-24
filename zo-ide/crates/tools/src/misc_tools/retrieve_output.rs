@@ -5,8 +5,8 @@
 //! preserves the untruncated content content-addressed under
 //! `.zo/artifacts/<sha256>` and appends a notice naming that hash. This
 //! tool is the read side of that contract (the CCR "retrieve" half): the
-//! model passes the hash back — optionally with a 0-based `offset`/`limit`
-//! line window, same semantics as `read_file` — and gets the original bytes.
+//! model passes the hash back — optionally with an `offset`/`limit` line
+//! window, counted as `read_file` counts it — and gets the original text.
 
 use std::fmt::Write as _;
 
@@ -19,7 +19,9 @@ use crate::artifacts::read_artifact;
 pub(crate) struct RetrieveToolOutputInput {
     /// Content address from the truncation notice (64 lowercase hex chars).
     pub sha256: String,
-    /// 0-based first line of the window (same semantics as `read_file`).
+    /// How many lines the window skips. The model's JSON names its first line,
+    /// as a read's does ([`crate::file_tools::skipped_lines`]).
+    #[serde(default, deserialize_with = "crate::file_tools::skipped_lines")]
     pub offset: Option<usize>,
     /// Maximum number of lines to return.
     pub limit: Option<usize>,
@@ -54,33 +56,26 @@ fn retrieve_with_reader(
         )));
     };
 
-    let is_structured = matches!(content.trim_start().as_bytes().first(), Some(b'{' | b'['));
-    let mut out = String::with_capacity(content.len().min(64 * 1024) + 128);
-    if is_structured && (input.offset.is_some() || input.limit.is_some()) {
-        let _ = writeln!(
-            out,
-            "[artifact {}…] structured output — offset/limit ignored",
-            &sha[..12],
-        );
-        out.push_str(&content);
-        return Ok(out);
-    }
-
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
-    let start = input.offset.unwrap_or(0).min(total);
-    let end = input
-        .limit
-        .map_or(total, |limit| start.saturating_add(limit).min(total));
+    let start = input.offset.unwrap_or(0);
+    // A window past the last line was counted on other lines than these — a
+    // JSON text is often one long line — so the whole of it answers.
+    let window = if start < total {
+        start..input.limit.map_or(total, |limit| start.saturating_add(limit).min(total))
+    } else {
+        0..total
+    };
 
+    let mut out = String::with_capacity(content.len().min(64 * 1024) + 128);
     let _ = writeln!(
         out,
         "[artifact {}…] lines {}-{} of {total}",
         &sha[..12],
-        start + 1,
-        end.max(start + 1).min(total.max(1))
+        window.start + 1,
+        window.end
     );
-    out.push_str(&lines[start..end].join("\n"));
+    out.push_str(&lines[window].join("\n"));
     Ok(out)
 }
 
@@ -145,26 +140,50 @@ mod tests {
             reader_for(&sha, &content),
         )
         .expect("retrieve window");
-        // 0-based offset → 1-based display, exactly `limit` lines.
+        // 50 lines skipped, exactly `limit` shown.
         assert!(window.contains("lines 51-52 of 200"));
         assert!(window.contains("line 50"));
         assert!(window.contains("line 51"));
         assert!(!window.contains("line 52"), "window must stop at the limit");
     }
 
+    /// The model names a line here as it does to `Read`: by its number, from 1.
+    /// It was read as a count of lines to skip, so the first line asked for
+    /// was the one line that did not come.
     #[test]
-    fn out_of_range_window_degrades_gracefully() {
+    fn the_line_the_model_names_is_the_first_it_gets() {
+        let sha = "f".repeat(64);
+        let ask = |window: serde_json::Value| {
+            let mut input = serde_json::json!({ "sha256": sha });
+            input.as_object_mut().unwrap().extend(window.as_object().unwrap().clone());
+            let input = serde_json::from_value(input).expect("a call");
+            retrieve_with_reader(&input, reader_for(&sha, "[one]\ntwo\nthree")).expect("retrieve")
+        };
+        for first in [0, 1] {
+            let answer = ask(serde_json::json!({ "offset": first, "limit": 1 }));
+            assert!(answer.ends_with("lines 1-1 of 3\n[one]"), "{answer}");
+        }
+        let answer = ask(serde_json::json!({ "offset": 2 }));
+        assert!(answer.ends_with("lines 2-3 of 3\ntwo\nthree"), "{answer}");
+    }
+
+    /// Few long lines hold no window the model can count, a JSON text least of
+    /// all: the whole of it comes back.
+    #[test]
+    fn a_window_past_the_end_gives_the_whole_text() {
         let sha = "c".repeat(64);
-        let result = retrieve_with_reader(
-            &RetrieveToolOutputInput {
-                sha256: sha.clone(),
-                offset: Some(10_000),
-                limit: Some(5),
-            },
-            reader_for(&sha, "only\ntwo"),
-        )
-        .expect("clamped window");
-        assert!(result.contains("of 2"));
+        for (content, total) in [("only\ntwo", 2), (r#"{"lines":["a","b","c"]}"#, 1)] {
+            let result = retrieve_with_reader(
+                &RetrieveToolOutputInput {
+                    sha256: sha.clone(),
+                    offset: Some(10_000),
+                    limit: Some(5),
+                },
+                reader_for(&sha, content),
+            )
+            .expect("the whole text");
+            assert!(result.ends_with(&format!("lines 1-{total} of {total}\n{content}")), "{result}");
+        }
     }
 
     #[test]
@@ -182,23 +201,6 @@ mod tests {
             result.is_ok(),
             "uppercase hex must normalize to the stored id"
         );
-    }
-
-    #[test]
-    fn structured_artifact_ignores_line_window() {
-        let sha = "e".repeat(64);
-        let content = r#"{"lines":["a","b","c"]}"#;
-        let result = retrieve_with_reader(
-            &RetrieveToolOutputInput {
-                sha256: sha.clone(),
-                offset: Some(1),
-                limit: Some(1),
-            },
-            reader_for(&sha, content),
-        )
-        .expect("retrieve structured");
-        assert!(result.contains("structured output — offset/limit ignored"));
-        assert!(result.contains(content));
     }
 
     #[test]

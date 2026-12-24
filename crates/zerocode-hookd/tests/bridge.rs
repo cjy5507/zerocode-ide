@@ -1929,7 +1929,7 @@ impl zerocode_hookd::TurnBrief for StandingBrief {
     }
 }
 
-const BRIEF: &str = "[zo:file-pick] Likely files for this request: \"src/parser.rs\" (suggestions; verify or ignore).";
+const BRIEF: &str = "The person selected src/parser.rs in the file tree.";
 
 struct ReceiptBrief {
     delivered: AtomicUsize,
@@ -2105,7 +2105,7 @@ fn keys_of(reply: &serde_json::Value) -> Vec<String> {
 /// A prompt a pane's brief speaks to is answered with the brief after the
 /// contract and the vault's block, in the one reply's context — whose keys
 /// are the event and the context and nothing else. The window is asked once,
-/// with the pane, the launch, the folder, the words and the wall.
+/// with the pane, the launch, the folder and the wall.
 #[tokio::test]
 async fn a_brief_joins_the_prompts_context_after_the_vault_and_carries_nothing_else() {
     let brief = StandingBrief::answering(Some(BRIEF), Duration::ZERO);
@@ -2150,7 +2150,6 @@ async fn a_brief_joins_the_prompts_context_after_the_vault_and_carries_nothing_e
             session_id: Some("s-brief".to_string()),
             supports_receipts: false,
             worktree: "/w/project".to_string(),
-            prompt: "fix the parser".to_string(),
             wall: zerocode_hookd::TURN_BRIEF_WALL,
         }]
     );
@@ -2259,10 +2258,7 @@ async fn a_brief_is_asked_once_a_turn_and_only_where_a_turn_start_takes_context(
             .expect("the prompt hook"),
     )
     .await;
-    assert!(
-        started.to_string().contains("verify or ignore"),
-        "{started}"
-    );
+    assert!(started.to_string().contains(BRIEF), "{started}");
     assert_eq!(brief.asked().len(), 1);
 }
 
@@ -2313,12 +2309,12 @@ impl zerocode_hookd::FileFind for StandingFinder {
 }
 
 /// `zerocode-find` rides the bridge with the hook token: the window is asked
-/// with the agent's words, the folder and the pane, and its listing is the
+/// with the agent's words and its shell's folder, and its listing is the
 /// command's output; without the token nothing is read, and without words
 /// the command is its usage.
 #[tokio::test]
-async fn zerocode_find_asks_the_window_with_the_agents_words_folder_and_pane() {
-    use zerocode_core::file_find::{CWD_FLAG, FindAsk, PANE_FLAG, ROUTE, USAGE};
+async fn zerocode_find_asks_the_window_with_the_agents_words_and_folder() {
+    use zerocode_core::file_find::{CWD_FLAG, FindAsk, ROUTE, USAGE};
     let finder = Arc::new(StandingFinder {
         listing: "src/parser.rs\n".to_string(),
         asked: std::sync::Mutex::new(Vec::new()),
@@ -2345,14 +2341,7 @@ async fn zerocode_find_asks_the_window_with_the_agents_words_folder_and_pane() {
         .clone()
         .oneshot(find(
             Some(TOKEN),
-            body(&[
-                "fix",
-                "the parser",
-                CWD_FLAG,
-                "/w/project",
-                PANE_FLAG,
-                "term-2",
-            ]),
+            body(&["fix", "the parser", CWD_FLAG, "/w/project"]),
         ))
         .await
         .expect("the find");
@@ -2366,7 +2355,6 @@ async fn zerocode_find_asks_the_window_with_the_agents_words_folder_and_pane() {
         [FindAsk {
             request: "fix the parser".to_string(),
             cwd: Some("/w/project".to_string()),
-            pane: Some("term-2".to_string()),
         }]
     );
     let refused = service

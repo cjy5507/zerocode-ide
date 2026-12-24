@@ -128,10 +128,6 @@ enum Script {
         late: Duration,
         first_requests: Arc<watch::Sender<BTreeSet<&'static str>>>,
     },
-    /// The host's own pre-analysis fan-out on a `Large` turn: the decomposition
-    /// classifier answers two lanes, each lane answers one finding, and the
-    /// main turn — which must carry both findings — gets `final_text`.
-    HostPreludeTwoLanes { final_text: String },
     /// The parent reads `fixture.txt`, then delegates the same question
     /// twice with `background: false`: to a `fork` — which inherits the read
     /// and must answer without a tool — and to a plain agent, which has to
@@ -252,7 +248,6 @@ impl Script {
             Self::WorkflowTwoHelpers { final_text, .. } => {
                 workflow_two_helpers_response(request_index, request, final_text)
             }
-            Self::HostPreludeTwoLanes { final_text } => host_prelude_response(request, final_text),
             Self::ForkInheritsParentReading { final_text } => {
                 fork_inherits_response(request, final_text)
             }
@@ -669,15 +664,6 @@ impl ScriptedAnthropicService {
             final_text: final_text.into(),
             late,
             first_requests: Arc::new(watch::channel(BTreeSet::new()).0),
-        })
-        .await
-    }
-
-    /// Answer the host's pre-analysis fan-out (decomposition, two lanes) and
-    /// then the main turn with `final_text`.
-    pub async fn host_prelude_two_lanes(final_text: impl Into<String>) -> io::Result<Self> {
-        Self::spawn(Script::HostPreludeTwoLanes {
-            final_text: final_text.into(),
         })
         .await
     }
@@ -1470,61 +1456,6 @@ fn workflow_two_helpers_response(request_index: usize, request: &str, final_text
         return workflow_two_helpers_sse();
     }
     text_sse("msg_workflow_fallback", final_text)
-}
-
-/// The lane prompts the scripted decomposition hands out, and the findings
-/// each lane answers with; the test asserts the findings reach the main turn.
-pub const PRELUDE_LANES: [(&str, &str); 2] = [
-    ("PRELUDE_LANE_ALPHA", "ALPHA_FINDING: the parser owns the alpha path"),
-    ("PRELUDE_LANE_BETA", "BETA_FINDING: the lexer owns the beta path"),
-];
-
-fn host_prelude_response(request: &str, final_text: &str) -> String {
-    // Stage 2 — the decomposition classifier: one `StructuredOutput` call,
-    // then a closing line once its own result comes back.
-    if request.contains("Split the user's task into AT MOST") {
-        return if request_contains_tool(request, "StructuredOutput") {
-            text_sse("msg_prelude_decompose_done", "split recorded\n")
-        } else {
-            let subtasks = json!({
-                "subtasks": PRELUDE_LANES
-                    .iter()
-                    .map(|(marker, _)| json!({
-                        "role": format!("{} lane", marker.rsplit('_').next().unwrap_or("x").to_ascii_lowercase()),
-                        "prompt": format!("{marker}: report this lane's finding"),
-                    }))
-                    .collect::<Vec<_>>()
-            });
-            structured_output_sse("toolu_prelude_decompose", &subtasks.to_string())
-        };
-    }
-    // Stage 3 — each lane answers its finding at once.
-    for (marker, finding) in PRELUDE_LANES {
-        if request.contains(marker) {
-            return text_sse(
-                &format!("msg_prelude_{}", marker.to_ascii_lowercase()),
-                &format!("{finding}\n"),
-            );
-        }
-    }
-    // The main turn carries the seated pre-analysis (as a SpawnMultiAgent
-    // result once the transcript has a user side to follow, inline on the
-    // very first turn of a session).
-    if request.contains("[Smart pre-analysis]") {
-        return text_sse("msg_prelude_final", final_text);
-    }
-    text_sse(
-        "msg_prelude_unexpected",
-        "UNEXPECTED: the main turn ran without a pre-analysis\n",
-    )
-}
-
-/// One `StructuredOutput` call carrying `input` — how a classifier agent
-/// answers on the Anthropic path.
-fn structured_output_sse(id: &str, input: &str) -> String {
-    tool_message_sse(&format!("msg_{id}"), |body| {
-        append_tool_use(body, 0, id, "StructuredOutput", input);
-    })
 }
 
 fn workflow_two_helpers_sse() -> String {

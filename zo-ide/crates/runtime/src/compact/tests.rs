@@ -3104,53 +3104,6 @@ fn preserved_tail_len_follows_token_budget_with_floor_and_cap() {
     assert_eq!(super::preserved_tail_len_for_budget(&small, u64::MAX), 4);
 }
 
-/// P3: the summary-request copy elides oversized tool-result bodies and drops
-/// image payloads, while everything under the cap passes through untouched —
-/// and the SESSION copy is never mutated (the trim applies to the request
-/// clone only).
-#[test]
-fn pretrim_for_summary_elides_oversized_results_and_images_only() {
-    let huge = "x".repeat(20_000);
-    let messages = vec![
-        ConversationMessage::user_text("small message stays byte-identical"),
-        tool_result_message(1, &huge, 0),
-        tool_result_message(2, "small result", 0),
-        ConversationMessage::user_with_images(
-            "caption",
-            vec![("image/png".to_string(), "payload".to_string())],
-        ),
-    ];
-
-    let trimmed = super::pretrim_messages_for_summary(&messages);
-
-    // Untouched messages are byte-identical clones.
-    assert_eq!(trimmed[0], messages[0]);
-    assert_eq!(trimmed[2], messages[2]);
-
-    // The oversized body was middle-elided under the cap, keeping both ends.
-    let Some(ContentBlock::ToolResult { output, .. }) = trimmed[1].blocks.first() else {
-        panic!("trimmed message must keep its tool_result block");
-    };
-    assert!(output.chars().count() < huge.chars().count());
-    assert!(output.starts_with('x') && output.ends_with('x'));
-
-    // Image blocks become a text placeholder; the caption text survives.
-    assert!(trimmed[3]
-        .blocks
-        .iter()
-        .all(|block| !matches!(block, ContentBlock::Image { .. })));
-    assert!(trimmed[3].blocks.iter().any(|block| matches!(
-        block,
-        ContentBlock::Text { text } if text == "[image omitted from summary input]"
-    )));
-
-    // Source messages were never mutated.
-    let Some(ContentBlock::ToolResult { output, .. }) = messages[1].blocks.first() else {
-        unreachable!()
-    };
-    assert_eq!(output.chars().count(), 20_000);
-}
-
 /// `plan_superseded_reminders` walks every `System` message, and a compaction
 /// continuation is a `System` message whose summary prose can quote both the
 /// reminder tag and the recall header — this audit produced such summaries.

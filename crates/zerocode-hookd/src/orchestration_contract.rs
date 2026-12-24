@@ -107,7 +107,7 @@ pub fn context_event(envelope: &HookEnvelope, selection_seeded: bool) -> Option<
 }
 
 /// A prompt an agent is about to send, as the knowledge road reads it: the
-/// session it belongs to and the words themselves. Only the providers that
+/// session it belongs to and the words that ask. Only the providers that
 /// accept `hookSpecificOutput.additionalContext` are read, and only on their
 /// prompt event — a `SessionStart` carries no prompt, and a reset is not a
 /// moment to answer.
@@ -117,7 +117,6 @@ pub struct PromptSubmission {
     pub event_name: String,
     pub session_key: String,
     pub session_id: Option<String>,
-    pub prompt: String,
     /// What the vault is asked with, or nothing when nobody asked it anything
     /// ([`zerocode_core::second_brain_related::recall_words`]). Read off the
     /// whole prompt: a worker's briefing says its task past this road's bound.
@@ -157,7 +156,6 @@ pub fn prompt_submission(envelope: &HookEnvelope) -> Option<PromptSubmission> {
         event_name: capability.prompt_submit_event.to_string(),
         session_key: session_key(envelope, session_id.as_deref()),
         session_id,
-        prompt: clip_utf8(prompt, MAX_PROMPT_READ_BYTES).to_string(),
         recall_words: zerocode_core::second_brain_related::recall_words(prompt)
             .map(|words| clip_utf8(&words, MAX_PROMPT_READ_BYTES).to_string()),
         cwd,
@@ -477,7 +475,7 @@ mod tests {
         assert_eq!(read.event_name, "UserPromptSubmit");
         assert_eq!(read.session_key, "claude:session:s-1");
         assert_eq!(read.session_id.as_deref(), Some("s-1"));
-        assert_eq!(read.prompt, "훅 다리를 고쳐 줘");
+        assert_eq!(read.recall_words.as_deref(), Some("훅 다리를 고쳐 줘"));
         assert_eq!(read.cwd, None);
 
         let mut with_cwd = prompt.clone();
@@ -524,9 +522,10 @@ mod tests {
             r#"{{"hook_event_name":"UserPromptSubmit","session_id":"s-1","prompt":"{long}"}}"#
         );
         let read = prompt_submission(&pasted).expect("a long prompt is still read");
-        assert!(read.prompt.len() <= MAX_PROMPT_READ_BYTES);
+        let words = read.recall_words.expect("its words");
+        assert!(words.len() <= MAX_PROMPT_READ_BYTES);
         assert!(
-            read.prompt.chars().all(|ch| ch == '가'),
+            words.chars().all(|ch| ch == '가'),
             "clipped on a character boundary"
         );
     }

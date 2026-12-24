@@ -93,7 +93,6 @@ pub(crate) struct ExecutionContract {
     pub route_complexity: Option<String>,
     pub route_risk: Option<String>,
     pub route_source: Option<String>,
-    pub route_probe_confidence: Option<String>,
     /// Whether the implementer ran as the session helper (sidekick).
     pub sidekick: bool,
 }
@@ -146,7 +145,6 @@ impl ExecutionContract {
             route_complexity: job.manifest.route_complexity.clone(),
             route_risk: job.manifest.route_risk.clone(),
             route_source: job.manifest.route_source.clone(),
-            route_probe_confidence: job.manifest.route_probe_confidence.clone(),
             sidekick: job.manifest.is_sidekick(),
         }
     }
@@ -183,7 +181,6 @@ impl ExecutionContract {
         input.route_complexity.clone_from(&self.route_complexity);
         input.route_risk.clone_from(&self.route_risk);
         input.route_source.clone_from(&self.route_source);
-        input.route_probe_confidence.clone_from(&self.route_probe_confidence);
         input.sidekick = self.sidekick;
     }
 }
@@ -516,7 +513,6 @@ where
             *input,
             spawn,
             job.parent_model.as_deref(),
-            job.lsp.as_ref(),
             Some(&job.hook_config),
         )
         .err()

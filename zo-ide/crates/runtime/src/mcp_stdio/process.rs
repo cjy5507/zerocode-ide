@@ -12,9 +12,7 @@
 //! every spec-conforming stdio server (the official SDKs, `mcp-remote`,
 //! `chrome-devtools-mcp`, Playwright MCP, …) reads lines from stdin and
 //! blocks forever on an LSP-framed request, which pinned every stdio server
-//! to "discovering" while remote (HTTP/SSE) servers worked. The LSP client
-//! keeps its own Content-Length framing in `lsp_client` — that protocol
-//! really is header-framed.
+//! to "discovering" while remote (HTTP/SSE) servers worked.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -65,9 +63,8 @@ impl McpStdioProcess {
         command
             .args(&transport.args)
             // Discard the child's stderr instead of inheriting the terminal's.
-            // MCP/LSP servers (rust-analyzer especially) are extremely chatty on
-            // stderr — progress, indexing, `notify` warnings — and inheriting it
-            // corrupts the TUI alt-screen (and pollutes headless `-p` output).
+            // Servers are chatty on stderr — progress, warnings — and inheriting
+            // it corrupts the TUI alt-screen (and pollutes headless `-p` output).
             // The protocol rides stdout, so the server is unaffected; piping
             // instead would risk a full pipe buffer stalling the server unless
             // drained, so `null` is the safe minimal redirect.
@@ -75,10 +72,6 @@ impl McpStdioProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         apply_env(&mut command, &transport.env);
-        #[cfg(test)]
-        if let Some(path) = transport.env.get("ZO_LSP_TEST_PROBE_STDERR") {
-            command.stderr(Stdio::from(std::fs::File::create(path)?));
-        }
 
         let mut child = command.spawn()?;
         let stdin = child
@@ -113,17 +106,6 @@ impl McpStdioProcess {
     /// to do with each; an empty `Vec` means nothing changed.
     pub fn poll_inbound(&mut self) -> Vec<InboundEvent> {
         std::mem::take(&mut self.inbound_events)
-    }
-
-    /// Decompose the process into its owned child handle and framed pipes.
-    ///
-    /// Used by the LSP transport to move stdout into a background reader
-    /// task while retaining the child + stdin for request/notification
-    /// sending. The MCP manager never calls this; the existing methods are
-    /// untouched.
-    #[must_use]
-    pub fn into_parts(self) -> (Child, ChildStdin, BufReader<ChildStdout>) {
-        (self.child, self.stdin, self.stdout)
     }
 
     pub async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {

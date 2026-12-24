@@ -1,4 +1,4 @@
-//! Agent / `SpawnMultiAgent` / council behavior.
+//! Agent / `SpawnMultiAgent` behavior.
 //!
 //! Split out of the old flat `tests.rs` (4,133 lines) by domain;
 //! shared fixtures live in the parent module.
@@ -29,14 +29,6 @@ fn agent_schema_advertises_model_with_cross_provider_guard() {
     assert!(properties.get("subagent_type").is_some());
     assert!(properties.get("description").is_some());
     assert!(properties.get("prompt").is_some());
-}
-
-#[test]
-fn subagent_toolset_classes_follow_static_capabilities() {
-    assert_eq!(crate::subagent_toolset_class("general-purpose"), "full");
-    assert_eq!(crate::subagent_toolset_class("Explore"), "read-only");
-    assert_eq!(crate::subagent_toolset_class("refactor"), "edit");
-    assert_eq!(crate::subagent_toolset_class("my-custom-agent"), "custom");
 }
 
 #[test]
@@ -168,57 +160,25 @@ fn spawn_multi_agent_description_sizes_fanout_to_the_ask() {
 }
 
 #[test]
-fn agent_descriptions_match_parent_model_inheritance_policy() {
+fn agent_descriptions_say_an_omitted_model_is_picked_for_the_task() {
+    // A helper whose model nobody named is routed by its task unless routing
+    // is off, so no text may say that it inherits the session's: a caller that
+    // reads so names a model of its own to avoid it.
     let specs = mvp_tool_specs();
-    // `Agent` is on the wire (t-2903) and states the policy where a caller
-    // reads it — on the `model` property, in one line: inherit by default,
-    // same provider family for an explicit value. `SpawnMultiAgent` is
-    // deferred and keeps the full text, including that difficulty tunes the
-    // reasoning budget rather than routing to another model.
-    let agent = specs
-        .iter()
-        .find(|spec| spec.name == "Agent")
-        .expect("Agent spec should be present");
-    let model_doc = agent.input_schema["properties"]["model"]["description"]
-        .as_str()
-        .expect("Agent.model carries its policy");
-    assert!(
-        model_doc.contains("inherit the session model"),
-        "Agent.model must describe session model inheritance"
-    );
-    assert!(
-        model_doc.contains("same provider family"),
-        "Agent.model must describe same-provider-family explicit model limits"
-    );
-    for tool_name in ["SpawnMultiAgent"] {
-        let spec = specs
-            .iter()
-            .find(|spec| spec.name == tool_name)
-            .expect("tool spec should be present");
-        let description = spec.description;
-        assert!(
-            description.contains("inherit the active parent/session model"),
-            "{tool_name} must describe parent/session model inheritance"
-        );
-        assert!(
-            description.contains("same provider family"),
-            "{tool_name} must describe same-provider-family explicit model limits"
-        );
-        assert!(
-            description.contains("reasoning") && description.contains("budget"),
-            "{tool_name} must describe difficulty as effort/budget tuning, not model routing"
-        );
-        for stale in [
-            "quick OpenAI/GPT work uses Spark",
-            "quick work to a cheap model",
-            "hard work to a strong one",
-            "auto-route by difficulty",
-        ] {
-            assert!(
-                !description.contains(stale),
-                "{tool_name} description must not advertise stale model auto-routing phrase: {stale}"
-            );
-        }
+    let spec = |name: &str| specs.iter().find(|spec| spec.name == name).expect("a spec");
+    let batch = spec("SpawnMultiAgent");
+    let [agent, member, phase] = [
+        &spec("Agent").input_schema["properties"],
+        &batch.input_schema["properties"]["agents"]["items"]["properties"],
+        &spec("Workflow").input_schema["properties"]["phases"]["items"]["properties"],
+    ]
+    .map(|properties| properties["model"]["description"].as_str().expect("a description"));
+    for text in [agent, batch.description, member, phase] {
+        assert!(text.contains("picked for the"), "says what an omitted model does: {text}");
+        assert!(!text.contains("inherit"), "says a helper inherits a model: {text}");
+    }
+    for text in [agent, batch.description] {
+        assert!(text.contains("same provider family"), "says how far a named one reaches: {text}");
     }
 }
 
@@ -416,173 +376,6 @@ fn spawn_multi_agent_rejects_too_many_agents_before_spawning() {
 }
 
 #[test]
-fn council_schema_hides_candidate_source_identity() {
-    let spec = mvp_tool_specs()
-        .iter()
-        .find(|spec| spec.name == "Council")
-        .expect("Council spec should be present");
-    let properties = &spec.input_schema["properties"]["candidates"]["items"]["properties"];
-
-    assert!(properties.get("text").is_some());
-    assert!(properties.get("status").is_some());
-    assert!(
-        properties.get("model").is_none(),
-        "candidate model identity must not be part of the judge-facing schema"
-    );
-    assert!(
-        properties.get("name").is_none(),
-        "candidate agent identity must not be part of the judge-facing schema"
-    );
-}
-
-#[test]
-fn council_schema_exposes_budget_limits() {
-    let spec = mvp_tool_specs()
-        .iter()
-        .find(|spec| spec.name == "Council")
-        .expect("Council spec should be present");
-    let candidates = &spec.input_schema["properties"]["candidates"];
-    let text = &candidates["items"]["properties"]["text"];
-
-    assert_eq!(
-        candidates["maxItems"].as_u64(),
-        Some(MAX_COUNCIL_CANDIDATES as u64)
-    );
-    assert_eq!(
-        text["maxLength"].as_u64(),
-        Some(MAX_COUNCIL_CANDIDATE_CHARS as u64)
-    );
-}
-
-#[test]
-fn council_tool_selects_self_consistent_majority() {
-    let output = run_tool(
-        "Council",
-        &json!({
-            "candidates": [
-                { "text": "Keep provider routing provider-aware" },
-                { "text": "keep provider routing provider-aware", "status": "completed" },
-                { "text": "Rewrite the whole runtime" }
-            ]
-        }),
-    )
-    .expect("Council should execute");
-    let value: serde_json::Value = serde_json::from_str(&output).expect("json output");
-
-    assert_eq!(value["source_hidden"], true);
-    assert_eq!(value["voted_on"], "text", "no candidate declared a verdict");
-    assert_eq!(value["llm_judge_allowed"], false);
-    assert_eq!(value["llm_judge_call_limit"], 0);
-    assert_eq!(value["outcome"]["type"], "best_of");
-    assert_eq!(value["outcome"]["winner_index"], 0);
-    assert_eq!(value["outcome"]["supporting_indices"], json!([0, 1]));
-}
-
-#[test]
-fn council_tool_votes_on_verdicts_the_candidates_declared_themselves() {
-    // Each verdict is read out of the candidate's own answer, so agreement
-    // cannot be asserted on a candidate's behalf.
-    let output = run_tool(
-        "Council",
-        &json!({
-            "candidates": [
-                { "text": "One line of reasoning.\nVERDICT: keep provider routing" },
-                { "text": "Quite different reasoning.\nverdict: Keep Provider Routing" },
-                { "text": "A third view.\nVERDICT: rewrite the runtime" }
-            ]
-        }),
-    )
-    .expect("Council should execute");
-    let value: serde_json::Value = serde_json::from_str(&output).expect("json output");
-
-    assert_eq!(value["voted_on"], "verdict");
-    assert_eq!(value["outcome"]["type"], "best_of");
-    assert_eq!(value["outcome"]["supporting_indices"], json!([0, 1]));
-}
-
-#[test]
-fn council_has_no_caller_supplied_verdict_to_forge() {
-    // The schema is closed, so an unlisted property is rejected outright. A
-    // caller that could pass its own `verdict` beside the answer could hand
-    // three disagreeing candidates three matching conclusions and manufacture
-    // a majority they never reached.
-    let spec = mvp_tool_specs()
-        .iter()
-        .find(|spec| spec.name == "Council")
-        .expect("Council spec should be present");
-    assert!(
-        spec.input_schema["properties"]["candidates"]["items"]["properties"]
-            .get("verdict")
-            .is_none(),
-        "a verdict must be declared inside the answer, never supplied beside it"
-    );
-
-    // And a caller that sends one anyway is ignored rather than obeyed: these
-    // two answers disagree and declare nothing, so the matching `verdict` keys
-    // must buy no majority at all.
-    let output = run_tool(
-        "Council",
-        &json!({
-            "candidates": [
-                { "text": "Answer A", "verdict": "same" },
-                { "text": "Answer B", "verdict": "same" }
-            ]
-        }),
-    )
-    .expect("unknown keys are tolerated, as elsewhere in this tool surface");
-    let value: serde_json::Value = serde_json::from_str(&output).expect("json output");
-
-    assert_eq!(
-        value["voted_on"], "text",
-        "a supplied verdict must not put the vote on the verdict basis"
-    );
-    assert_eq!(value["outcome"]["type"], "tie");
-}
-
-#[test]
-fn council_tool_allows_one_llm_judge_only_for_actionable_ties() {
-    let output = run_tool(
-        "Council",
-        &json!({
-            "candidates": [
-                { "text": "A" },
-                { "text": "B" },
-                { "text": "C" }
-            ]
-        }),
-    )
-    .expect("Council should execute");
-    let value: serde_json::Value = serde_json::from_str(&output).expect("json output");
-
-    assert_eq!(value["outcome"]["type"], "tie");
-    assert_eq!(value["llm_judge_allowed"], true);
-    assert_eq!(
-        value["llm_judge_call_limit"].as_u64(),
-        Some(MAX_COUNCIL_LLM_JUDGE_CALLS as u64)
-    );
-}
-
-#[test]
-fn council_tool_rejects_oversized_candidate_text() {
-    let error = run_tool(
-        "Council",
-        &json!({
-            "candidates": [
-                { "text": "x".repeat(MAX_COUNCIL_CANDIDATE_CHARS + 1) }
-            ]
-        }),
-    )
-    .expect_err("oversized candidate should be rejected");
-
-    assert!(matches!(
-        error,
-        ToolError::InvalidInput(message)
-            if message.contains("candidate 0")
-                && message.contains(&MAX_COUNCIL_CANDIDATE_CHARS.to_string())
-    ));
-}
-
-#[test]
 fn subagent_tool_executor_denies_blocked_tool_before_dispatch() {
     // given
     let policy = permission_policy_for_mode(PermissionMode::ReadOnly);
@@ -659,7 +452,6 @@ fn agent_persists_handoff_metadata() {
     assert!(manifest_contents.contains("\"status\": \"running\""));
     assert_eq!(manifest_json["laneEvents"][0]["event"], "lane.started");
     assert_eq!(manifest_json["laneEvents"][0]["status"], "running");
-    assert!(manifest_json["currentBlocker"].is_null());
     let captured_job = captured.expect("spawn job should be captured");
     assert_eq!(captured_job.prompt, "Check tests and outstanding work.");
     assert!(captured_job.allowed_tools.contains("read_file"));
@@ -738,7 +530,6 @@ fn agent_input_cwd_threads_into_job() {
 
     execute_agent_with_spawn(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -752,8 +543,6 @@ fn agent_input_cwd_threads_into_job() {
             schema: None,
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             background: Some(false),
             parent_session_id: None,
             registry: None,
@@ -823,7 +612,6 @@ fn agent_hook_config_threads_into_job() {
 
     execute_agent_with_spawn_and_parent_model_and_hooks(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -837,8 +625,6 @@ fn agent_hook_config_threads_into_job() {
             schema: None,
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             background: Some(false),
             parent_session_id: None,
             registry: None,
@@ -867,7 +653,6 @@ fn agent_hook_config_threads_into_job() {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(job);
             Ok(())
         },
-        None,
         None,
         Some(&hook_config),
     )
@@ -899,7 +684,6 @@ fn agent_manifest_records_requested_and_resolved_model_separately() {
 
     let output = execute_agent_with_spawn_and_parent_model_and_hooks(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -913,8 +697,6 @@ fn agent_manifest_records_requested_and_resolved_model_separately() {
             schema: None,
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             background: Some(false),
             parent_session_id: None,
             registry: None,
@@ -944,7 +726,6 @@ fn agent_manifest_records_requested_and_resolved_model_separately() {
             Ok(())
         },
         Some("gpt"),
-        None,
         None,
     )
     .expect("Agent should succeed");
@@ -1000,7 +781,6 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
 
     let completed = execute_agent_with_spawn(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -1014,8 +794,6 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
             schema: None,
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             background: Some(false),
             parent_session_id: None,
             registry: None,
@@ -1065,11 +843,9 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
         completed_manifest_json["laneEvents"][1]["event"],
         "lane.finished"
     );
-    assert!(completed_manifest_json["currentBlocker"].is_null());
 
     let failed = execute_agent_with_spawn(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -1083,8 +859,6 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
             schema: None,
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             background: Some(false),
             parent_session_id: None,
             registry: None,
@@ -1126,11 +900,10 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
         std::fs::read_to_string(&failed.output_file).expect("failed output should exist");
     assert!(failed_manifest.contains("\"status\": \"failed\""));
     assert!(failed_manifest.contains("simulated failure"));
-    assert!(failed_output.contains("simulated failure"));
-    assert!(failed_output.contains("failure_class: tool_runtime"));
     assert_eq!(
-        failed_manifest_json["currentBlocker"]["failureClass"],
-        "tool_runtime"
+        failed_output.matches("simulated failure").count(),
+        1,
+        "the file says the failure once: {failed_output}"
     );
     assert_eq!(
         failed_manifest_json["laneEvents"][1]["event"],
@@ -1141,13 +914,12 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
         "lane.failed"
     );
     assert_eq!(
-        failed_manifest_json["laneEvents"][2]["failureClass"],
-        "tool_runtime"
+        failed_manifest_json["laneEvents"][2]["detail"],
+        "tool failed: simulated failure"
     );
 
     let spawn_error = execute_agent_with_spawn(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -1161,8 +933,6 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
             schema: None,
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             background: Some(false),
             parent_session_id: None,
             registry: None,
@@ -1203,79 +973,11 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
                 .then_some(contents)
         })
         .expect("failed manifest should still be written");
-    let spawn_error_manifest_json: serde_json::Value =
-        serde_json::from_str(&spawn_error_manifest).expect("spawn error manifest json");
     assert!(spawn_error_manifest.contains("\"status\": \"failed\""));
     assert!(spawn_error_manifest.contains("thread creation failed"));
-    assert_eq!(
-        spawn_error_manifest_json["currentBlocker"]["failureClass"],
-        "infra"
-    );
 
     std::env::remove_var("ZO_AGENT_STORE");
     let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn lane_failure_taxonomy_normalizes_common_blockers() {
-    let cases = [
-        (
-            "prompt delivery failed in tmux pane",
-            LaneFailureClass::PromptDelivery,
-        ),
-        (
-            "trust prompt is still blocking startup",
-            LaneFailureClass::TrustGate,
-        ),
-        (
-            "branch stale against main after divergence",
-            LaneFailureClass::BranchDivergence,
-        ),
-        (
-            "compile failed after cargo check",
-            LaneFailureClass::Compile,
-        ),
-        ("targeted tests failed", LaneFailureClass::Test),
-        ("plugin bootstrap failed", LaneFailureClass::PluginStartup),
-        ("mcp handshake timed out", LaneFailureClass::McpHandshake),
-        (
-            "mcp startup failed before listing tools",
-            LaneFailureClass::McpStartup,
-        ),
-        (
-            "gateway routing rejected the request",
-            LaneFailureClass::GatewayRouting,
-        ),
-        (
-            "api returned 401 Unauthorized (authentication_error): Invalid authentication credentials",
-            LaneFailureClass::GatewayRouting,
-        ),
-        (
-            "api returned 403 Forbidden (permission_error): OAuth token does not meet scope requirement",
-            LaneFailureClass::GatewayRouting,
-        ),
-        (
-            "api failed after 6 attempts: api returned 429 Too Many Requests (rate_limit_error)",
-            LaneFailureClass::GatewayRouting,
-        ),
-        (
-            "tool failed: denied tool execution from hook",
-            LaneFailureClass::ToolRuntime,
-        ),
-        (
-            "conversation loop exceeded the maximum number of iterations",
-            LaneFailureClass::ToolRuntime,
-        ),
-        (
-            "agent exceeded its time budget",
-            LaneFailureClass::ToolRuntime,
-        ),
-        ("thread creation failed", LaneFailureClass::Infra),
-    ];
-
-    for (message, expected) in cases {
-        assert_eq!(classify_lane_failure(message), expected, "{message}");
-    }
 }
 
 #[test]
@@ -1292,10 +994,6 @@ fn lane_event_schema_serializes_to_canonical_names() {
         (LaneEventName::MergeReady, "lane.merge.ready"),
         (LaneEventName::Finished, "lane.finished"),
         (LaneEventName::Failed, "lane.failed"),
-        (
-            LaneEventName::BranchStaleAgainstMain,
-            "branch.stale_against_main",
-        ),
     ];
 
     for (event, expected) in cases {
@@ -1317,7 +1015,9 @@ fn agent_tool_subset_mapping_is_expected() {
     assert!(explore.contains("read_file"));
     assert!(explore.contains("grep_search"));
     assert!(explore.contains("bash"));
-    assert!(!explore.contains("write_file"));
+    for writer in ["write_file", "edit_file", "Config"] {
+        assert!(!explore.contains(writer), "Explore only reads, and holds {writer}");
+    }
 
     let plan = allowed_tools_for_subagent("Plan");
     assert!(plan.contains("TodoWrite"));
@@ -1512,7 +1212,6 @@ fn a_spawn_writes_into_the_sessions_registry_root_not_the_process_store() {
         let captured_for_spawn = Arc::clone(&captured);
         let manifest = execute_agent_with_spawn(
             AgentInput {
-                route_probe_confidence: None,
                 launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
                 fork_source: None,
                 allow_cross_provider: false,
@@ -1526,8 +1225,6 @@ fn a_spawn_writes_into_the_sessions_registry_root_not_the_process_store() {
                 schema: None,
                 workflow_member: false,
                 one_shot: false,
-                plan_shape: None,
-                route_tax: None,
                 background: Some(false),
                 api_concurrency: None,
                 parent_session_id: Some("session-owner".to_string()),
@@ -1661,7 +1358,6 @@ fn fork_parent_transcript(dir: &Path) -> (PathBuf, core_types::session::Session)
 /// and a route (both to be ignored), the parent's mode, and its own call id.
 fn fork_agent_input(source: Option<crate::ForkSource>) -> AgentInput {
     AgentInput {
-        route_probe_confidence: None,
         launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
         fork_source: source,
         allow_cross_provider: false,
@@ -1675,8 +1371,6 @@ fn fork_agent_input(source: Option<crate::ForkSource>) -> AgentInput {
         schema: None,
         workflow_member: false,
         one_shot: false,
-        plan_shape: None,
-        route_tax: None,
         background: Some(false),
         parent_session_id: Some("session-fork-test".to_string()),
         registry: None,
@@ -1716,7 +1410,6 @@ fn a_fork_without_a_published_parent_is_refused_and_leaves_no_child_behind() {
         fork_agent_input(None),
         |_job| panic!("a fork without a parent must not spawn"),
         Some("claude-fable-5-1"),
-        None,
         None,
     )
     .expect_err("fork without a source");
@@ -1768,7 +1461,6 @@ fn a_fork_job_resumes_a_copy_of_the_parent_transcript_under_the_parents_prompt_a
             Ok(())
         },
         Some("claude-fable-5-1"),
-        None,
         None,
     )
     .expect("a fork spawns");

@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaneEventName {
@@ -33,8 +32,6 @@ pub enum LaneEventName {
     Superseded,
     #[serde(rename = "lane.closed")]
     Closed,
-    #[serde(rename = "branch.stale_against_main")]
-    BranchStaleAgainstMain,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,13 +67,6 @@ pub enum LaneFailureClass {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LaneEventBlocker {
-    #[serde(rename = "failureClass")]
-    pub failure_class: LaneFailureClass,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneEvent {
     pub event: LaneEventName,
     pub status: LaneEventStatus,
@@ -86,8 +76,6 @@ pub struct LaneEvent {
     pub failure_class: Option<LaneFailureClass>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
 }
 
 impl LaneEvent {
@@ -103,7 +91,6 @@ impl LaneEvent {
             emitted_at: emitted_at.into(),
             failure_class: None,
             detail: None,
-            data: None,
         }
     }
 
@@ -123,23 +110,13 @@ impl LaneEvent {
     }
 
     #[must_use]
-    pub fn blocked(emitted_at: impl Into<String>, blocker: &LaneEventBlocker) -> Self {
-        Self::new(LaneEventName::Blocked, LaneEventStatus::Blocked, emitted_at)
-            .with_failure_class(blocker.failure_class)
-            .with_detail(blocker.detail.clone())
+    pub fn blocked(emitted_at: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::new(LaneEventName::Blocked, LaneEventStatus::Blocked, emitted_at).with_detail(detail)
     }
 
     #[must_use]
-    pub fn failed(emitted_at: impl Into<String>, blocker: &LaneEventBlocker) -> Self {
-        Self::new(LaneEventName::Failed, LaneEventStatus::Failed, emitted_at)
-            .with_failure_class(blocker.failure_class)
-            .with_detail(blocker.detail.clone())
-    }
-
-    #[must_use]
-    pub fn with_failure_class(mut self, failure_class: LaneFailureClass) -> Self {
-        self.failure_class = Some(failure_class);
-        self
+    pub fn failed(emitted_at: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::new(LaneEventName::Failed, LaneEventStatus::Failed, emitted_at).with_detail(detail)
     }
 
     #[must_use]
@@ -153,19 +130,13 @@ impl LaneEvent {
         self.detail = detail;
         self
     }
-
-    #[must_use]
-    pub fn with_data(mut self, data: Value) -> Self {
-        self.data = Some(data);
-        self
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{LaneEvent, LaneEventBlocker, LaneEventName, LaneEventStatus, LaneFailureClass};
+    use super::{LaneEvent, LaneEventName, LaneEventStatus, LaneFailureClass};
 
     #[test]
     fn canonical_lane_event_names_serialize_to_expected_wire_values() {
@@ -185,10 +156,6 @@ mod tests {
             (LaneEventName::Merged, "lane.merged"),
             (LaneEventName::Superseded, "lane.superseded"),
             (LaneEventName::Closed, "lane.closed"),
-            (
-                LaneEventName::BranchStaleAgainstMain,
-                "branch.stale_against_main",
-            ),
         ];
 
         for (event, expected) in cases {
@@ -224,21 +191,13 @@ mod tests {
     }
 
     #[test]
-    fn blocked_and_failed_events_reuse_blocker_details() {
-        let blocker = LaneEventBlocker {
-            failure_class: LaneFailureClass::McpStartup,
-            detail: "broken server".to_string(),
-        };
-
-        let blocked_evt = LaneEvent::blocked("2026-04-04T00:00:00Z", &blocker);
-        let failed = LaneEvent::failed("2026-04-04T00:00:01Z", &blocker);
+    fn blocked_and_failed_events_carry_the_detail() {
+        let blocked_evt = LaneEvent::blocked("2026-04-04T00:00:00Z", "broken server");
+        let failed = LaneEvent::failed("2026-04-04T00:00:01Z", "broken server");
 
         assert_eq!(blocked_evt.event, LaneEventName::Blocked);
         assert_eq!(blocked_evt.status, LaneEventStatus::Blocked);
-        assert_eq!(
-            blocked_evt.failure_class,
-            Some(LaneFailureClass::McpStartup)
-        );
+        assert_eq!(blocked_evt.detail.as_deref(), Some("broken server"));
         assert_eq!(failed.event, LaneEventName::Failed);
         assert_eq!(failed.status, LaneEventStatus::Failed);
         assert_eq!(failed.detail.as_deref(), Some("broken server"));

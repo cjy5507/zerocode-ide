@@ -6,7 +6,7 @@
 //! (system prompt, tool allow-list, permission rules) is re-resolved from the
 //! manifest's `subagentType` exactly like a fresh spawn — deliberately, so a
 //! custom-agent definition edited between runs takes effect — and live-context
-//! values (LSP registry, MCP passthrough, hook config) come from the resuming
+//! values (MCP passthrough, hook config) come from the resuming
 //! session. Verdict-channel bindings (`judged_agent`) are NOT carried: a
 //! follow-up Q&A turn must never re-credit a review verdict.
 
@@ -109,7 +109,6 @@ mod tests {
 
     fn manifest_at(dir: &std::path::Path, id: &str) -> AgentOutput {
         AgentOutput {
-            route_probe_confidence: None,
             agent_id: id.to_string(),
             parent_session_id: None,
             tool_call_id: None,
@@ -137,7 +136,6 @@ mod tests {
             completed_at: Some("200".to_string()),
             completion_published_at: None,
             lane_events: Vec::new(),
-            current_blocker: None,
             error: None,
             token_history: Vec::new(),
             current_tool: None,
@@ -220,12 +218,9 @@ mod tests {
             permission_rules: None,
             permission_mode: None,
             cwd: Some(PathBuf::from("/tmp/worktree-a")),
-            lsp: None,
             schema: Some(serde_json::json!({"type": "object"})),
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             parent_attempt: None,
             time_budget: None,
             thinking_budget_tokens: Some(4096),
@@ -386,12 +381,9 @@ mod tests {
             permission_rules: None,
             permission_mode: None,
             cwd: Some(PathBuf::from("/tmp/worktree-a")),
-            lsp: None,
             schema: None,
             workflow_member: false,
             one_shot: false,
-            plan_shape: None,
-            route_tax: None,
             parent_attempt: None,
             time_budget: None,
             thinking_budget_tokens: None,

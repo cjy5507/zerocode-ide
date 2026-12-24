@@ -96,7 +96,7 @@ else:
             .env("ZO_DISABLE_KEYCHAIN", "1")
             .env("CODE_ASSIST_ENDPOINT", "http://127.0.0.1:1")
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
-            .env("ZO_EXPERIMENTAL_PROVIDER_ADAPTERS", "1")
+            .env("ZO_EXPERIMENTAL_PROVIDERS", "1")
             .env("TERM", "dumb");
         cmd
     }

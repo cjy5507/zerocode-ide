@@ -194,7 +194,7 @@ pub fn is_content_refusal_text(lower: &str) -> bool {
 /// Recovery advice appended to a model capability refusal when image inputs
 /// are rejected by a text-only endpoint.
 pub const UNSUPPORTED_VISION_HINT_BODY: &str =
-    "This model does not accept image inputs. Switch to a vision-capable model (e.g. /model gpt-5.6-sol) or remove the image attachment.";
+    "This model does not accept image inputs. Switch to a vision-capable model with /model, or remove the image attachment.";
 
 /// True when a lowercased error text indicates the model does not accept image
 /// (vision) inputs.

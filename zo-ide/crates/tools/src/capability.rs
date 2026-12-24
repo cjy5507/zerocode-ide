@@ -14,11 +14,10 @@
 //!
 //! **It is an address, not a privilege.** Unwrapping happens at the TOP of an
 //! executor's `execute`, and the inner name goes back through the same
-//! entrypoint: allow-lists, deny-lists, the permission enforcer, the plan
-//! gate, disabled-tool toggles and the audit ledger all see the inner tool
-//! exactly as if the model had called it directly. Nothing here re-implements
-//! a check, which is the only way a wrapper like this stays safe as those
-//! checks change.
+//! entrypoint: allow-lists, deny-lists, the permission enforcer and the
+//! disabled-tool toggles all see the inner tool exactly as if the model had
+//! called it directly. Nothing here re-implements a check, which is the only
+//! way a wrapper like this stays safe as those checks change.
 
 use core_types::tool_names::{carried_call, NoCarriedCall};
 use serde_json::Value;
@@ -53,8 +52,8 @@ pub fn unwrap_capability_invoke(input: &Value) -> Result<CapabilityCall, String>
             input: arguments.to_string(),
         }),
         Err(NoCarriedCall::NoName) => Err(
-            "CapabilityInvoke needs `name`: the exact name of the tool to run. Find it with \
-             ToolSearch."
+            "CapabilityInvoke needs `name`: the exact name of the tool to run. ToolSearch finds \
+             one you do not know."
                 .to_string(),
         ),
         // Not a stack-overflow guard alone — a nested call is always a
@@ -92,11 +91,11 @@ mod tests {
     }
 
     /// A tool that takes no arguments is the common case for the diagnostic
-    /// families (`Audit` takes none), so omitting `input` must work rather
+    /// families (`TaskList` takes none), so omitting `input` must work rather
     /// than force the model to type `{}`.
     #[test]
     fn a_tool_without_arguments_needs_no_input_field() {
-        for payload in [json!({"name": "Audit"}), json!({"name": "Audit", "input": null})] {
+        for payload in [json!({"name": "TaskList"}), json!({"name": "TaskList", "input": null})] {
             let call = unwrap_capability_invoke(&payload).expect("unwrap");
             assert_eq!(call.input, "{}");
         }

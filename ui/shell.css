@@ -35131,53 +35131,6 @@ input[type="search"]::-webkit-search-cancel-button {
   overflow-wrap: anywhere;
 }
 
-/* The routing classifier's four ways, each a card naming what it does. */
-.route-classifier-choices {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
-  gap: var(--space-2);
-  margin-top: var(--space-3);
-}
-
-.route-classifier-choice {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: baseline;
-  column-gap: var(--space-2);
-  row-gap: var(--space-1);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow-border-small);
-  cursor: pointer;
-  transition: box-shadow var(--motion-fast) var(--ease-standard), background-color var(--motion-fast) var(--ease-standard);
-}
-
-.route-classifier-choice:hover {
-  background-color: color-mix(in srgb, var(--surface-raised) 50%, transparent);
-}
-
-.route-classifier-choice:has(input:checked) {
-  box-shadow: inset 0 0 0 var(--rule-width) var(--ink-chalk);
-}
-
-.route-classifier-choice:has(input:focus-visible) {
-  outline: 2px solid var(--ink-chalk);
-  outline-offset: 2px;
-}
-
-.route-classifier-name {
-  font: var(--type-label-13);
-  color: var(--ink-chalk);
-}
-
-.route-classifier-about {
-  grid-column: 2;
-  font-size: var(--text-2xs);
-  line-height: var(--leading-body);
-  color: var(--ink-mist);
-  word-break: var(--prose-word-break);
-}
-
 /* ---- Computer Use --------------------------------------------------------- */
 .computer-use-card {
   padding: 0;

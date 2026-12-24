@@ -7,7 +7,7 @@
 //! whichever program asked it.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -15,9 +15,9 @@ use serde_json::{Map, Value, json};
 
 use super::{Answer, Definition, Input, NOT_APPLICABLE, Point, questions, shown_level, store};
 use crate::jev::{
-    AGENT_TOOL_ASK_OPTIONS, AGENT_TOOL_DEADLINE_MS, COMMAND_GUARD_APPLY_DEADLINE_MS,
-    COMMAND_GUARD_TASK_CHAR_CAP, CUSTOM_DECISIONS, Cap, JevMode, SKILL_SEARCH_APPLY_DEADLINE_MS,
-    choice, door, noul, project_rules, score, tool_guard,
+    AGENT_TOOL_ASK_OPTIONS, AGENT_TOOL_DEADLINE_MS, CLAIM_APPLY_DEADLINE_MS,
+    COMMAND_GUARD_APPLY_DEADLINE_MS, COMMAND_GUARD_TASK_CHAR_CAP, CUSTOM_DECISIONS, Cap, JevMode,
+    SKILL_SEARCH_APPLY_DEADLINE_MS, choice, door, noul, score, tool_guard,
 };
 
 /// A Noul reads yes from half its probability of yes up, so a tie reads yes —
@@ -37,7 +37,7 @@ pub type Lent = Map<String, Value>;
 pub const fn deadline_at(point: Point) -> Duration {
     Duration::from_millis(match point {
         Point::TurnStart => SKILL_SEARCH_APPLY_DEADLINE_MS,
-        Point::TurnEnd => project_rules::REQUEST_DEADLINE_MS,
+        Point::TurnEnd => CLAIM_APPLY_DEADLINE_MS,
         Point::BeforeCommand => COMMAND_GUARD_APPLY_DEADLINE_MS,
         Point::AgentAsks => AGENT_TOOL_DEADLINE_MS,
     })
@@ -78,14 +78,49 @@ pub fn lent_before_command(command: &str, cwd: &Path, persons_words: &str) -> Le
     .collect()
 }
 
-/// What a turn's end lends the decisions asking there: the turn as the
-/// project-rules check reads it.
+/// `edited` as paths in the project `workspace` stands in — the nearest folder
+/// holding a repository, else `workspace` itself — so an agent working in a
+/// subfolder names a file as one at the top does. An edit outside the project
+/// is left out.
+fn edited_in_project(workspace: &Path, edited: &[String]) -> Vec<String> {
+    let Ok(cwd) = workspace.canonicalize() else {
+        return Vec::new();
+    };
+    let root = cwd
+        .ancestors()
+        .find(|folder| crate::git_dir::of(folder).is_some())
+        .unwrap_or(&cwd);
+    edited
+        .iter()
+        .filter_map(|path| {
+            let path = cwd.join(path);
+            let path = path.canonicalize().unwrap_or(path);
+            let parts: Option<Vec<&str>> = path
+                .strip_prefix(root)
+                .ok()?
+                .components()
+                .map(|part| match part {
+                    Component::Normal(name) => name.to_str(),
+                    _ => None,
+                })
+                .collect();
+            parts
+                .filter(|parts| !parts.is_empty())
+                .map(|parts| parts.join("/"))
+        })
+        .collect()
+}
+
+/// What a turn's end lends the decisions asking there: the person's request,
+/// the agent's last answer, what the turn's tools returned, and the files it
+/// `edited`, as the agent in `workspace` named them.
 #[must_use]
 pub fn lent_at_turn_end(
+    workspace: &Path,
     task: String,
     final_text: String,
     evidence: String,
-    edited_paths: Vec<String>,
+    edited: &[String],
 ) -> Lent {
     [
         (Input::Task.key().to_string(), Value::from(task)),
@@ -93,7 +128,7 @@ pub fn lent_at_turn_end(
         (Input::Evidence.key().to_string(), Value::from(evidence)),
         (
             Input::EditedPaths.key().to_string(),
-            Value::from(edited_paths),
+            Value::from(edited_in_project(workspace, edited)),
         ),
     ]
     .into_iter()

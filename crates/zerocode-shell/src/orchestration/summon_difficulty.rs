@@ -7,7 +7,8 @@ use crate::agent_teams::Host;
 use crate::systemone::Wire;
 use serde_json::{Value, json};
 use std::path::Path;
-use zerocode_core::jev::SUMMON_DIFFICULTY;
+use zerocode_core::jev::door::JevSettings;
+use zerocode_core::jev::{JevMode, SUMMON_DIFFICULTY};
 #[cfg(test)]
 use zerocode_core::orchestration::PreparedWorkerStart;
 use zerocode_core::summon_difficulty::{self as difficulty, Look};
@@ -246,18 +247,32 @@ pub(super) fn model_facts(
 }
 
 /// The difficulty seat as `agent-list` shows it (t-45961): its mode on this
-/// machine and how its last recorded question ended — the outcome word only
-/// (an HTTP status, a refusal, a wall), never a key.
+/// machine, whether its answers run, and how its last recorded question ended
+/// — the outcome word only (an HTTP status, a refusal, a wall), never a key.
 pub(super) fn judgment() -> zerocode_core::orchestration::SummonJudgment {
-    let wire = Wire::of_this_machine();
-    let last = crate::systemone::ledger_of(&wire, &SUMMON_DIFFICULTY)
+    judgment_on(&Wire::of_this_machine())
+}
+
+/// [`judgment`] on `wire`. The seat's ledger holds what became of the work
+/// beside the questions, and such a row, mostly its last, has no outcome word.
+fn judgment_on(wire: &Wire) -> zerocode_core::orchestration::SummonJudgment {
+    let last = crate::systemone::ledger_of(wire, &SUMMON_DIFFICULTY)
         .map(|path| crate::systemone::read_rows(&path))
-        .and_then(|rows| rows.last().cloned());
+        .and_then(|rows| {
+            rows.into_iter()
+                .rev()
+                .find(|row| row["outcome"].is_string())
+        });
+    // With all of Jev switched off the seat is off, whatever its own word.
+    let root = wire.settings_root();
+    let mode = if JevSettings::from_root(&root).enabled {
+        SUMMON_DIFFICULTY.mode_in(&root)
+    } else {
+        JevMode::Off
+    };
     zerocode_core::orchestration::SummonJudgment {
-        mode: SUMMON_DIFFICULTY
-            .mode_in(&wire.settings_root())
-            .key()
-            .to_string(),
+        mode: mode.key().to_string(),
+        applies: crate::systemone::applies(wire, &SUMMON_DIFFICULTY),
         last_outcome: last
             .as_ref()
             .and_then(|row| row["outcome"].as_str().map(str::to_string)),

@@ -280,7 +280,7 @@ fn turn<C: ApiClient>(
 /// The streaming entries a host can call.
 #[derive(Debug, Clone, Copy)]
 enum Entry {
-    /// The dispatcher, with its stop loop and deep mode.
+    /// The dispatcher, with its stop loop.
     Dispatcher,
     /// The ordinary turn without the dispatcher; it takes no pictures.
     Streaming,
@@ -317,7 +317,7 @@ fn turn_through<C: ApiClient>(
         let ended = match entry {
             Entry::Dispatcher => {
                 runtime
-                    .run_turn_streaming_maybe_deep(words, images, render_tx, prompter)
+                    .run_turn_streaming_to_end(words, images, render_tx, prompter)
                     .await
             }
             Entry::Streaming => runtime.run_turn_streaming(words, render_tx, prompter).await,
@@ -334,28 +334,6 @@ fn turn_through<C: ApiClient>(
 /// A road the same words can take after a decline stood: it moves the runtime
 /// onto the road, runs the words there, and answers the round-trips made.
 type Road = fn(&mut ConversationRuntime<NotAsked, StaticToolExecutor>) -> usize;
-
-/// One internal leg of `words` — a deep-gate subturn's, inside a turn.
-fn internal_leg<C: ApiClient>(
-    runtime: &mut ConversationRuntime<C, StaticToolExecutor>,
-    words: &str,
-) -> Result<TurnSummary, StreamingTurnError> {
-    let prompter: Arc<dyn crate::permission::PermissionPrompter> = Arc::new(No);
-    let executor = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    executor.block_on(async {
-        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(256);
-        let screen = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
-        let ended = runtime
-            .run_internal_subturn_streaming_with_images(words, Vec::new(), render_tx, prompter)
-            .await;
-        screen.await.expect("the screen task");
-        ended
-    })
-}
 
 /// How many messages of `messages` are the notice of a decline that stood.
 fn standing_notices(messages: &[ConversationMessage]) -> usize {
@@ -692,7 +670,6 @@ fn a_repeat_ends_its_turn_cleanly_and_leaves_nothing_pending() {
     let (ended, lines) = turn(&mut runtime, WORDS, Vec::new());
     ended.expect("the repeat ends Ok");
     assert_eq!(lines, [REFUSAL_STANDING_REPEAT_NOTICE.to_string()], "one line, then the screen is let go");
-    assert!(runtime.file_pick_pending_turn.is_none(), "no file-pick turn left open");
     assert!(runtime.skill_suggestion_turn_start.is_none(), "no skill-suggestion turn left open");
     assert!(
         !runtime.quota_prearm_notice_pending && !runtime.refusal_prearm_notice_pending,
@@ -767,19 +744,16 @@ fn the_same_words_with_a_picture_are_asked() {
 }
 
 /// The same words on another road are another attempt, and the decline that
-/// stood does not stop it: an escalation the host installed for the turn, an
-/// internal leg inside a turn, another model (`/model`) and a fresh session
-/// (`/new`) are each asked, as before.
+/// stood does not stop it: a rung the step governor moved the last turn to,
+/// another model (`/model`) and a fresh session (`/new`) are each asked, as
+/// before.
 #[test]
 fn a_decline_that_stood_does_not_stop_the_same_words_on_another_road() {
-    let roads: [(&str, Road); 4] = [
-        ("an escalation installed for the turn", |runtime| {
-            runtime.set_escalation_model_override(Some("claude-opus-5".to_string()));
+    let roads: [(&str, Road); 3] = [
+        ("a rung the step governor moved to", |runtime| {
+            runtime.escalation_model_override = Some("claude-opus-5".to_string());
             let (ended, _) = turn(runtime, WORDS, Vec::new());
-            ended.expect("the escalated turn ends cleanly").iterations
-        }),
-        ("an internal leg", |runtime| {
-            internal_leg(runtime, WORDS).expect("the leg ends cleanly").iterations
+            ended.expect("the turn ends cleanly").iterations
         }),
         ("another model", |runtime| {
             runtime.set_context_model("claude-opus-5");
@@ -913,9 +887,8 @@ mod hook_contract {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::super::DeepGateConfig;
     use super::{
-        answer_of, first_words, internal_leg, standing_notices, turn, AsyncApiClient, ContentBlock,
+        answer_of, first_words, standing_notices, turn, AsyncApiClient, ContentBlock,
         ConversationMessage, ConversationRuntime, Declining, DecliningSync, Hermetic, MessageRole,
         PermissionMode, PermissionPolicy, Session, StaticToolExecutor, Trace, TurnLoop, TurnSummary,
         OTHER_WORDS, REFUSAL_STANDING_NOTICE, REFUSAL_STANDING_REPEAT_NOTICE, UNROUTED, WORDS,
@@ -929,16 +902,14 @@ mod hook_contract {
     /// A follow-up that is not that.
     const OTHER_FOLLOW_UP: &str = "now say which of them is the oldest";
 
-    /// The loops a turn runs on: the headless one, the streaming dispatcher,
-    /// and the dispatcher in deep mode, whose legs run as internal turns.
+    /// The loops a turn runs on: the headless one and the streaming dispatcher.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Road {
         Headless,
         Streaming,
-        Deep,
     }
 
-    const ROADS: [Road; 3] = [Road::Headless, Road::Streaming, Road::Deep];
+    const ROADS: [Road; 2] = [Road::Headless, Road::Streaming];
 
     /// The runtime every road drives.
     type Runtime = ConversationRuntime<DecliningSync, StaticToolExecutor>;
@@ -948,7 +919,7 @@ mod hook_contract {
         fn turn_loop(self) -> TurnLoop {
             match self {
                 Self::Headless => TurnLoop::Sync,
-                Self::Streaming | Self::Deep => TurnLoop::Streaming,
+                Self::Streaming => TurnLoop::Streaming,
             }
         }
 
@@ -962,12 +933,9 @@ mod hook_contract {
                 vec!["system".to_string()],
                 &hooks.features(),
             );
-            if self != Self::Headless {
+            if self == Self::Streaming {
                 runtime = runtime
                     .with_async_api_client(Arc::clone(provider) as Arc<dyn AsyncApiClient>);
-            }
-            if self == Self::Deep {
-                runtime.set_deep_gate(Some(DeepGateConfig::default()));
             }
             runtime.set_context_model("claude-opus-5-5");
             runtime.set_workspace_cwd(env.cwd.clone());
@@ -978,7 +946,7 @@ mod hook_contract {
         fn run(self, runtime: &mut Runtime, words: &str) -> Result<TurnSummary, String> {
             match self {
                 Self::Headless => runtime.run_turn(words, None).map_err(|error| format!("{error:?}")),
-                Self::Streaming | Self::Deep => {
+                Self::Streaming => {
                     turn(runtime, words, Vec::new()).0.map_err(|error| format!("{error:?}"))
                 }
             }
@@ -1075,7 +1043,7 @@ mod hook_contract {
     /// Whether a turn left its cleanup something to settle: a seat's turn it
     /// did not finish.
     fn cleanup_left_open(runtime: &Runtime) -> bool {
-        runtime.file_pick_pending_turn.is_some() || runtime.skill_suggestion_turn_start.is_some()
+        runtime.skill_suggestion_turn_start.is_some()
     }
 
     /// How [`words_asked`] names the request a compaction sends for its
@@ -1171,11 +1139,10 @@ mod hook_contract {
     }
 
     /// The case of a stop gate. The same words after a decline that stood run
-    /// no `UserPromptSubmit` and no `TurnEnd` hook on the headless loop, the
-    /// streaming dispatcher or its deep mode, so nothing asks a follow-up;
-    /// they leave a turn's cleanup nothing to settle. The next turn, other
-    /// words, runs both hooks and asks the follow-up — the same on the
-    /// headless and the streaming loop.
+    /// no `UserPromptSubmit` and no `TurnEnd` hook on the headless loop or the
+    /// streaming dispatcher, so nothing asks a follow-up; they leave a turn's
+    /// cleanup nothing to settle. The next turn, other words, runs both hooks
+    /// and asks the follow-up — the same on both loops.
     #[test]
     fn a_repeat_runs_no_lifecycle_hook_on_any_loop_and_the_next_turn_runs_them() {
         let accounts = ROADS.map(|road| (road, account(road)));
@@ -1256,56 +1223,6 @@ mod hook_contract {
         }
     }
 
-    /// A stop gate's follow-up is the person's side of the turn, in deep mode
-    /// too, where the deep driver runs every leg as an internal one: given
-    /// again once the decline stood on it, it sends nothing.
-    #[test]
-    fn a_stop_gate_follow_up_is_never_taken_for_an_internal_deep_leg() {
-        let env = Hermetic::new("follow-up-in-deep-mode");
-        let provider = Declining::new(UNROUTED);
-        let hooks = CountingHooks::new(&env);
-        let mut runtime = Road::Deep.runtime(&env, &provider, &hooks);
-        runtime.set_max_stop_loops(4);
-        Road::Deep.stand(&mut runtime);
-        hooks.answer_with(&[FOLLOW_UP, FOLLOW_UP]);
-
-        let before = provider.sent();
-        Road::Deep.run(&mut runtime, OTHER_WORDS).expect("the turn ends cleanly");
-        assert_eq!(
-            words_asked(&provider, before..provider.sent()),
-            [OTHER_WORDS, SUMMARY, OTHER_WORDS, FOLLOW_UP],
-            "the follow-up given again, once the decline stood on it, sends nothing"
-        );
-    }
-
-    /// The contrast, on its own (m-57968): an internal leg is the deep
-    /// driver's own. Once a stop gate's follow-up met the decline standing, so
-    /// that the person's same words would only repeat it, an internal leg of
-    /// those words, from the same place, is asked once, as before.
-    #[test]
-    fn an_internal_deep_leg_of_the_words_a_decline_stood_on_is_asked() {
-        let env = Hermetic::new("internal-leg-in-deep-mode");
-        let provider = Declining::new(UNROUTED);
-        let hooks = CountingHooks::new(&env);
-        let mut runtime = Road::Deep.runtime(&env, &provider, &hooks);
-        runtime.set_max_stop_loops(4);
-        Road::Deep.stand(&mut runtime);
-        hooks.answer_with(&[FOLLOW_UP]);
-        Road::Deep.run(&mut runtime, OTHER_WORDS).expect("the turn ends cleanly");
-        assert!(
-            runtime.repeats_a_standing_decline(FOLLOW_UP, Road::Deep.turn_loop()),
-            "the decline stood on the follow-up"
-        );
-
-        let before = provider.sent();
-        internal_leg(&mut runtime, FOLLOW_UP).expect("the internal leg ends cleanly");
-        assert_eq!(
-            words_asked(&provider, before..provider.sent()),
-            [FOLLOW_UP],
-            "an internal leg of the same words is asked, once"
-        );
-    }
-
     /// A follow-up whose words are not the ones just declined is asked, on
     /// every loop, as before.
     #[test]
@@ -1350,12 +1267,10 @@ mod hook_contract {
         }
     }
 
-    /// Deep mode never folds the decline it keeps, because every leg it runs
-    /// is internal, so a repeat is found only where the conversation ends on
-    /// the notice of the decline that stood. Words answered after that — the
-    /// same words on another model, or other words on the same one — are asked
-    /// when they are sent again, and so are the words the decline stood on,
-    /// on every loop.
+    /// A repeat is found only where the conversation ends on the notice of the
+    /// decline that stood. Words answered after that — the same words on
+    /// another model, or other words on the same one — are asked when they are
+    /// sent again, and so are the words the decline stood on, on every loop.
     #[test]
     fn words_answered_after_a_decline_stood_are_asked_when_sent_again() {
         let cases: [(&str, &[&str]); 2] = [
@@ -1389,8 +1304,7 @@ mod hook_contract {
     /// even when it reads the same, byte for byte (Codex, m-57924). After a
     /// decline stood, other words answered in the notice's words are asked
     /// when they are sent again, and so are the words the decline stood on, on
-    /// every loop — deep mode included, where the kept decline is never
-    /// folded.
+    /// every loop.
     #[test]
     fn an_answer_in_the_notices_words_never_makes_a_repeat() {
         for road in ROADS {
@@ -1415,9 +1329,8 @@ mod hook_contract {
 
     /// The same for a stop gate's follow-up. After a leg the decline stood on,
     /// a follow-up the model answered in the notice's words is asked when the
-    /// stop gate gives it again, on every loop: on the headless loop and in
-    /// deep mode a follow-up leg folds nothing, so the decline kept is still
-    /// the latest.
+    /// stop gate gives it again, on every loop: on the headless loop a
+    /// follow-up leg folds nothing, so the decline kept is still the latest.
     #[test]
     fn a_follow_up_answered_in_the_notices_words_is_asked_again() {
         for road in ROADS {
@@ -1446,14 +1359,14 @@ mod hook_contract {
     type Route = (&'static str, fn(&mut Runtime));
 
     /// A route armed for the turn takes it elsewhere, to another classifier:
-    /// after a decline stood, the same words are asked on every loop with an
-    /// escalation installed, a quota cooldown armed or a refusal cooldown
-    /// armed, each its own case.
+    /// after a decline stood, the same words are asked on every loop with a
+    /// step governor's move standing, a quota cooldown armed or a refusal
+    /// cooldown armed, each its own case.
     #[test]
     fn a_routing_change_after_a_decline_that_stood_asks_the_same_words() {
         let routes: [Route; 3] = [
-            ("an escalation installed", |runtime| {
-                runtime.set_escalation_model_override(Some("claude-opus-5".to_string()));
+            ("a step governor's move standing", |runtime| {
+                runtime.escalation_model_override = Some("claude-opus-5".to_string());
             }),
             ("a quota cooldown armed", |runtime| {
                 runtime.quota_dry_until = Some(Instant::now() + Duration::from_secs(60));
@@ -1486,32 +1399,6 @@ mod hook_contract {
         }
     }
 
-    /// The same words with a picture are another request in deep mode too:
-    /// they are asked, the picture with them.
-    #[test]
-    fn the_same_words_with_a_picture_are_asked_in_deep_mode() {
-        let env = Hermetic::new("picture-deep");
-        let provider = Declining::new(UNROUTED);
-        let hooks = CountingHooks::new(&env);
-        let mut runtime = Road::Deep.runtime(&env, &provider, &hooks);
-        Road::Deep.stand(&mut runtime);
-
-        let before = provider.sent();
-        let picture = vec![("image/png".to_string(), "c2NyZWVuc2hvdA==".to_string())];
-        let (ended, _) = turn(&mut runtime, WORDS, picture);
-        ended.expect("the decline stands");
-
-        let asked = provider.asked(before).expect("the request");
-        assert_eq!(first_words(&asked), Some(WORDS), "asked with the words");
-        assert!(
-            asked
-                .blocks
-                .iter()
-                .any(|block| matches!(block, ContentBlock::Image { .. })),
-            "with the picture: {asked:?}"
-        );
-    }
-
     /// A change to the conversation between two turns, named, and how a test
     /// makes it.
     type Change = (&'static str, fn(&Hermetic, &mut Runtime));
@@ -1521,8 +1408,8 @@ mod hook_contract {
     /// pushed onto, even one that holds as many messages and still ends on the
     /// same words and notice (Codex, m-57949, m-57981 and m-57999). `/clear`
     /// starts a fresh session, as `/new` does. The same-length replacement
-    /// stands in for deep mode's cleaned retry, which drops the exchange that
-    /// stood and pushes the model's answer.
+    /// stands in for a cleaned retry, which drops the exchange that stood and
+    /// pushes the model's answer.
     fn changes() -> [Change; 8] {
         [
             ("a compaction", |_, runtime| {
@@ -1572,14 +1459,10 @@ mod hook_contract {
                 runtime.session.mark_transcript_dirty();
             }),
             ("a same-length context edit of an earlier message", |_, runtime| {
-                let mut edited = runtime.session.messages.to_vec();
-                edited[0].blocks = vec![ContentBlock::Text {
+                Arc::make_mut(&mut runtime.session.messages)[0].blocks = vec![ContentBlock::Text {
                     text: "(edited)".to_string(),
                 }];
-                runtime
-                    .session
-                    .replace_context_atomic(Arc::new(edited))
-                    .expect("the edit is published");
+                runtime.session.mark_transcript_dirty();
             }),
         ]
     }
@@ -1702,7 +1585,7 @@ mod hook_contract {
                     let summary = runtime.run_turn(WORDS, None).expect("the repeat ends cleanly");
                     answer_of(&summary).map(str::to_string).into_iter().collect()
                 }
-                Road::Streaming | Road::Deep => {
+                Road::Streaming => {
                     let (ended, lines) = turn(&mut runtime, WORDS, Vec::new());
                     ended.expect("the repeat ends cleanly");
                     lines
@@ -1728,11 +1611,10 @@ mod hook_contract {
 /// went out on. Every runtime here has both clients installed, each at its own
 /// endpoint, so each loop shows that what counts is the client that loop
 /// really sends on: the sync one for the headless loop, the async one for the
-/// streaming dispatcher and for deep mode.
+/// streaming dispatcher.
 mod destination {
     use std::sync::{Arc, Mutex};
 
-    use super::super::DeepGateConfig;
     use super::{
         first_words, standing_notices, turn, ApiClient, ApiRequest, AssistantEvent, AsyncApiClient,
         BlockId, ConversationRuntime, Declining, Future, Hermetic, PermissionMode, PermissionPolicy,
@@ -1865,7 +1747,7 @@ mod destination {
         fn sent_on(&self, turn_loop: Loop) -> &Arc<Place> {
             match turn_loop {
                 Loop::Headless => &self.sync,
-                Loop::Streaming | Loop::Deep => &self.streaming,
+                Loop::Streaming => &self.streaming,
             }
         }
 
@@ -1873,52 +1755,47 @@ mod destination {
         fn unused_by(&self, turn_loop: Loop) -> &Arc<Place> {
             match turn_loop {
                 Loop::Headless => &self.streaming,
-                Loop::Streaming | Loop::Deep => &self.sync,
+                Loop::Streaming => &self.sync,
             }
         }
     }
 
-    /// The loops a turn runs on: the headless one, the streaming dispatcher,
-    /// and the dispatcher in deep mode, whose legs run as internal turns.
+    /// The loops a turn runs on: the headless one and the streaming dispatcher.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Loop {
         Headless,
         Streaming,
-        Deep,
     }
 
-    const LOOPS: [Loop; 3] = [Loop::Headless, Loop::Streaming, Loop::Deep];
+    const LOOPS: [Loop; 2] = [Loop::Headless, Loop::Streaming];
 
     /// The runtime every loop drives.
     type Runtime = ConversationRuntime<Located, StaticToolExecutor>;
 
-    impl Loop {
-        /// Opus 5.5 on this loop with both clients installed, each a client of
-        /// `provider` at its place in `clients`.
-        fn runtime(self, env: &Hermetic, provider: &Arc<Declining>, clients: &Clients) -> Runtime {
-            let mut runtime = ConversationRuntime::new(
-                env.session(),
-                Located::new(provider, &clients.sync),
-                StaticToolExecutor::new(),
-                PermissionPolicy::new(PermissionMode::DangerFullAccess),
-                vec!["system".to_string()],
-            )
-            .with_async_api_client(Arc::new(Located::new(provider, &clients.streaming)));
-            if self == Self::Deep {
-                runtime.set_deep_gate(Some(DeepGateConfig::default()));
-            }
-            runtime.set_context_model("claude-opus-5-5");
-            runtime.set_workspace_cwd(env.cwd.clone());
-            runtime
-        }
+    /// Opus 5.5 with both clients installed, each a client of `provider` at its
+    /// place in `clients`.
+    fn runtime(env: &Hermetic, provider: &Arc<Declining>, clients: &Clients) -> Runtime {
+        let mut runtime = ConversationRuntime::new(
+            env.session(),
+            Located::new(provider, &clients.sync),
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_async_api_client(Arc::new(Located::new(provider, &clients.streaming)));
+        runtime.set_context_model("claude-opus-5-5");
+        runtime.set_workspace_cwd(env.cwd.clone());
+        runtime
+    }
 
+    impl Loop {
         /// One turn of `words` on this loop.
         fn run(self, runtime: &mut Runtime, words: &str) {
             match self {
                 Self::Headless => {
                     runtime.run_turn(words, None).expect("the turn ends cleanly");
                 }
-                Self::Streaming | Self::Deep => {
+                Self::Streaming => {
                     turn(runtime, words, Vec::new()).0.expect("the turn ends cleanly");
                 }
             }
@@ -1958,7 +1835,7 @@ mod destination {
                 let env = Hermetic::new(&format!("destination-any-turn-{turn_loop:?}"));
                 let provider = Declining::new(UNROUTED);
                 let clients = Clients::new();
-                let mut runtime = turn_loop.runtime(&env, &provider, &clients);
+                let mut runtime = runtime(&env, &provider, &clients);
                 turn_loop.stand(&mut runtime, || {});
                 let before = provider.sent();
                 turn_loop.run(&mut runtime, OTHER_WORDS);
@@ -1975,7 +1852,7 @@ mod destination {
             let env = Hermetic::new(&format!("destination-{turn_loop:?}"));
             let provider = Declining::new(UNROUTED);
             let clients = Clients::new();
-            let mut runtime = turn_loop.runtime(&env, &provider, &clients);
+            let mut runtime = runtime(&env, &provider, &clients);
             turn_loop.stand(&mut runtime, || {});
             change(&clients, turn_loop);
             assert_eq!(
@@ -2021,7 +1898,7 @@ mod destination {
             let provider = Declining::new(UNROUTED);
             let clients = Clients::new();
             clients.sent_on(turn_loop).move_to(None);
-            let mut runtime = turn_loop.runtime(&env, &provider, &clients);
+            let mut runtime = runtime(&env, &provider, &clients);
             turn_loop.stand(&mut runtime, || {});
             let (words, requests) = turn_loop.again(&mut runtime, &provider);
             asked.push((turn_loop, words, requests));
@@ -2038,14 +1915,14 @@ mod destination {
         let on_another_port = asked_after(|clients, turn_loop| {
             let moved = match turn_loop {
                 Loop::Headless => SYNC_ON_ANOTHER_PORT,
-                Loop::Streaming | Loop::Deep => ASYNC_ON_ANOTHER_PORT,
+                Loop::Streaming => ASYNC_ON_ANOTHER_PORT,
             };
             clients.sent_on(turn_loop).move_to(Some(moved));
         });
         let under_another_path = asked_after(|clients, turn_loop| {
             let moved = match turn_loop {
                 Loop::Headless => SYNC_UNDER_ANOTHER_PATH,
-                Loop::Streaming | Loop::Deep => ASYNC_UNDER_ANOTHER_PATH,
+                Loop::Streaming => ASYNC_UNDER_ANOTHER_PATH,
             };
             clients.sent_on(turn_loop).move_to(Some(moved));
         });
@@ -2068,7 +1945,7 @@ mod destination {
             let place = clients.sent_on(turn_loop);
             let known = place.now();
             place.move_to(None);
-            let mut runtime = turn_loop.runtime(&env, &provider, &clients);
+            let mut runtime = runtime(&env, &provider, &clients);
             turn_loop.stand(&mut runtime, || {});
             place.move_to(known);
             let (words, requests) = turn_loop.again(&mut runtime, &provider);
@@ -2089,7 +1966,7 @@ mod destination {
             let env = Hermetic::new(&format!("destination-in-flight-{turn_loop:?}"));
             let provider = Declining::new(UNROUTED);
             let clients = Clients::new();
-            let mut runtime = turn_loop.runtime(&env, &provider, &clients);
+            let mut runtime = runtime(&env, &provider, &clients);
             turn_loop.stand(&mut runtime, || {
                 clients.sent_on(turn_loop).move_while_the_next_request_is_out(ELSEWHERE);
             });
@@ -2114,7 +1991,7 @@ mod destination {
             let env = Hermetic::new(&format!("destination-unused-{turn_loop:?}"));
             let provider = Declining::new(UNROUTED);
             let clients = Clients::new();
-            let mut runtime = turn_loop.runtime(&env, &provider, &clients);
+            let mut runtime = runtime(&env, &provider, &clients);
             turn_loop.stand(&mut runtime, || {});
             let stood = Trace::of(&provider, &runtime.session.messages, &env);
             clients.unused_by(turn_loop).move_to(Some(ELSEWHERE));
@@ -2137,14 +2014,14 @@ mod destination {
             let env = Hermetic::new(&format!("destination-fresh-{turn_loop:?}"));
             let provider = Declining::new(UNROUTED);
             let clients = Clients::new();
-            let mut runtime = turn_loop.runtime(&env, &provider, &clients);
+            let mut runtime = runtime(&env, &provider, &clients);
             turn_loop.stand(&mut runtime, || {});
             let stood = Trace::of(&provider, &runtime.session.messages, &env);
             match turn_loop {
                 Loop::Headless => {
                     *runtime.api_client_mut() = Located::new(&provider, &clients.sync);
                 }
-                Loop::Streaming | Loop::Deep => {
+                Loop::Streaming => {
                     let fresh = Located::new(&provider, &clients.streaming);
                     runtime.set_async_api_client(Arc::new(fresh));
                 }

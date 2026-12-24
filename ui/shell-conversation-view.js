@@ -5642,6 +5642,7 @@ function conversationControlError(error) {
   const text = String(error);
   if (text.includes("conversation-busy") || text.includes("conversation-controls-busy")) return t("worker.recoveryBusy", "진행 중인 작업과 대기 메시지를 마친 뒤 사용할 수 있습니다.");
   if (text.includes("stale") || text.includes("session-changed")) return t("worker.recoveryChanged", "대화가 바뀌었습니다. 대상을 다시 확인해 주세요.");
+  if (text.includes("checkpoint-unmapped-no-edits")) return t("worker.recoveryNoEdits", "이 턴부터 기록된 파일 변경이 없습니다. 셸 명령으로 바뀐 파일과 zo를 다시 열기 전의 변경은 기록에 없습니다.");
   if (text.includes("checkpoint-unmapped")) return t("worker.recoveryUnmapped", "이 대화와 파일 체크포인트의 연결을 확인할 수 없습니다.");
   if (text.includes("read-only")) return t("worker.recoveryReadOnly", "읽기 전용 세션에서는 파일을 복원할 수 없습니다.");
   if (text.includes("conflicted")) return t("worker.recoveryConflict", "다른 변경이 있는 파일이 있어 복원하지 않았습니다. 변경 내용을 확인해 주세요.");

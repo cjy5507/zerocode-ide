@@ -1,40 +1,4 @@
-//! Shared, IO-free memory primitives (`LessonKind` and evidence citation parsing).
-
-use serde::{Deserialize, Serialize};
-
-/// The category of a distilled lesson, preserved for slug prefix parsing and
-/// metadata classification of existing memory entries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LessonKind {
-    /// A stable user/project preference (style, format, workflow choice).
-    Preference,
-    /// A hard-won gotcha or recurring failure mode to avoid.
-    Gotcha,
-    /// An effective workflow or approach worth repeating.
-    Workflow,
-    /// A durable project constraint or invariant.
-    Constraint,
-}
-
-impl LessonKind {
-    /// Lowercase token used on slug prefixes and JSON boundaries.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Preference => "preference",
-            Self::Gotcha => "gotcha",
-            Self::Workflow => "workflow",
-            Self::Constraint => "constraint",
-        }
-    }
-}
-
-impl std::fmt::Display for LessonKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
-    }
-}
+//! What a text cites: a shared parser without IO.
 
 /// Targets text cites: `[[wikilink]]` bodies first, then path-shaped tokens.
 /// Deduped, in first-seen order.
@@ -78,7 +42,7 @@ pub fn cited_targets(evidence: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cited_targets, LessonKind};
+    use super::cited_targets;
 
     #[test]
     fn cited_targets_parses_wikilinks_and_paths_without_urls() {
@@ -94,14 +58,5 @@ mod tests {
             ],
             "an alias points at the slug, and a URL is not a vault citation"
         );
-    }
-
-    #[test]
-    fn lesson_kind_tokens_are_stable() {
-        assert_eq!(LessonKind::Preference.as_str(), "preference");
-        assert_eq!(LessonKind::Gotcha.as_str(), "gotcha");
-        assert_eq!(LessonKind::Workflow.as_str(), "workflow");
-        assert_eq!(LessonKind::Constraint.as_str(), "constraint");
-        assert_eq!(LessonKind::Gotcha.to_string(), "gotcha");
     }
 }

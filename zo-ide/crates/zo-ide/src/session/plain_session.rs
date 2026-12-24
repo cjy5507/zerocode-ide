@@ -1,6 +1,6 @@
 //! 얇은 세션 — `LiveCli`(5.7k줄) 대신 엔진 경계 위에 새로 쓴 20%.
 //!
-//! 가진 것: 런타임 빌드(MCP·LSP·플러그인 포함), 스트리밍 턴 구동, 턴별 영속,
+//! 가진 것: 런타임 빌드(MCP·플러그인 포함), 스트리밍 턴 구동, 턴별 영속,
 //! `--resume`, 모델/권한/effort 세터, 압축, 한 줄 상태. 없는 것: 164개 슬래시
 //! 핸들러, goal/loop 컨트롤러, undo 스냅샷, 원격 승인, 자동화 게이트 —
 //! zerocode-IDE 가 담당하거나 이 제품에서 뺀 기능들이다.
@@ -36,8 +36,7 @@ use crate::autonomy::scheduler::now_unix_ms;
 use crate::autonomy::Autonomy;
 use crate::goal::{GoalCommandResult, GoalPhase, GoalTurn, GoalTurnReport};
 use crate::runtime_support::{
-    build_runtime_with_thinking,
-    install_cli_runtime_overrides, CliRuntimeOverrides, RuntimeConfigLoad,
+    build_runtime_from_settings, install_disallowed_tools, RuntimeConfigLoad,
 };
 use crate::session_registry::{
     create_managed_session_handle_at, ephemeral_session_handle_in, resolve_session_reference,
@@ -163,7 +162,7 @@ pub struct PlainSession {
     pub(crate) invocation: crate::automation::Invocation,
     selection_origins: (&'static str, &'static str),
     pub(crate) selection_scope: SelectionScope,
-    model_selection: super::plan_execution::ModelSelection,
+    model_selection: ModelSelection,
     pub cwd: PathBuf,
     pub model: String,
     pub permission_mode: PermissionMode,
@@ -199,7 +198,7 @@ pub struct PlainSession {
     resumed: bool,
     /// 트랜스크립트 옆 sidecar에 사는 host 진행 원장. 대화 압축과 수명이
     /// 분리돼 있고 `/resume`은 같은 session path로 이것까지 되찾는다.
-    autonomy: Autonomy,
+    pub(super) autonomy: Autonomy,
     /// 도는 도구를 끊는 신호. 호스트가 쥐고 있고 **매 턴** 런타임에 다시
     /// 심는다 — 런타임을 다시 세우면(모델·권한 전환) 심어둔 것이 함께
     /// 사라져서, 한 번만 심으면 Esc 가 조용히 다시 죽는다.
@@ -219,7 +218,7 @@ pub struct PlainSession {
     /// The dispatch calls return the turn; this carries the words.
     autonomy_notices: Vec<String>,
     /// The turn's route facts for the interactive front (t-5872): what the
-    /// routing judgment and the step governor decided, as they decide it.
+    /// step governor decided, as it decides it.
     route_fact: super::route_fact::RouteFactSender,
     /// Concrete resolved effort sent on the active wire request for footer display.
     active_effort: tokio::sync::watch::Sender<Option<api::EffortLevel>>,
@@ -597,22 +596,16 @@ fn project_home_of(session_path: &Path) -> Option<PathBuf> {
     session_path.parent()?.parent().map(Path::to_path_buf)
 }
 
-/// Artifacts and the team inbox land beside the session, not in the working
-/// tree. The tools crates read these two variables; unset, they fell back to
-/// `.zo/` under cwd and dirtied the person's `git status` on every run
-/// (6/6 in the 2026-09-02 benchmark). An operator's explicit value wins.
+/// Artifacts land beside the session, not in the working tree. The tools crate
+/// reads this variable; unset, it fell back to `.zo/` under cwd and dirtied
+/// the person's `git status` on every run (6/6 in the 2026-09-02 benchmark).
+/// An operator's explicit value wins.
 fn keep_stores_out_of_the_tree(session_path: &Path) {
     let Some(home) = project_home_of(session_path) else {
         return;
     };
-    for (key, dir) in [
-        (tools::ARTIFACT_STORE_ENV, tools::PROJECT_ARTIFACTS_DIR),
-        (tools::TEAM_INBOX_STORE_ENV, "team_inbox"),
-    ] {
-        if std::env::var_os(key).is_some_and(|value| !value.is_empty()) {
-            continue;
-        }
-        std::env::set_var(key, home.join(dir));
+    if std::env::var_os(tools::ARTIFACT_STORE_ENV).is_none_or(|value| value.is_empty()) {
+        std::env::set_var(tools::ARTIFACT_STORE_ENV, home.join(tools::PROJECT_ARTIFACTS_DIR));
     }
 }
 
@@ -675,12 +668,20 @@ struct SelectionSources<'a> {
     preferences: &'a crate::preferences::Preferences,
 }
 
+/// Whether the router may choose this conversation's model, or the person
+/// named it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelSelection {
+    Automatic,
+    Pinned,
+}
+
 /// The model and effort a conversation opens on, and where each came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpeningSelection {
     model: String,
     effort: Effort,
-    model_selection: super::plan_execution::ModelSelection,
+    model_selection: ModelSelection,
     /// `(model, effort)`: `launch`, `session`, `preferences` or `default`.
     origins: (&'static str, &'static str),
 }
@@ -694,7 +695,6 @@ impl OpeningSelection {
 }
 
 fn opening_selection(sources: &SelectionSources<'_>) -> OpeningSelection {
-    use super::plan_execution::ModelSelection;
     let launched = sources.exact || sources.launch_model != crate::DEFAULT_MODEL;
     let (model, model_origin) = if launched {
         (sources.launch_model.to_string(), "launch")
@@ -821,12 +821,12 @@ impl LaunchAdvice {
 /// A conversation's preferences record of what it runs on: its model when one
 /// is pinned (a router-chosen session records none), and its effort.
 fn selection_record(
-    model_selection: super::plan_execution::ModelSelection,
+    model_selection: ModelSelection,
     model: &str,
     effort: Option<Effort>,
 ) -> crate::resume::SessionSelection {
     crate::resume::SessionSelection::of(
-        matches!(model_selection, super::plan_execution::ModelSelection::Pinned).then_some(model),
+        matches!(model_selection, ModelSelection::Pinned).then_some(model),
         effort,
     )
     .at_the_provider_serving_it()
@@ -1029,10 +1029,7 @@ impl PlainSession {
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect();
-            install_cli_runtime_overrides(CliRuntimeOverrides {
-                disallowed_tools: Some(disallowed),
-                ..CliRuntimeOverrides::default()
-            });
+            install_disallowed_tools(Some(disallowed));
         }
 
         // The settings, read once for this open, and the person's own
@@ -1204,9 +1201,6 @@ impl PlainSession {
             ENABLE_TOOLS,
             allowed_tools.clone(),
             options.permission_mode,
-            thinking_config_for(effort),
-            effort.and_then(Effort::level),
-            effort.and_then(Effort::band_ceiling),
             Some(tasks.as_ref().clone()),
             options.remote_mcp.clone(),
         )?;
@@ -1586,7 +1580,7 @@ impl PlainSession {
                 .await
                 .map_err(TurnAborted::Failed);
         }
-        self.sync_project_rule_advice();
+        self.sync_turn_end_lines();
         self.sync_role_notices();
         self.refresh_credentials_for_turn(&sink.tx)
             .await
@@ -1615,8 +1609,7 @@ impl PlainSession {
         // 저장된 OAuth 토큰이 만료 버퍼 안이면 여기서 갱신한다. `build_live_client`
         // 가 bearer 를 복제해 가므로 그 **전**이어야 이번 턴이 새 토큰을 쓴다 —
         // 이 자리를 잃으면 긴 세션이 턴 도중 401 로 죽는다.
-        let plan_began_ms = super::plan_execution::now_ms();
-        let turn_setup = TurnHarness::setup_model_led_turn(&mut self.runtime, input, true);
+        let complexity = TurnHarness::setup_model_led_turn(&mut self.runtime, input);
         let named_effort = self.effort.and_then(Effort::level);
         let effort_band_ceiling = self.effort.and_then(Effort::band_ceiling);
         let live_client: Arc<dyn runtime::AsyncApiClient> = TurnHarness::build_live_client(
@@ -1627,8 +1620,6 @@ impl PlainSession {
             effort_band_ceiling,
             Some(self.active_effort.clone()),
         );
-        let restore_reactive_gate =
-            TurnHarness::install_reactive_verify_gate_if_coding(input, &mut self.runtime);
         // Where this turn's messages begin, for the labels written at its end
         // (t-5806): everything the turn appends stands after this index.
         let turn_from = self
@@ -1637,36 +1628,19 @@ impl PlainSession {
             .map_or(0, |inner| inner.session().messages.len());
         let turn_message_from = self.runtime.session().first_message_index()
             .saturating_add(u32::try_from(turn_from).unwrap_or(u32::MAX));
-        let mut installed = super::smart_runtime::install_smart_turn(
+        super::smart_runtime::install_smart_turn(
             &mut self.runtime,
             &self.cwd,
             &self.handle.id,
             self.allowed_tools.as_ref(),
             super::smart_runtime::SmartTurnInput {
-                input,
-                assessment: turn_setup.assessment,
+                complexity,
                 turn_effort: (named_effort, effort_band_ceiling),
                 route_fact: &self.route_fact,
             },
         );
-        installed.orchestration =
-            host_orchestration_for(installed.orchestration, self.headless, tools::ledger_reachable());
-        let (plan_turn, live_client) = self.prepare_measured_plan(
-            input, &turn_setup, &installed, plan_began_ms, &sink.tx, live_client,
-        ).await;
         self.arm_turn_limits();
         self.begin_workspace_checkpoint();
-        let mut host_turn = installed.host_turn();
-        host_turn.applied = plan_turn.as_ref().and_then(|plan| plan.selected.as_ref());
-        // 난이도가 넓다고 하면 호스트가 먼저 갈라 읽는다(`orchestration`): 결과는
-        // 이 턴의 문맥에 앉고, 모델은 그 위에서 시작한다. 예산·출석 선언 뒤라
-        // 헬퍼도 같은 한도를 받는다.
-        let input = self
-            .input_after_host_prelude(host_turn, &turn_setup, input, &sink.tx, || {
-                user_cancel_requested.load(Ordering::SeqCst) || hook_abort_signal.is_aborted()
-            })
-            .await;
-        let model = plan_turn.as_ref().map_or_else(|| self.model.clone(), |plan| plan.model().to_string());
         let result = match self.runtime.runtime.as_mut() {
             Some(rt) => {
                 let completed = if hook_abort_signal.is_aborted() {
@@ -1675,9 +1649,9 @@ impl PlainSession {
                     Box::pin(drive_render_stream(
                         rt,
                         live_client,
-                        input,
+                        input.to_string(),
                         images,
-                        &model,
+                        &self.model,
                         sink,
                         prompter,
                     ))
@@ -1688,18 +1662,14 @@ impl PlainSession {
             None => Err(TurnAborted::Failed("runtime not available".to_string())),
         };
         self.finish_workspace_checkpoint(turn_message_from);
-        TurnHarness::restore_deep_gate(&mut self.runtime, restore_reactive_gate);
-        // The Jev seats' labels for this turn (t-5806): whether the route the
-        // routing seat took part in stood, and whether the note the recall
-        // seat put first was read. Judged on what is already in memory — the
-        // switch the observer saw, and the messages this turn appended — and
-        // not on a cancelled turn, which says nothing about either.
+        // The Jev seats' labels for this turn (t-5806): whether the note the
+        // recall seat put first was read, and what became of each guarded
+        // command. Judged on what is already in memory — the messages this
+        // turn appended — and not on a cancelled turn, which says nothing
+        // about either.
         let aborted = matches!(&result, Err(TurnAborted::UserCancelled))
             || (result.is_err() && hook_abort_signal.is_aborted());
-        self.label_jev_seats(installed.route_watch.taken(), turn_from, aborted);
-        if let Some(plan) = plan_turn {
-            plan.finish(&self.cwd, &self.handle.id, result.as_ref().ok());
-        }
+        self.label_jev_seats(turn_from, aborted);
         self.clear_notice_mark();
         self.end_task_continuity(origin, matches!(&result, Err(TurnAborted::UserCancelled)));
         let mut summary = match result {
@@ -1850,6 +1820,11 @@ impl PlainSession {
                 super::task_continuity::controller_standing(autonomy, label)
             })
         };
+        if origin == TurnOrigin::Person {
+            if let Err(error) = self.autonomy.renew_session_budget() {
+                eprintln!("[zo] the unattended budget could not be saved: {error}");
+            }
+        }
         if let Some(text) = held {
             let _ = block_tx
                 .send(RenderBlock::System {
@@ -1860,41 +1835,6 @@ impl PlainSession {
                 .await;
         }
         origin
-    }
-
-    async fn prepare_measured_plan(
-        &mut self,
-        input: &str,
-        setup: &super::turn_harness::TurnSetup,
-        installed: &super::smart_runtime::SmartTurnInstalled,
-        began_ms: u64,
-        block_tx: &tokio::sync::mpsc::Sender<RenderBlock>,
-        mut live_client: Arc<dyn runtime::AsyncApiClient>,
-    ) -> (Option<super::plan_execution::PlanTurn>, Arc<dyn runtime::AsyncApiClient>) {
-        let mut plan_turn = installed.plan_shadow.as_ref().and_then(|shadow| {
-            super::plan_execution::PlanTurn::begin(&mut self.runtime, &super::plan_execution::PlanStart {
-                shadow, setup, input, session: &self.handle.id, began_ms,
-                pinned_model: matches!(self.model_selection, super::plan_execution::ModelSelection::Pinned),
-                prelude: tools::decide_host_prelude(installed.orchestration, setup.assessment,
-                    setup.orchestration, runtime::subagent_panes::nested()),
-            })
-        });
-        if let Some(plan) = plan_turn.as_mut() {
-            if let Some(client) = plan.client(&self.runtime, &self.handle.id, self.allowed_tools.clone()) {
-                live_client = client;
-                installed.route_watch.plan_applied();
-                if let Some(inner) = self.runtime.try_runtime_mut() {
-                    inner.set_step_effort(None);
-                    inner.set_exec_contract(None);
-                }
-                let _ = block_tx.send(RenderBlock::System {
-                    id: runtime::message_stream::BlockIdGen::default().next(),
-                    level: runtime::message_stream::SystemLevel::Info,
-                    text: format!("plan · measured objective-checked route: {}", plan.model()),
-                }).await;
-            }
-        }
-        (plan_turn, live_client)
     }
 
     /// Who stops this turn if it does not stop itself, and what cuts a tool
@@ -1975,28 +1915,25 @@ impl PlainSession {
         inner.set_tool_cancel_signal(self.tool_cancel.clone());
     }    }
 
-    /// Write the routing and recall seats' `agreed` marks for the turn that
-    /// just ended: the route stood unless `unseated` says which door moved
-    /// the wire, and the recall's first note was read or cited — as the
-    /// runtime told the recall seat while the turn went (t-6264), not as the
-    /// transcript holds it now. The other seats read the messages from
-    /// `turn_from` on. A session compaction may have shrunk the transcript
-    /// under that index; the turn is then read from its own user message,
-    /// the last one the session holds.
-    fn label_jev_seats(&self, unseated: Option<runtime::SwitchTrigger>, turn_from: usize, cancelled: bool) {
+    /// Write the Jev seats' marks for the turn that just ended: the recall's
+    /// first note was read or cited — as the runtime told the recall seat
+    /// while the turn went (t-6264), not as the transcript holds it now. The
+    /// other seats read the messages from `turn_from` on. A session
+    /// compaction may have shrunk the transcript under that index; the turn
+    /// is then read from its own user message, the last one the session
+    /// holds.
+    fn label_jev_seats(&self, turn_from: usize, cancelled: bool) {
         let Some(inner) = self.runtime.try_runtime() else {
             return;
         };
-        if let Some(advice) = tools::pending_project_rule_advice(&self.cwd, &self.handle.id,
-            zerocode_core::jev::project_rules::ADVICE_CHAR_CAP) {
-            if project_rule_advice_persisted(inner.session(), &advice.key) {
-                tools::project_rule_advice_delivered(&self.cwd, &self.handle.id, &advice);
+        if let Some(lines) = tools::pending_turn_end_lines(&self.cwd, &self.handle.id) {
+            if turn_end_lines_persisted(inner.session(), &lines.key) {
+                tools::turn_end_lines_delivered(&self.cwd, &self.handle.id, &lines.key);
             }
         }
         let attempt = inner.attempt().to_string();
         if cancelled {
             let _ = tools::note_recall_read(&self.cwd, &attempt, true);
-            let _ = tools::note_compaction_reread(&self.cwd, None);
             // A turn the person stopped stops the commands it ran (t-6348).
             let _ = tools::note_tool_guard_turn(&self.cwd, &inner.session().session_id, None);
             return;
@@ -2011,16 +1948,12 @@ impl PlainSession {
                 .unwrap_or(0)
         };
         // Whether a row was written is the ledger's business, not the turn's.
-        // The routing seat's label reads what the turn did (t-6346).
-        let _ = tools::note_route_followed(&self.cwd, &attempt, unseated, Some(&messages[from..]));
         let _ = tools::note_recall_read(&self.cwd, &attempt, false);
-        // And the compaction seat's: whether a block a compaction dropped was
-        // read again inside its window (t-6039).
-        let _ = tools::note_compaction_reread(&self.cwd, Some(&messages[from..]));
         // And the tool guards': what became of each guarded command, and
         // whether the next step carried out a guarded text (t-6348).
         let _ = tools::note_tool_guard_turn(&self.cwd, &inner.session().session_id, Some(&messages[from..]));
-        tools::note_project_rule_turn(&self.cwd, &self.handle.id, &attempt, &messages[from..]);
+        // Last, the person's own decisions that ask at a turn's end.
+        tools::note_turn_ended(&self.cwd, &self.handle.id, &messages[from..]);
     }
 
     /// The role notices, kept in step with the settings at each turn: a change
@@ -2036,19 +1969,19 @@ impl PlainSession {
         }
     }
 
-    fn sync_project_rule_advice(&mut self) {
-        const PREFIX: &str = "[zo:project-rules:";
-        let advice = tools::pending_project_rule_advice(&self.cwd, &self.handle.id,
-            zerocode_core::jev::project_rules::ADVICE_CHAR_CAP);
+    /// The lines the person's decisions handed at the last turn's end, kept as
+    /// a reminder until the transcript holds them.
+    fn sync_turn_end_lines(&mut self) {
+        let lines = tools::pending_turn_end_lines(&self.cwd, &self.handle.id);
         let Some(inner) = self.runtime.try_runtime_mut() else { return; };
-        // A revoked mode/source removes an unsent transient note immediately.
-        inner.replace_transient_system_reminder_by_prefix(PREFIX, None);
-        if let Some(advice) = advice {
-            if project_rule_advice_persisted(inner.session(), &advice.key) {
-                tools::project_rule_advice_delivered(&self.cwd, &self.handle.id, &advice);
+        // A decision turned off takes back a line not yet sent.
+        inner.replace_transient_system_reminder_by_prefix(tools::TURN_END_LINES_PREFIX, None);
+        if let Some(lines) = lines {
+            if turn_end_lines_persisted(inner.session(), &lines.key) {
+                tools::turn_end_lines_delivered(&self.cwd, &self.handle.id, &lines.key);
             } else {
-                let prefix = format!("{PREFIX}{}]", advice.key);
-                inner.install_reminder_until_persisted(&prefix, Some(&advice.text));
+                let prefix = format!("{}{}]", tools::TURN_END_LINES_PREFIX, lines.key);
+                inner.install_reminder_until_persisted(&prefix, Some(&lines.text));
             }
         }
     }
@@ -2077,7 +2010,7 @@ impl PlainSession {
         if let Some(from) = boundary {
             let mut preview = snapshot.fork(None);
             if preview.rewind_turns(1) > 0 {
-                runtime.tool_executor().tool_registry().context().retire_workspace_checkpoint_messages(from)?;
+                runtime.tool_executor().tool_registry().context().retire_workspace_checkpoint_messages(from);
             }
         }
         let removed = runtime.rewind_turns(1);
@@ -2359,9 +2292,9 @@ impl PlainSession {
         // helper/advisor-only change also needs no new provider or transcript clone.
         if chose_lead {
             if self.model != model || self.runtime.api_client().model() != model {
-                self.rebuild_for_model(model, effort)?;
+                self.rebuild_for_model(model)?;
             }
-            self.model_selection = super::plan_execution::ModelSelection::Pinned;
+            self.model_selection = ModelSelection::Pinned;
             self.effort = effort;
             if let Some(inner) = self.runtime.try_runtime() {
                 inner.tool_executor().tool_registry().context().set_person_model_pin(Some(self.model.as_str()));
@@ -2395,20 +2328,7 @@ impl PlainSession {
         self.persist()
     }
 
-    fn rebuild_for_model(&mut self, model: String, effort: Option<Effort>) -> Result<(), Box<dyn std::error::Error>> {
-        // The person's switch, scored the way any other switch is: what the
-        // scorer would have done from here and what the new model rewrites.
-        // Log-only, and before the runtime it reads is rebuilt.
-        super::smart_runtime::record_person_model_switch(
-            &self.runtime,
-            &self.cwd,
-            &self.handle.id,
-            &model,
-            (
-                effort.and_then(Effort::level),
-                effort.and_then(Effort::band_ceiling),
-            ),
-        );
+    fn rebuild_for_model(&mut self, model: String) -> Result<(), Box<dyn std::error::Error>> {
         let mut system_prompt = self.system_prompt.clone();
         runtime::retarget_prompt_model(&mut system_prompt, &model);
         let session = self.runtime.session().clone();
@@ -2423,9 +2343,6 @@ impl PlainSession {
             system_prompt.clone(),
             self.allowed_tools.clone(),
             self.permission_mode,
-            thinking_config_for(effort),
-            effort.and_then(Effort::level),
-            effort.and_then(Effort::band_ceiling),
             self.tasks.as_ref().clone(),
             self.remote_mcp.clone(),
         )?;
@@ -2522,10 +2439,23 @@ impl PlainSession {
         self.autonomy.goal.is_running()
     }
 
+    /// The reason the session's budget is spent, once what ran on it is
+    /// paused; `None` while some is left. A loop is told here: neither its
+    /// dispatch nor its receipt has a line for this pause.
+    fn pause_on_spent_budget(&mut self) -> Result<Option<String>, String> {
+        let Some(reason) = self.autonomy.exhaustion() else {
+            return Ok(None);
+        };
+        self.autonomy.goal.pause_for_session_limit(&reason)?;
+        if self.autonomy.loops.pause_for_session_limit(&reason)? {
+            self.autonomy_notices
+                .push(format!("loop: paused · {reason} · /loop resume to keep going"));
+        }
+        Ok(Some(reason))
+    }
+
     pub fn dispatch_goal_turn(&mut self) -> Result<Option<GoalTurn>, String> {
-        if let Some(reason) = self.autonomy.exhaustion() {
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
+        if self.pause_on_spent_budget()?.is_some() {
             self.sync_goal_reminder();
             return Ok(None);
         }
@@ -2555,13 +2485,11 @@ impl PlainSession {
         self.autonomy
             .record_usage(usage.0, usage.1)
             .map_err(|error| error.to_string())?;
-        if let Some(reason) = self.autonomy.exhaustion() {
-            // A run still going stops here on the session's budget: its line
-            // says so, not the status from a moment before (t-122771).
-            let was_running = self.autonomy.goal.is_running();
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
-            if let Some(line) = was_running.then(|| self.autonomy.goal.stop_line()).flatten() {
+        // A run still going stops here on the session's budget: its line says
+        // so, not the status from a moment before (t-122771).
+        let was_running = self.autonomy.goal.is_running();
+        if self.pause_on_spent_budget()?.is_some() && was_running {
+            if let Some(line) = self.autonomy.goal.stop_line() {
                 result = line;
             }
         }
@@ -2594,7 +2522,17 @@ impl PlainSession {
                 | commands::LoopCommand::StartWatch { .. }
                 | commands::LoopCommand::StartUntil { .. }
         );
+        let goes_on = starts
+            || matches!(
+                command,
+                commands::LoopCommand::RunNow { .. } | commands::LoopCommand::Resume { .. }
+            );
         let notice = self.autonomy.loops.apply(command, now_unix_ms(), &self.cwd)?;
+        if goes_on {
+            self.autonomy
+                .renew_session_budget()
+                .map_err(|error| error.to_string())?;
+        }
         Ok(
             if starts
                 && self.autonomy.loops.newest_allows_writes() == Some(false)
@@ -2614,9 +2552,14 @@ impl PlainSession {
         max_runs: Option<u32>,
         allow_writes: bool,
     ) -> Result<String, String> {
-        self.autonomy
+        let id = self
+            .autonomy
             .loops
-            .start_headless(trigger, prompt, max_runs, allow_writes, now_unix_ms())
+            .start_headless(trigger, prompt, max_runs, allow_writes, now_unix_ms())?;
+        self.autonomy
+            .renew_session_budget()
+            .map_err(|error| error.to_string())?;
+        Ok(id)
     }
 
     #[must_use]
@@ -2642,9 +2585,7 @@ impl PlainSession {
 
     pub fn dispatch_loop_turn(&mut self) -> Result<Option<LoopTurn>, String> {
         self.adopt_wakeups()?;
-        if let Some(reason) = self.autonomy.exhaustion() {
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
+        if self.pause_on_spent_budget()?.is_some() {
             return Ok(None);
         }
         let turn = self.autonomy.loops.dispatch_due(now_unix_ms(), &self.cwd)?;
@@ -2708,10 +2649,7 @@ impl PlainSession {
         self.autonomy
             .record_usage(usage.0, usage.1)
             .map_err(|error| error.to_string())?;
-        if let Some(reason) = self.autonomy.exhaustion() {
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
-        }
+        self.pause_on_spent_budget()?;
         Ok(result)
     }
 
@@ -2758,12 +2696,10 @@ impl PlainSession {
             return Ok(None);
         };
         let now = now_unix_ms();
-        if let Some(reason) = self.autonomy.exhaustion() {
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
+        if let Some(reason) = self.pause_on_spent_budget()? {
             return match crate::autonomy::crons::first_due(&registry, now) {
                 Some(id) => Err(format!(
-                    "{} {id} is due but {reason}; CronRunDue still enqueues it by hand",
+                    "{} {id} is due but {reason}",
                     crate::autonomy::crons::TURN_LABEL
                 )),
                 None => Ok(None),
@@ -2798,10 +2734,7 @@ impl PlainSession {
         self.autonomy
             .record_usage(receipt.output_tokens, receipt.active_millis)
             .map_err(|error| error.to_string())?;
-        if let Some(reason) = self.autonomy.exhaustion() {
-            self.autonomy.goal.pause_for_session_limit(&reason)?;
-            self.autonomy.loops.pause_for_session_limit(&reason)?;
-        }
+        self.pause_on_spent_budget()?;
         let graph_status = if turn.workflow.is_some() {
             let status = self.last_scheduled_workflow_status.take();
             let blocked = status.as_deref().is_none_or(|status| status == "blocked");
@@ -2956,10 +2889,9 @@ impl PlainSession {
                 return Ok(CompactReport::Cancelled);
             };
             let removed = done.result.removed_message_count;
-            let cleared = done.result.cleared_tool_results;
             let kept = done.result.compacted_session.messages.len();
             rt.apply_manual_compaction(done.result);
-            let report = CompactReport::from_counts(removed, cleared, kept, tokens_before,
+            let report = CompactReport::from_counts(removed, kept, tokens_before,
                 rt.estimated_tokens(), done.local_summary_reason);
             if matches!(report, CompactReport::NothingToCompact { .. }) { return Ok(report); }
             report
@@ -2991,12 +2923,6 @@ impl PlainSession {
             disable_spawn_family: self.disable_spawn_family,
             mcp_config: self.mcp_config.clone(),
         }
-    }
-
-    /// 재개된 세션의 이전 대화를 화면 셀 재료로 — 새 세션이면 빈 목록.
-    #[must_use]
-    pub fn replay_items(&self) -> Vec<ReplayItem> {
-        replay_items_from(&self.runtime.session().messages)
     }
 
     /// First paint is a bounded recent page. The transcript viewer reads the
@@ -3276,7 +3202,6 @@ impl PlainSession {
             runtime.withhold_recall_from(refusing_recall);
         }
         install_headless_task_delivery(&new_runtime, &self.tasks, self.headless, &self.handle.id);
-        self.runtime.shutdown_lsp()?;
         self.runtime.shutdown_mcp()?;
         self.runtime.shutdown_plugins()?;
         if let (Some(old), Some(new)) = (self.runtime.try_runtime(), new_runtime.try_runtime_mut()) {
@@ -3362,8 +3287,6 @@ async fn until_aborted<F: std::future::Future>(work: F, abort: &HookAbortSignal)
 /// What a `/compact` came to — the one sentence both front-ends show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CompactReport {
-    /// Original messages stay in order; sealed tool bodies were cleared.
-    Retained { cleared: usize, kept: usize, tokens_before: usize, tokens_after: usize },
     /// The conversation was folded: `removed` messages into a summary,
     /// `kept` left, and the estimate before and after. `local_summary` says
     /// why the model's summary did not come, when the local one stands in.
@@ -3381,11 +3304,9 @@ pub(crate) enum CompactReport {
 }
 
 impl CompactReport {
-    fn from_counts(removed: usize, cleared: usize, kept: usize, tokens_before: usize,
+    fn from_counts(removed: usize, kept: usize, tokens_before: usize,
         tokens_after: usize, local_summary: Option<String>) -> Self {
-        if cleared > 0 {
-            Self::Retained { cleared, kept, tokens_before, tokens_after }
-        } else if removed > 0 {
+        if removed > 0 {
             Self::Compacted { removed, kept, tokens_before, tokens_after, local_summary }
         } else { Self::NothingToCompact { kept } }
     }
@@ -3394,9 +3315,6 @@ impl CompactReport {
     #[must_use]
     pub(crate) fn note(&self) -> String {
         match self {
-            Self::Retained { cleared, kept, tokens_before, tokens_after } => format!(
-                "compact: {cleared} tool results cleared · {kept} messages retained · {} → {} tokens",
-                runtime::format_kilo_tokens(*tokens_before), runtime::format_kilo_tokens(*tokens_after)),
             Self::Compacted {
                 removed,
                 kept,
@@ -3471,8 +3389,8 @@ fn session_has_goal_reminder(session: &Session) -> bool {
     })
 }
 
-fn project_rule_advice_persisted(session: &Session, key: &str) -> bool {
-    let prefix = format!("[zo:project-rules:{key}]");
+fn turn_end_lines_persisted(session: &Session, key: &str) -> bool {
+    let prefix = format!("{}{key}]", tools::TURN_END_LINES_PREFIX);
     session.messages.iter().filter(|message| message.role == core_types::MessageRole::System)
         .flat_map(|message| &message.blocks).any(|block| {
             let core_types::ContentBlock::Text { text } = block else { return false; };
@@ -3578,24 +3496,6 @@ fn opening_tool_list(
         })
         .flatten()
     })
-}
-
-/// Who orchestrates a turn's sub-agents in this session. A run nobody attends
-/// that reaches no ZeroCode ledger is model-led: the host's split there asked
-/// a planner request of its own before the first model request (measured at
-/// 59 s and 4,962 output tokens on a slow model, given up on at 15 s and its
-/// answer unused), for a split nobody watches. A session a person attends, or
-/// one the ledger reaches, keeps the policy its settings name.
-fn host_orchestration_for(
-    policy: tools::HostOrchestration,
-    headless: bool,
-    ledger: bool,
-) -> tools::HostOrchestration {
-    if headless && !ledger && policy == tools::HostOrchestration::Auto {
-        tools::HostOrchestration::ModelLed
-    } else {
-        policy
-    }
 }
 
 /// The tools only a person at the keyboard can answer. In a run nobody
@@ -3826,9 +3726,9 @@ fn advisor_notice(on: bool, last: Option<&str>, prompt_on: bool) -> Option<&'sta
 /// Publish the conversation a `fork` sub-agent inherits (t-2875): this
 /// session's transcript — appended before every tool of a batch runs, so it
 /// is current at the boundary a fork is taken on — and the system prompt as
-/// the runtime holds it (CLI overrides and a `/model` retarget included,
-/// which the stored sidecar does not carry). After every build and rebuild,
-/// like the registry, since a rebuilt runtime is a fresh context.
+/// the runtime holds it (a `/model` retarget included, which the stored
+/// sidecar does not carry). After every build and rebuild, like the
+/// registry, since a rebuilt runtime is a fresh context.
 fn install_fork_source(runtime: &BuiltRuntime, allowed_tools: Option<&AllowedToolSet>) {
     let Some(inner) = runtime.runtime.as_ref() else {
         return;
@@ -3860,9 +3760,6 @@ fn build_runtime(
     system_prompt: Vec<String>,
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
-    thinking: Option<api::ThinkingConfig>,
-    named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
     tasks: runtime::task_registry::TaskRegistry,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
@@ -3875,9 +3772,6 @@ fn build_runtime(
         system_prompt,
         allowed_tools,
         permission_mode,
-        thinking,
-        named_effort,
-        effort_band_ceiling,
         tasks,
         remote_mcp,
         RuntimeConfigLoad::Session,
@@ -3894,9 +3788,6 @@ fn build_runtime_with_config_load(
     system_prompt: Vec<String>,
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
-    thinking: Option<api::ThinkingConfig>,
-    named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
     tasks: runtime::task_registry::TaskRegistry,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
     config_load: RuntimeConfigLoad,
@@ -3904,7 +3795,7 @@ fn build_runtime_with_config_load(
     // 한 길만 있다. `--mcp-config` 도 정본 빌더가 받는다 — 예전에는 이 자리에서
     // 빌더 앞부분을 복사해 분기했고, 그 복사본이 커스텀 프로바이더 env·모델
     // 와이어 env·세션 보존 청소·고아 수거와 단계 태그 에러를 빠뜨렸다.
-    build_runtime_with_thinking(
+    build_runtime_from_settings(
         cwd,
         mcp_config.map(PathBuf::as_path),
         session,
@@ -3914,9 +3805,6 @@ fn build_runtime_with_config_load(
         ENABLE_TOOLS,
         allowed_tools,
         permission_mode,
-        thinking,
-        named_effort,
-        effort_band_ceiling,
         Some(tasks),
         remote_mcp,
         config_load,
@@ -3931,13 +3819,11 @@ mod tests {
     use runtime::PermissionMode;
 
     #[test]
-    fn manual_retention_reports_the_cleared_results_without_claiming_a_summary() {
-        let report = super::CompactReport::from_counts(0, 2, 12, 12_000, 3_000, None);
-        assert_eq!(report.note(), "compact: 2 tool results cleared · 12 messages retained · 12.0k → 3.0k tokens");
-        assert_eq!(report.level(), runtime::message_stream::SystemLevel::Info);
-        assert!(matches!(super::CompactReport::from_counts(0, 0, 12, 12_000, 12_000, None),
-            super::CompactReport::NothingToCompact { kept: 12 }));
-        let summary = super::CompactReport::from_counts(10, 0, 2, 12_000, 3_000, Some("quota".into()));
+    fn a_compact_that_removed_nothing_says_so_and_a_local_summary_is_a_warning() {
+        let nothing = super::CompactReport::from_counts(0, 12, 12_000, 12_000, None);
+        assert!(matches!(nothing, super::CompactReport::NothingToCompact { kept: 12 }));
+        assert_eq!(nothing.level(), runtime::message_stream::SystemLevel::Info);
+        let summary = super::CompactReport::from_counts(10, 2, 12_000, 3_000, Some("quota".into()));
         assert!(matches!(&summary, super::CompactReport::Compacted { removed: 10, kept: 2, .. }));
         assert_eq!(summary.level(), runtime::message_stream::SystemLevel::Warn);
     }
@@ -4659,10 +4545,9 @@ mod background_default_tests {
 /// default the last `/model` anywhere saved for new sessions.
 #[cfg(test)]
 mod opening_selection_tests {
-    use super::super::plan_execution::ModelSelection;
     use super::{
-        last_answer_model, opening_selection, selection_record, OpeningSelection,
-        SelectionSources, DEFAULT_EFFORT,
+        last_answer_model, opening_selection, selection_record, ModelSelection,
+        OpeningSelection, SelectionSources, DEFAULT_EFFORT,
     };
     use crate::effort::Effort;
     use crate::preferences::Preferences;
@@ -4917,7 +4802,7 @@ mod resume_progress_tests {
 #[cfg(test)]
 mod opening_tool_list_tests {
     use super::{
-        host_orchestration_for, load_stored_prompt, opening_tool_list, session_system_prompt_path, session_tool_list_path,
+        load_stored_prompt, opening_tool_list, session_system_prompt_path, session_tool_list_path,
         store_system_prompt, withholds_person_only_tools, AllowedToolSet, StoredPrompt,
     };
 
@@ -4938,23 +4823,6 @@ mod opening_tool_list_tests {
         assert!(!withholds_person_only_tools(false, None), "a new session a person attends");
         assert!(!withholds_person_only_tools(false, Some(&withheld)), "a person reopening a run that was withheld them");
         assert!(!withholds_person_only_tools(false, Some(&teaches)), "a person reopening their own session");
-    }
-
-    /// Only a run nobody attends that reaches no ZeroCode ledger loses the
-    /// host's split; a policy that never splits stays as its settings name it
-    /// (t-120813).
-    #[test]
-    fn only_a_run_nobody_attends_without_the_ledger_loses_the_hosts_split() {
-        use tools::HostOrchestration::{Auto, ModelLed, Off};
-        assert_eq!(host_orchestration_for(Auto, true, false), ModelLed, "nobody attends and no ledger");
-        assert_eq!(host_orchestration_for(Auto, false, false), Auto, "a person attends");
-        assert_eq!(host_orchestration_for(Auto, true, true), Auto, "the ledger is reached");
-        assert_eq!(host_orchestration_for(Auto, false, true), Auto, "a person attends a ledger pane");
-        for policy in [ModelLed, Off] {
-            for (headless, ledger) in [(true, false), (false, false), (true, true)] {
-                assert_eq!(host_orchestration_for(policy, headless, ledger), policy, "{policy:?} never splits");
-            }
-        }
     }
 
     /// `headless_core` holds only a root run nobody attends, with nothing of

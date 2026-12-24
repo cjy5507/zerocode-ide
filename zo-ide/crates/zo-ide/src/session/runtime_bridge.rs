@@ -110,10 +110,6 @@ impl From<RuntimeBridgeError> for RuntimeError {
 }
 
 /// Build the wire-level [`MessageRequest`] for one runtime turn.
-///
-/// Mirrors the legacy synchronous path in
-/// `AnthropicRuntimeClient::stream` exactly so byte-for-byte parity
-/// with the non-TTY ndjson harness is preserved.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn build_message_request(
@@ -131,12 +127,10 @@ pub fn build_message_request(
     // unchanged (the fallback target is Anthropic, same as the refused Fable).
     let selected_model = request.model_override.as_deref().unwrap_or(model);
     let wire_model = api::wire_model_id(selected_model);
-    // The advertised set must not depend on which leg of a turn this is: tool
+    // The advertised set must not depend on what the turn is about: tool
     // definitions sit in front of the messages in the cached prefix, so a set
     // that changes between two requests of one conversation re-bills the entire
-    // history behind it. A bounded PLAN/VERIFY leg still may not delegate — that
-    // rule is enforced at authorize time by `DEEP_LEG_DELEGATION_TOOLS`, which
-    // costs a refused call instead of a cold prefix.
+    // history behind it.
     // A list that leaves nothing is sent as none: beside an empty one a provider
     // may refuse `tool_choice`.
     let mut tools = enable_tools
@@ -194,32 +188,24 @@ pub fn build_message_request(
     // (`normalize_thinking_for_wire`); GPT backends read it as `reasoning_effort`;
     // legacy Anthropic models keep using `thinking.budget_tokens`. A zero/absent
     // budget means "no explicit effort" — the backend default applies.
-    //
-    // `effort_override` is a floor (deep-gate escalation): it can only raise the
-    // budget, never lower it. Rebuild `thinking` from the floored budget so a
-    // legacy model's `budget_tokens` is escalated too, not just the adaptive
-    // effort level.
     let configured_budget = thinking
         .as_ref()
         .and_then(|t| t.budget_tokens)
         .filter(|&budget| budget > 0);
     // The step governor's effort for THIS request, when it decided one, else
-    // the turn's — one reading for both clients (`request_effort`).
+    // the turn's (`request_effort`).
     let requested = request_effort(request, named_effort, effort_band_ceiling, configured_budget);
     let (named_effort, effort_band_ceiling) = (requested.named, requested.band_ceiling);
-    let effective_budget =
-        api::effort_budget_with_floor(requested.budget, request.effort_override);
-    let thinking = effective_budget.map_or(thinking, |b| Some(api::ThinkingConfig::enabled(b)));
+    let thinking = requested.budget.map_or(thinking, |b| Some(api::ThinkingConfig::enabled(b)));
     // Preserve a named preset independently of its legacy numeric budget while
-    // still allowing a deep-gate floor to raise lower named tiers. The merge is
-    // a tier maximum, so a floor can never lower explicit Ultra — EXCEPT when
+    // still allowing that budget to raise a lower named tier. The merge is a
+    // tier maximum, so a budget can never lower explicit Ultra — EXCEPT when
     // `effort_band_ceiling` is Some (Smart mode): the merge is bypassed
     // entirely, or Smart's ever-present 28k legacy budget would derive a Max
     // floor (rank 4) that outranks the intended Xhigh band floor (rank 3),
     // silently re-pinning static Max and destroying the whole point of the
-    // dynamic band. The thinking BUDGET NUMBER above still incorporates the
-    // deep-gate floor either way; only this named-tier merge is bypassed.
-    let effort = effort_with_budget_floor(named_effort, effective_budget, effort_band_ceiling);
+    // dynamic band.
+    let effort = effort_with_budget_floor(named_effort, requested.budget, effort_band_ceiling);
 
     MessageRequest {
         model: wire_model.clone(),
@@ -259,8 +245,8 @@ pub(crate) fn resolved_wire_effort(wire: &MessageRequest) -> Option<api::EffortL
     Some(api::effective_effort_for_model(picked, &wire.model))
 }
 
-/// The effort a request goes out with, before the deep-gate floor: the turn's
-/// own, or — when the step effort governor decided one for this request
+/// The effort a request goes out with: the turn's own, or — when the step
+/// effort governor decided one for this request
 /// (`ApiRequest::effort_step`) — the governor's level and band ceiling, with
 /// the legacy thinking budget re-sized from the ladder preset that sends
 /// that level (`Effort::for_level`). Re-sizing is what lets a step go DOWN:
@@ -413,9 +399,8 @@ pub struct LiveAsyncApiClient {
 }
 
 impl LiveAsyncApiClient {
-    /// Build a fresh live client. The arguments mirror the subset of
-    /// `AnthropicRuntimeClient` state required to lower an
-    /// [`ApiRequest`] into the wire shape.
+    /// Build a fresh live client. The arguments are what lowering an
+    /// [`ApiRequest`] into the wire shape needs.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -966,7 +951,6 @@ pub(in crate::session) mod tests {
             wire_reminders: Arc::from(Vec::<String>::new()),
             messages: Arc::new(messages),
             tool_choice: None,
-            effort_override: None,
             effort_step: None,
             effort_ceiling: None,
             model_override: None,
@@ -1010,7 +994,6 @@ pub(in crate::session) mod tests {
             wire_reminders: Arc::from(Vec::<String>::new()),
             messages: Arc::new(Vec::new()),
             tool_choice: None,
-            effort_override: None,
             effort_step: None,
             effort_ceiling: None,
             model_override: None,
@@ -1053,7 +1036,6 @@ pub(in crate::session) mod tests {
             wire_reminders: Arc::from(Vec::<String>::new()),
             messages: Arc::new(Vec::new()),
             tool_choice: None,
-            effort_override: None,
             effort_step: None,
             effort_ceiling: Some(L::Medium),
             model_override: None,
@@ -1129,7 +1111,6 @@ pub(in crate::session) mod tests {
                 ),
             ]),
             tool_choice: None,
-            effort_override: None,
             effort_step: None,
             effort_ceiling: None,
             model_override: None,
@@ -1285,18 +1266,16 @@ pub(in crate::session) mod tests {
         );
     }
 
-    /// The advertised tool set must not move when a deep leg runs.
+    /// The advertised tool set must not move with what a turn is about.
     ///
-    /// It used to: a PLAN or VERIFY leg dropped the four delegation tools from
-    /// the wire, and the next ordinary turn put them back. Tool definitions sit
-    /// in front of the messages in the cached prefix, so each flip re-billed the
-    /// whole conversation behind them — measured at 41% of one day's cache-write,
-    /// every occurrence a fully cold read. The leg still may not delegate; that
-    /// is now `DEEP_LEG_DELEGATION_TOOLS` denying the call at authorize time
-    /// (see `deep_leg_phase_blocks_delegation_tools_without_touching_the_wire`
-    /// in the runtime crate), which costs one refused call instead.
+    /// It used to: a turn opened to plan or to check dropped the four
+    /// delegation tools from the wire, and the next ordinary turn put them
+    /// back. Tool definitions sit in front of the messages in the cached
+    /// prefix, so each flip re-billed the whole conversation behind them —
+    /// measured at 41% of one day's cache-write, every occurrence a fully cold
+    /// read.
     #[test]
-    fn a_deep_leg_prompt_does_not_change_the_advertised_tool_set() {
+    fn a_turns_words_do_not_change_the_advertised_tool_set() {
         let _lock = crate::test_env_lock();
         let registry = GlobalToolRegistry::builtin();
 
@@ -1307,23 +1286,22 @@ pub(in crate::session) mod tests {
         );
         // The premise is that SOMETHING is advertised to compare against, not
         // that any particular tool is. `Agent` stood here until it was deferred
-        // (see `DEFERRED_TOOL_NAMES_EXTRA`); the property under test — a deep
-        // leg advertises the same set as an ordinary turn — never depended on
-        // which tool that was.
+        // (see `DEFERRED_TOOL_NAMES_EXTRA`); the property under test — every
+        // turn advertises the same set — never depended on which tool that was.
         assert!(
             ordinary.contains(core_types::tool_names::CoreTool::Bash.wire()),
             "premise: the ordinary turn advertises a tool set at all"
         );
 
-        for marker in ["[deep:PLAN] inspect and plan", "[deep:VERIFY] judge the diff"] {
-            let leg = advertised_tool_names_for_messages(
+        for words in ["inspect and plan, change nothing", "judge the diff, change nothing"] {
+            let advertised = advertised_tool_names_for_messages(
                 &registry,
                 "gpt-5.6-sol",
-                vec![runtime::ConversationMessage::user_text(marker)],
+                vec![runtime::ConversationMessage::user_text(words)],
             );
             assert_eq!(
-                leg, ordinary,
-                "{marker} changed the advertised set — that strands the whole prefix"
+                advertised, ordinary,
+                "{words:?} changed the advertised set — that strands the whole prefix"
             );
         }
     }
@@ -1384,7 +1362,7 @@ pub(in crate::session) mod tests {
         let readers: [Reader; 4] = [
             a_lookup_never_lifts_deferral_on_any_provider,
             builtin_advertisement_is_identical_across_a_model_swap,
-            a_deep_leg_prompt_does_not_change_the_advertised_tool_set,
+            a_turns_words_do_not_change_the_advertised_tool_set,
             tools_disabled_request_lowers_every_tool_block_even_on_anthropic,
         ];
         for reader in readers {
@@ -1484,7 +1462,6 @@ pub(in crate::session) mod tests {
             wire_reminders: Arc::from(Vec::<String>::new()),
             messages: Arc::new(Vec::new()),
             tool_choice: None,
-            effort_override: None,
             effort_step: None,
             effort_ceiling: None,
             model_override: None,
@@ -1508,7 +1485,7 @@ pub(in crate::session) mod tests {
         assert_eq!(
             effort_with_budget_floor(Some(api::EffortLevel::Low), Some(16_000), None),
             Some(api::EffortLevel::Xhigh),
-            "a deep-gate floor must still raise lower named tiers"
+            "a budget floor must still raise lower named tiers"
         );
         assert_eq!(
             effort_with_budget_floor(Some(api::EffortLevel::Ultra), Some(24_000), None),
@@ -1524,7 +1501,6 @@ pub(in crate::session) mod tests {
             wire_reminders: Arc::from(Vec::<String>::new()),
             messages: Arc::new(Vec::new()),
             tool_choice: None,
-            effort_override: None,
             effort_step: None,
             effort_ceiling: None,
             model_override: None,
@@ -1556,7 +1532,6 @@ pub(in crate::session) mod tests {
             wire_reminders: Arc::from(Vec::<String>::new()),
             messages: Arc::new(Vec::new()),
             tool_choice: None,
-            effort_override: None,
             effort_step: None,
             effort_ceiling: None,
             model_override: None,
@@ -1603,7 +1578,6 @@ pub(in crate::session) mod tests {
             wire_reminders: Arc::from(Vec::<String>::new()),
             messages: Arc::new(vec![runtime::ConversationMessage::user_text("hi")]),
             tool_choice: None,
-            effort_override: None,
             effort_step: None,
             effort_ceiling: None,
             model_override: None,
@@ -1978,7 +1952,6 @@ pub(in crate::session) mod tests {
             wire_reminders: Arc::from(Vec::<String>::new()),
             messages: Arc::new(vec![runtime::ConversationMessage::user_text("go on")]),
             tool_choice: None,
-            effort_override: None,
             effort_step: None,
             effort_ceiling: None,
             model_override: None,

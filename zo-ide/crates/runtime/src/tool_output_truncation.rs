@@ -80,8 +80,6 @@ pub struct TruncatedOutput {
     pub content: String,
     /// Whether the output was shortened.
     pub was_truncated: bool,
-    /// Unicode character count of the original string before any truncation.
-    pub original_len: usize,
 }
 
 /// Tools whose result is a JSON envelope that downstream consumers re-parse
@@ -108,17 +106,15 @@ fn is_json_envelope_tool(tool_name: &str) -> bool {
 /// characters (Korean, emoji, etc.) are never split.  When the content is
 /// shortened a human-readable notice is appended.
 ///
-/// JSON-envelope tools (see `is_json_envelope_tool`) are returned intact even
-/// when oversized: cutting their envelope mid-string would store invalid JSON.
-/// Their model-facing size is bounded by the structural/outline compression
-/// pass, and their full bytes stay recoverable via the artifact store.
+/// JSON-envelope tools (see `is_json_envelope_tool`) keep their envelope whole:
+/// cutting it mid-string would store invalid JSON. What is shortened is the
+/// text inside it, and the file it was read from holds the rest.
 #[must_use]
 pub fn truncate_tool_output(
     output: &str,
     tool_name: &str,
     config: &TruncationConfig,
 ) -> TruncatedOutput {
-    let original_len = output.chars().count();
     let explicit_override = config.explicit_override(tool_name);
     // JSON-envelope tools are returned intact when oversized: cutting their
     // envelope mid-string would store invalid JSON. An EXPLICIT per-tool override
@@ -136,22 +132,19 @@ pub fn truncate_tool_output(
             return TruncatedOutput {
                 content,
                 was_truncated: true,
-                original_len,
             };
         }
         return TruncatedOutput {
             content: output.to_string(),
             was_truncated: false,
-            original_len,
         };
     }
     let limit = config.limit_for(tool_name);
 
-    if original_len <= limit {
+    if output.chars().count() <= limit {
         return TruncatedOutput {
             content: output.to_string(),
             was_truncated: false,
-            original_len,
         };
     }
 
@@ -163,7 +156,6 @@ pub fn truncate_tool_output(
             return TruncatedOutput {
                 content,
                 was_truncated: true,
-                original_len,
             };
         }
     }
@@ -174,7 +166,6 @@ pub fn truncate_tool_output(
         return TruncatedOutput {
             content,
             was_truncated: true,
-            original_len,
         };
     }
 
@@ -185,12 +176,11 @@ pub fn truncate_tool_output(
     // recoverable via the artifact store (the dispatch seam preserves the whole
     // pre-truncation output and appends the sha-bearing recovery notice). This
     // mirrors the bash digest, but the body is plain text so no envelope parsing
-    // is needed. The noun customises the marker ("page body"/"page").
+    // is needed. The noun customises the marker ("page body").
     if is_web_fetch_tool(tool_name) {
         return TruncatedOutput {
-            content: digest_text_head_tail(output, limit, "page body", "page"),
+            content: digest_text_head_tail(output, limit, "page body", "full page available via retrieve_tool_output full artifact"),
             was_truncated: true,
-            original_len,
         };
     }
 
@@ -204,9 +194,8 @@ pub fn truncate_tool_output(
     // sha-bearing recovery notice only when the store actually persisted (so the
     // marker never over-promises retrieval beyond today's invariant).
     TruncatedOutput {
-        content: digest_text_head_tail(output, limit, "output", "output"),
+        content: digest_text_head_tail(output, limit, "output", "full output available via retrieve_tool_output full artifact"),
         was_truncated: true,
-        original_len,
     }
 }
 
@@ -224,8 +213,7 @@ pub fn truncate_tool_output(
 /// tail of the window survives; `notice` carries the recovery instruction in the
 /// wording the default-line-cap note already uses (`compress_read_file` prints
 /// it as `[note] …`, so the model sees it on the wire and not only in the raw
-/// envelope). The full bytes stay recoverable via the artifact store, which the
-/// dispatch seam advertises in a `recoveryNotice` field.
+/// envelope). The file holds the rest, so no copy of it is kept.
 #[must_use]
 fn digest_read_file_envelope(output: &str, limit: usize) -> Option<String> {
     let mut parsed: ReadFileOutput = serde_json::from_str(output).ok()?;
@@ -233,7 +221,7 @@ fn digest_read_file_envelope(output: &str, limit: usize) -> Option<String> {
     if original_chars <= limit {
         return None;
     }
-    parsed.file.content = digest_text_head_tail(&parsed.file.content, limit, "file content", "file");
+    parsed.file.content = digest_text_head_tail(&parsed.file.content, limit, "file content", "re-read a narrower window");
     parsed.file.content_truncated = true;
     parsed.file.original_content_chars = Some(original_chars);
     let note = format!(
@@ -364,10 +352,7 @@ fn shortened_skill_body(body: &str, keep: usize, name: &str) -> String {
 /// Build a bounded plain-text view for an oversized bash JSON envelope.
 ///
 /// This protects downstream consumers from invalid mid-JSON cuts while keeping
-/// the command outcome and the high-signal tail of each stream visible. The
-/// omitted-middle marker deliberately points only at full artifact retrieval:
-/// bash artifacts are structured JSON, so line-window retrieval does not apply
-/// to individual stdout/stderr fields.
+/// the command outcome and the high-signal tail of each stream visible.
 #[must_use]
 fn digest_bash_over_cap(output: &str, limit: usize) -> Option<String> {
     let parsed: BashCommandOutput = serde_json::from_str(output).ok()?;
@@ -439,11 +424,10 @@ fn is_web_fetch_tool(tool_name: &str) -> bool {
 /// an MCP/plugin result, a search dump). Keeps the first ~2/3 and last ~1/3 of
 /// the visible budget with an elision marker in between; the omitted counts in
 /// the marker are advisory estimates (a second pass re-fits the marker after the
-/// split is known, as in [`render_bash_stream_window`]). `elided_noun`/`full_noun`
-/// customise the marker wording (`"page body"`/`"page"` for `WebFetch`, `"output"`
-/// for everything else). The result is bounded by `limit` on Unicode char
-/// boundaries; the elided middle stays recoverable via the artifact store.
-fn digest_text_head_tail(output: &str, limit: usize, elided_noun: &str, full_noun: &str) -> String {
+/// split is known, as in [`render_bash_stream_window`]). `elided_noun` names what
+/// was cut in that marker and `way_back` says where the rest of it is. The result
+/// is bounded by `limit` on Unicode char boundaries.
+fn digest_text_head_tail(output: &str, limit: usize, elided_noun: &str, way_back: &str) -> String {
     let total_chars = output.chars().count();
     if total_chars <= limit {
         return output.to_string();
@@ -451,7 +435,7 @@ fn digest_text_head_tail(output: &str, limit: usize, elided_noun: &str, full_nou
 
     // Reserve budget for the marker using a worst-case width first, then split
     // the remaining budget head-biased.
-    let provisional = text_elision_marker(elided_noun, full_noun, total_chars, total_chars);
+    let provisional = text_elision_marker(elided_noun, way_back, total_chars, total_chars);
     if provisional.chars().count() >= limit {
         return take_chars(&provisional, limit);
     }
@@ -460,7 +444,7 @@ fn digest_text_head_tail(output: &str, limit: usize, elided_noun: &str, full_nou
     let omitted_chars = total_chars.saturating_sub(head + tail);
     let omitted_lines = omitted_line_count(output, head, tail);
 
-    let marker = text_elision_marker(elided_noun, full_noun, omitted_chars, omitted_lines);
+    let marker = text_elision_marker(elided_noun, way_back, omitted_chars, omitted_lines);
     let marker_chars = marker.chars().count();
     if marker_chars >= limit {
         return take_chars(&marker, limit);
@@ -485,19 +469,18 @@ fn head_tail_split(visible: usize) -> (usize, usize) {
 }
 
 /// Elision marker for the plain-text head+tail digest. `elided_noun` names what
-/// was cut (`"page body"`, `"output"`); `full_noun` names the whole thing the
-/// retrieval pointer restores (`"page"`, `"output"`). The retrieval phrasing is
-/// a sha-less signpost — the actual sha-bearing pointer is appended by the
-/// dispatch seam only when the artifact store persisted, so this marker never
-/// over-promises retrieval on its own.
+/// was cut (`"page body"`, `"output"`); `way_back` is a sha-less signpost for a
+/// kept output — the actual sha-bearing pointer is appended by the dispatch seam
+/// only when the artifact store persisted, so this marker never over-promises
+/// retrieval on its own.
 fn text_elision_marker(
     elided_noun: &str,
-    full_noun: &str,
+    way_back: &str,
     omitted_chars: usize,
     omitted_lines: usize,
 ) -> String {
     format!(
-        "\n\n… [{elided_noun} middle elided: {omitted_chars} chars / {omitted_lines} lines — full {full_noun} available via retrieve_tool_output full artifact]\n\n"
+        "\n\n… [{elided_noun} middle elided: {omitted_chars} chars / {omitted_lines} lines — {way_back}]\n\n"
     )
 }
 
@@ -678,7 +661,6 @@ mod tests {
 
         let result = truncate_tool_output(&envelope, "read_file", &cfg);
         assert!(result.was_truncated);
-        assert_eq!(result.original_len, envelope.chars().count());
 
         let parsed: ReadFileOutput =
             serde_json::from_str(&result.content).expect("the envelope stays valid JSON");
@@ -815,7 +797,6 @@ mod tests {
         let result = truncate_tool_output("hello world", "read_file", &cfg);
         assert_eq!(result.content, "hello world");
         assert!(!result.was_truncated);
-        assert_eq!(result.original_len, "hello world".chars().count());
     }
 
     #[test]
@@ -824,7 +805,6 @@ mod tests {
         let result = truncate_tool_output("", "read_file", &cfg);
         assert_eq!(result.content, "");
         assert!(!result.was_truncated);
-        assert_eq!(result.original_len, 0);
     }
 
     #[test]
@@ -842,7 +822,6 @@ mod tests {
         let s = "a".repeat(cfg.default_max_chars + 1);
         let result = truncate_tool_output(&s, "grep", &cfg);
         assert!(result.was_truncated);
-        assert_eq!(result.original_len, cfg.default_max_chars + 1);
         // Generic over-cap text now gets a head+tail digest, not a head-only cut.
         assert!(result.content.chars().count() <= cfg.default_max_chars);
         assert!(result.content.contains("output middle elided"));
@@ -1056,7 +1035,6 @@ mod tests {
         let result = truncate_tool_output(&body, "mcp__weather__forecast", &cfg);
 
         assert!(result.was_truncated);
-        assert_eq!(result.original_len, body.chars().count());
         assert!(result.content.chars().count() <= cfg.default_max_chars);
         assert!(result.content.contains("HEAD_SUMMARY_UNIQUE"), "head kept");
         assert!(result.content.contains("TAIL_CONCLUSION_UNIQUE"), "tail kept");
@@ -1247,7 +1225,6 @@ mod tests {
         let result = truncate_tool_output(&body, "WebFetch", &cfg);
 
         assert!(result.was_truncated);
-        assert_eq!(result.original_len, body.chars().count());
         assert!(
             result.content.chars().count() <= cfg.default_max_chars,
             "digest must stay within the cap"
@@ -1316,7 +1293,6 @@ mod tests {
         let result = truncate_tool_output(&envelope, "read_file", &cfg);
 
         assert!(result.was_truncated, "an over-cap body is shortened");
-        assert_eq!(result.original_len, envelope.chars().count());
         let parsed: ReadFileOutput = serde_json::from_str(&result.content)
             .expect("oversized read_file output must remain valid JSON");
         assert!(parsed.file.content.chars().count() <= cfg.default_max_chars);
@@ -1333,9 +1309,8 @@ mod tests {
         cfg.default_max_chars = 10;
 
         // Exactly 10 chars -- should not truncate.
-        let result = truncate_tool_output(&s, "read_file", &cfg);
+        let result = truncate_tool_output(&s, "grep", &cfg);
         assert!(!result.was_truncated);
-        assert_eq!(result.original_len, 10);
     }
 
     #[test]
@@ -1348,7 +1323,6 @@ mod tests {
 
         let result = truncate_tool_output(&s, "grep", &cfg);
         assert!(result.was_truncated);
-        assert_eq!(result.original_len, 400);
 
         // The digest must stay within the cap and never split a codepoint.
         assert!(result.content.chars().count() <= 300);
@@ -1365,9 +1339,8 @@ mod tests {
         let mut cfg = default_config();
         cfg.default_max_chars = 5;
 
-        let result = truncate_tool_output(&s, "read_file", &cfg);
+        let result = truncate_tool_output(&s, "grep", &cfg);
         assert!(!result.was_truncated);
-        assert_eq!(result.original_len, 5);
     }
 
     #[test]
@@ -1385,18 +1358,6 @@ mod tests {
         assert!(result.content.is_char_boundary(result.content.len()));
         assert!(result.content.contains('\u{1F600}'));
         assert!(!result.content.contains('\u{FFFD}'));
-    }
-
-    #[test]
-    fn original_len_is_char_count_not_byte_count() {
-        // 5 Korean chars = 15 bytes; original_len must report 5 (chars).
-        let s: String = "\u{AC00}".repeat(5);
-        let mut cfg = default_config();
-        cfg.default_max_chars = 100;
-
-        let result = truncate_tool_output(&s, "read_file", &cfg);
-        assert_eq!(result.original_len, 5);
-        assert_ne!(result.original_len, s.len()); // must NOT be byte count
     }
 
     /// An over-cap skill keeps its envelope's JSON shape (t-115139 Z7). The

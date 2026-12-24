@@ -55,19 +55,14 @@ const OUTCOME_GLOBAL_RETENTION: usize = 2048;
 /// instead of freezing at the full bound forever.
 const FEEDBACK_HALF_LIFE_DAYS: f64 = 14.0;
 
-/// The route key every [`DecisionKind::Classify`] row is filed under. The tax
-/// of deciding is not evidence about any work route, so it has a key of its
-/// own and never lands in a work route's feedback bucket.
-pub const ROUTE_TAX_ROUTE_KEY: &str = "route-tax";
-
 /// The orchestration decisions the accuracy roadmap learns over — not just
 /// "which model" (the original outcome axis) but the full surface: whether to
 /// route to a different AGENT, whether to DECOMPOSE into lanes, whether to
-/// VERIFY a spawn's output, whether a spawn was FOLDED as wasted, and what the
-/// host paid to CLASSIFY before deciding. One table ([`DecisionKind::ALL`]) is
-/// the single source of truth for the set, so adding a kind is a one-line
-/// change here rather than a literal sprinkled across writers (the
-/// no-hardcoding contract, see `decision_kind_registry_is_the_single_source_of_kinds`).
+/// VERIFY a spawn's output, and whether a spawn was FOLDED as wasted. One
+/// table ([`DecisionKind::ALL`]) is the single source of truth for the set, so
+/// adding a kind is a one-line change here rather than a literal sprinkled
+/// across writers (the no-hardcoding contract, see
+/// `decision_kind_registry_is_the_single_source_of_kinds`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecisionKind {
     Model,
@@ -75,15 +70,10 @@ pub enum DecisionKind {
     Decompose,
     Verify,
     Fold,
-    /// The routing tax — a classification call the host paid before it
-    /// decided: the difficulty probe or the fan-out decomposition call. The
-    /// row's status is the call's own (completed, failed, stopped on a
-    /// timeout), its `duration_ms`/`output_tokens` are the tax, its `run_id`
-    /// names the attempt that paid it, its `target` says which call
-    /// (`probe`/`decompose`) and its route key is [`ROUTE_TAX_ROUTE_KEY`]. It
-    /// never teaches the router (the learning mask skips it like a fold) and
-    /// never counts as a work decision in the accuracy report; it exists so a
-    /// plan's total cost can include the cost of deciding.
+    /// What an earlier release paid to classify a task before it decided — a
+    /// difficulty probe, a decomposition. Nothing writes one now; a ledger
+    /// that still holds one teaches the router nothing by it (the learning
+    /// mask skips it like a fold) and counts it as no work decision.
     Classify,
 }
 
@@ -131,113 +121,6 @@ impl DecisionKind {
     }
 }
 
-/// The plan shape a turn or a spawn ran under — how the work was laid out,
-/// not which model did it: alone, split by the host's pre-analysis into
-/// `width` read-only lanes, handed to one delegate, or run as `width` parallel
-/// lanes the model asked for. The label grammar is `<name>[:<width>]`; the
-/// four names live here and nowhere else. The outcome record stores the label
-/// so a later scorer can learn "did the split pay" per shape, next to the
-/// model and the effort.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PlanShape {
-    Solo,
-    HostPrelude { width: u32 },
-    Delegate,
-    Parallel { width: u32 },
-}
-
-impl PlanShape {
-    const SOLO: &'static str = "solo";
-    const HOST_PRELUDE: &'static str = "host-prelude";
-    const DELEGATE: &'static str = "delegate";
-    const PARALLEL: &'static str = "parallel";
-
-    /// Canonical label persisted in a record's `shape` field.
-    #[must_use]
-    pub fn label(self) -> String {
-        match self {
-            Self::Solo => Self::SOLO.to_string(),
-            Self::HostPrelude { width } => format!("{}:{width}", Self::HOST_PRELUDE),
-            Self::Delegate => Self::DELEGATE.to_string(),
-            Self::Parallel { width } => format!("{}:{width}", Self::PARALLEL),
-        }
-    }
-
-    /// Parse a persisted label; `None` for an unknown name, a lane shape with
-    /// no width, a width on a shape that has none, or a width below one (a
-    /// split into zero lanes is no split).
-    #[must_use]
-    pub fn from_label(label: &str) -> Option<Self> {
-        let (name, width) = match label.split_once(':') {
-            Some((name, width)) => (name, Some(width.parse::<u32>().ok().filter(|w| *w >= 1)?)),
-            None => (label, None),
-        };
-        match (name, width) {
-            (Self::SOLO, None) => Some(Self::Solo),
-            (Self::DELEGATE, None) => Some(Self::Delegate),
-            (Self::HOST_PRELUDE, Some(width)) => Some(Self::HostPrelude { width }),
-            (Self::PARALLEL, Some(width)) => Some(Self::Parallel { width }),
-            _ => None,
-        }
-    }
-
-    /// Lanes this shape runs at once: one for solo and delegate, `width` for
-    /// the lane shapes.
-    #[must_use]
-    pub fn lanes(self) -> u32 {
-        match self {
-            Self::Solo | Self::Delegate => 1,
-            Self::HostPrelude { width } | Self::Parallel { width } => width,
-        }
-    }
-}
-
-/// The classification calls a host pays for before it decides — the two
-/// targets a [`DecisionKind::Classify`] row can name.
-///
-/// One table, like every other label set here: a writer names a call by
-/// variant and never spells the string, so the tax ledger cannot grow a third
-/// spelling of the same call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RouteTaxCall {
-    /// The difficulty probe: one bounded Fast-tier call before a route is
-    /// chosen.
-    Probe,
-    /// The fan-out decomposition call that decides the lanes.
-    Decompose,
-    /// The challenger arm's design request (`zerocode_core::jev::CHALLENGER`):
-    /// one bounded call to a model nobody has evidence for, asking for the
-    /// design the incumbent is about to carry out. Filed as tax and not as a
-    /// route because the attempt acted on the incumbent's design either way
-    /// — the challenger did no work this row could judge — and because a row
-    /// the learner read as a run of that model would teach the router from a
-    /// paragraph; `Classify` is bookkeeping, and the learning mask already
-    /// skips it. What the design was worth is the challenger seat's own
-    /// ledger's to say, by the comparison and the receipt.
-    Challenger,
-}
-
-impl RouteTaxCall {
-    /// Every call, the one place the set is enumerated.
-    pub const ALL: [RouteTaxCall; 3] = [Self::Probe, Self::Decompose, Self::Challenger];
-
-    /// Canonical label persisted in a tax row's `target` field.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Probe => "probe",
-            Self::Decompose => "decompose",
-            Self::Challenger => "challenger",
-        }
-    }
-
-    /// Parse a persisted label; `None` for an unknown string.
-    #[must_use]
-    pub fn from_label(label: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|call| call.as_str() == label)
-    }
-}
-
 /// What settled a verification verdict (orchestration-accuracy P2): an
 /// OBJECTIVE signal — a command/gate/compile/test result — or MODEL judgement,
 /// an LLM's opinion. The accuracy dashboard reads this to show what fraction of
@@ -267,19 +150,6 @@ impl VerdictBasis {
     #[must_use]
     pub fn from_label(label: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|basis| basis.as_str() == label)
-    }
-}
-
-/// The single rule that decides a verdict's basis: a verdict backed by an
-/// objective signal is [`VerdictBasis::Objective`], otherwise
-/// [`VerdictBasis::Model`]. A pure seam so a future objective-verdict recorder
-/// and the existing model-judgement recorders name the basis the same way.
-#[must_use]
-pub fn resolve_verdict_basis(objective_backed: bool) -> VerdictBasis {
-    if objective_backed {
-        VerdictBasis::Objective
-    } else {
-        VerdictBasis::Model
     }
 }
 
@@ -315,8 +185,6 @@ impl VerdictSubject {
     }
 }
 
-// NOTE: `PartialEq` only (not `Eq`) — `signal_weight: Option<f32>` (P3 schema
-// v2) has no total ordering, so the whole struct cannot derive `Eq`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteOutcomeRecord {
@@ -342,16 +210,6 @@ pub struct RouteOutcomeRecord {
     /// finished" only ever stood in for the question the verdict answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<String>,
-    /// The verification model that judged this record's `selected_model`, for a
-    /// `signal:"verdict"` pair-attribution record: `(selected_model =
-    /// implementation model, verifier_model = the model that cross-checked it)`.
-    /// Populated only on the main-turn verdict leg when a cross-model verifier
-    /// actually ran; `None` for run outcomes, native same-model verify, and
-    /// every pre-v2 record. Recorded for provenance/`/smart doctor` only — no
-    /// scorer learns from the pair key yet. Optional + serde-default so pre-v2
-    /// lines still deserialize (see `route_outcome_v2_schema_parses_pre_v2_live_records`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verifier_model: Option<String>,
     // --- P3 schema v2: all OPTIONAL, serde-default so every pre-v2 record on
     // disk (see the `route_outcome_v2_schema_parses_pre_v2_live_records` test,
     // built from real captured lines) still deserializes with `None`/`0`.
@@ -384,59 +242,17 @@ pub struct RouteOutcomeRecord {
     /// audit) so a later learning phase can weight them differently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_source: Option<String>,
-    /// What the routing probe said its OWN confidence was (`"low"` |
-    /// `"medium"` | `"high"`), verbatim from the model's reply — not the
-    /// router's signal-weight confidence, which is a different number derived
-    /// from the deterministic classifier's evidence.
-    ///
-    /// Recorded whenever a probe ARRIVED and parsed, including the `low`
-    /// verdicts fusion discards (`fuse_probe_assessment`'s gate). That is the
-    /// point: `routeSource` already says whether a probe INFORMED the route
-    /// (`auto+probe`), so without this field a declined `low` probe is
-    /// indistinguishable from no probe at all — and the `low` bucket is
-    /// exactly the one a calibration read needs, since the whole question is
-    /// whether the probe's stated confidence predicts whether it was right.
-    ///
-    /// Provenance only: nothing routes on it. It exists so the claimed
-    /// confidence can be checked against decisive outcomes before the
-    /// hand-set fusion gate (high = +/-1 band, medium = raise only) is
-    /// replaced by a measured one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe_confidence: Option<String>,
-    /// Reserved for a future weighted-signal source (e.g. a verdict weighted
-    /// differently from a run completion). Not populated or consumed yet;
-    /// the field exists now so the schema shape is fixed before a consumer
-    /// lands (mirrors the `TiersProvenance::Learned` reservation pattern).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal_weight: Option<f32>,
     // --- P1 decision-surface (orchestration-accuracy roadmap): which KIND of
-    // orchestration decision this record is evidence for, plus two outcome
-    // refinements the accuracy dashboard reads. All OPTIONAL + serde-default,
-    // so every pre-existing record parses (a `None` decision reads as
-    // `DecisionKind::Model`, the historical default — see `decision_kind`).
+    // orchestration decision this record is evidence for. OPTIONAL +
+    // serde-default, so every pre-existing record parses (a `None` decision
+    // reads as `DecisionKind::Model`, the historical default — see
+    // `decision_kind`).
     /// The orchestration decision this outcome judges: one of
     /// [`DecisionKind`]'s canonical labels. Absent on model-selection records
     /// written before this axis existed (they ARE model decisions), so `None`
     /// == `DecisionKind::Model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
-    /// Fan-out width for a `decompose` decision (how many lanes it split into).
-    /// Meaningful only when `decision == "decompose"`; `None` everywhere else.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision_width: Option<u32>,
-    /// An EXPLICIT rework mark (a person or an external tool saying "this run's
-    /// work had to be redone"). Reserved: no recorder writes it yet, and the
-    /// accuracy report's rework rate reads verify catches instead — the catch
-    /// is what triggers a repair round, so a second record for the same run
-    /// would count it twice. Per-kind tallies still surface the mark.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reworked: Option<bool>,
-    /// A human redirected this decision (steered the plan, swapped the model,
-    /// cancelled a fan-out) — an intervention, not an autonomous outcome. A
-    /// later phase keeps it out of the autonomous-accuracy numerator; absent
-    /// when the decision ran autonomously to its outcome.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intervened: Option<bool>,
     /// What settled a `verify` decision's verdict — a [`VerdictBasis`] label
     /// (`objective`/`model`). Absent on non-verify records and on verify
     /// records written before this axis; a `None` on a verify record reads as
@@ -466,40 +282,19 @@ pub struct RouteOutcomeRecord {
     /// The attempt this record's work SERVED — the turn or spawn that asked
     /// for it: a main turn's spawn names `<sessionId>@<turn>`, a verifier
     /// names the attempt it judged, a retry names the original attempt, a
-    /// pre-analysis lane and a classify row name the parent turn. The
-    /// total-cost join key: every request row and outcome row whose attempt
-    /// or parent is one key, summed, prices that unit of work — implementer,
-    /// verifier, lanes and the tax of deciding together. Absent on every
-    /// record before this field and on work nothing asked for.
+    /// classify row names the parent turn. The total-cost join key: every
+    /// request row and outcome row whose attempt or parent is one key,
+    /// summed, prices that unit of work — implementer, verifier, helpers and
+    /// the tax of deciding together. Absent on every record before this field
+    /// and on work nothing asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_attempt: Option<String>,
-    /// The [`PlanShape`] label the work ran under (`solo`, `host-prelude:<w>`,
-    /// `delegate`, `parallel:<w>`); absent before this field and where the
-    /// recorder did not know the shape.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shape: Option<String>,
-    /// The source state this record is about, as a git tree of the whole
-    /// working state (`crate::git_snapshot::compute_worktree_tree`): on an
-    /// attempt's own run row, the state it handed in; on a verdict row, the
-    /// state the verifier saw when it settled. Written only where a reader
-    /// binds the two — the challenger arm's receipt holds a verdict to be
-    /// about the very work its comparison stood for (t-6263) — and absent
-    /// everywhere else, where nothing asks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    /// Whether the seat that wrote this row as its sample stands behind it
-    /// right now ([`Self::is_seat_sample`]). Read-time only: never written,
-    /// never read back, and `false` until the seat's own reader says
-    /// otherwise — so a sample nobody admitted teaches nothing
-    /// (`learning_sample_mask`), whichever reader forgot to ask.
-    #[serde(skip)]
-    pub admitted: bool,
 }
 
-/// The `routeSource` a seat's verified sample carries: the challenger arm's
-/// word, the same one its design request is filed under as tax
-/// ([`RouteTaxCall::Challenger`]).
-pub const SEAT_SAMPLE_SOURCE: &str = RouteTaxCall::Challenger.as_str();
+/// The `routeSource` of a row an earlier release wrote about a model it had
+/// only compared with the router's choice (t-6263). Nothing writes one now;
+/// a ledger that still holds one counts it nowhere and learns nothing by it.
+const COMPARISON_SAMPLE_SOURCE: &str = "challenger";
 
 /// A key as stored: trimmed, and absent when nothing is left.
 fn non_empty_key(value: &str) -> Option<String> {
@@ -528,45 +323,25 @@ impl RouteOutcomeRecord {
             provider_error_class: None,
             output_tokens: 0,
             signal: None,
-            verifier_model: None,
             role: None,
             complexity: None,
             risk: None,
             effort_level: None,
             duration_ms: None,
             route_source: None,
-            probe_confidence: None,
-            signal_weight: None,
             decision: None,
-            decision_width: None,
-            reworked: None,
-            intervened: None,
             verdict_basis: None,
             verdict_subject: None,
             run_id: None,
             parent_attempt: None,
-            shape: None,
-            source: None,
-            admitted: false,
         }
     }
 
-    /// Stamp the source state this record is about (see [`Self::source`]).
-    /// A blank one names nothing.
-    #[must_use]
-    pub fn with_source(mut self, source: Option<String>) -> Self {
-        self.source = source.and_then(|source| non_empty_key(&source));
-        self
-    }
-
-    /// Whether this row is a seat's sample — evidence a Jev seat wrote about
-    /// a model it put beside the router's choice ([`SEAT_SAMPLE_SOURCE`]),
-    /// which teaches only while that seat stands behind it
-    /// ([`Self::admitted`]). A tax row under the same word is bookkeeping,
-    /// not a sample.
-    #[must_use]
-    pub fn is_seat_sample(&self) -> bool {
-        self.route_source.as_deref() == Some(SEAT_SAMPLE_SOURCE)
+    /// Whether this row is such a comparison ([`COMPARISON_SAMPLE_SOURCE`])
+    /// and not the work of the model it names. A tax row under the same word
+    /// is bookkeeping already.
+    fn is_comparison_sample(&self) -> bool {
+        self.route_source.as_deref() == Some(COMPARISON_SAMPLE_SOURCE)
             && !self.decision_kind().is_bookkeeping()
     }
 
@@ -580,33 +355,6 @@ impl RouteOutcomeRecord {
     pub fn with_attempt(mut self, agent_id: &str, run_generation: u64) -> Self {
         self.run_id = super::spawn_attempt_key(agent_id, run_generation);
         self
-    }
-
-    /// The routing tax one classification call cost, filed under
-    /// [`ROUTE_TAX_ROUTE_KEY`].
-    ///
-    /// The ONE constructor for a [`DecisionKind::Classify`] row, so no writer
-    /// spells the decision label or the route key. The tax is not evidence
-    /// about any work route — a probe that answered in 900 ms says nothing
-    /// about whether the model it named was a good choice — so it gets a key
-    /// of its own and never lands in a work route's feedback bucket. The
-    /// caller adds the attempt that paid (`with_attempt_key`), the wall clock
-    /// (`with_duration_ms`) and the tokens (`with_output_tokens`).
-    #[must_use]
-    pub fn route_tax(
-        call: RouteTaxCall,
-        selected_model: impl Into<String>,
-        status: impl Into<String>,
-    ) -> Self {
-        let mut record = Self::new(
-            DecisionKind::Classify.as_str(),
-            call.as_str(),
-            selected_model,
-            status,
-        );
-        record.route_key = ROUTE_TAX_ROUTE_KEY.to_string();
-        record.decision = Some(DecisionKind::Classify.as_str().to_string());
-        record
     }
 
     /// Stamp an attempt key already spelled out — a main turn's
@@ -625,31 +373,6 @@ impl RouteOutcomeRecord {
     pub fn with_parent_attempt(mut self, key: impl AsRef<str>) -> Self {
         self.parent_attempt = non_empty_key(key.as_ref());
         self
-    }
-
-    /// Stamp the plan shape the work ran under.
-    #[must_use]
-    pub fn with_shape(mut self, shape: PlanShape) -> Self {
-        self.shape = Some(shape.label());
-        self
-    }
-
-    /// Stamp a plan shape by its persisted label — the form a slot or a
-    /// ledger hands back. A label the grammar does not own stamps nothing,
-    /// so the column never carries a string [`PlanShape::from_label`] would
-    /// not read back.
-    #[must_use]
-    pub fn with_shape_label(mut self, label: impl AsRef<str>) -> Self {
-        if let Some(shape) = PlanShape::from_label(label.as_ref()) {
-            self.shape = Some(shape.label());
-        }
-        self
-    }
-
-    /// The plan shape of this record, when it carries a known label.
-    #[must_use]
-    pub fn shape_kind(&self) -> Option<PlanShape> {
-        self.shape.as_deref().and_then(PlanShape::from_label)
     }
 
     /// Stamp what settled a verify verdict — objective signal or model
@@ -694,27 +417,6 @@ impl RouteOutcomeRecord {
         self
     }
 
-    /// Fan-out width for a `decompose` decision; `None` clears it.
-    #[must_use]
-    pub fn with_decision_width(mut self, width: Option<u32>) -> Self {
-        self.decision_width = width;
-        self
-    }
-
-    /// Mark that a later run reworked the same route (the work needed a fix).
-    #[must_use]
-    pub fn with_reworked(mut self, reworked: bool) -> Self {
-        self.reworked = Some(reworked);
-        self
-    }
-
-    /// Mark that a human intervened on this decision.
-    #[must_use]
-    pub fn with_intervened(mut self, intervened: bool) -> Self {
-        self.intervened = Some(intervened);
-        self
-    }
-
     /// The decision kind this record judges. An explicit `decision` label wins;
     /// absent, a legacy `signal:"verdict"` record — every verdict written
     /// before the decision axis existed, 457 live records at re-verification —
@@ -736,15 +438,6 @@ impl RouteOutcomeRecord {
     #[must_use]
     pub fn with_signal(mut self, signal: impl Into<String>) -> Self {
         self.signal = Some(signal.into());
-        self
-    }
-
-    /// Attach the verification model that judged this record's `selected_model`
-    /// (the `(implementation, verifier)` pair, P1). Blank/whitespace is dropped
-    /// to `None` — same empty-filtering convention as `with_requested_model`.
-    #[must_use]
-    pub fn with_verifier_model(mut self, verifier_model: Option<String>) -> Self {
-        self.verifier_model = verifier_model.filter(|model| !model.trim().is_empty());
         self
     }
 
@@ -799,18 +492,6 @@ impl RouteOutcomeRecord {
     #[must_use]
     pub fn with_route_source(mut self, route_source: Option<String>) -> Self {
         self.route_source = route_source.filter(|value| !value.trim().is_empty());
-        self
-    }
-
-    #[must_use]
-    pub fn with_probe_confidence(mut self, probe_confidence: Option<String>) -> Self {
-        self.probe_confidence = probe_confidence.filter(|value| !value.trim().is_empty());
-        self
-    }
-
-    #[must_use]
-    pub fn with_signal_weight(mut self, signal_weight: Option<f32>) -> Self {
-        self.signal_weight = signal_weight;
         self
     }
 }
@@ -1008,10 +689,6 @@ pub struct DecisionOutcomeStat {
     /// Records excluded from the decisive pool (user-cancelled `stopped`, or an
     /// infra-class provider fault) — kept for the dashboard's denominator.
     pub nondecisive: usize,
-    /// Records marked `reworked` — the work landed but needed a follow-up fix.
-    pub reworked: usize,
-    /// Records a human `intervened` on.
-    pub intervened: usize,
 }
 
 impl DecisionOutcomeStat {
@@ -1036,9 +713,7 @@ impl DecisionOutcomeStat {
 #[must_use]
 pub fn summarize_decisions_by_kind(records: &[RouteOutcomeRecord]) -> Vec<DecisionOutcomeStat> {
     let mut by_kind: BTreeMap<String, DecisionOutcomeStat> = BTreeMap::new();
-    // A seat's sample is evidence a seat wrote about a model, not a decision
-    // the orchestration took: it is in no count here, admitted or not.
-    for record in records.iter().filter(|record| !record.is_seat_sample()) {
+    for record in records.iter().filter(|record| !record.is_comparison_sample()) {
         // An explicit label (even a foreign one) keeps its raw string; an
         // absent one takes the inferred kind (legacy verdict -> verify).
         let label = record
@@ -1056,12 +731,6 @@ pub fn summarize_decisions_by_kind(records: &[RouteOutcomeRecord]) -> Vec<Decisi
             Some(true) => stat.completed = stat.completed.saturating_add(1),
             Some(false) => stat.failed = stat.failed.saturating_add(1),
             None => stat.nondecisive = stat.nondecisive.saturating_add(1),
-        }
-        if record.reworked == Some(true) {
-            stat.reworked = stat.reworked.saturating_add(1);
-        }
-        if record.intervened == Some(true) {
-            stat.intervened = stat.intervened.saturating_add(1);
         }
     }
     let mut stats: Vec<DecisionOutcomeStat> = by_kind.into_values().collect();
@@ -1360,31 +1029,7 @@ pub fn read_route_outcomes(cwd: &Path) -> io::Result<Vec<RouteOutcomeRecord>> {
     read_route_outcomes_from_path(&route_outcome_log_path(cwd))
 }
 
-/// Read outcomes stamped in or after `first_second`, in their original order.
-///
-/// Turn receipts only need recent rows. Read the timestamp before decoding
-/// the rest of a historical row so those rows need no owned record.
-pub fn read_route_outcomes_since(
-    cwd: &Path,
-    first_second: u64,
-) -> io::Result<Vec<RouteOutcomeRecord>> {
-    read_route_outcomes_at_or_after(&route_outcome_log_path(cwd), Some(first_second))
-}
-
 pub(super) fn read_route_outcomes_from_path(path: &Path) -> io::Result<Vec<RouteOutcomeRecord>> {
-    read_route_outcomes_at_or_after(path, None)
-}
-
-fn read_route_outcomes_at_or_after(
-    path: &Path,
-    first_second: Option<u64>,
-) -> io::Result<Vec<RouteOutcomeRecord>> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct OutcomeTimestamp {
-        recorded_at: u64,
-    }
-
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -1393,14 +1038,7 @@ fn read_route_outcomes_at_or_after(
         .lines()
         .map_while(Result::ok)
         .filter(|line| !line.trim().is_empty())
-        .filter(|line| {
-            !first_second.is_some_and(|second| {
-                serde_json::from_str::<OutcomeTimestamp>(line)
-                    .is_ok_and(|stamp| stamp.recorded_at < second)
-            })
-        })
         .filter_map(|line| serde_json::from_str::<RouteOutcomeRecord>(&line).ok())
-        .filter(|record| first_second.is_none_or(|second| record.recorded_at >= second))
         .collect())
 }
 
@@ -1566,7 +1204,7 @@ pub(super) fn decisive_outcome(status: &str, provider_error_class: Option<&str>)
 /// restated verdict twice, and turned every wasted lane into a second win.
 ///
 /// The rule, one place for every learner (the per-route summary, the weighted
-/// hint, learned specialty, agent routing, complexity calibration):
+/// hint, agent routing, complexity calibration):
 /// - a `fold` never teaches: it is the accuracy report's wasted-spawn
 ///   accounting, and the lane's run already has its own receipt;
 /// - an attributed attempt (`run_id`) is ONE sample. A settled verdict about
@@ -1579,18 +1217,14 @@ pub(super) fn decisive_outcome(status: &str, provider_error_class: Option<&str>)
 /// - an unattributed record (every line before `run_id`, a main-turn
 ///   verdict) is its own sample, exactly as before.
 ///
-/// - a seat's sample ([`RouteOutcomeRecord::is_seat_sample`]) teaches only
-///   while its seat stands behind it ([`RouteOutcomeRecord::admitted`]): the
-///   row stays in the ledger whatever the seat does later, and the reader
-///   asks the seat's standing at the moment it reads — a seat switched off
-///   or fallen has no say, and one raised again has its same rows back
-///   under their own decay (t-6263).
+/// - an earlier release's comparison sample
+///   ([`RouteOutcomeRecord::is_comparison_sample`]) never teaches.
 ///
 /// The accuracy report reads the raw decisions instead — it counts what the
 /// orchestration DID, this counts what each attempt proved.
 pub(super) fn learning_sample_mask(records: &[RouteOutcomeRecord]) -> Vec<bool> {
     let teaches = |record: &RouteOutcomeRecord| {
-        !record.decision_kind().is_bookkeeping() && (!record.is_seat_sample() || record.admitted)
+        !record.decision_kind().is_bookkeeping() && !record.is_comparison_sample()
     };
     let mut speaker: HashMap<&str, usize> = HashMap::new();
     for (index, record) in records.iter().enumerate() {
@@ -1715,14 +1349,6 @@ fn settled_verdict(record: &RouteOutcomeRecord) -> Option<bool> {
 /// (routing behavior stays byte-identical); a later phase can switch the
 /// live call site to this function once that behavior change is explicitly
 /// signed off.
-///
-/// **Still unwired as of Phase 6** (`model_router::learned`): Phase 6 reuses
-/// this fn's underlying MACHINERY — `recency_weight` and `decisive_outcome`
-/// are shared, `pub(super)`, with the learned-specialty aggregator — but does
-/// NOT call `weighted_feedback_hint_for_route_key` itself, and does not flip
-/// `apply.rs`'s plain per-route-key feedback path onto it either. That
-/// remains a deliberately separate, deferred behavior-freeze decision until
-/// the sibling path is explicitly approved after soak.
 #[must_use]
 pub fn weighted_feedback_hint_for_route_key(
     records: &[RouteOutcomeRecord],
@@ -1763,7 +1389,7 @@ pub fn weighted_feedback_hint_for_route_key(
 /// after `now`, e.g. a fixed test `now` or minor clock skew — that reads as
 /// "fresh", weight 1.0, never > 1.0 or negative).
 #[allow(clippy::cast_precision_loss)]
-pub(super) fn recency_weight(recorded_at: u64, now: u64) -> f64 {
+fn recency_weight(recorded_at: u64, now: u64) -> f64 {
     let age_seconds = now.saturating_sub(recorded_at);
     let age_days = age_seconds as f64 / 86_400.0;
     0.5_f64.powf(age_days / FEEDBACK_HALF_LIFE_DAYS)
@@ -2042,41 +1668,6 @@ pub(crate) mod tests {
         // the newest `OUTCOME_BUCKET_RETENTION` survive in append order.
         assert_eq!(records[0].output_tokens, extra as u64);
         assert!(!serde_json::to_string(&records[0]).expect("json").contains("prompt"));
-    }
-
-    #[test]
-    fn recent_outcomes_match_filtering_the_full_ledger_in_append_order() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let path = root.path().join("route-outcomes.jsonl");
-        let record = |second| {
-            let mut row = RouteOutcomeRecord::new("turn", "work", "model-a", OUTCOME_COMPLETED)
-                .with_attempt_key("session-1@3");
-            row.recorded_at = second;
-            serde_json::to_string(&row).expect("serialize outcome")
-        };
-        let cutoff = 1_000;
-        // A row can arrive out of timestamp order. An old attempt key can
-        // also be reused by a row written in the second the turn began.
-        let rows = [
-            record(1_001),
-            record(999),
-            r#"{"recordedAt":1002,"status":false}"#.into(),
-            record(1_000),
-        ];
-        fs::write(&path, rows.join("\r\n")).expect("write outcomes");
-
-        let expected: Vec<_> = read_route_outcomes_from_path(&path)
-            .expect("read full ledger")
-            .into_iter()
-            .filter(|row| row.recorded_at >= cutoff)
-            .collect();
-        let recent =
-            read_route_outcomes_at_or_after(&path, Some(cutoff)).expect("read recent outcomes");
-        assert_eq!(recent, expected);
-        assert_eq!(
-            recent.iter().map(|row| row.recorded_at).collect::<Vec<_>>(),
-            [1_001, 1_000]
-        );
     }
 
     #[test]
@@ -2386,8 +1977,7 @@ pub(crate) mod tests {
             .with_risk(Some("low".to_string()))
             .with_effort_level(Some("ultra".to_string()))
             .with_duration_ms(Some(12_345))
-            .with_route_source(Some("auto".to_string()))
-            .with_signal_weight(Some(1.5));
+            .with_route_source(Some("auto".to_string()));
 
         let json = serde_json::to_string(&record).expect("serialize");
         assert!(json.contains("\"role\":\"analysis\""));
@@ -2396,45 +1986,14 @@ pub(crate) mod tests {
         assert!(json.contains("\"effortLevel\":\"ultra\""));
         assert!(json.contains("\"durationMs\":12345"));
         assert!(json.contains("\"routeSource\":\"auto\""));
-        assert!(json.contains("\"signalWeight\":1.5"));
 
         let round_tripped: RouteOutcomeRecord = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(round_tripped, record);
     }
 
-    /// P1 pair-attribution: a verdict record carrying `verifier_model`
-    /// serializes as `verifierModel` and round-trips; a record WITHOUT one
-    /// omits the key entirely (so pre-v2 readers and run outcomes stay
-    /// byte-identical), and a line lacking the key deserializes to `None`.
-    #[test]
-    fn verifier_model_round_trips_and_is_omitted_when_absent() {
-        let paired = RouteOutcomeRecord::new("main", "turn", "claude-opus-4-8", "completed")
-            .with_signal("verdict")
-            .with_signal_weight(Some(1.0))
-            .with_verifier_model(Some("gpt-5.6-sol".to_string()));
-        let json = serde_json::to_string(&paired).expect("serialize");
-        assert!(json.contains("\"verifierModel\":\"gpt-5.6-sol\""), "{json}");
-        let round_tripped: RouteOutcomeRecord = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(round_tripped, paired);
-        assert_eq!(round_tripped.verifier_model.as_deref(), Some("gpt-5.6-sol"));
-
-        // No verifier: the key must not appear at all (Option::is_none skip).
-        let unpaired = RouteOutcomeRecord::new("subagent", "Explore", "gpt-5.6-sol", "completed");
-        let json = serde_json::to_string(&unpaired).expect("serialize");
-        assert!(!json.contains("verifierModel"), "absent verifier must omit the key: {json}");
-
-        // A pre-v2/no-verifier line deserializes with `None`, and blank input
-        // is filtered to `None` by the builder.
-        let parsed: RouteOutcomeRecord = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(parsed.verifier_model, None);
-        let blanked = RouteOutcomeRecord::new("main", "turn", "m", "completed")
-            .with_verifier_model(Some("   ".to_string()));
-        assert_eq!(blanked.verifier_model, None);
-    }
-
     /// Backward-compat: 10 REAL lines captured from a live
     /// `route-outcomes.jsonl` (pre-v2 schema — no `role`/`complexity`/`risk`/
-    /// `effortLevel`/`durationMs`/`routeSource`/`signalWeight` fields at all).
+    /// `effortLevel`/`durationMs`/`routeSource` fields at all).
     /// Every v2 field must deserialize to `None` and every line must parse —
     /// the store must never need a migration to accept the schema change.
     /// This is a fixed string fixture (NOT a read of the live file at test
@@ -2466,24 +2025,13 @@ pub(crate) mod tests {
             assert_eq!(record.effort_level, None);
             assert_eq!(record.duration_ms, None);
             assert_eq!(record.route_source, None);
-            assert_eq!(record.signal_weight, None);
-            assert_eq!(record.verifier_model, None);
             assert_eq!(record.decision, None);
-            assert_eq!(record.decision_width, None);
-            assert_eq!(record.reworked, None);
-            assert_eq!(record.intervened, None);
             assert_eq!(record.verdict_basis, None);
             assert_eq!(record.verdict_subject, None);
             assert_eq!(record.run_id, None, "a legacy line names no attempt");
             assert_eq!(
                 record.parent_attempt, None,
                 "a legacy line names no attempt it served"
-            );
-            assert_eq!(record.shape, None, "a legacy line names no plan shape");
-            assert_eq!(
-                record.shape_kind(),
-                None,
-                "an absent label is not a shape — never `solo` by default"
             );
         }
         // Sanity: the fixture still carries the real field values through the
@@ -2504,14 +2052,17 @@ pub(crate) mod tests {
         // forever.
         let written = RouteOutcomeRecord::new("subagent", "x", "m", OUTCOME_COMPLETED)
             .with_attempt_key("agent-1#2")
-            .with_parent_attempt("session-3@8")
-            .with_shape(PlanShape::Parallel { width: 4 });
+            .with_parent_attempt("session-3@8");
         let line = serde_json::to_string(&written).expect("serialize");
         let read: RouteOutcomeRecord =
             serde_json::from_str(&line).expect("a fresh record round-trips");
         assert_eq!(read.run_id.as_deref(), Some("agent-1#2"));
         assert_eq!(read.parent_attempt.as_deref(), Some("session-3@8"));
-        assert_eq!(read.shape_kind(), Some(PlanShape::Parallel { width: 4 }));
+        // A row written while a row still named the shape its work was laid
+        // out in is read as it was, without it.
+        let shaped = line.replacen('{', r#"{"shape":"host-prelude:3","#, 1);
+        let old: RouteOutcomeRecord = serde_json::from_str(&shaped).expect("a row with a shape still parses");
+        assert_eq!(old, read);
         let bare = serde_json::to_string(&RouteOutcomeRecord::new(
             "subagent",
             "x",
@@ -2545,45 +2096,8 @@ pub(crate) mod tests {
         assert_eq!(bookkeeping, vec![DecisionKind::Fold, DecisionKind::Classify]);
     }
 
-    #[test]
-    fn route_tax_calls_round_trip_through_one_table() {
-        assert_eq!(RouteTaxCall::ALL.len(), 3);
-        for call in RouteTaxCall::ALL {
-            assert_eq!(RouteTaxCall::from_label(call.as_str()), Some(call));
-        }
-        assert_eq!(RouteTaxCall::from_label("no-such-call"), None);
-    }
-
-    /// The tax row is filed away from every work route: one route key of its
-    /// own, the Classify decision, and the call as its target. A writer that
-    /// had to spell any of those itself would be the second place they live.
-    #[test]
-    fn a_route_tax_row_is_filed_under_its_own_key_and_decision() {
-        let record = RouteOutcomeRecord::route_tax(
-            RouteTaxCall::Probe,
-            "fast-model",
-            OUTCOME_COMPLETED,
-        )
-        .with_attempt_key("session-9@4")
-        .with_duration_ms(Some(870))
-        .with_output_tokens(140);
-
-        assert_eq!(record.route_key, ROUTE_TAX_ROUTE_KEY);
-        assert_eq!(record.target, RouteTaxCall::Probe.as_str());
-        assert_eq!(record.decision_kind(), DecisionKind::Classify);
-        assert!(record.decision_kind().is_bookkeeping());
-        assert_eq!(record.run_id.as_deref(), Some("session-9@4"));
-        assert_eq!(record.duration_ms, Some(870));
-        assert_eq!(record.output_tokens, 140);
-        // The tax says nothing about a work route, so it carries no route
-        // provenance to be mistaken for one.
-        assert_eq!(record.role, None);
-        assert_eq!(record.complexity, None);
-        assert_eq!(record.route_source, None);
-    }
-
-    /// The timed-out probe is `stopped`, not `failed`: a wall cut it off, and
-    /// nothing was learned about the answer it would have given.
+    /// Work a wall cut off is `stopped`, not `failed`: nothing was learned
+    /// about the answer it would have given.
     #[test]
     fn the_three_terminal_statuses_are_named_once() {
         for status in [OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED] {
@@ -2609,47 +2123,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn plan_shape_labels_round_trip_through_one_grammar() {
-        let shapes = [
-            PlanShape::Solo,
-            PlanShape::HostPrelude { width: 4 },
-            PlanShape::Delegate,
-            PlanShape::Parallel { width: 2 },
-        ];
-        for shape in shapes {
-            assert_eq!(PlanShape::from_label(&shape.label()), Some(shape), "{shape:?}");
-        }
-        assert_eq!(PlanShape::Solo.label(), "solo");
-        assert_eq!(PlanShape::HostPrelude { width: 4 }.label(), "host-prelude:4");
-        assert_eq!(PlanShape::Parallel { width: 2 }.lanes(), 2);
-        assert_eq!(PlanShape::Delegate.lanes(), 1);
-        // A lane shape needs a width of at least one; a solo shape takes none.
-        assert_eq!(PlanShape::from_label("parallel"), None);
-        assert_eq!(PlanShape::from_label("parallel:0"), None);
-        assert_eq!(PlanShape::from_label("parallel:x"), None);
-        assert_eq!(PlanShape::from_label("solo:2"), None);
-        assert_eq!(PlanShape::from_label("no-such-shape"), None);
-    }
-
-    #[test]
     fn attempt_and_parent_keys_are_stored_verbatim_and_never_empty() {
         let record = RouteOutcomeRecord::new("main", "turn", "m", "completed")
             .with_attempt_key("  session-1@7 ")
-            .with_parent_attempt("agent-9#2")
-            .with_shape(PlanShape::HostPrelude { width: 3 });
+            .with_parent_attempt("agent-9#2");
         assert_eq!(record.run_id.as_deref(), Some("session-1@7"));
         assert_eq!(record.parent_attempt.as_deref(), Some("agent-9#2"));
-        assert_eq!(record.shape_kind(), Some(PlanShape::HostPrelude { width: 3 }));
 
         let blank = RouteOutcomeRecord::new("main", "turn", "m", "completed")
             .with_attempt_key("   ")
-            .with_parent_attempt("")
-            .with_shape_label("no-such-shape");
+            .with_parent_attempt("");
         assert_eq!(blank.run_id, None);
         assert_eq!(blank.parent_attempt, None);
-        assert_eq!(blank.shape_kind(), None, "an unknown label stamps nothing");
-        let by_label = RouteOutcomeRecord::new("main", "turn", "m", "completed").with_shape_label("parallel:3");
-        assert_eq!(by_label.shape_kind(), Some(PlanShape::Parallel { width: 3 }));
 
         // The spawn grammar and the spelled-out key meet on equality.
         let spawn = RouteOutcomeRecord::new("subagent", "Explore", "m", "completed")
@@ -2659,7 +2144,6 @@ pub(crate) mod tests {
         // Absent fields serialize to nothing, so old readers see old lines.
         let line = serde_json::to_string(&blank).expect("serialize");
         assert!(!line.contains("parentAttempt") && !line.contains("parent_attempt"));
-        assert!(!line.contains("shape"));
     }
 
     #[test]
@@ -2704,18 +2188,16 @@ pub(crate) mod tests {
                     .with_decision(DecisionKind::Verify),
             );
         }
-        // decompose: 4 completed, 1 failed (rate 0.8), width carried
+        // decompose: 4 completed, 1 failed (rate 0.8)
         for _ in 0..4 {
             records.push(
                 RouteOutcomeRecord::new("host", "fanout", "m", "completed")
-                    .with_decision(DecisionKind::Decompose)
-                    .with_decision_width(Some(4)),
+                    .with_decision(DecisionKind::Decompose),
             );
         }
         records.push(
             RouteOutcomeRecord::new("host", "fanout", "m", "failed")
-                .with_decision(DecisionKind::Decompose)
-                .with_decision_width(Some(4)),
+                .with_decision(DecisionKind::Decompose),
         );
         // agent: 3 completed (rate 1.0)
         for _ in 0..3 {
@@ -2724,11 +2206,10 @@ pub(crate) mod tests {
                     .with_decision(DecisionKind::Agent),
             );
         }
-        // fold: 2 completed (rate 1.0), one marked reworked
+        // fold: 2 completed (rate 1.0)
         records.push(
             RouteOutcomeRecord::new("host", "fold", "m", "completed")
-                .with_decision(DecisionKind::Fold)
-                .with_reworked(true),
+                .with_decision(DecisionKind::Fold),
         );
         records.push(
             RouteOutcomeRecord::new("host", "fold", "m", "completed")
@@ -2750,9 +2231,6 @@ pub(crate) mod tests {
         assert_eq!(verify.failed, 6);
         assert_eq!(verify.nondecisive, 1, "the stopped verify is excluded from decisive");
         assert!((verify.success_rate().unwrap() - 0.25).abs() < 1e-9);
-
-        let fold = stats.iter().find(|stat| stat.decision == "fold").unwrap();
-        assert_eq!(fold.reworked, 1);
 
         let weakest = weakest_decision_kind(&stats, 2).unwrap();
         assert_eq!(
@@ -2795,28 +2273,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decision_fields_round_trip_and_omit_when_absent() {
+    fn the_decision_round_trips_and_is_omitted_when_absent() {
         let stamped = RouteOutcomeRecord::new("host", "fanout", "m", "completed")
-            .with_decision(DecisionKind::Decompose)
-            .with_decision_width(Some(4))
-            .with_reworked(true)
-            .with_intervened(true);
+            .with_decision(DecisionKind::Decompose);
         let json = serde_json::to_string(&stamped).expect("serialize");
         assert!(json.contains("\"decision\":\"decompose\""), "{json}");
-        assert!(json.contains("\"decisionWidth\":4"), "{json}");
-        assert!(json.contains("\"reworked\":true"), "{json}");
-        assert!(json.contains("\"intervened\":true"), "{json}");
         let round_tripped: RouteOutcomeRecord = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(round_tripped, stamped);
         assert_eq!(round_tripped.decision_kind(), DecisionKind::Decompose);
 
-        // A record with no decision axis omits every new key (pre-P1 readers
-        // and run outcomes stay byte-identical).
+        // A record with no decision axis omits the key (pre-P1 readers and run
+        // outcomes stay byte-identical).
         let plain = RouteOutcomeRecord::new("subagent", "Plan", "m", "completed");
         let json = serde_json::to_string(&plain).expect("serialize");
-        for key in ["decision", "decisionWidth", "reworked", "intervened"] {
-            assert!(!json.contains(key), "absent {key} must be omitted: {json}");
-        }
+        assert!(!json.contains("decision"), "an absent decision must be omitted: {json}");
     }
 
     // --- P2 verify metrics + verdict basis ----------------------------------
@@ -2827,8 +2297,6 @@ pub(crate) mod tests {
         for basis in VerdictBasis::ALL {
             assert_eq!(VerdictBasis::from_label(basis.as_str()), Some(basis));
         }
-        assert_eq!(resolve_verdict_basis(true), VerdictBasis::Objective);
-        assert_eq!(resolve_verdict_basis(false), VerdictBasis::Model);
 
         let stamped = RouteOutcomeRecord::new("main", "turn", "m", "completed")
             .with_decision(DecisionKind::Verify)
@@ -3251,49 +2719,23 @@ pub(crate) mod tests {
         assert_eq!(rows[1].selected_model, "planned-model", "historical receipts are immutable");
     }
 
-    /// 자리 표본은 그 자리가 읽는 순간 인정할 때만 가르친다(t-6263): 인정 없는 표본은 어떤 학습기에도 없고, 인정하면
-    /// 제 감쇠 그대로 한 표본이다. 인정은 읽을 때의 것이라 파일에는 적히지도 읽히지도 않고, 오케스트레이션의 결정 수에는
-    /// 인정 여부와 상관없이 들지 않는다. 같은 낱말의 세금 행은 표본이 아니다.
+    /// A row an earlier release wrote about a model it only compared is read
+    /// whole — the fields that left with it are skipped — and then counts
+    /// nowhere: no learner takes it and it is no decision.
     #[test]
-    fn a_seat_sample_teaches_only_while_its_seat_admits_it_and_is_never_a_decision() {
-        let now = 2_000_000_000;
-        let sample = |n: usize| {
-            let mut record = RouteOutcomeRecord::new("subagent", SEAT_SAMPLE_SOURCE, "model-new", "completed")
-                .with_decision(DecisionKind::Model)
-                .with_role(Some("coding".to_string()))
-                .with_route_source(Some(SEAT_SAMPLE_SOURCE.to_string()))
-                .with_signal("verdict")
-                .with_signal_weight(Some(1.0))
-                .with_attempt_key(format!("agent-{n}#1~{SEAT_SAMPLE_SOURCE}"));
-            record.recorded_at = now;
-            record
-        };
-        let peer = RouteOutcomeRecord::new("subagent", "general-purpose", "model-old", "completed")
-            .with_role(Some("coding".to_string()))
-            .with_attempt_key("peer#1");
-        let mut rows: Vec<RouteOutcomeRecord> = (0..4).map(sample).collect();
-        rows.push(peer);
-        assert!(rows[0].is_seat_sample());
-        let learned = |rows: &[RouteOutcomeRecord]| -> Vec<String> {
-            learning_samples(rows).map(|record| record.selected_model.clone()).collect()
-        };
-        assert_eq!(learned(&rows), ["model-old"], "a sample no reader admitted teaches nothing");
-        for row in &mut rows[..4] {
-            row.admitted = true;
-        }
-        assert_eq!(learned(&rows).len(), 5, "admitted, each is one sample beside the peer");
+    fn an_earlier_releases_comparison_sample_is_read_and_counts_nowhere() {
+        let old: RouteOutcomeRecord = serde_json::from_value(serde_json::json!({
+            "recordedAt": 2_000_000_000, "routeKey": "subagent:challenger", "targetKind": "subagent",
+            "target": "challenger", "selectedModel": "model-new", "status": "completed", "role": "coding",
+            "routeSource": "challenger", "signal": "verdict", "decision": "model", "runId": "agent-1#1~challenger",
+            "source": "a-git-tree",
+        }))
+        .expect("an old row");
+        let peer = RouteOutcomeRecord::new("subagent", "general-purpose", "model-old", "completed").with_attempt_key("peer#1");
+        let rows = [old, peer];
+        let learned: Vec<_> = learning_samples(&rows).map(|record| record.selected_model.clone()).collect();
+        assert_eq!(learned, ["model-old"]);
         let decisions: usize = summarize_decisions_by_kind(&rows).iter().map(|stat| stat.total).sum();
-        assert_eq!(decisions, 1, "a seat's sample is no decision the orchestration took, admitted or not");
-
-        let line = serde_json::to_string(&rows[0]).expect("json");
-        assert!(!line.contains("admitted"), "admission is the reader's, never the file's: {line}");
-        let back: RouteOutcomeRecord = serde_json::from_str(&line).expect("parse");
-        assert!(!back.admitted, "and a row read back is unadmitted until a reader says so");
-
-        let tax = RouteOutcomeRecord::route_tax(RouteTaxCall::Challenger, "model-new", "completed")
-            .with_route_source(Some(SEAT_SAMPLE_SOURCE.to_string()));
-        assert!(!tax.is_seat_sample(), "the arm's tax is bookkeeping, not a sample");
-        let sourced = RouteOutcomeRecord::new("subagent", "x", "m", "completed").with_source(Some("  ".to_string()));
-        assert_eq!(sourced.source, None, "a blank source names nothing");
+        assert_eq!(decisions, 1);
     }
 }

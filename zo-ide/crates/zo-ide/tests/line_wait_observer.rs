@@ -186,6 +186,17 @@ impl Drop for Fixture {
     }
 }
 
+/// Every round of `round` side by side, each on a line of its own: a round is
+/// mostly a wait for the line's next look.
+fn each_round(round: impl Fn(&Fixture, u32) + Sync) {
+    std::thread::scope(|scope| {
+        for number in 0..ROUNDS {
+            let round = &round;
+            scope.spawn(move || round(&Fixture::new(), number));
+        }
+    });
+}
+
 /// The process `zo line add` started for job `id`: the one `zo line wait <id>`
 /// of this binary standing before a test starts its own.
 fn waiter_of(id: &str) -> u32 {
@@ -257,25 +268,24 @@ fn exit_of(child: &mut Child) -> i32 {
 /// and the turn comes when the paused line is let go.
 #[test]
 fn a_wait_beside_the_waiter_add_started_never_runs_the_job() {
-    let fixture = Fixture::new();
-    for round in 0..ROUNDS {
+    each_round(|fixture, round| {
         fixture.act(&["pause"]);
-        let ran = format!("ran-{round}");
-        let job = fixture.add(&format!("o-{round}"), WHO_RAN, &ran);
+        let ran = "ran";
+        let job = fixture.add("o", WHO_RAN, ran);
         let waiter = waiter_of(&job);
         std::thread::sleep(LOOK * round / ROUNDS);
         let mut observer = fixture.wait(&job);
         std::thread::sleep(SETTLE);
         fixture.act(&["resume"]);
         let code = exit_of(&mut observer);
-        let runs = fixture.who_ran(&ran);
+        let runs = fixture.who_ran(ran);
         assert_eq!(runs.len(), 1, "round {round}: the job ran once: {runs:?}");
         let [runner, ..] = runs[0];
         assert_ne!(runner, observer.id(), "round {round}: 관찰자가 러너가 됨 — the pane's `zo line wait` ran the job");
         assert_eq!(runner, waiter, "round {round}: the waiter `zo line add` started ran the job");
         assert_eq!(fixture.job(&job).pid, Some(runner), "round {round}: the record names its runner");
         assert_eq!(code, 0, "round {round}: the wait exits with the job's code");
-    }
+    });
 }
 
 /// Red → green 3 (t-118403, as the coordinator decided on 11-20): when the
@@ -396,31 +406,22 @@ fn zo_line_run_still_runs_its_job_in_its_own_terminal() {
     let job = fixture.job(&id_of(&String::from_utf8_lossy(&output.stderr)));
     assert_eq!((job.state, job.rc, job.pid), (JobState::Failed, Some(4), Some(pid)));
 
-    for round in 0..ROUNDS {
+    each_round(|fixture, round| {
         fixture.act(&["pause"]);
-        let owner = format!("h-{round}");
-        let ran = format!("ran-{owner}");
-        let mut run = fixture
-            .zo(&["line", "run", "--owner", &owner, "--cap", CAP, "--", "sh", "-c", WHO_RAN, &ran])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("zo line run");
-        let mut said = BufReader::new(run.stderr.take().expect("its stderr"));
-        let mut first_line = String::new();
-        said.read_line(&mut first_line).expect("its first line");
+        let ran = "ran";
+        let (mut run, said, id) = fixture.run("h", WHO_RAN, ran);
         std::thread::sleep(LOOK * round / ROUNDS);
-        let mut observer = fixture.wait(&id_of(&first_line));
+        let mut observer = fixture.wait(&id);
         std::thread::sleep(SETTLE);
         fixture.act(&["resume"]);
         let (code, watched) = (exit_of(&mut run), exit_of(&mut observer));
         drop(said);
-        let runs = fixture.who_ran(&ran);
+        let runs = fixture.who_ran(ran);
         assert_eq!(runs.len(), 1, "round {round}: the job ran once: {runs:?}");
         assert_ne!(runs[0][0], observer.id(), "round {round}: 관찰자가 러너가 됨 — the pane's `zo line wait` took `zo line run`'s job");
         assert_eq!(runs[0][0], run.id(), "round {round}: `zo line run` ran its own job");
         assert_eq!((code, watched), (0, 0), "round {round}: both exit with the job's code");
-    }
+    });
 }
 
 /// Red → green (t-170263, I-line-run-orphan-holds-the-turn-1): a `zo line run`

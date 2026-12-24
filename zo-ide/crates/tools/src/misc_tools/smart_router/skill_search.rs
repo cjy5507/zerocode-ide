@@ -27,13 +27,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use api::{
     SystemOneCall, SystemOneClient, SystemOneFailure, SystemOneRequest, SYSTEMONE_MODEL,
 };
+use core_types::tool_names::{carried_call, CAPABILITY_INVOKE};
 use runtime::skill_rank::{
-    lexical_rank, rank, skill_candidates, skill_questions, skill_shards, skill_state,
+    lexical_rank, normalise_skill_name, rank, skill_candidates, skill_questions, skill_shards, skill_state,
     validate_skills, narrow_questions, narrow_state, read_narrow, read_wide,
     suggestion_note, wide_questions, wide_state, SkillCandidate, SkillDetail,
     SkillReading, SkillSuggestionSeat, SKILL_RUBRIC_VERSION,
@@ -41,13 +42,16 @@ use runtime::skill_rank::{
 use runtime::{ContentBlock, ConversationMessage, MessageRole, SkillIndexEntry};
 use serde::{Deserialize, Serialize};
 use zerocode_core::jev::door::Refused;
-use zerocode_core::jev::{JevMode, JevUse, ROUTE_USE_APPLIED, ROUTE_USE_FALLBACK, SKILLS, SKILL_SUGGESTION};
+use zerocode_core::jev::{
+    task_fingerprint, JevMode, JevUse, ROUTE_USE_APPLIED, ROUTE_USE_FALLBACK, SKILLS, SKILL_SUGGESTION,
+};
 
-use super::jev_gate::{self, JevDoor};
-use super::probe_exec::{remember_bounded, task_fingerprint};
+use super::jev_gate::{self, remember_bounded, JevDoor};
 use super::seat_mode::{self, FAIL_SETTINGS_UNAVAILABLE};
 use super::settings::{skill_search_mode_from, skill_suggestion_mode_from};
-use super::shadow_ledger::{append_shadow_row, judge_seat_ledger, shadow_ledger_path, SHADOW_LEDGER_MAX_BYTES};
+use super::shadow_ledger::{
+    append_shadow_row, judge_seat_ledger, now_ms, shadow_ledger_path, unix_millis, SHADOW_LEDGER_MAX_BYTES,
+};
 
 /// The skill search's ledger file — the Jev use table's name for this seat.
 pub const SKILL_SEARCH_FILE: &str = SKILLS.ledger;
@@ -253,14 +257,8 @@ impl SkillRequestName {
 /// lands. Merely reading a standing cannot create the transition it needs.
 fn record_row(seat: &JevUse, ledger: &Path, row: &impl Serialize) {
     if append_shadow_row(ledger, row, SHADOW_LEDGER_MAX_BYTES).is_ok() {
-        let _ = judge_seat_ledger(seat, ledger, super::decision_shadow::now_ms());
+        let _ = judge_seat_ledger(seat, ledger, now_ms());
     }
-}
-
-fn unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl SkillSearchRow {
@@ -458,13 +456,32 @@ fn last_answer() -> &'static Mutex<AnswerBook> {
     ANSWERED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// A project as both books of this seat name it. One spelling for all: the
+/// turn's end closes the project's entries under it, and an entry noted under
+/// another would be left for a later turn.
+fn book_key(cwd: &Path) -> PathBuf {
+    cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf())
+}
+
 /// Remember what a search handed back, and which request it was, so a load
 /// that follows can be read as agreeing with it or not — and its label can
 /// name the request it grades.
 pub fn note_search_answer(cwd: &Path, named: &[String], baseline: &[String], wanted: usize, request: SkillRequestName) {
     if let Ok(mut answered) = last_answer().lock() {
         let [named, baseline] = [named, baseline].map(|names| names.iter().take(wanted).cloned().collect());
-        answered.insert(cwd.to_path_buf(), (named, baseline, request));
+        answered.insert(book_key(cwd), (named, baseline, request));
+    }
+}
+
+/// Remember the first skill the open turn loaded: what the suggestion it
+/// began with is graded on.
+pub(crate) fn note_turn_load(cwd: &Path, loaded: &str) {
+    if let Ok(mut pending) = turn_pending().lock() {
+        if let Some(turn) = pending.get_mut(&book_key(cwd)) {
+            if turn.loaded.is_none() {
+                turn.loaded = Some(loaded.to_string());
+            }
+        }
     }
 }
 
@@ -480,18 +497,11 @@ pub fn note_search_answer(cwd: &Path, named: &[String], baseline: &[String], wan
 /// process: a load nobody asked a question before is not a judgment anyone
 /// agreed or disagreed with.
 pub fn note_loaded_skill(cwd: &Path, loaded: &str) {
-    let canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    if let Ok(mut pending) = turn_pending().lock() {
-        if let Some(turn) = pending.get_mut(&canonical) {
-            if turn.loaded.is_none() {
-                turn.loaded = Some(loaded.to_string());
-            }
-        }
-    }
+    note_turn_load(cwd, loaded);
     let Some((named, baseline, request)) = last_answer()
         .lock()
         .ok()
-        .and_then(|mut answered| answered.remove(cwd))
+        .and_then(|mut answered| answered.remove(&book_key(cwd)))
     else {
         return;
     };
@@ -536,7 +546,7 @@ pub struct SkillSuggestionJudge {
 impl SkillSuggestionJudge {
     #[must_use]
     pub fn at(cwd: &Path) -> Self {
-        Self { cwd: cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()), session: Arc::new(Mutex::new(None)) }
+        Self { cwd: book_key(cwd), session: Arc::new(Mutex::new(None)) }
     }
 
     #[must_use]
@@ -663,16 +673,11 @@ fn skill_used_after_load(turn: &[ConversationMessage], loaded: &str) -> Option<b
     for message in turn {
         for block in &message.blocks {
             match block {
-                ContentBlock::ToolUse { id, name, input } if load_id.is_none()
-                    && skill_call_loaded(name, input, loaded) =>
-                {
-                    load_id = Some(id);
-                }
-                ContentBlock::ToolUse { name, .. } if load_id.is_some()
-                    && !matches!(name.as_str(), "Skill" | "skill_load" | "skill_search") =>
-                {
-                    return Some(true);
-                }
+                ContentBlock::ToolUse { id, name, input } => match skill_call_loaded(name, input, loaded) {
+                    Some(true) if load_id.is_none() => load_id = Some(id),
+                    None if load_id.is_some() => return Some(true),
+                    _ => {}
+                },
                 ContentBlock::ToolResult { tool_use_id, output, .. }
                     if load_id == Some(tool_use_id.as_str()) =>
                 {
@@ -691,19 +696,30 @@ fn skill_used_after_load(turn: &[ConversationMessage], loaded: &str) -> Option<b
     load_id.map(|_| false)
 }
 
-fn skill_call_loaded(name: &str, input: &str, loaded: &str) -> bool {
-    if name == "skill_search" {
-        return true;
+/// Whether a stored call loaded the skill the catalog calls `loaded`; `None`
+/// for a call that loads no skill at all. A transcript keeps a call as the
+/// model sent it, so a `skill_load` stands there inside the wrapper that
+/// carried it.
+fn skill_call_loaded(name: &str, input: &str, loaded: &str) -> Option<bool> {
+    let read = || serde_json::from_str::<serde_json::Value>(input).unwrap_or_default();
+    let (name, input) = match name {
+        CAPABILITY_INVOKE => carried_call(&read()).ok()?,
+        "Skill" | "skill_load" | "skill_search" => (name.to_string(), read()),
+        _ => return None,
+    };
+    match name.as_str() {
+        "skill_search" => Some(true),
+        "Skill" | "skill_load" => {
+            let wanted = normalise_skill_name(loaded);
+            let several = input.get("names").and_then(serde_json::Value::as_array).into_iter().flatten();
+            Some(input.get("skill").or_else(|| input.get("name")).into_iter().chain(several)
+                .filter_map(serde_json::Value::as_str)
+                // A range of a skill (`computer-use#L476-L1070`) loads it too (t-116290).
+                .map(|skill| runtime::SkillRange::split(skill).map_or(skill, |(name, _)| name))
+                .any(|asked| normalise_skill_name(asked) == wanted))
+        }
+        _ => None,
     }
-    if !matches!(name, "Skill" | "skill_load") {
-        return false;
-    }
-    serde_json::from_str::<serde_json::Value>(input).ok().is_some_and(|value| {
-        value.get("skill").or_else(|| value.get("name"))
-            .and_then(serde_json::Value::as_str)
-            // A range of a skill (`computer-use#L476-L1070`) loads it too (t-116290).
-            .map(|skill| runtime::SkillRange::split(skill).map_or(skill, |(name, _)| name)) == Some(loaded)
-    })
 }
 
 fn skill_quote_lines(output: &str) -> Vec<String> {
@@ -758,7 +774,7 @@ async fn suggest_at(cwd: PathBuf, task: String, session: Option<String>) -> Opti
     }
     let mode = asking_mode(&cwd, &SKILL_SUGGESTION)?;
     let acting = mode.applies_with(runtime::jev_seat_applies(&cwd, &SKILL_SUGGESTION));
-    let skills = runtime::discover_skills(&cwd);
+    let skills = runtime::discover_all_skills(&cwd);
     let candidates = skill_candidates(&skills);
     if candidates.is_empty() {
         return acting.then(|| suggestion_note(None));
