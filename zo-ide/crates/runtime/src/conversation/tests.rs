@@ -10041,6 +10041,46 @@ fn appends_post_tool_hook_feedback_to_tool_result() {
     );
 }
 
+/// A provider that refuses the connection has answered: the network is there,
+/// so the turn asks it once more and then ends with the error, instead of
+/// waiting for the network to return and asking again without an end.
+#[tokio::test]
+async fn a_provider_that_refuses_the_connection_ends_the_turn() {
+    /// Refused twice; whoever asks again is answered.
+    struct Refused {
+        port: u16,
+        asked: Arc<AtomicUsize>,
+    }
+    impl ApiClient for Refused {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            if self.asked.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(RuntimeError::new(format!(
+                    "http error: error sending request for url (http://127.0.0.1:{}/v1/chat/completions)",
+                    self.port
+                )));
+            }
+            Ok(vec![AssistantEvent::TextDelta("done".into()), AssistantEvent::MessageStop])
+        }
+    }
+
+    // The listener is dropped here, so its port refuses.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        Refused { port, asked: Arc::clone(&asked) },
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    let (tx, _rx) = tokio::sync::mpsc::channel(256);
+    let ended = runtime
+        .run_turn_streaming_with_images("hello", Vec::new(), tx, Arc::new(AllowAsyncPrompterForOverflow))
+        .await;
+    assert!(ended.is_err(), "the turn ends with the provider's error");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
 /// A hook that fails after every call of a tool is told of once, and again when
 /// its words changed or it worked in between.
 #[cfg(unix)]

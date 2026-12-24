@@ -1239,6 +1239,9 @@ where
         // abort→re-issue→abort spin impossible no matter how fast the user
         // types.
         let mut steering_reissued = false;
+        // The last request failed on the way to a host the network reaches, and
+        // was asked again for it. Cleared by the next answer.
+        let mut asked_reached_host_again = false;
         // What the recall seat has heard of this turn (t-6264): where the
         // messages it has not seen begin, and whether the request that
         // carried the last recall was answered since. Told at each request's
@@ -2005,7 +2008,10 @@ where
                     (self.api_client.stream(request), true)
                 };
             let events_for_build: Vec<AssistantEvent> = match provider_result {
-                Ok(events) => events,
+                Ok(events) => {
+                    asked_reached_host_again = false;
+                    events
+                }
                 Err(error) => {
                     if !self.hook_abort_signal.is_aborted() {
                         if error.provider_error_class()
@@ -2124,19 +2130,28 @@ where
                         // as long as a person would wait ("인터넷이 끊겨도
                         // 연결되면 자동으로 이어가야함", 2026-09-02). The
                         // answer that was cut off restarts; nothing of it
-                        // ran, so nothing is done twice.
+                        // ran, so nothing is done twice. A host the network
+                        // reaches is asked once more, for the link may have
+                        // come back during the probe. One that fails again — a
+                        // local provider that is not running refuses — has
+                        // failed by itself: that is its error.
                         if let Some((host, port)) =
                             core_types::retry_signal::network_outage_address(&error.to_string())
+                                .filter(|_| !network_wait_is_off())
                         {
-                            if await_network_return(
-                                &self.hook_abort_signal,
-                                &render_tx,
-                                &id_gen,
-                                &host,
-                                || network_reaches(&host, port),
-                            )
-                            .await
-                            {
+                            let ask_again = if !host.is_empty() && network_reaches(&host, port).await {
+                                !std::mem::replace(&mut asked_reached_host_again, true)
+                            } else {
+                                await_network_return(
+                                    &self.hook_abort_signal,
+                                    &render_tx,
+                                    &id_gen,
+                                    &host,
+                                    || network_reaches(&host, port),
+                                )
+                                .await
+                            };
+                            if ask_again {
                                 continue 'outer;
                             }
                         }
