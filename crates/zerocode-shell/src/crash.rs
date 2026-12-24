@@ -22,20 +22,23 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    #[cfg(target_os = "macos")]
-    pub(crate) const SAMPLE_SECONDS: u64 = 1;
-    #[cfg(target_os = "macos")]
-    pub(crate) const SAMPLE_INTERVAL_MS: u64 = 10;
-    #[cfg(target_os = "macos")]
-    pub(crate) const SAMPLE_TIMEOUT_MS: u64 = 10000;
-    #[cfg(target_os = "macos")]
-    pub(crate) const SAMPLE_BYTES: u64 = 2 * 1024 * 1024;
+    /// How often an unanswered main thread is looked at, how many times, and
+    /// how many addresses one look keeps.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) const SAMPLE_INTERVAL_MS: u64 = 20;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) const SAMPLE_LOOKS: usize = 25;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) const SAMPLE_DEPTH: usize = 128;
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
     pub(crate) const SAMPLE_FRAMES: usize = 64;
-    /// How many of the symbols the main thread stood IN, most samples first,
-    /// head the sample's frames (`hang_sample::main_sample_frames`), and the
-    /// fewest samples that make one: a symbol seen once is inside the
-    /// sampler's own noise.
+    /// How many of the functions the main thread stood IN, most looks first,
+    /// head the sample's frames (`hang_sample`'s `frames_of`), and the fewest
+    /// looks that make one: a function found once is inside the sampler's own
+    /// noise.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(crate) const SAMPLE_LEADERS: usize = 5;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(crate) const SAMPLE_LEADER_MIN_SAMPLES: u64 = 2;
     pub(crate) const RING_SIZE: usize = 256;
     pub(crate) const LAST_CRUMBS: usize = 96;

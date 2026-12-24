@@ -34518,15 +34518,13 @@ mod tests {
     ///
     /// Five zombies were found under one live session — every one a system
     /// opener spawned and dropped, standing in the process table for the
-    /// window's whole life (1-fj). The main wiring has exactly three bare
+    /// window's whole life (1-fj). The main wiring has exactly two bare
     /// children — `run_once`, waited, and the `zerocode-pick`
     /// helper (t-2982), spawned with `kill_on_drop` and waited or killed on
-    /// every arm of its road, or dropped when it got ready and nobody asked,
-    /// and the watchdog's bounded native sampler
-    /// (t-3232), reaped on completion or killed and waited on timeout. The
-    /// fourth is the desktop operator's `run` (`desktop_run`): both streams
+    /// every arm of its road, or dropped when it got ready and nobody asked.
+    /// The third is the desktop operator's `run` (`desktop_run`): both streams
     /// read to the end on their own threads, waited to its budget and
-    /// killed and waited past it. The sixth is a wire session's child
+    /// killed and waited past it. The fifth is a wire session's child
     /// (`wire_runtime`): its stdout is read to the end on the session's
     /// reader thread, and the session kills and waits it when it is stopped
     /// or dropped. The sampler's runner (`resource_usage::run_bounded`)
@@ -34534,7 +34532,7 @@ mod tests {
     /// (r3w-4, t-84800 r2 P3-2): both streams read to the end on their own
     /// threads, waited to its budget, and killed and let go of past it —
     /// a thread reaps it, so no caller waits on a helper that holds its pipes.
-    /// The seventh is the build card's `zo build` (`build_buttons::start`):
+    /// The sixth is the build card's `zo build` (`build_buttons::start`):
     /// its stderr is a file no one names, read only if it ends before it
     /// holds the project; after that a thread waits it.
     /// Emulator children moved behind the shared
@@ -34547,7 +34545,7 @@ mod tests {
         let (shipped, _) = shell.split_once("#[cfg(test)]").unwrap_or((shell, ""));
         assert_eq!(
             shipped.matches(".spawn()").count(),
-            7,
+            6,
             "a new bare child appeared in main.rs"
         );
         let wire = include_str!("../../src/wire_runtime.rs");
@@ -34565,15 +34563,6 @@ mod tests {
             files.contains(".kill_on_drop(true)") && files.contains("ProcessSftp::open(process)"),
             "the SFTP subsystem must be owned and killed with its session"
         );
-        let sampling = block_after(shipped, "pub(crate) fn sample_main_thread()");
-        for held in [
-            "child.try_wait()",
-            "child.kill()",
-            "child.wait()",
-            "Limits::SAMPLE_TIMEOUT_MS",
-        ] {
-            assert!(sampling.contains(held), "the bounded sampler lost {held}");
-        }
         let picking = block_after(shipped, "async fn run_pick_helper(");
         assert!(
             block_after(shipped, "fn spawn_pick_helper(").contains(".kill_on_drop(true)")
