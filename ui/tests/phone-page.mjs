@@ -3785,6 +3785,73 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "a long answer is read from its question on, and goes on only with its reader", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const endpoint = "/api/assistant";
+      const assistant = { key: "c1", scope: "chat-c", agent: "first", providers: [{ id: "first", name: "First" }] };
+      const log = page.locator(".work-private .work-log");
+      const down = page.locator(".work-private .work-new");
+      const told = async (next, events, live = "", status = "working") => {
+        await page.clock.runFor(1200);
+        await answer(endpoint, 200, { ...assistant, page: { next, status, skipped: false, live, events } });
+        await page.clock.runFor(4000);
+      };
+      const ask = async (words) => {
+        await page.locator(".work-private .work-editor textarea").fill(words);
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, assistant);
+      };
+      const lines = (n) => Array.from({ length: n }, (_, i) => `${i + 1}째 문단입니다.`).join("\n\n");
+      // How far under the top's fade the last question stands, and how much is left below.
+      const at = () => log.evaluate((el) => ({
+        asked: Math.round([...el.querySelectorAll('.work-message[data-role="user"]')].at(-1).getBoundingClientRect().top -
+          el.getBoundingClientRect().top - parseFloat(getComputedStyle(el).paddingTop)),
+        left: Math.round(el.scrollHeight - el.clientHeight - el.scrollTop),
+      }));
+      const first = (one) => Math.abs(one.asked) < 2 && one.left > 48;
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await told(2, [{ role: "user", text: "첫 질문" }, { role: "assistant", text: lines(30) }], "", "idle");
+        const opened = await at();
+        ok("a conversation opens at its last question when the answer is longer than the view", first(opened), JSON.stringify(opened));
+        await log.evaluate((el) => { el.scrollTop = 300; });
+        await ask("둘째 질문");
+        await told(3, [{ role: "user", text: "둘째 질문" }], lines(2));
+        const short = await at();
+        ok("what the person sends comes into view from wherever they read, and a short answer is all there",
+          short.asked > 0 && short.left < 2, JSON.stringify(short));
+        await told(3, [], lines(30));
+        const long = await at();
+        ok("a growing answer stops at its question and offers the way down", first(long) && await down.isVisible(), JSON.stringify(long));
+        await told(4, [{ role: "assistant", text: lines(34) }], "", "idle");
+        const done = await at();
+        ok("the finished answer moves nothing and counts nothing the person has before them",
+          first(done) && await down.getAttribute("aria-label") === await said(page, "work.new"), JSON.stringify(done));
+        await ask("셋째 질문");
+        await told(5, [{ role: "user", text: "셋째 질문" }], lines(20));
+        await down.click();
+        await told(5, [], lines(30));
+        const followed = await at();
+        ok("a reader who goes down to the end is followed there", followed.asked < 0 && followed.left < 2, JSON.stringify(followed));
+        await told(6, [{ role: "assistant", text: lines(30) }], "", "idle");
+        await page.locator('.work-nav button[data-tab="list"]').click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        const back = await at();
+        ok("coming back from another tab leaves that reader at the end", back.asked < 0 && back.left < 48, JSON.stringify(back));
+        await told(6, [], "", "idle");
+        const wordy = "아주 긴 질문입니다. ".repeat(30).trim();
+        await ask(wordy);
+        await told(7, [{ role: "user", text: wordy }], lines(30));
+        const under = await log.evaluate((el) => Math.round(el.querySelector(".work-stream").getBoundingClientRect().top -
+          el.getBoundingClientRect().top - parseFloat(getComputedStyle(el).paddingTop)));
+        ok("under a long question the answer itself comes first", Math.abs(under) < 2 && !phone.faults.length,
+          under + phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "with the keyboard up at 390×500, one header row and one slim composer leave the log over 340px, in a task and in an empty assistant", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 500 } });
       const { page, answer } = phone;
@@ -5412,9 +5479,13 @@ export async function testPhonePage(browser, ok) {
           !(await panel.innerText()).includes("OpenAI"));
         team.phase = "done";
         Object.assign(team.jobs[0],{state:"done",report:"가격을 확인했어요."});
-        await reply("idle",[{role:"assistant",text:"두 번째가 더 저렴해요."}],2);
+        await reply("idle",[{role:"assistant",text:"두 번째가 더 저렴해요." + "\n\n배송비까지 더한 값입니다.".repeat(30)}],2);
         ok("completed work folds once without adding a duplicate activity list", !await panel.evaluate(el=>el.open) &&
           !await page.locator(".work-turn-log").count() && !phone.faults.length);
+        const top = await page.locator(".work-private .work-log").evaluate(el => Math.round(
+          el.querySelector('.work-message[data-role="user"]').getBoundingClientRect().top - el.getBoundingClientRect().top -
+          parseFloat(getComputedStyle(el).paddingTop)));
+        ok("the question, the folded work and the start of a long conclusion stand together", Math.abs(top) < 2, String(top));
         if (process.env.PHONE_SHOTS) await page.screenshot({path:join(process.env.PHONE_SHOTS,"adaptive-result.png")});
         await panel.locator("summary").first().click();
         ok("the original reply is one tap away", (await panel.innerText()).includes("가격을 확인했어요."));

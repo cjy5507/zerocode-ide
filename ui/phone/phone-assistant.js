@@ -1147,7 +1147,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     log = node("div", "work-log");
     log.tabIndex = 0;
     log.setAttribute("aria-label", displayName());
-    sticky = follower(log);
+    sticky = follower(log, opening);
     note = node("p", "work-sub");
     note.setAttribute("role", "status");
     caption = node("p", "work-caption");
@@ -5201,6 +5201,15 @@ self.phoneAssistant = function phoneAssistant(context) {
       button("work-link", t("assistant.again"), once(askAgain)));
   }
 
+  // A long answer is read from its question on; under a long question, or
+  // while a team's work stands open between them, from its own first line.
+  function opening() {
+    const report = teamReport?.node;
+    if (report?.open) return report.nextElementSibling;
+    const asked = drawn.get(turns.findLast((turn) => turn.role === "user"));
+    return asked && asked.offsetHeight * 3 > log.clientHeight ? asked.nextElementSibling : asked;
+  }
+
   function draw() {
     if (!log || !chosen()) return;
     if (binding.automation === false) paintAccess();
@@ -5339,9 +5348,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const asked = spot === null ? null : drawn.get(turns[spot]);
     if (asked) {
       spot = null;
-      // As the first turn stands at the top: clear of the fade there.
-      const top = (moments.get(asked) ?? asked).getBoundingClientRect().top - log.getBoundingClientRect().top;
-      sticky.restore({ top: log.scrollTop + top - parseFloat(getComputedStyle(log).paddingTop), unread: 0 });
+      sticky.restore({ top: sticky.topOf(moments.get(asked) ?? asked), unread: 0 });
     }
   }
 
@@ -5804,6 +5811,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       nextChoice = "";
       removePhoto();
       draw();
+      // Wherever they were reading, what they sent is what they see.
+      sticky?.end();
       void read();
     } else {
       failure = options.screenUrl ? "screen.failed" : address ? "mention.changed" : choice ? "team.failed" : value?.error === "photo-unsupported" ? "assistant.photoUnsupported"
@@ -5851,6 +5860,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       turns.length = kept;
       onItsWay();
       draw();
+      sticky?.end();
       void read();
     } else {
       failure = value?.error === "assistant-unavailable" ? "assistant.phoneUnavailable" : "assistant.againGone";

@@ -760,21 +760,38 @@ self.phoneWork = function phoneWork(context) {
     if (code >= 0xD800 && code <= 0xDBFF) end++;
     one.shown = end;
     prose(box, one.text.slice(0, end), true, one.working || end < one.text.length);
-    if (pinned) one.follow.settle(true);
+    if (pinned) one.follow.settle(pinned);
     if (end < one.text.length) one.frame = requestAnimationFrame(() => reveal(box));
   }
 
   // A log follows its newest line while the person reads at its bottom.
   // Scrolled up, it stays put and offers a way down, counting what arrived.
   // A read draws once, so it follows once per read, right after the draw.
+  // By itself it never goes past `opening`, the box a long answer is read
+  // from: there it stays, until the person goes on.
   const atBottom = (log) => log.scrollHeight - log.clientHeight - log.scrollTop < PIN_GAP;
-  function follower(log) {
+  function follower(log, opening) {
     let unread = 0;
-    const down = button("work-new", t("work.new"), () => {
+    let stayed = null;
+    // How far to scroll for `box` to stand first, clear of the fade there.
+    const topOf = (box) => log.scrollTop + box.getBoundingClientRect().top - log.getBoundingClientRect().top -
+      parseFloat(getComputedStyle(log).paddingTop);
+    const start = () => {
+      const box = opening?.();
+      return box?.offsetHeight ? topOf(box) : Infinity;
+    };
+    // "start" for one who follows and is yet to pass an opening, "end" for one
+    // who went on past it to the end.
+    const pinned = () => {
+      if (stayed !== null && Math.abs(log.scrollTop - stayed) < 2) return "start";
+      return atBottom(log) && (log.scrollTop <= start() ? "start" : "end");
+    };
+    const end = () => {
       log.scrollTop = log.scrollHeight;
       unread = 0;
       paint(true);
-    }, "down", true);
+    };
+    const down = button("work-new", t("work.new"), end, "down", true);
     down.hidden = true;
     const paint = (bottom) => {
       // A greeting the keyboard leaves no room for is nothing to go down to.
@@ -804,20 +821,26 @@ self.phoneWork = function phoneWork(context) {
     }).observe(log);
     return {
       down,
-      pinned: () => atBottom(log),
-      position: () => atBottom(log) ? null : { top: log.scrollTop, unread },
+      end,
+      topOf,
+      pinned,
+      position: () => pinned() === "start" ? null : { top: log.scrollTop, unread },
       restore(saved) {
         log.scrollTop = saved.top;
         held = atBottom(log);
         unread = held ? 0 : saved.unread;
         paint(held);
       },
-      settle(pinned, arrived = 0) {
-        if (pinned) {
-          log.scrollTop = log.scrollHeight;
+      settle(follows, arrived = 0) {
+        stayed = null;
+        if (follows) {
+          const top = start();
+          const stays = top < log.scrollHeight - log.clientHeight && (follows !== "end" || log.scrollTop <= top);
+          log.scrollTop = stays ? top : log.scrollHeight;
+          if (stays) stayed = log.scrollTop;
           unread = 0;
         } else unread += arrived;
-        held = pinned || atBottom(log);
+        held = follows && stayed === null || atBottom(log);
         paint(held);
       },
     };
