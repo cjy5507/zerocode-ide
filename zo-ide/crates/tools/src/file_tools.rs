@@ -454,8 +454,10 @@ pub(crate) fn additional_root_deny_check(ctx: &ToolContext, name: &str, input: &
     let cwd = ctx.cwd.as_deref().or(ctx.workspace_root.as_deref()).unwrap_or_else(|| Path::new("."));
     let config = runtime::ConfigLoader::default_for(cwd).load().map_err(|error| ToolError::PermissionDenied { tool:name.into(), reason:error.to_string() })?;
     let mut canonical_input = input.clone();
-    if let Some(path) = input.get("path").and_then(Value::as_str) {
-        canonical_input["path"] = Value::String(ctx.resolved_workspace_path(path).to_string_lossy().into_owned());
+    for key in ["path", "notebook_path"] {
+        if let Some(path) = input.get(key).and_then(Value::as_str) {
+            canonical_input[key] = Value::String(ctx.resolved_workspace_path(path).to_string_lossy().into_owned());
+        }
     }
     let policy = runtime::PermissionPolicy::new(ctx.session_permission_mode().unwrap_or(PermissionMode::ReadOnly)).with_permission_rules(config.permission_rules());
     if let Some(reason) = policy.deny_reason(name, &input.to_string()).or_else(|| policy.deny_reason(name, &canonical_input.to_string())) { return Err(ToolError::PermissionDenied { tool:name.into(),reason }); }
