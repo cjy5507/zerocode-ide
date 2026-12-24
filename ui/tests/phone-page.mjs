@@ -2748,6 +2748,34 @@ export async function testPhonePage(browser, ok) {
           (await opened.getAttribute("aria-label")).includes(tasks[1].review.title) &&
           !(await opened.innerText()).includes(tasks[1].review.title));
         await page.locator(".work-back").click();
+        const asked = (await requests()).length;
+        await create();
+        const kept = await sheet.locator(".work-choice").allInnerTexts();
+        ok("the next task begins with the folder, the agent and the model of the last one, before the PC is asked anything",
+          kept.length === 3 && kept[0].includes("projects / existing / 새 프로젝트") && kept[1].includes("Codex") &&
+          kept[2].includes("Test model") && (await requests()).length === asked &&
+          await sheet.locator(".work-primary").isDisabled(), JSON.stringify(kept));
+        await prompt.fill("시험을 돌려 줘");
+        await sheet.locator(".work-primary").evaluate((b) => { b.click(); b.click(); });
+        await answer(path, 200, { agents, roots: [{ id: "opaque", name: "client" }, { id: "later", name: "projects", parent: true }] });
+        const next = (await requests()).slice(asked);
+        ok("the folder's old key is not used again: one press reads the PC's list, then starts there once",
+          next.map((body) => body.action).join() === "catalog,start" && next[1].folder.root === "later" &&
+          next[1].folder.path.join("/") === "existing/새 프로젝트" && next[1].agent === "codex" && next[1].model === "test-id" &&
+          next[1].text === "시험을 돌려 줘", JSON.stringify(next));
+        await answer(path, 200, { pane: tasks[1].id });
+        await answer("/api/panes", 200, desk(tasks));
+        await page.locator(".work-back").click();
+        await create();
+        await prompt.fill("시험을 돌려 줘");
+        await sheet.locator(".work-primary").click();
+        await answer(path, 200, { agents, roots: [{ id: "one", name: "projects", parent: true }, { id: "two", name: "projects", parent: true }] });
+        ok("two folders of that name are not guessed between: the phone asks again and keeps the words",
+          (await requests()).at(-1).action === "catalog" && await prompt.inputValue() === "시험을 돌려 줘" &&
+          (await sheet.innerText()).includes(await said(page, "task.expired")) &&
+          (await sheet.innerText()).includes(await said(page, "task.location")) && await sheet.locator(".work-primary").isDisabled());
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
         await create();
         await pick("프로젝트");
         await page.clock.runFor(5000);
@@ -2757,7 +2785,7 @@ export async function testPhonePage(browser, ok) {
           !phone.faults.length, phone.faults.join("\n"));
         await create();
         ok("a denied start gives the PC grant instructions without probing folders", (await sheet.innerText()).includes("폰 연결") &&
-          (await requests()).filter((r) => r.action === "catalog").length === 2);
+          (await requests()).filter((r) => r.action === "catalog").length === 4);
       } finally { await phone.close(); }
     });
 

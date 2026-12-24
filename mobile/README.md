@@ -79,6 +79,9 @@ details. Reapproval always returns it to read-only access.
    Agent permissions and usage charges follow the PC's configuration.
    The folder selection limits browsing, creation and the starting directory.
    It does not sandbox an agent's later actions.
+4. The next new task begins with the same folder, agent and model. The page
+   keeps their names until it closes or you switch PCs, and the PC checks the
+   folder again as the task starts.
 
 Use **Revoke added folders** to remove the extra locations.
 The phone cannot supply an absolute

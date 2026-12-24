@@ -12,9 +12,9 @@ self.phoneTask = function phoneTask(context) {
   const prompt = entry(t("task.prompt"), () => prompt.blur(), 3);
   const run = button("work-primary", t("task.run"), start, "up");
   let catalog;
-  let selected;
-  let agent;
-  let model;
+  // A new task begins with what the last one here was started with. Of its
+  // folder only the names are kept: the PC's key for one ends within minutes.
+  let { selected, agent, model } = phoneTask.last ?? {};
   let busy = false;
   const sub = (s) => node("span", "work-sub", s);
   const location = (root, path) => [root.name, ...path].join(" / ");
@@ -82,11 +82,25 @@ self.phoneTask = function phoneTask(context) {
   prompt.addEventListener("input", canStart);
   async function start() {
     if (busy || run.disabled) return;
+    if (!selected.root.id) {
+      catalog = await ask("catalog");
+      if (!catalog) return;
+      const same = catalog.roots.filter((root) => root.name === selected.root.name && !root.parent === !selected.root.parent);
+      if (same.length !== 1) {
+        selected = null;
+        form();
+        return message(t("task.expired"), true);
+      }
+      selected = { ...selected, root: same[0] };
+    }
     const result = await ask("start", {
-      folder: selected.folder, agent: agent.id, model: model?.id, text: prompt.value.trim(),
+      folder: { root: selected.root.id, path: selected.path }, agent: agent.id, model: model?.id, text: prompt.value.trim(),
       requestId: requestId(),
     });
-    if (result?.pane) opened(result.pane);
+    if (!result?.pane) return;
+    const { name, parent } = selected.root;
+    phoneTask.last = { selected: { ...selected, root: { name, parent } }, agent, model };
+    opened(result.pane);
   }
 
   function form() {
@@ -115,7 +129,7 @@ self.phoneTask = function phoneTask(context) {
     const folder = { root: root.id, path };
     const label = location(root, path);
     function use(parts) {
-      selected = { folder: { root: root.id, path: parts }, label: location(root, parts) };
+      selected = { root, path: parts, label: location(root, parts) };
       form();
     }
     const up = () => path.length ? browse(root, path.slice(0, -1)) : roots();
