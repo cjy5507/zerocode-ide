@@ -133,12 +133,24 @@ fn normalize_thinking_for_wire(request: &MessageRequest) -> WireRequest<'_> {
     rewritten
 }
 
-/// The effort a rendered request body carries (`output_config.effort`), as
-/// the request ledger records it (`RequestLedgerRow::sent_effort`).
+/// The effort a rendered request body carries at its top, or an effort-only
+/// message of it ([`effort_message`]): both spell it `output_config.effort`.
 fn sent_effort(body: &Value) -> Option<&str> {
     body.get("output_config")
         .and_then(|config| config.get("effort"))
         .and_then(Value::as_str)
+}
+
+/// The effort the answer to `body` is written at, as the request ledger
+/// records it (`RequestLedgerRow::sent_effort`): the last change the
+/// conversation carries, in `marks` or already among the messages of a body
+/// whose profile replaced them, else the top-level one.
+fn effort_in_force<'a>(body: &'a Value, marks: &'a [(usize, String)]) -> Option<&'a str> {
+    marks
+        .last()
+        .map(|(_, effort)| effort.as_str())
+        .or_else(|| body["messages"].as_array()?.iter().rev().find_map(sent_effort))
+        .or_else(|| sent_effort(body))
 }
 
 /// Strip replayed reasoning blocks from the wire when this request has thinking
@@ -433,7 +445,8 @@ struct WireBody {
     url: String,
     bind_thinking: bool,
     effort_marked: bool,
-    /// `output_config.effort` as the body carries it, for the request ledger.
+    /// The effort its answer is written at ([`effort_in_force`]), for the
+    /// request ledger.
     effort: Option<String>,
     payload: Bytes,
 }
@@ -1866,6 +1879,7 @@ impl AnthropicClient {
         if let Some(gateway) = gateway {
             gateway.adapt_body(&mut request_body);
         }
+        let effort = effort_in_force(&request_body, &messages.marks).map(str::to_owned);
         let payload = if overridden {
             serde_json::to_vec(&request_body)?
         } else {
@@ -1879,7 +1893,7 @@ impl AnthropicClient {
             url,
             bind_thinking,
             effort_marked,
-            effort: sent_effort(&request_body).map(str::to_owned),
+            effort,
             payload: payload.into(),
         })
     }

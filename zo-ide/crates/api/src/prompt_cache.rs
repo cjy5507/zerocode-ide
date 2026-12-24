@@ -2588,14 +2588,17 @@ pub struct RequestLedgerRow {
     /// route record that only carries the router's RECOMMENDATION.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub effort: String,
-    /// The effort the client actually put on the wire, read off the body it
-    /// sent (`output_config.effort`; Anthropic spells its levels the way
-    /// [`EffortLevel::key`] does), after it resolved the request's own
-    /// setting for the model: a Smart band
-    /// (`MessageRequest::effort_band_ceiling`) picks its level per request
-    /// there, and a level the model does not accept is clamped there.
-    /// [`Self::effort`] keeps what the request asked for; the two differ
-    /// exactly when the client moved it.
+    /// The effort this request's answer was written at, read off the body the
+    /// client sent: the last change its conversation carries as an
+    /// effort-only message, else the top-level `output_config.effort`
+    /// (Anthropic spells its levels the way [`EffortLevel::key`] does).
+    /// [`Self::effort`] keeps what the request asked for. The two differ when
+    /// the client moved it — a Smart band
+    /// (`MessageRequest::effort_band_ceiling`) picks its level per request,
+    /// and a level the model does not accept is clamped — and inside a tool
+    /// loop, where a new level waits for the next message. A row an older zo
+    /// wrote on a model with per-message effort holds the level its
+    /// conversation started with.
     ///
     /// Without it a band that sent `max` read as the `xhigh` floor it asked
     /// for, so a session's effort changes — each of which rewrote the

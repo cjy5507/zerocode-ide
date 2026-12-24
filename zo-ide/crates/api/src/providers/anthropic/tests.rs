@@ -3608,10 +3608,26 @@ mod wire_bytes {
                 let wire = new.wire_body(&request).unwrap();
                 assert_eq!(&wire.payload[..], expected);
                 assert_eq!(wire.effort_marked, effort != EffortLevel::Low);
-                assert_eq!(wire.effort.as_deref(), Some("low"));
+                assert_eq!(wire.effort.as_deref(), Some(effort.key()), "the ledger's row names the change, not the conversation's first level");
                 request.messages.extend([assistant_with_thinking(), InputMessage::user_text("again")]);
             }
         }
+    }
+
+    /// Inside a tool loop a new level waits for the next message: the row
+    /// names the level the answer is still written at, not the one asked for.
+    #[test]
+    fn a_level_asked_for_inside_a_tool_loop_is_not_recorded_before_it_applies() {
+        let client = AnthropicClient::new("test");
+        let mut request = req("claude-opus-5-5", None);
+        request.effort = Some(EffortLevel::High);
+        client.wire_body(&request).unwrap();
+        request.messages.extend([assistant_with_thinking(), InputMessage::user_tool_result("tool", "ok", false)]);
+        request.effort = Some(EffortLevel::Max);
+
+        let wire = client.wire_body(&request).unwrap();
+
+        assert_eq!((wire.effort_marked, wire.effort.as_deref()), (false, Some("high")));
     }
 
     fn large_fields(messages: &[InputMessage]) -> [&str; 2] {
