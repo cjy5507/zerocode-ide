@@ -833,7 +833,7 @@ fn truncate_excerpt(excerpt: &str) -> String {
 /// A quote that opens an item quotes it to its closing mark, commas and all:
 /// `"[[b]]의 'x, y' 결정"` is one item. An apostrophe inside an unquoted item
 /// opens nothing, and a quote that never closes is read as a plain character.
-pub(crate) fn split_relation_list(value: &str) -> Vec<String> {
+pub fn split_relation_list(value: &str) -> Vec<String> {
     let trimmed = value.trim();
     let inner = match trimmed.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
         Some(held) if !trimmed.starts_with("[[") || held.trim_start().starts_with("[[") => held,
@@ -881,7 +881,7 @@ pub(crate) fn split_relation_list(value: &str) -> Vec<String> {
 /// One declared relation's target: quotes off, one `[[…]]` pair off along
 /// with whatever the value writes after it (`"[[page]]#절"`, a note), then the
 /// same `Target|alias` and `Target#heading` rule a body link answers to.
-pub(crate) fn relation_target(item: &str) -> Option<String> {
+pub fn relation_target(item: &str) -> Option<String> {
     let held = unquote(item.trim()).trim();
     let bare = held
         .strip_prefix("[[")

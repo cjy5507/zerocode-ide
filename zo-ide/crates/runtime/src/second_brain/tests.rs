@@ -436,6 +436,29 @@ fn every_frontmatter_relation_form_and_body_link_is_read() {
     );
 }
 
+/// A quote holds its item together, commas and all, and the words after a
+/// link are a note. The window's graph reads the same page the same way.
+#[test]
+fn a_quoted_relation_is_one_link_whatever_commas_it_holds() {
+    let world = World::new("relations-quoted");
+    world.page("a.md", "a\n");
+    world.page("b.md", "b\n");
+    world.page(
+        "hub.md",
+        "---\n\
+         related:\n\
+         \x20 - '[[wiki/a]], the first one'\n\
+         \x20 - [[wiki/b]]\n\
+         contradicts: \"[[wiki/b]]의 'x, y' 결정\"\n\
+         ---\n\
+         A page.\n",
+    );
+    assert_eq!(
+        relations_of(&corpus::scan(&world.brain()), "wiki/hub"),
+        vec!["related wiki/a", "related wiki/b", "contradicts wiki/b"]
+    );
+}
+
 #[test]
 fn a_target_resolves_by_stem_and_an_unresolved_one_is_still_shown() {
     let world = World::new("relations-resolution");

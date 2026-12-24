@@ -44,6 +44,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use core_types::MemoryEntry;
+use zerocode_core::second_brain_graph::{relation_target, split_relation_list};
 
 use super::{SecondBrain, WIKI_DIR};
 use crate::memory::recall::{IndexedCorpusPage, CORPUS_SUMMARY_MAX_BYTES};
@@ -744,59 +745,6 @@ fn frontmatter_list_field(frontmatter: &str, key: &str) -> Option<String> {
         items.push(item.trim().to_string());
     }
     (!items.is_empty()).then(|| items.join(","))
-}
-
-/// One relation value's items, before normalisation.
-///
-/// A `[[link]]` is never split down the middle and its own brackets are never
-/// eaten by the flow-list strip: `implements: [[wiki/adr/003]]` is one link
-/// rather than a list holding a list, while `depends_on: [ [[wiki/a]], b ]` is
-/// two items. The two are told apart by what stripping one bracket pair would
-/// leave — a flow list of links still opens with `[[`, a lone link does not.
-fn split_relation_list(value: &str) -> Vec<String> {
-    let trimmed = value.trim();
-    let inner = match trimmed
-        .strip_prefix('[')
-        .and_then(|held| held.strip_suffix(']'))
-    {
-        Some(held) if !trimmed.starts_with("[[") || held.trim_start().starts_with("[[") => held,
-        _ => trimmed,
-    };
-    let chars: Vec<char> = inner.chars().collect();
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut at = 0;
-    while at < chars.len() {
-        if let Some(end) = link_span(&chars, at) {
-            current.extend(&chars[at..=end + 1]);
-            at = end + 2;
-            continue;
-        }
-        if chars[at] == '[' && at + 1 < chars.len() && chars[at + 1] == '[' {
-            // An unclosed `[[` is the rest of the value, as a renderer reads it.
-            current.extend(&chars[at..]);
-            break;
-        }
-        if chars[at] == ',' {
-            items.push(std::mem::take(&mut current));
-        } else {
-            current.push(chars[at]);
-        }
-        at += 1;
-    }
-    items.push(current);
-    items
-}
-
-/// One declared relation's target: quotes off, one `[[…]]` pair off, then the
-/// same `Target|alias` and `Target#heading` rule a body link answers to.
-fn relation_target(item: &str) -> Option<String> {
-    let held = unquote(item.trim()).trim();
-    let bare = held
-        .strip_prefix("[[")
-        .and_then(|inner| inner.strip_suffix("]]"))
-        .unwrap_or(held);
-    link_target(bare)
 }
 
 pub(crate) fn unquote(value: &str) -> &str {
