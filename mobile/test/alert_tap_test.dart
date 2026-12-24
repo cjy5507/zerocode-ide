@@ -151,7 +151,7 @@ void main() {
     'Answer to Third question',
   ];
 
-  test('a notification and a routine take along which conversation asked for them, and where', () async {
+  test('a notification takes along which conversation asked for it, and where', () async {
     final scheduled = <Map<Object?, Object?>>[];
     const phone = MethodChannel('test/assistant_native');
     messenger.setMockMethodCallHandler(phone, (call) async {
@@ -172,13 +172,7 @@ void main() {
       ('Tell me at noon', chatCall('a', 'alert_schedule', {'title': 'Noon', 'at': '2026-12-21T12:00:00'})),
       (
         'Every evening',
-        chatCall('r', 'routine_schedule', {
-          'title': 'Evening review',
-          'prompt': 'Summarize today',
-          'schedule': 'daily',
-          'hour': 20,
-          'minute': 15,
-        }),
+        chatCall('r', 'alert_schedule', {'title': 'Evening review', 'at': '2026-12-21T20:15:00', 'repeat': 'daily'}),
       ),
     ]) {
       final asked = now.millisecondsSinceEpoch;

@@ -180,7 +180,8 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
     case "requestPermissions": requestPermissions(args, result: result)
     case "searchContacts": searchContacts(args, result: result)
     case "scheduleAlert": scheduleAlert(args, result: result)
-    case "keepRoutines": keepRoutines(args, result: result)
+    case "waitingAlerts": waitingAlerts(result: result)
+    case "deleteAlert": deleteAlert(args, result: result)
     case "takeAlertTap":
       result(alertTap)
       alertTap = nil
@@ -261,45 +262,27 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
     }
   }
 
-  /// One notification at a future time (or repeating daily/weekly routine),
-  /// while fewer than `max` of this app's wait.
+  /// One notification at `at`, or each day or week at that time, while fewer
+  /// than `max` of this app's wait.
   private func scheduleAlert(_ args: [String: Any], result: @escaping FlutterResult) {
-    guard let title = args["title"] as? String, let max = args["max"] as? Int
+    guard let title = args["title"] as? String, let body = args["body"] as? String,
+      let at = args["at"] as? Int, let max = args["max"] as? Int
     else { return result("refused") }
-    let repeatMode = args["repeat"] as? String
-    let hour = args["hour"] as? Int
-    let minute = args["minute"] as? Int
-    let weekday = args["weekday"] as? Int
-    let body = args["body"] as? String
-    let customId = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
     // The conversation it was asked for in, for the press on it.
     let origin = args.filter { $0.key == "thread" || $0.key == "asked" }
-
-    let trigger: UNNotificationTrigger
-    if repeatMode == "daily",
-      let hour, let minute,
-      (0...23).contains(hour), (0...59).contains(minute)
-    {
-      trigger = UNCalendarNotificationTrigger(
-        dateMatching: DateComponents(hour: hour, minute: minute), repeats: true)
-    } else if repeatMode == "weekly",
-      let hour, let minute, let weekday,
-      (0...23).contains(hour), (0...59).contains(minute), (1...7).contains(weekday)
-    {
-      trigger = UNCalendarNotificationTrigger(
-        dateMatching: DateComponents(hour: hour, minute: minute, weekday: weekday), repeats: true)
-    } else {
-      let wait: Double
-      if let at = args["at"] as? Int {
-        wait = Double(at) / 1000 - Date().timeIntervalSince1970
-      } else if let inSeconds = args["inSeconds"] as? Int {
-        wait = Double(inSeconds)
-      } else {
-        return result("refused")
-      }
-      guard wait > 0 else { return result("refused") }
-      trigger = UNTimeIntervalNotificationTrigger(timeInterval: wait, repeats: false)
+    let when = Date(timeIntervalSince1970: Double(at) / 1000)
+    let parts: Set<Calendar.Component>
+    switch args["repeat"] as? String {
+    case "daily": parts = [.hour, .minute]
+    case "weekly": parts = [.weekday, .hour, .minute]
+    default:
+      guard when > Date() else { return result("refused") }
+      // That moment, wherever the phone is by then.
+      parts = [.calendar, .timeZone, .year, .month, .day, .hour, .minute, .second]
     }
+    let trigger = UNCalendarNotificationTrigger(
+      dateMatching: Calendar.current.dateComponents(parts, from: when),
+      repeats: !parts.contains(.year))
 
     let center = UNUserNotificationCenter.current()
     center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
@@ -310,17 +293,11 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
         }
         let content = UNMutableNotificationContent()
         content.title = title
-        if let body, !body.isEmpty {
-          content.body = body
-        }
+        content.body = body
         content.sound = .default
         content.userInfo = origin
-        let identifier =
-          (customId != nil && !customId!.isEmpty)
-          ? Self.prefix + customId!
-          : Self.prefix + UUID().uuidString
         let request = UNNotificationRequest(
-          identifier: identifier, content: content, trigger: trigger)
+          identifier: Self.prefix + UUID().uuidString, content: content, trigger: trigger)
         center.add(request) { error in
           DispatchQueue.main.async { result(error == nil ? "scheduled" : "refused") }
         }
@@ -356,16 +333,36 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
     done()
   }
 
-  /// iOS rings a routine for good, so one the app no longer lists is taken
-  /// back here. Its name begins with "r"; that of a single alert is a UUID.
-  private func keepRoutines(_ args: [String: Any], result: @escaping FlutterResult) {
-    guard let ids = args["ids"] as? [String] else { return result(nil) }
-    let kept = Set(ids.map { Self.prefix + $0 })
+  /// The alerts of this app that still wait, the soonest first. A single one
+  /// set by an earlier version counts from when it was set, which iOS does not
+  /// say, so it has no time here.
+  private func waitingAlerts(result: @escaping FlutterResult) {
+    UNUserNotificationCenter.current().getPendingNotificationRequests { pending in
+      let list: [[String: Any]] = pending.filter { $0.identifier.hasPrefix(Self.prefix) }.map { one in
+        var row: [String: Any] = [
+          "id": String(one.identifier.dropFirst(Self.prefix.count)),
+          "title": one.content.title, "body": one.content.body,
+        ]
+        if let trigger = one.trigger as? UNCalendarNotificationTrigger {
+          if let next = trigger.nextTriggerDate() { row["at"] = Int(next.timeIntervalSince1970 * 1000) }
+          if trigger.repeats { row["repeat"] = trigger.dateComponents.weekday == nil ? "daily" : "weekly" }
+        }
+        return row
+      }
+      let sorted = list.sorted { ($0["at"] as? Int ?? .max) < ($1["at"] as? Int ?? .max) }
+      DispatchQueue.main.async { result(sorted) }
+    }
+  }
+
+  /// Takes back one alert of this app; false when it no longer waits.
+  private func deleteAlert(_ args: [String: Any], result: @escaping FlutterResult) {
+    guard let id = args["id"] as? String else { return result(false) }
+    let name = Self.prefix + id
     let center = UNUserNotificationCenter.current()
     center.getPendingNotificationRequests { pending in
-      let gone = pending.map(\.identifier).filter { $0.hasPrefix(Self.prefix + "r") && !kept.contains($0) }
-      center.removePendingNotificationRequests(withIdentifiers: gone)
-      DispatchQueue.main.async { result(nil) }
+      let waits = pending.contains { $0.identifier == name }
+      if waits { center.removePendingNotificationRequests(withIdentifiers: [name]) }
+      DispatchQueue.main.async { result(waits) }
     }
   }
 

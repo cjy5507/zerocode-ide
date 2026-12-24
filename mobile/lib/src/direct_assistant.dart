@@ -1294,7 +1294,6 @@ class DirectAssistantService extends ChangeNotifier {
     AssistantMemoryStore? memory,
     AssistantSkillStore? skills,
     AssistantMiniAppStore? miniApps,
-    AssistantRoutineStore? routines,
     GmailSync? mail,
     PhoneServices? phone,
     AssistantNative? native,
@@ -1314,7 +1313,6 @@ class DirectAssistantService extends ChangeNotifier {
        _memory = memory,
        _skills = skills ?? AssistantSkillStore(store.vault),
        _miniApps = miniApps ?? AssistantMiniAppStore(store.vault),
-       _routines = routines ?? AssistantRoutineStore(store.vault),
        _mail = mail,
        _phone = phone ?? const SystemPhoneServices(),
        _native = native,
@@ -1349,7 +1347,6 @@ class DirectAssistantService extends ChangeNotifier {
   final AssistantMemoryStore? _memory;
   final AssistantSkillStore _skills;
   final AssistantMiniAppStore _miniApps;
-  final AssistantRoutineStore _routines;
   final GmailSync? _mail;
   final PhoneServices _phone;
   final AssistantNative? _native;
@@ -1705,7 +1702,8 @@ class DirectAssistantService extends ChangeNotifier {
     await _refreshSkillCache();
     await _refreshMiniAppCache();
     try {
-      unawaited(_effectiveNative.keepRoutines([for (final one in await _routines.load()) one.id]));
+      // An earlier version kept its own list of what iOS already keeps.
+      await _store.vault.delete('zeroide.assistant.routines.v1');
     } catch (_) {}
     try {
       _mcpServers = await _mcpStore.load();
@@ -4396,6 +4394,8 @@ class DirectAssistantService extends ChangeNotifier {
           'target': pending.card.target,
           if (pending.card.targetIsKey) 'targetKey': true,
           'name': ?pending.card.name,
+          'at': ?pending.card.at?.millisecondsSinceEpoch,
+          'repeat': ?pending.card.repeat,
           'reason': [pending.card.detail, ?pending.card.goal].where((line) => line.isNotEmpty).join(' · '),
           'screenHost': ?_screenFromCard(pending)?.host,
           if (pending.spec.wire == 'clarify') ...{
@@ -5301,9 +5301,6 @@ class _Runtime implements ToolRuntime {
 
   @override
   AssistantMiniAppStore? get miniApps => _service._miniApps;
-
-  @override
-  AssistantRoutineStore? get routines => _service._routines;
 
   @override
   Future<Map<String, Object?>> skillInstall(String query) async {

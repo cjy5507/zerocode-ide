@@ -289,8 +289,8 @@ class Words {
       'skill.market.when': '주식 시황, 지수, 환율, 특정 종목 뉴스와 차트를 빠르게 확인할 때',
       'skill.brief': '뉴스·웹 3줄 요약',
       'skill.brief.when': '최신 뉴스 주제나 웹 문서를 음성으로 듣기 좋게 핵심 3줄로 요약해달라고 할 때',
-      'skill.plan': '말로 일정·루틴 정리',
-      'skill.plan.when': '말로 두서없이 말한 일정, 할 일, 반복 루틴을 깔끔하게 등록해달라고 할 때',
+      'skill.plan': '말로 일정·알림 정리',
+      'skill.plan.when': '말로 두서없이 말한 일정, 할 일, 반복 알림을 깔끔하게 등록해달라고 할 때',
     },
     'en': {
       'miniapp.failed': 'Couldn’t open this mini-app. Choose it again from the list.',
@@ -581,7 +581,7 @@ class Words {
       'skill.brief': 'Three-line summary',
       'skill.brief.when': 'To sum up a news topic or a web page in three lines that work read aloud',
       'skill.plan': 'Sort out spoken plans',
-      'skill.plan.when': 'To set up events, to-dos and routines told all at once',
+      'skill.plan.when': 'To set up events, to-dos and repeating notifications told all at once',
     },
     'ja': {
       'miniapp.failed': 'ミニアプリを開けませんでした。一覧からもう一度選んでください。',
@@ -850,7 +850,7 @@ class Words {
       'skill.brief': 'ニュース・Webの3行要約',
       'skill.brief.when': 'ニュースの話題やWebページを、聞きやすい3行にまとめたいとき',
       'skill.plan': '話した予定を整理',
-      'skill.plan.when': '思いつくまま話した予定、やること、習慣をまとめて登録したいとき',
+      'skill.plan.when': '思いつくまま話した予定、やること、繰り返しの通知をまとめて登録したいとき',
     },
     'zh': {
       'miniapp.failed': '无法打开小应用，请从列表中重新选择。',
@@ -1114,7 +1114,7 @@ class Words {
       'skill.brief': '新闻·网页三行摘要',
       'skill.brief.when': '想把新闻话题或网页浓缩成适合收听的三行要点时',
       'skill.plan': '整理口述计划',
-      'skill.plan.when': '想把随口说出的日程、待办和习惯一次登记好时',
+      'skill.plan.when': '想把随口说出的日程、待办和重复通知一次登记好时',
     },
     'es': {
       'miniapp.failed': 'No se pudo abrir la miniapp. Vuelve a elegirla en la lista.',
@@ -1411,7 +1411,7 @@ class Words {
       'skill.brief': 'Resumen en tres líneas',
       'skill.brief.when': 'Para resumir una noticia o una página web en tres líneas fáciles de escuchar',
       'skill.plan': 'Ordenar planes hablados',
-      'skill.plan.when': 'Para programar citas, tareas y rutinas dichas de corrido',
+      'skill.plan.when': 'Para programar citas, tareas y avisos repetidos dichos de corrido',
     },
   };
 }

@@ -10,7 +10,6 @@ import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/mcp_client.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
-import 'package:zeroide_mobile/src/store.dart' show ListFullError;
 
 import 'assistant_tools_test.dart' show FakePhone, lastToolResult, phoneService;
 import 'direct_assistant_test.dart' show FakeDevice, FakeProvider, chatCall, chatText, post, secret, settled;
@@ -262,7 +261,7 @@ void main() {
     });
   });
 
-  group('AssistantSkillStore and AssistantRoutineStore', () {
+  group('AssistantSkillStore', () {
     test('skill CRUD, slug validation, and its index', () async {
       final vault = FakeVault();
       final store = AssistantSkillStore(vault, clock: () => DateTime(2026, 12, 18, 8));
@@ -298,53 +297,23 @@ void main() {
       expect(AssistantSkillStore.indexFor(await store.load()), '');
     });
 
-    test('routine CRUD and validation', () async {
-      final vault = FakeVault();
-      final store = AssistantRoutineStore(vault, clock: () => DateTime(2026, 12, 18, 8));
-
-      final r = await store.save(
-        const AssistantRoutine(
-          id: 'r1',
-          title: 'Daily Standup',
-          prompt: 'Summarize open reminders',
-          schedule: 'daily',
-          hour: 9,
-          minute: 30,
-          createdAtMs: 500,
-        ),
-      );
-      expect(r.id, 'r1');
-      expect(await store.load(), hasLength(1));
-      expect(await store.delete('r1'), isTrue);
-      expect(await store.load(), isEmpty);
-    });
-
-    test('a one-time routine that has rung makes room for the next', () async {
-      var now = DateTime(2026, 12, 18, 8);
-      final store = AssistantRoutineStore(FakeVault(), clock: () => now);
-      Future<void> set(String id, String schedule) => store.save(
-        AssistantRoutine(id: id, title: id, prompt: id, schedule: schedule, hour: 9, minute: 0, createdAtMs: 0),
-      );
-      await set('every', 'daily');
-      for (var i = 1; i < AssistantRoutineStore.maxRoutines; i++) {
-        await set('r$i', 'once');
-      }
-      await expectLater(set('more', 'once'), throwsA(isA<ListFullError>()));
-      now = now.add(const Duration(days: 3));
-      await set('more', 'once');
-      expect([for (final one in await store.load()) one.id], ['every', 'more']);
-    });
   });
 
   group('AssistantNative extensions', () {
-    test('scheduleAlert forwards repeat params and completeReminder invokes method channel', () async {
+    test('a notification is set, listed and deleted by iOS, and a reminder completed', () async {
       final calls = <MethodCall>[];
       const channel = MethodChannel('test/hermes_native');
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
         calls.add(call);
-        if (call.method == 'scheduleAlert') return 'scheduled';
-        if (call.method == 'completeReminder') return true;
-        return null;
+        return switch (call.method) {
+          'scheduleAlert' => 'scheduled',
+          'waitingAlerts' => [
+            {'id': 'a', 'title': 'Standup', 'body': 'Check tasks', 'at': 1000, 'repeat': 'weekly'},
+            {'id': 'b', 'title': 'From an earlier version', 'body': ''},
+          ],
+          'deleteAlert' || 'completeReminder' => true,
+          _ => null,
+        };
       });
       addTearDown(
         () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null),
@@ -354,17 +323,23 @@ void main() {
       final alertResult = await native.scheduleAlert(
         'Standup',
         DateTime(2026, 12, 19, 9, 0),
-        id: 'r1',
         body: 'Check tasks',
         repeat: 'weekly',
-        hour: 9,
-        minute: 0,
-        weekday: 2,
       );
       expect(alertResult, AlertResult.scheduled);
-      expect(calls.last.method, 'scheduleAlert');
-      expect((calls.last.arguments as Map)['repeat'], 'weekly');
-      expect((calls.last.arguments as Map)['weekday'], 2);
+      expect(calls.last.arguments, {
+        'title': 'Standup',
+        'body': 'Check tasks',
+        'at': DateTime(2026, 12, 19, 9, 0).millisecondsSinceEpoch,
+        'max': 32,
+        'repeat': 'weekly',
+      });
+      expect(await native.waitingAlerts(), [
+        (id: 'a', title: 'Standup', text: 'Check tasks', at: DateTime.fromMillisecondsSinceEpoch(1000), repeat: 'weekly'),
+        (id: 'b', title: 'From an earlier version', text: '', at: null, repeat: null),
+      ]);
+      expect(await native.deleteAlert('a'), isTrue);
+      expect(calls.last.arguments, {'id': 'a'});
 
       expect(await native.completeReminder('rem-123'), isTrue);
       expect(calls.last.method, 'completeReminder');
@@ -646,18 +621,30 @@ void main() {
       expect((asking4['pendingAction'] as Map)['tool'], 'mcp_1_ping');
     });
 
-    test('new tools (skill_save/read/list/delete, memory_patch, session_search, routine_*) run through DirectAssistantService', () async {
+    test('new tools (skill_save/read/list/delete, memory_patch, session_search, alert_*) run through DirectAssistantService', () async {
       final vault = FakeVault();
-      // The phone rings by itself, also for a routine the app has forgotten.
-      final rings = {'rforgotten'};
+      // iOS keeps the one list, with what an earlier version set.
+      final rings = <Map<Object?, Object?>>[
+        {'id': 'rold', 'title': 'Water', 'body': 'Drink', 'at': DateTime(2026, 12, 25, 8).millisecondsSinceEpoch, 'repeat': 'daily'},
+      ];
+      vault.data['zeroide.assistant.routines.v1'] = '{"v":1,"routines":[]}';
       var answer = 'refused';
       const native = MethodChannel('test/assistant_native');
       final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(native, (call) async {
-        if (call.method == 'keepRoutines') rings.retainAll((call.arguments as Map)['ids'] as List);
-        if (call.method != 'scheduleAlert') return null;
-        if (answer == 'scheduled') rings.add((call.arguments as Map)['id'] as String);
-        return answer;
+        final args = call.arguments;
+        switch (call.method) {
+          case 'scheduleAlert':
+            if (answer == 'scheduled') rings.add({'id': 'new', ...args as Map});
+            return answer;
+          case 'waitingAlerts':
+            return rings;
+          case 'deleteAlert':
+            final before = rings.length;
+            rings.removeWhere((one) => one['id'] == (args as Map)['id']);
+            return rings.length < before;
+        }
+        return null;
       });
       addTearDown(() => messenger.setMockMethodCallHandler(native, null));
       final direct = await phoneService(
@@ -666,7 +653,8 @@ void main() {
         phone: FakePhone(platform: TargetPlatform.iOS),
         grantAccess: true,
       );
-      expect(rings, isEmpty);
+      expect(rings, hasLength(1), reason: 'the app starting takes back none');
+      expect(vault.data, isNot(contains('zeroide.assistant.routines.v1')));
 
       // skill_save (tier 1 auto-install) -> skill_list -> skill_read -> skill_delete (asks)
       provider.replies
@@ -709,69 +697,61 @@ void main() {
       expect((await AssistantMemoryStore(vault).load()).single.text, 'Drinks black coffee');
       expect(lastToolResult(provider), contains('save standup skill'));
 
-      // routine_schedule -> routine_list -> routine_delete -> skill_delete
+      // alert_schedule -> alert_list -> alert_delete -> skill_delete
       expect(toolByWire('web_fetch')!.tier, 1);
       expect(toolByWire('reminder_complete')!.checkAvailable(const ToolSession(platform: TargetPlatform.iOS)), isTrue);
       expect(toolByWire('reminder_complete')!.checkAvailable(const ToolSession(platform: TargetPlatform.android)), isFalse);
 
-      for (final list in [false, true]) {
-        provider.replies.add(chatCall('rs', 'routine_schedule', {
+      // The time of day counts, not the day it is told with: that has passed.
+      final evening = DateTime(2020, 1, 2, 20, 15);
+      for (final (say, expected) in [
+        ('refused', 'could not do this'),
+        ('full', 'One has to be deleted first'),
+        ('scheduled', 'Evening Review'),
+      ]) {
+        answer = say;
+        provider.replies.add(chatCall('as', 'alert_schedule', {
           'title': 'Evening Review',
-          'prompt': 'Summarize today',
-          'schedule': 'daily',
-          'hour': 20,
-          'minute': 15,
+          'text': 'Summarize today',
+          'at': evening.toIso8601String(),
+          'repeat': 'daily',
         }));
-        if (list) provider.replies.add(chatCall('rl', 'routine_list', {}));
-        provider.replies.add(chatText('Routine listed.'));
+        if (say == 'scheduled') provider.replies.add(chatCall('al', 'alert_list', {}));
+        provider.replies.add(chatText('Told.'));
         await post(direct, {'action': 'send', 'text': 'schedule evening review'});
-        final askRoutine = await settled(direct);
-        await post(direct, {'action': 'confirmTool', 'actionId': (askRoutine['pendingAction'] as Map)['actionId']});
+        final card = (await settled(direct))['pendingAction'] as Map;
+        expect(card['target'], 'Evening Review');
+        expect(card['reason'], 'Summarize today');
+        expect(card['at'], evening.millisecondsSinceEpoch);
+        expect(card['repeat'], 'daily');
+        await post(direct, {'action': 'confirmTool', 'actionId': card['actionId']});
         await settled(direct);
-        if (list) continue;
-        expect(lastToolResult(provider), contains('could not do this'));
-        expect(await AssistantRoutineStore(vault).load(), isEmpty, reason: 'nothing would ring');
-        answer = 'scheduled';
+        expect(lastToolResult(provider), contains(expected));
+        expect(rings, hasLength(say == 'scheduled' ? 2 : 1), reason: say);
       }
-      expect(lastToolResult(provider), contains('Evening Review'));
-      final routineId = (await AssistantRoutineStore(vault).load()).single.id;
-      expect(rings, {routineId});
+      expect(lastToolResult(provider), contains('"id":"rold"'));
 
       provider.replies
-        ..add(chatCall('rd', 'routine_delete', {'id': routineId}))
+        ..add(chatCall('past', 'alert_schedule', {'title': 'Once', 'at': evening.toIso8601String()}))
+        ..add(chatCall('gone', 'alert_delete', {'id': 'never'}))
+        ..add(chatCall('ad', 'alert_delete', {'id': 'rold'}))
         ..add(chatCall('sd', 'skill_delete', {'slug': 'standup'}))
         ..add(chatText('Cleaned up.'));
-      await post(direct, {'action': 'send', 'text': 'delete routine and skill'});
-      final askRd = await settled(direct);
-      await post(direct, {'action': 'confirmTool', 'actionId': (askRd['pendingAction'] as Map)['actionId']});
+      await post(direct, {'action': 'send', 'text': 'delete the water one and the skill'});
+      final askDelete = (await settled(direct))['pendingAction'] as Map;
+      expect(askDelete['tool'], 'alert_delete');
+      expect(askDelete['target'], 'Water', reason: 'nobody is asked about a time that has passed, or an id it made up');
+      expect(askDelete['repeat'], 'daily');
+      expect(rings, hasLength(2), reason: 'nothing goes before the person says so');
+      await post(direct, {'action': 'confirmTool', 'actionId': askDelete['actionId']});
       final askSd = await settled(direct);
       await post(direct, {'action': 'confirmTool', 'actionId': (askSd['pendingAction'] as Map)['actionId']});
       await settled(direct);
-      expect(await AssistantRoutineStore(vault).load(), isEmpty);
-      expect(rings, isEmpty);
+      expect([for (final one in rings) one['id']], ['new']);
+      final told = jsonEncode(provider.asked.last.body['messages']);
+      expect(told, contains('at must be in the future'));
+      expect(told, contains('no waiting notification has the id never'));
       expect(await AssistantSkillStore(vault).load(), isEmpty);
-
-      // A full list takes no other: the person isn't asked, nothing kept goes.
-      final kept = AssistantRoutineStore(vault);
-      for (var i = 0; i < AssistantRoutineStore.maxRoutines; i++) {
-        await kept.save(
-          AssistantRoutine(id: 'r$i', title: 'Kept', prompt: 'Kept', schedule: 'daily', hour: 9, minute: 0, createdAtMs: i + 1),
-        );
-      }
-      provider.replies
-        ..add(chatCall('more', 'routine_schedule', {
-          'title': 'One more',
-          'prompt': 'One more',
-          'schedule': 'daily',
-          'hour': 20,
-          'minute': 15,
-        }))
-        ..add(chatText('It is full.'));
-      await post(direct, {'action': 'send', 'text': 'and one more'});
-      expect((await settled(direct))['status'], 'idle');
-      expect(lastToolResult(provider), contains('at most 24'));
-      expect([for (final one in await kept.load()) one.id], contains('r0'));
-      expect(rings, isEmpty);
     });
   });
 }

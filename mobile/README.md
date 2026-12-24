@@ -130,6 +130,9 @@ the file after two missed updates.
   reading your calendar, is not done twice while you stay in that chat. A
   team question starts over. **Send again** is gone for a question with a
   photo once you leave the chat, and in a chat whose account is gone.
+- On iPhone, ask the assistant for a notification: once, every day or every
+  week. Ask it too to show the ones that wait, or to delete one. iOS keeps
+  them, up to 32, and no screen of the app lists them.
 - On iPhone, pressing a notification the assistant set for you opens the chat
   it was set in, at the question that asked for it, also when the app was
   closed. Nothing is sent. If that chat is no longer kept, your current chat
@@ -473,10 +476,8 @@ assistant bridge, and its sandbox allows local scripts while blocking
 external resources. Saving code from chat never starts it automatically.
 
 **Delete** in this sheet asks once more. The phone keeps up to 24 mini-apps,
-40 skills, 24 routines and 16 MCP servers. When a list is full, delete one
-first: the app never drops a kept one by itself. Routines have no list here:
-the assistant shows and deletes them when asked, and a one-time routine
-leaves by itself after it has rung.
+40 skills and 16 MCP servers. When a list is full, delete one first: the app
+never drops a kept one by itself.
 
 ### Bring content from another app
 

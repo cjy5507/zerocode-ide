@@ -4627,9 +4627,13 @@ self.phoneAssistant = function phoneAssistant(context) {
   function moment(at, before) {
     const day = new Date(at).toDateString() !== new Date(before || 0).toDateString();
     if (!at || !day && at - before < 3_600_000) return null;
-    const date = day && new Date(at).toLocaleDateString(lang, { month: "long", day: "numeric", weekday: "short",
+    return node("time", "work-moment", day ? dayAndTime(at) : clock(at));
+  }
+
+  function dayAndTime(at) {
+    const day = new Date(at).toLocaleDateString(lang, { month: "long", day: "numeric", weekday: "short",
       year: new Date(at).getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
-    return node("time", "work-moment", date ? `${date} ${clock(at)}` : clock(at));
+    return `${day} ${clock(at)}`;
   }
 
   // Under a question no answer came to, or a reply that broke off. Only the
@@ -5448,6 +5452,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
 
+  // When a reminder or a notification comes: once, each day or each week.
+  function due({ at, repeat }) {
+    if (!repeat) return dayAndTime(at);
+    return t(`tool.${repeat}`, { time: clock(at), day: new Date(at).toLocaleDateString(lang, { weekday: "long" }) });
+  }
+
   // Something the phone's own assistant asks to do — a call, an app, a PC
   // task: it waits here, with its exact target, until the person runs it or
   // cancels it, once.
@@ -5484,7 +5494,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       node("p", "", node("strong", "", what)));
     box.dataset.role = "ask";
     box.dataset.tool = action.tool;
-    if (action.reason) box.append(node("p", "work-sub", action.reason));
+    const about = [action.at && due(action), action.reason].filter(Boolean).join(" · ");
+    if (about) box.append(node("p", "work-sub", about));
     const actions = node("div", "work-line work-ask-actions");
     const screenHost = binding.direct && action.screenHost;
     if (screenHost) {

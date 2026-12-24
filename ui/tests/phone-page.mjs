@@ -5844,6 +5844,21 @@ export async function testPhonePage(browser, ok) {
         ok("cancel sends the card's own refusal and no confirmation", cancels.length === 1 && cancels[0].body.actionId === "a2" &&
           (await actions("confirmTool")).length === 1);
         await answer(endpoint, 200, { direct: true, key: "d2", scope: "phone-chat", agent: "direct:openrouter", page: null });
+        const at = await page.evaluate(() => new Date(new Date().getFullYear(), 11, 24, 8, 5).getTime());
+        const comes = [];
+        for (const repeat of [undefined, "daily", "weekly"]) {
+          await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(2, [], "asking", {
+            pendingAction: { actionId: `at-${repeat}`, tool: "alert_schedule", label: "tool.name.alert_schedule", ask: "tool.confirmTitle",
+              icon: "ok", tier: 2, target: "물 마시기", reason: "큰 컵으로", at, repeat },
+          }) });
+          comes.push(await card.locator(".work-sub").last().innerText());
+          await card.locator(".work-choice").click();
+          await answer(endpoint, 200, { direct: true, key: "d2", scope: "phone-chat", agent: "direct:openrouter", page: null });
+        }
+        const weekday = await page.evaluate((ms) => new Date(ms).toLocaleDateString("ko", { weekday: "long" }), at);
+        ok("a notification's card says in words when it comes: once, every day or every week",
+          comes[0] === `12월 24일 (${weekday[0]}) 오전 08:05 · 큰 컵으로` && comes[1] === "매일 오전 08:05 · 큰 컵으로" &&
+          comes[2] === `매주 ${weekday} 오전 08:05 · 큰 컵으로`, JSON.stringify({ comes, weekday }));
         await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(3, [{ role: "assistant", text: "전화를 걸지 않았습니다." }], "idle") });
         ok("the card goes once the turn ends, and the page raised no errors",
           (await card.count()) === 0 && (await page.locator(".work-private").innerText()).includes("전화를 걸지 않았습니다.") &&
@@ -12221,7 +12236,7 @@ export async function testPhonePage(browser, ok) {
       const endpoint = "/api/assistant";
       const actions = async (sent, name) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === name);
 
-      // 1. All 12 new tool.name.* keys + tool.clarifyTitle + assistant.skillsHint exist in all 5 locales.
+      // 1. The new tool.name.* keys + tool.clarifyTitle + assistant.skillsHint exist in all 5 locales.
       {
         const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
         try {
@@ -12229,7 +12244,7 @@ export async function testPhonePage(browser, ok) {
             const keys = [
               "tool.name.web_fetch", "tool.name.memory_patch", "tool.name.session_search",
               "tool.name.skill_list", "tool.name.skill_read", "tool.name.skill_save", "tool.name.skill_delete",
-              "tool.name.routine_schedule", "tool.name.routine_list", "tool.name.routine_delete",
+              "tool.name.alert_schedule", "tool.name.alert_list", "tool.name.alert_delete", "tool.daily", "tool.weekly",
               "tool.name.reminder_complete", "tool.name.clarify",
               "tool.clarifyTitle", "assistant.skillsHint",
             ];
@@ -12243,7 +12258,7 @@ export async function testPhonePage(browser, ok) {
             }
             return missing;
           });
-          ok("all 5 locales define all 12 new tool names, tool.clarifyTitle, and assistant.skillsHint",
+          ok("all 5 locales define the new tool names, tool.clarifyTitle, and assistant.skillsHint",
             i18nMissing.length === 0, JSON.stringify(i18nMissing));
         } finally { await phone.close(); }
       }
