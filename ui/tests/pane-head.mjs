@@ -376,6 +376,20 @@ export async function testCopiedConversation(browser, origin, ok) {
       title(back, "✳ Merge (Branch protection)");
       seen.own = label(back);
 
+      const late = await openTermTab({ placement: "tab" });
+      const said = () => paneChats.get(late).host.querySelector(".worker-name").textContent;
+      window.__ANSWER__.pane_log = () => ({ found: true, turns: [], next: 0, start: 0 });
+      let answer;
+      names.set(late, new Promise((done) => { answer = done; }));
+      title(late, "✳ Branched session (Branch 2)");
+      report(late, "s-copy-0006");
+      await settle();
+      seen.nameless = said();
+      answer("Release notes");
+      await settle();
+      await pollHelperPages();
+      seen.head = said();
+
       const branch = await openTermTab({ placement: "tab" });
       report(branch, "s-copy-0004");
       title(branch, "✳ Slow folder picker");
@@ -402,6 +416,11 @@ export async function testCopiedConversation(browser, origin, ok) {
       "a copy of a conversation keeps the name the person knows: the one its pane wore, or its original's, asked for once",
       seen.worn === "Slow folder picker" && seen.kept === seen.worn && seen.early === 0 &&
         seen.found === "Release lane" && seen.asked === 1 && seen.own === "Merge (Branch protection)",
+      JSON.stringify(seen),
+    );
+    ok(
+      "a name that comes after its page was drawn is the page's name too",
+      seen.nameless === "Claude" && seen.head === "Release notes",
       JSON.stringify(seen),
     );
     ok("a branch the person named keeps the name they gave it", seen.branch === "try-b (Branch)", JSON.stringify(seen));

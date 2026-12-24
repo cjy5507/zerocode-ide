@@ -16077,14 +16077,17 @@ function paneChatStatus(state) {
 }
 
 /* What a pane's page shows of its hooks, as one key: the agent, its state and
- * that state's stamp (the turn clock counts from it), and the permission mode
- * the status line wears. `paintPaneChat` keeps the key it painted, so a read
+ * that state's stamp (the turn clock counts from it), the permission mode the
+ * status line wears, and the name in its head, which can come after all the
+ * others (`nameCopiedPane`). `paintPaneChat` keeps the key it painted, so a read
  * that brings no new line still repaints once when a hook moved it — the end
  * of a turn whose last words an earlier read already carried, which left the
  * spinner turning after the turn was over — and a resting beat, whose key
  * stands, repaints nothing (t-9741). */
 function paneChatKey(term) {
-  return [paneAgents.get(term), hookStates.get(term), hookStamps.get(term), panePermissionModes.get(term)].join(" ");
+  const agent = paneAgents.get(term);
+  return [agent, hookStates.get(term), hookStamps.get(term), panePermissionModes.get(term),
+    agentPaneName(tabOfTerm(term), term, agent)].join(" ");
 }
 
 function paintPaneChat(term) {
