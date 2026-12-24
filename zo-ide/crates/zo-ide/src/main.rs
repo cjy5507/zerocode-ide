@@ -251,7 +251,13 @@ fn run(
     // and the two differences are that the first turn arrives from a file and
     // that the process leaves when it ends.
     if let Some(directory) = launch.teammate.clone() {
-        return run_teammate(&tokio_runtime()?, launch, &directory, process_exit);
+        let tokio_rt = tokio_runtime()?;
+        let ended = run_teammate(&tokio_rt, launch, &directory, process_exit);
+        // A tool thread may still read the parent's answer to an MCP call that
+        // was given up, and the parent answers when its server does. The end
+        // waits for it as long as for any other call on the channel.
+        tokio_rt.shutdown_timeout(runtime::subagent_panes::Limits::load().channel_timeout);
+        return ended;
     }
 
     let mut session = if launch.action == Action::PromptInput {

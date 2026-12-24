@@ -12272,6 +12272,80 @@ async fn e2e_a_teammates_approval_rides_its_own_channel_and_auth_reload_reaches_
     let _ = run.finish();
 }
 
+/// A brief whose harness carries the parent's MCP tool `mcp__ctx7__query`,
+/// answered on `mcp_channel`.
+fn teammate_mcp_brief(
+    agent_id: &str,
+    parent_channel: Option<PathBuf>,
+    mcp_channel: PathBuf,
+) -> runtime::subagent_panes::Brief {
+    use runtime::subagent_panes::{channel_method, McpRoute, McpTool};
+    let mut brief = teammate_brief_v2(
+        agent_id,
+        "Look tokio up in the docs.",
+        "general-purpose",
+        "danger-full-access",
+        parent_channel,
+        Some(60_000),
+    );
+    let harness = brief.harness.as_mut().expect("harness");
+    harness.allowed_tools.insert("mcp__ctx7__query".to_string());
+    harness.mcp = Some(McpRoute {
+        tools: vec![McpTool {
+            name: "mcp__ctx7__query".to_string(),
+            description: Some("docs lookup".to_string()),
+            input_schema: serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            required_permission: Some("read-only".to_string()),
+        }],
+        channel: Some(mcp_channel),
+        method: channel_method::MCP_CALL.to_string(),
+    });
+    brief
+}
+
+/// A teammate that is stopped and closed while its parent still works on an
+/// MCP call leaves without the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_closed_teammate_does_not_wait_for_its_parents_mcp_answer() {
+    use runtime::subagent_panes::channel_method;
+
+    let layout = Layout::new();
+    layout.with_subagent_limits(&serde_json::json!({"channelTimeoutMs": 500}));
+    let service = ScriptedAnthropicService::mcp_tool("mcp__ctx7__query", "never asked for\n")
+        .await
+        .expect("start mcp script");
+    let directory = layout.root.path().join("agent-mcp-2");
+    fs::create_dir_all(&directory).expect("teammate directory");
+    // A parent that takes the call and never answers it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let discovery = layout.root.path().join("zo-events-parent.addr");
+    let addr = listener.local_addr().expect("addr");
+    fs::write(&discovery, format!("{addr}\n\n{TEAMMATE_PARENT_SESSION}\n")).expect("write discovery file");
+    teammate_mcp_brief("agent-mcp-2", None, discovery)
+        .write(&directory)
+        .expect("write brief");
+    let dir_arg = directory.to_string_lossy().into_owned();
+    let mut run = pty(&layout, service.base_url(), &["--teammate", &dir_arg]);
+    let (held, _) = tokio::time::timeout(TEST_TIMEOUT, listener.accept())
+        .await
+        .expect("the teammate never called the parent's tool")
+        .expect("accept");
+    // The two words a parent's stop says (`close_pane_child`).
+    let (mut client, _) = connect_to_teammate(&directory).await;
+    client.call(method::CANCEL_TURN, serde_json::json!({})).await.expect("turn.cancel");
+    client
+        .call(channel_method::TEAMMATE_CLOSE, serde_json::json!({"reason": "closed_by_parent"}))
+        .await
+        .expect("teammate.close");
+    wait_for_closing(&directory, Duration::from_secs(10));
+    assert!(
+        run.exit_code(Duration::from_secs(10)).is_some(),
+        "the closed teammate still waits for an answer nobody asks for"
+    );
+    drop(held);
+    let _ = run.finish();
+}
+
 /// A pane child's MCP call goes to its PARENT's runtime over the parent's
 /// channel (design §2.1: `mcp` is a routing coordinate, and the inline
 /// passthrough's road with a socket in the middle): the harness advertises
@@ -12280,7 +12354,7 @@ async fn e2e_a_teammates_approval_rides_its_own_channel_and_auth_reload_reaches_
 /// next request carries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_teammates_mcp_call_is_answered_by_its_parent_over_the_channel() {
-    use runtime::subagent_panes::{channel_method, Exit, McpRoute, McpTool};
+    use runtime::subagent_panes::Exit;
 
     let layout = Layout::new();
     let service = ScriptedAnthropicService::mcp_tool("mcp__ctx7__query", "the docs say yes\n")
@@ -12289,28 +12363,7 @@ async fn e2e_a_teammates_mcp_call_is_answered_by_its_parent_over_the_channel() {
     let directory = layout.root.path().join("agent-mcp-1");
     fs::create_dir_all(&directory).expect("teammate directory");
     let parent = FakeParent::start(layout.root.path().join("zo-events-parent.addr"));
-    let mut brief = teammate_brief_v2(
-        "agent-mcp-1",
-        "Look tokio up in the docs.",
-        "general-purpose",
-        "danger-full-access",
-        Some(parent.discovery.clone()),
-        Some(60_000),
-    );
-    {
-        let harness = brief.harness.as_mut().expect("harness");
-        harness.allowed_tools.insert("mcp__ctx7__query".to_string());
-        harness.mcp = Some(McpRoute {
-            tools: vec![McpTool {
-                name: "mcp__ctx7__query".to_string(),
-                description: Some("docs lookup".to_string()),
-                input_schema: serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}}),
-                required_permission: Some("read-only".to_string()),
-            }],
-            channel: Some(parent.discovery.clone()),
-            method: channel_method::MCP_CALL.to_string(),
-        });
-    }
+    let brief = teammate_mcp_brief("agent-mcp-1", Some(parent.discovery.clone()), parent.discovery.clone());
     brief.write(&directory).expect("write brief");
     let dir_arg = directory.to_string_lossy().into_owned();
     let run = pty(&layout, service.base_url(), &["--teammate", &dir_arg]);
