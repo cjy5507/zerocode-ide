@@ -67,6 +67,9 @@ void main() {
     });
 
     test('extracts HTML title and readable text, strips script/style/nav/footer, and truncates at 12000 chars', () async {
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const korean = [0xB0, 0xA1]; // 가 in EUC-KR, and no UTF-8.
+      var moves = 0;
       handler = (request) async {
         if (request.uri.path == '/article') {
           request.response.statusCode = 200;
@@ -100,9 +103,26 @@ void main() {
           await request.response.close();
           return;
         }
-        if (request.uri.path == '/redirect') {
+        if (request.uri.path == '/built') {
+          request.response.headers.contentType = ContentType.html;
+          request.response.write('<body><script>${'x' * 1200 * 1024}</script><p>Open until 9 pm</p></body>');
+          await request.response.close();
+          return;
+        }
+        if ({'/redirect': '/article', '/away': 'http://localhost:${request.requestedUri.port}/article', '/loop': '/loop', '/lost': ''}
+            [request.uri.path] case final to?) {
+          moves++;
           request.response.statusCode = 302;
-          request.response.headers.set('location', localUri('/article').toString());
+          if (to.isNotEmpty) request.response.headers.set('location', to);
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path.startsWith('/old')) {
+          request.response.headers.set('content-type', request.uri.path == '/old' ? 'text/html; charset=EUC-KR' : 'text/html');
+          request.response
+            ..write('<html><head><title>x</title><meta http-equiv="Content-Type" content="text/html; charset=euc-kr">')
+            ..write('<meta name="description" content="a > b"></head><body><p>')
+            ..add(korean);
           await request.response.close();
           return;
         }
@@ -110,7 +130,16 @@ void main() {
         await request.response.close();
       };
 
-      final http = SafeHttp(allowFetch: (uri) => uri.host == '127.0.0.1');
+      const phone = MethodChannel('test/decode');
+      final asked = <Object?>[];
+      messenger.setMockMethodCallHandler(phone, (call) async {
+        final args = call.arguments as Map;
+        asked.add(args['charset']);
+        final bytes = args['bytes'] as Uint8List;
+        expect(bytes.sublist(bytes.length - korean.length), korean);
+        return '<head><meta name="description" content="a > b"></head><p>케이블카\u00a0\u00a0\u00a0요금</p>';
+      });
+      final http = SafeHttp(allowFetch: (uri) => uri.host == '127.0.0.1', native: const AssistantNative(phone));
 
       final raw = await http.fetchPage(localUri('/article'));
       expect(raw, isNotNull);
@@ -132,8 +161,22 @@ void main() {
       final longParsed = jsonDecode(longRaw!) as Map<String, dynamic>;
       expect(longParsed['truncated'], isTrue);
       expect((longParsed['text'] as String).length, SafeHttp.maxFetchChars);
+      final built = jsonDecode((await http.fetchPage(localUri('/built')))!) as Map<String, dynamic>;
+      expect(built['text'], 'Open until 9 pm', reason: 'what a site builder makes is mostly scripts');
 
-      expect(await http.fetchPage(localUri('/redirect')), isNull);
+      expect(await http.fetchPage(localUri('/redirect')), raw, reason: 'read, and named, where it is now');
+      expect(await http.fetchPage(localUri('/away')), isNull, reason: 'the guard looks at the new address too');
+      moves = 0;
+      expect(await http.fetchPage(localUri('/loop')), isNull);
+      expect(moves, 4);
+      expect(await http.fetchPage(localUri('/lost')), isNull);
+      expect(moves, 5, reason: 'it names no new address, so nothing is asked again');
+
+      for (final path in ['/old', '/old-meta']) {
+        final old = jsonDecode((await http.fetchPage(localUri(path)))!) as Map<String, dynamic>;
+        expect(old['text'], '케이블카 요금', reason: path);
+      }
+      expect(asked, ['windows-949', 'windows-949'], reason: 'UTF-8 never asks the phone');
     });
   });
 

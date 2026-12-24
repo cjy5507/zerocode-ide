@@ -158,6 +158,11 @@ class MainActivity : FlutterActivity() {
                         result.success(battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1)
                     }
                     "storageOverview" -> storageOverview(result)
+                    "decodeText" -> result.success(
+                        runCatching {
+                            String(call.argument<ByteArray>("bytes")!!, charset(call.argument<String>("charset")!!))
+                        }.getOrNull(),
+                    )
                     "pasteImage" -> pasteImage(result)
                     "takeAppInput" -> takeAppInput(result)
                     "discardAppInput" -> {

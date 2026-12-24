@@ -194,6 +194,7 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
       let level = UIDevice.current.batteryLevel
       result(level < 0 ? -1 : Int((level * 100).rounded()))
     case "storageOverview": storageOverview(result: result)
+    case "decodeText": result(Self.decodeText(args))
     case "placeSearch", "placeMap", "placeOpen":
       guard #available(iOS 18.0, *) else { return result(nil) }
       Task { @MainActor in result(await Places.shared.handle(method, args)) }
@@ -475,6 +476,25 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
       let photo = try? AppInputStaging.preparePhotoBase64(fromData: data)
       DispatchQueue.main.async { result(photo) }
     }
+  }
+
+  /// A few letters outside the set do not cost the rest of the page.
+  private static func decodeText(_ args: [String: Any]) -> String? {
+    guard let bytes = (args["bytes"] as? FlutterStandardTypedData)?.data,
+      let name = args["charset"] as? String
+    else { return nil }
+    let set = CFStringConvertIANACharSetNameToEncoding(name as CFString)
+    guard set != kCFStringEncodingInvalidId else { return nil }
+    var text: NSString?
+    _ = NSString.stringEncoding(
+      for: bytes,
+      encodingOptions: [
+        .suggestedEncodingsKey: [CFStringConvertEncodingToNSStringEncoding(set)],
+        .useOnlySuggestedEncodingsKey: true,
+        .allowLossyKey: true,
+      ],
+      convertedString: &text, usedLossyConversion: nil)
+    return text as String?
   }
 
   /// App-volume capacity and this app's Caches size, read-only off the main

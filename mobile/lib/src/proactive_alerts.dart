@@ -101,6 +101,11 @@ class AssistantNative {
 
   Future<void> cancelAlerts() => _call<void>('cancelAlerts');
 
+  /// The words of [bytes] in an older character set, such as EUC-KR. Null when
+  /// the phone does not know that one.
+  Future<String?> decodeText(List<int> bytes, String charset) =>
+      _call<String>('decodeText', {'bytes': Uint8List.fromList(bytes), 'charset': charset});
+
   /// Hears that the person pressed one of the notifications while the app
   /// runs; [takeAlertTap] says which.
   void onAlertTap(void Function() heard) => _channel.setMethodCallHandler((call) async {
@@ -437,11 +442,13 @@ class SafeHttp {
     this.timeout = const Duration(seconds: 10),
     this.maxBytes = 256 * 1024,
     WebSearch? search,
+    AssistantNative native = const AssistantNative(),
   }) : _allow = allow ?? isLookupUri,
        _allowFetch = allowFetch,
+       _native = native,
        _search = search ?? WebSearch();
 
-  static const maxFetchBytes = 512 * 1024;
+  static const maxFetchBytes = 2 * 1024 * 1024;
   static const maxFetchChars = 12000;
   static const _fetchHeaders = {
     'User-Agent':
@@ -451,7 +458,7 @@ class SafeHttp {
 
   static final _scriptOrStyle = RegExp(r'<(script|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false);
   static final _noiseBlock = RegExp(
-    r'<(script|style|noscript|svg|nav|footer)\b[^>]*>[\s\S]*?</\1>',
+    r'<(head|script|style|noscript|svg|nav|footer)\b[^>]*>[\s\S]*?</\1>',
     caseSensitive: false,
   );
   static final _htmlComment = RegExp(r'<!--[\s\S]*?-->');
@@ -459,6 +466,10 @@ class SafeHttp {
   static final _blockBreak = RegExp(r'</?(?:h[1-6]|p|li|tr)\b[^>]*>|<br\s*/?>', caseSensitive: false);
   static final _htmlTag = RegExp(r'</?[a-zA-Z!][^>]*>');
   static final _whitespace = RegExp(r'\s+');
+  static final _charset = RegExp(r'''<meta\b[^>]*\bcharset=["']?([\w-]+)''', caseSensitive: false);
+
+  // A page that names one of these holds letters Windows added to it later.
+  static const _grownInto = {'euc-kr': 'windows-949', 'gb2312': 'gb18030', 'shift_jis': 'windows-31j'};
   static final _entity = RegExp(r'&([a-zA-Z]+|#\d+|#[xX][0-9a-fA-F]+);');
 
   static const _namedEntities = {
@@ -483,6 +494,7 @@ class SafeHttp {
 
   final bool Function(Uri uri) _allow;
   final bool Function(Uri uri)? _allowFetch;
+  final AssistantNative _native;
   final WebSearch _search;
   final Duration timeout;
   final int maxBytes;
@@ -533,45 +545,50 @@ class SafeHttp {
     return false;
   }
 
-  Future<({int status, List<int>? bytes, String? mimeType})> _getRaw(
+  static const _nothing = (status: 0, bytes: null, type: null, moved: null);
+
+  Future<({int status, List<int>? bytes, ContentType? type, String? moved})> _getRaw(
     Uri uri, {
     Map<String, String> headers = const {},
     bool Function(Uri uri)? allowCheck,
     int? maxBytesLimit,
   }) async {
     final allowFn = allowCheck ?? _allow;
-    if (!allowFn(uri)) return (status: 0, bytes: null, mimeType: null);
+    if (!allowFn(uri)) return _nothing;
     final limit = maxBytesLimit ?? maxBytes;
     final deadline = DateTime.now().add(timeout);
     Duration remaining() => deadline.difference(DateTime.now());
     final client = HttpClient()..connectionTimeout = timeout;
     try {
       final connectLeft = remaining();
-      if (connectLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
+      if (connectLeft <= Duration.zero) return _nothing;
       final request = await client.getUrl(uri).timeout(connectLeft);
       request.followRedirects = false;
       headers.forEach(request.headers.set);
       final responseLeft = remaining();
-      if (responseLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
+      if (responseLeft <= Duration.zero) return _nothing;
       final response = await request.close().timeout(responseLeft);
-      if (response.statusCode != 200) return (status: response.statusCode, bytes: null, mimeType: null);
-      if (response.contentLength > limit) return (status: 0, bytes: null, mimeType: null);
+      if (response.statusCode != 200) {
+        final moved = response.isRedirect ? response.headers.value('location') : null;
+        return (status: response.statusCode, bytes: null, type: null, moved: moved);
+      }
+      if (response.contentLength > limit) return _nothing;
       final bytes = <int>[];
       final iter = StreamIterator<List<int>>(response);
       try {
         while (true) {
           final chunkLeft = remaining();
-          if (chunkLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
+          if (chunkLeft <= Duration.zero) return _nothing;
           if (!await iter.moveNext().timeout(chunkLeft)) break;
           bytes.addAll(iter.current);
-          if (bytes.length > limit) return (status: 0, bytes: null, mimeType: null);
+          if (bytes.length > limit) return _nothing;
         }
       } finally {
         unawaited(iter.cancel().catchError((_) {}));
       }
-      return (status: 200, bytes: bytes, mimeType: response.headers.contentType?.mimeType.toLowerCase());
+      return (status: 200, bytes: bytes, type: response.headers.contentType, moved: null);
     } catch (_) {
-      return (status: 0, bytes: null, mimeType: null);
+      return _nothing;
     } finally {
       client.close(force: true);
     }
@@ -591,10 +608,17 @@ class SafeHttp {
 
   /// SSRF-guarded fetch of one public web page, returning JSON
   /// `{ "url", "title", "text", "truncated" }` or null on refusal/failure.
+  /// A page that moved is read where it is now, if the guard lets that pass.
   Future<String?> fetchPage(
     Uri uri, {
     Future<List<InternetAddress>> Function(String host)? lookupHost,
-  }) async {
+  }) => _fetchPage(uri, lookupHost, 3);
+
+  Future<String?> _fetchPage(
+    Uri uri,
+    Future<List<InternetAddress>> Function(String host)? lookupHost,
+    int moves,
+  ) async {
     final allowFetch = _allowFetch;
     if (allowFetch != null) {
       if (!allowFetch(uri)) return null;
@@ -637,9 +661,12 @@ class SafeHttp {
       maxBytesLimit: maxFetchBytes,
     );
     final bytes = raw.bytes;
-    if (raw.status != 200 || bytes == null) return null;
-    final body = utf8.decode(bytes, allowMalformed: true);
-    final mime = raw.mimeType ?? '';
+    if (bytes == null) {
+      final moved = raw.moved == null || moves == 0 ? null : Uri.tryParse(raw.moved!);
+      return moved == null ? null : _fetchPage(uri.resolveUri(moved), lookupHost, moves - 1);
+    }
+    final body = await _words(bytes, raw.type?.charset);
+    final mime = raw.type?.mimeType.toLowerCase() ?? '';
     // A binary document isn't a successfully read page. Keep the original
     // link for the system viewer and never put raw bytes in a prompt.
     if (mime == 'application/pdf' || mime.startsWith('image/') || body.startsWith('%PDF-') || body.contains('\x00')) {
@@ -671,6 +698,17 @@ class SafeHttp {
     });
   }
 
+  /// Whatever a page calls it, words that read as UTF-8 are UTF-8.
+  Future<String> _words(List<int> bytes, String? charset) async {
+    try {
+      return utf8.decode(bytes);
+    } on FormatException {
+      final named = (charset ?? _charset.firstMatch(latin1.decode(bytes.take(4096).toList()))?.group(1))?.toLowerCase();
+      return (named == null ? null : await _native.decodeText(bytes, _grownInto[named] ?? named)) ??
+          utf8.decode(bytes, allowMalformed: true);
+    }
+  }
+
   static String _extractReadableHtml(String html) {
     var work = html.replaceAll(_htmlComment, ' ');
     for (var i = 0; i < 3; i++) {
@@ -684,7 +722,7 @@ class SafeHttp {
     final lines = <String>[];
     var blankRun = 0;
     for (final rawLine in work.split('\n')) {
-      final cleaned = rawLine.replaceAll(RegExp(r'[ \t\r\f\v]+'), ' ').trim();
+      final cleaned = rawLine.replaceAll(_whitespace, ' ').trim();
       if (cleaned.isEmpty) {
         if (lines.isNotEmpty && blankRun == 0) {
           lines.add('');
