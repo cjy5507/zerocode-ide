@@ -6404,6 +6404,7 @@ function dropTab(id, { closed = false, nativeClosed = false } = {}) {
   const removed = tabs[at];
   const leaf = removed?.pane ?? focusedPane;
   if (at < 0) return;
+  pickedTabs.delete(id);
   cancelAutoSave(removed);
   if (removed.kind === "skills") releaseSkillsView(removed);
   const lastOfKindInPane = !tabs.some((other) => other !== removed && other.pane === removed.pane && other.kind === removed.kind);

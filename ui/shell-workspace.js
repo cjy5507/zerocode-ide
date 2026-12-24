@@ -1138,10 +1138,10 @@ function stageForTabMenu(id) {
   setActiveTab(id);
 }
 
-// A press anywhere else lets the picks go, so none is left standing for a later close to take along. The run's own question
-// is not elsewhere: 「취소」 leaves them as they were, to drop one and ask again.
+// A press anywhere else lets the picks go, so none is left standing for a later close to take along. The picks' own menu and
+// question are not elsewhere: 「취소」 leaves them as they were, to drop one and ask again.
 document.addEventListener("pointerdown", (event) => {
-  if (pickedTabs.size > 0 && !event.target.closest?.(".tab, #ask-scrim")) dropTabPicks();
+  if (pickedTabs.size > 0 && !event.target.closest?.(".tab, #sidebar-menu, #ask-scrim")) dropTabPicks();
 }, true);
 
 /* Close a run of tabs.
