@@ -12168,6 +12168,9 @@ export async function testPhonePage(browser, ok) {
         await sheet.waitFor({ state: "detached" });
         const draftValue = await editor.inputValue();
         const sendsAfterDraft = (await actions(sent, "send")).length;
+        // The message is ready to be typed on, so the keyboard covers the tabs until it is put away.
+        const typedOn = await editor.evaluate((el) => document.activeElement === el);
+        await editor.blur();
 
         // Reopen from Settings [data-setting="connections-hub"] (opens on mcp default) and disconnect email.
         await page.locator('.work-nav button[data-tab="settings"]').click();
@@ -12198,6 +12201,7 @@ export async function testPhonePage(browser, ok) {
           connectedText.includes(expectedGmail) &&
           readCalls.at(-1)?.body?.uid === "101" &&
           previewBody === "Project milestone completed." &&
+          typedOn &&
           draftValue.includes("Weekly Update") && draftValue.includes("Project milestone completed.") &&
           sendsBeforeDraft === sendsAfterDraft &&
           backToForm && hubNoClip === await said(page, "assistant.noClipboardImage") &&
