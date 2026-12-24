@@ -1575,13 +1575,16 @@ const zcDateOf = (asked) => {
 };
 // The form a field shows its dates in, from its own placeholder or title:
 // a year, a month and a day token (YYYY / YY, MM / M, DD / D, either case)
-// with whatever stands between them — "YYYY.MM.DD", "mm/dd/yyyy".
+// with whatever stands between them — "YYYY.MM.DD", "mm/dd/yyyy". What leads up
+// to it ("예) ") is not its, nor are the brackets round a part that may be left
+// out ("YYYY[-MM[-DD]]", arxiv.org).
 const zcDateTokens = /y{2,4}|m{1,2}|d{1,2}/gi;
 const zcDateFormat = (el) => {
   for (const hint of [el.getAttribute("placeholder"), el.getAttribute("aria-placeholder"), el.getAttribute("title")]) {
-    const tokens = String(hint || "").match(zcDateTokens) || [];
+    const shown = String(hint || "");
+    const tokens = shown.match(zcDateTokens) || [];
     const kinds = new Set(tokens.map((token) => token[0].toLowerCase()));
-    if (tokens.length === 3 && kinds.size === 3) return String(hint);
+    if (tokens.length === 3 && kinds.size === 3) return shown.slice(shown.search(zcDateTokens)).replace(/[[\](){}]/g, "");
   }
   return null;
 };

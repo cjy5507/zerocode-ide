@@ -1226,6 +1226,8 @@ const PICKERS = `<!doctype html><html lang="ko"><meta charset="utf-8"><title>pic
   <div><label for="b">Return</label> <input id="b" readonly></div>
   <div><label for="c">체크인</label> <input id="c" readonly></div>
   <div><label for="d">생일</label> <input id="d" placeholder="YYYY.MM.DD"></div>
+  <div><label for="f">From</label> <input id="f" placeholder="YYYY[-MM[-DD]]"></div>
+  <div><label for="g">마감일</label> <input id="g" placeholder="예) MM/DD/YYYY"></div>
   <div><label for="e">기타일</label> <input id="e" readonly></div>
   <div>방문일 <select id="vy"><option value="">년</option><option>2026</option><option>2027</option></select>
     <select id="vm"><option value="">월</option></select> <select id="vd"><option value="">일</option></select></div>
@@ -1299,12 +1301,12 @@ await test("a_date_is_filled_on_the_pages_own_calendar_and_in_the_fields_own_for
   try {
     await pickers.setContent(PICKERS);
     const filled = await fillBundle(pickers, { "#a": "2026-12-30", "#b": "2027-01-05", "#c": "2026-12-09", "#d": "2026-11-28",
-      "#vy": "2026", "#vm": "11", "#vd": "04" });
+      "#f": "2026-12-23", "#g": "2026-12-24", "#vy": "2026", "#vm": "11", "#vd": "04" });
     const said = Object.fromEntries(filled.results.map((result) => [result.handle, result.status]));
     assert(Object.values(said).every((status) => status === "set"), "every date took", filled.results);
-    const held = await pickers.evaluate(() => ["a", "b", "c", "d", "vy", "vm", "vd"].map((id) => document.getElementById(id).value));
-    assert(JSON.stringify(held) === JSON.stringify(["2026-12-30", "2027-01-05", "2026-12-09", "2026.11.28", "2026", "11", "4"]),
-      "each field holds the asked date: paged two months past a closer, a month's name across a year, a day that says its date, the field's own format, three selects", held);
+    const held = await pickers.evaluate(() => ["a", "b", "c", "d", "f", "g", "vy", "vm", "vd"].map((id) => document.getElementById(id).value));
+    assert(JSON.stringify(held) === JSON.stringify(["2026-12-30", "2027-01-05", "2026-12-09", "2026.11.28", "2026-12-23", "12/24/2026", "2026", "11", "4"]),
+      "each field holds the asked date: paged two months past a closer, a month's name across a year, a day that says its date, the field's own format, without the words before it and the brackets of a part that may be left out, three selects", held);
     return JSON.stringify(said);
   } finally { await pickers.close(); }
 });
