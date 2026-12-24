@@ -6497,7 +6497,7 @@ export async function testPhonePage(browser, ok) {
     });
 
     await scene(ok, "the places an answer names stand on a map under it, and a press names only a number", async () => {
-      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 660 }, colorScheme: "dark" });
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 568 }, colorScheme: "dark" });
       const { page, answer, sent } = phone;
       const agent = { id: "direct:gemini", name: "Gemini" };
       const assistant = { direct: true, key: "map", scope: "conversation", automation: true, agent: agent.id, providers: [agent] };
@@ -6538,6 +6538,8 @@ export async function testPhonePage(browser, ok) {
             return box.width >= 44 && box.height >= 44;
           })));
         await page.locator(".work-private .work-log").evaluate((log) => { log.scrollTop = 0; });
+        // The way down comes once the log has told of the scroll.
+        await page.locator(".work-private .work-new").waitFor();
         const down = await page.locator(".work-private .work-new").boundingBox();
         const call = await frame.locator(".work-places-row .work-icon").boundingBox();
         ok("the way down stands clear of the call buttons", down.x + down.width <= call.x, JSON.stringify({ down, call }));
