@@ -7169,7 +7169,8 @@ export async function testPhonePage(browser, ok) {
       return [...scope.querySelectorAll("button, input, textarea, [role='switch']")].filter((el) => {
         const box = el.getBoundingClientRect();
         if (!box.width || !box.height || !el.closest(".work-private, dialog[open], #phone-cu, .work-nav")) return false;
-        return box.width < 44 || box.height < 44;
+        // In a sheet still on its way up, 44 can measure 43.9999.
+        return box.width < 43.9 || box.height < 43.9;
       }).map((el) => `${el.className || el.tagName}:${Math.round(el.getBoundingClientRect().width)}x${Math.round(el.getBoundingClientRect().height)}`);
     });
     const sideways = (page) => page.evaluate(() => document.scrollingElement.scrollWidth > innerWidth);
