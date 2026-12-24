@@ -941,16 +941,17 @@ Future<ToolOutput> _places(Map<String, dynamic> args, ToolRuntime rt, ToolCard? 
   places.removeWhere(
     (one) => one['kind'] == 'Parking' && places.any((two) => two['name'] == one['name'] && two['kind'] != 'Parking'),
   );
-  // Two branches by one name are told apart by how far they are.
-  final names = [for (final place in places) place['name']! as String];
-  for (final (i, place) in places.indexed) {
-    final name = names[i];
-    if (names.where((one) => one == name).length > 1) place['name'] = '$name (${place['distance_m']} m)';
+  // Of two branches by one name, the farther one says how far it is.
+  int far(Map<String, Object> place) => place['distance_m'] as int? ?? 0;
+  for (final one in places) {
+    if (places.any((two) => two['name'] == one['name'] && far(two) < far(one))) {
+      one['name'] = '${one['name']} (${far(one)} m)';
+    }
   }
   return say(
     jsonEncode({
       'near': near,
-      if (places.every((place) => (place['distance_m'] as int? ?? 0) > _walk))
+      if (places.every((place) => far(place) > _walk))
         'note':
             'None is within walking distance. By a name, this may be another branch. For a kind of place, one '
             'shorter, everyday word may find nearer ones.',

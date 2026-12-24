@@ -164,7 +164,7 @@ void main() {
       expect((await last(direct)).containsKey('places'), isFalse);
     });
 
-    test('two branches by one name are told apart by their distance', () async {
+    test('of two branches by one name, the farther one says how far it is', () async {
       replies['placeSearch'] = {
         'near': '예시역',
         'places': [
@@ -173,10 +173,10 @@ void main() {
           {'id': 'I3', 'name': '다온', 'distance_m': 120},
         ],
       };
-      final direct = await asked('**가람반점 (90 m)**이 가장 가깝습니다.');
+      final direct = await asked('**가람반점**이 가장 가깝습니다.');
       expect((jsonDecode(lastToolResult(provider)) as Map)['places'], [
         {'name': '가람반점 (400 m)', 'distance_m': 400},
-        {'name': '가람반점 (90 m)', 'distance_m': 90},
+        {'name': '가람반점', 'distance_m': 90},
         {'name': '다온', 'distance_m': 120},
       ]);
       expect((await last(direct))['places'], ['I2']);

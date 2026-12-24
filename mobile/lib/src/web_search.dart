@@ -69,7 +69,8 @@ class WebSearch {
     if (url is! String || !url.startsWith(_web)) return null;
     return {
       if (title is String) 'title': _cut(title.trim(), 180),
-      'url': url,
+      // The phone reads and opens a page by this address alone.
+      'url': url.replaceFirst(_web, 'https://'),
       if (date is String) 'date': ?_day.stringMatch(date),
       'text': _cut(text.trim().replaceAll(_breaks, '\n'), maxPageChars),
     };

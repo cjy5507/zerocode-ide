@@ -550,13 +550,13 @@ void main() {
   test('what stands under an answer begins with the pages it links', () {
     String at(int page) => 'https://example.com/$page';
     final evidence = WebEvidence()
-      ..add(jsonEncode({'results': [for (var page = 10; page < 22; page++) {'url': at(page)}]}))
+      ..add(jsonEncode({'results': [for (final page in [1, for (var next = 10; next < 22; next++) next]) {'url': at(page)}]}))
       ..add(jsonEncode({'url': at(20), 'text': 'words'}), read: true);
     List<int> under(String answer) => [
       for (final row in evidence.under(answer)) int.parse(row['url']!.split('/').last),
     ];
-    expect(under('Try [one](${at(21)}) or [two](${at(12)}).'), [12, 21, 20, 10, 11, 13, 14, 15]);
-    expect(under('No link.'), [20, 10, 11, 12, 13, 14, 15, 16]);
+    expect(under('Try [one](${at(21)}) or [two](${at(12)}).'), [12, 21, 20, 1, 10, 11, 13, 14]);
+    expect(under('No link.'), [20, 1, 10, 11, 12, 13, 14, 15]);
   });
 
   test('only a successful tool read upgrades a result, and a local-only account reads the page too', () async {

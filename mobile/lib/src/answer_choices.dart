@@ -8,15 +8,17 @@ const comparisonArt = {'unfolded-note-above-wallet': 'over', 'folded-note-inside
 /// How an answer reads, the same from one model and from a team. A question
 /// asked by voice brings its own, shorter rule along.
 const answerGuide =
-    'Lead with your answer or recommendation and the reason, then the details the person needs to act on it: '
-    'names, opening hours, prices, how to get there or book. Say plainly what you could not confirm. '
-    'Write for a phone screen: short paragraphs, a flat list where there are options, bold for the names they look for. '
-    'Match the length to the question.';
+    'Lead with your answer or recommendation and the reason, in a sentence or two, and answer every part of the '
+    'question before you add anything. Write for a phone screen: give what the person needs to act on it, such as '
+    'opening hours, prices, how to get there or book, as a flat list of short lines, one fact to a line, its label '
+    'first in bold, and steps as a numbered list. Give at most two other options unless they ask for more, each with '
+    'its name first in bold and two short lines at most. Say plainly, once, what you could not confirm, and where '
+    'sources disagree. Match the length to the question.';
 
 /// For the one who can hold tools: a guest and a teammate never do.
 const lookUpRule =
     'When you have tools for it, look facts up instead of telling the person to look them up. '
-    'Compare at least two sources when it matters, and link the page each fact came from. '
+    'Compare at least two sources when it matters, and link the page a fact came from once, at the end of its line. '
     'Without tools, give no links and say what may be out of date.';
 
 const followUpRule =

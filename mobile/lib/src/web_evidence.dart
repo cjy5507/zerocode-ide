@@ -14,7 +14,7 @@ class WebEvidence {
   /// Those that stand under [answer]: first the pages it links, then the
   /// others that were read, then what else was found.
   List<Map<String, String>> under(String answer) {
-    int rank(Map<String, String> row) => answer.contains(row['url']!) ? 0 : (row['kind'] == 'page' ? 1 : 2);
+    int rank(Map<String, String> row) => answer.contains('(${row['url']})') ? 0 : (row['kind'] == 'page' ? 1 : 2);
     return [
       for (var at = 0; at < 3; at++) ..._rows.values.where((row) => rank(row) == at),
     ].take(limit).toList(growable: false);

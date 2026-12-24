@@ -1542,7 +1542,7 @@ void main() {
                 'search_id': 'search_1',
                 'results': [
                   {
-                    'url': 'https://example.org/hours',
+                    'url': 'http://example.org/hours',
                     'title': 'Hours',
                     'publish_date': null,
                     'excerpts': ['Open daily.', 'Closed on 1 January.'],
