@@ -212,19 +212,13 @@ class AssistantSkillStore {
     return true;
   });
 
-  static String indexFor(List<AssistantSkill> skills, {int maxChars = 1200}) {
-    if (skills.isEmpty || maxChars <= 0) return '';
+  static String indexFor(List<AssistantSkill> skills) {
+    const maxChars = 1200;
     final buffer = StringBuffer();
     for (final skill in skills.reversed) {
       final line = '- /${skill.slug}: ${skill.trigger}';
       final needed = (buffer.isEmpty ? 0 : 1) + line.length;
-      if (buffer.length + needed > maxChars) {
-        if (buffer.isEmpty) {
-          final take = maxChars <= 1 ? maxChars : maxChars - 1;
-          return maxChars <= 1 ? line.substring(0, take) : '${line.substring(0, take)}…';
-        }
-        break;
-      }
+      if (buffer.length + needed > maxChars) break;
       if (buffer.isNotEmpty) buffer.write('\n');
       buffer.write(line);
     }

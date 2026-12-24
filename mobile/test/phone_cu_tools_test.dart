@@ -76,7 +76,6 @@ void main() {
 
       final direct = await phoneService(provider, grantAccess: true);
       expect(direct.tools.phoneCuAvailable, isFalse);
-      expect(direct.describe()['pcAvailable'], isFalse);
       expect(
         direct.tools.offered().map((t) => t.wire),
         isNot(containsAll(['phone_screen_read', 'phone_screen_launch', 'phone_screen_act', 'phone_cu_stop'])),
@@ -132,7 +131,6 @@ void main() {
       );
       await post(direct, {'action': 'selectScreenTarget', 'target': 'phone-ab12'});
       expect(direct.tools.phoneCuAvailable, isTrue);
-      expect(direct.describe()['pcAvailable'], isTrue);
       expect(
         direct.tools.offered().map((t) => t.wire),
         containsAll(['phone_screen_read', 'phone_screen_launch', 'phone_screen_act', 'phone_cu_stop']),
@@ -230,7 +228,6 @@ void main() {
       direct.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
       expect(direct.tools.phoneCuAvailable, isFalse);
       expect(direct.describe(), isNot(contains('screenTarget')));
-      expect(direct.describe()['pcAvailable'], isFalse);
       expect(
         direct.tools.offered().map((t) => t.wire),
         isNot(containsAll(['phone_screen_read', 'phone_screen_launch', 'phone_screen_act', 'phone_cu_stop'])),

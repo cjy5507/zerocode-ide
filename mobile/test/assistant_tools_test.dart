@@ -213,7 +213,6 @@ void main() {
       Set<String> offered(ToolSession session) => {for (final spec in session.offered()) spec.wire};
       expect(offered(const ToolSession()), isEmpty);
       expect(offered(const ToolSession(automation: false)), isEmpty);
-      expect(offered(const ToolSession(memory: true, enabled: {'memory_save': true})), isEmpty);
 
       final granted = offered(const ToolSession(automation: true));
       expect(
@@ -247,8 +246,6 @@ void main() {
           reason: '$desktop',
         );
       }
-      expect(offered(const ToolSession(automation: true, enabled: {'contact_pick': false})), isNot(contains('phone_dial')));
-      expect(offered(const ToolSession(automation: true, enabled: {'memory_save': true})), isNot(contains('memory_save')), reason: 'no store');
       expect(offered(const ToolSession(automation: true, memory: true)), contains('memory_save'));
 
       final groups = permissionGroups(const ToolSession());
@@ -410,14 +407,6 @@ void main() {
       expect(jsonEncode(result), isNot(contains('write refused')));
     });
 
-    test('legacy per-tool preferences never silently escalate into a phone access grant', () async {
-      final vault = FakeVault();
-      await AssistantThreadStore(vault).save(ThreadBook(tools: {'location_approx': false, 'memory_save': true}));
-      final older = await phoneService(provider, vault: vault);
-      expect(older.tools.automation, isNull);
-      expect(older.tools.offered(), isEmpty);
-    });
-
     test('an app opens only after its card, straight to the app and else its website', () async {
       provider.replies
         ..add(chatCall('o', 'app_open', {'app': 'naver', 'query': 'chicken'}))
@@ -509,16 +498,13 @@ void main() {
       expect(device.calls, isEmpty);
     });
 
-    test('all model tools require explicit phone grant; old PC tools and legacy per-tool maps never run', () async {
+    test('all model tools require explicit phone grant; old PC tools never run', () async {
       expect(toolByWire('pc_work_status'), isNull);
       expect(toolByWire('pc_task_create'), isNull);
       expect(const ToolSession().offered(), isEmpty);
-      expect(const ToolSession(enabled: {'memory_save': true}, memory: true).offered(), isEmpty);
       expect(const ToolSession(automation: false).offered(), isEmpty);
 
-      final vault = FakeVault();
-      await AssistantThreadStore(vault).save(ThreadBook(tools: {'memory_save': true, 'calendar_list_today': true}));
-      final direct = await phoneService(provider, vault: vault);
+      final direct = await phoneService(provider);
       final device = FakeDevice((_, _) => (status: 200, value: <Object>[]));
       direct.device = device.call;
       expect(direct.tools.automation, isNull);
@@ -1377,7 +1363,8 @@ void main() {
       await settled(direct);
       expect(vault.data[AssistantMemoryStore.key], contains('Allergic to peanuts'));
       expect(direct.describe()['memories'], 1);
-      expect((await post(direct, {'action': 'forgetAll'}))['memories'], 0);
+      await direct.memory!.clearAll();
+      expect(direct.describe()['memories'], 0);
     });
 
     test('a note with nothing left once kept clean is refused before any card', () async {

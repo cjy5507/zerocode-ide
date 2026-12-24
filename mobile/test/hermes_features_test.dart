@@ -180,8 +180,8 @@ void main() {
     });
   });
 
-  group('AssistantMemoryStore patch/frozenSummary and AssistantThreadStore.search', () {
-    test('patch updates note in place and frozenSummary formats newest-first within maxChars', () async {
+  group('AssistantMemoryStore patch/summary and AssistantThreadStore.search', () {
+    test('patch updates note in place and the summary goes newest-first, whole notes only', () async {
       var tick = 1000;
       final vault = FakeVault();
       final store = AssistantMemoryStore(vault, clock: () => DateTime.fromMillisecondsSinceEpoch(tick += 100));
@@ -197,14 +197,13 @@ void main() {
 
       expect(await store.patch('missing-id', 'Ignored'), isNull);
 
-      final summary = await store.frozenSummary();
+      final summary = store.summary();
       expect(summary, contains(first.id));
       expect(summary, contains('Prefers black coffee'));
       expect(summary, contains(second.id));
       expect(summary.indexOf(first.id), lessThan(summary.indexOf(second.id)));
 
-      final capped = await store.frozenSummary(maxChars: 35);
-      expect(capped.length, lessThanOrEqualTo(35));
+      expect(store.summary(maxChars: summary.length - 1), summary.split('\n').first);
     });
 
     test('AssistantThreadStore.search matches tokens case-insensitively and caps excerpts at 240 chars', () async {

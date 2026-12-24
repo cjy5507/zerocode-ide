@@ -299,7 +299,6 @@ void main() {
       expect(readJson['slug'], 'counter-app');
       expect(readJson['name'], '탭 카운터');
       expect(readJson['html'], appHtml);
-      expect(direct.describe()['miniAppCount'], 1);
 
       // miniapp_delete is tier 2 confirm: true with ToolCard(slug).
       provider.replies
@@ -317,7 +316,6 @@ void main() {
       expect(afterDelete['status'], 'idle');
       expect(await AssistantMiniAppStore(vault).list(), isEmpty);
       expect(system(), isNot(contains('counter-app')));
-      expect(direct.describe()['miniAppCount'], 0);
     });
 
     test('standalone PhoneBridge serves /api/assistant/skills and /api/assistant/miniapps 100% locally without a paired PC', () async {

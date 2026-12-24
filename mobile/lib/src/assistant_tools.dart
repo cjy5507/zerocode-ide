@@ -276,7 +276,6 @@ class ToolSession {
     this.learnStyle = false,
     this.recallNotes = true,
     this.noteCards = true,
-    this.enabled = const {},
     this.automation,
     this.mcpTools = const [],
     this.pcAvailable = false,
@@ -296,9 +295,8 @@ class ToolSession {
 
   /// Explicit phone access grant: true only after the person allows phone
   /// access on this phone, false when declined or revoked, null before any
-  /// choice. Earlier per-tool entries never grant access by themselves.
+  /// choice.
   final bool? automation;
-  final Map<String, bool> enabled;
   final List<ToolSpec> mcpTools;
   final bool pcAvailable;
   final bool phoneCuAvailable;
@@ -307,15 +305,7 @@ class ToolSession {
 
   bool get ios => platform == TargetPlatform.iOS;
 
-  bool isOn(ToolSpec spec) =>
-      automation == true &&
-      (enabled[spec.wire] ?? true) &&
-      (spec.needs == null || _needOn(spec.needs!));
-
-  bool _needOn(String wire) {
-    final need = toolByWire(wire);
-    return need != null && isOn(need);
-  }
+  bool get granted => automation == true;
 
   /// Usable now on this phone, whatever the grant switch says.
   bool isAvailable(ToolSpec spec) {
@@ -335,11 +325,9 @@ class ToolSession {
 
   /// What the model is offered in this conversation.
   List<ToolSpec> offered() => [
-    for (final spec in assistantTools)
-      if (isOn(spec) && isAvailable(spec)) spec,
-    if (automation == true)
-      for (final spec in mcpTools)
-        if (isOn(spec) && isAvailable(spec)) spec,
+    if (granted)
+      for (final spec in assistantTools.followedBy(mcpTools))
+        if (isAvailable(spec)) spec,
   ];
 }
 
@@ -639,7 +627,7 @@ class ToolSpec {
     'label': labelKey,
     'progress': ?progressKey,
     if (draftIcon != null) ...{'draft': draftKey, 'icon': draftIcon},
-    'on': session.isOn(this),
+    'on': session.granted,
     'available': session.isAvailable(this),
   };
 }

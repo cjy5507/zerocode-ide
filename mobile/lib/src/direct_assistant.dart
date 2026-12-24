@@ -100,7 +100,8 @@ class RoadOptions {
   /// The level the road asks at when the person chose none; null asks none.
   final String? unset;
 
-  /// How the road lists its models live, where it can.
+  /// How the road lists its models live, where it can; OpenAI's are asked for
+  /// by [DirectLlmClient.fetchOpenAiModels].
   final ModelList? list;
 
   /// The level for [effort], one the road takes, or none chosen.
@@ -113,9 +114,9 @@ const _geminiLevels = {'xhigh': 'high'};
 /// Every road's models and efforts, one row each: a new model, effort or
 /// road is an edit here, and the page and the connect sheet follow it.
 const directRoads = <DirectRoad, RoadOptions>{
-  DirectRoad.chatGpt: RoadOptions(list: DirectLlmClient.chatGptModels),
+  DirectRoad.chatGpt: RoadOptions(),
   // Chat completions refuse an effort beside function tools.
-  DirectRoad.openAiKey: RoadOptions(efforts: [], list: DirectLlmClient.openAiKeyModels),
+  DirectRoad.openAiKey: RoadOptions(efforts: []),
   DirectRoad.openRouter: RoadOptions(),
   DirectRoad.gemini: RoadOptions(levels: _geminiLevels, list: DirectLlmClient.geminiModels),
   // Claude Opus 5.5 thinks at medium unless asked otherwise.
@@ -576,14 +577,6 @@ class DirectLlmClient {
       _ChatReader(onText),
     );
   }
-
-  /// Signed-in ChatGPT/Codex account models (`GET /backend-api/codex/models`).
-  static Future<Map<String, List<String>?>?> chatGptModels(DirectLlmClient client, OAuthCredential credential) async =>
-      (await client.fetchOpenAiModels(credential)).models;
-
-  /// OpenAI API-key models (`GET /v1/models`).
-  static Future<Map<String, List<String>?>?> openAiKeyModels(DirectLlmClient client, OAuthCredential credential) async =>
-      (await client.fetchOpenAiModels(credential)).models;
 
   /// Fetches live models for an OpenAI credential, strictly separating
   /// ChatGPT subscription OAuth tokens (`chatgpt.com`) from API keys
@@ -1284,9 +1277,9 @@ typedef PhoneCuStopper = Future<String> Function();
 /// and `read` pages of the conversation. A direct binding adds `waitMs` to a
 /// read, `confirmTool` / `cancelTool` for a card, the automation preference
 /// (`tools`, `setAutomation`), the conversations it keeps (`threads`, `newThread`,
-/// `openThread`, `deleteThread`, `restoreThread`), the assistant's name
-/// (`rename`) and the notes (`forgetAll`). Tokens and keys never leave this
-/// object: no reply to the page carries one.
+/// `openThread`, `deleteThread`, `restoreThread`) and the assistant's name
+/// (`rename`). Tokens and keys never leave this object: no reply to the page
+/// carries one.
 class DirectAssistantService extends ChangeNotifier {
   DirectAssistantService({
     required OAuthCredentialStore store,
@@ -1593,30 +1586,22 @@ class DirectAssistantService extends ChangeNotifier {
       _pcWorkspaces != null ||
       _pcTaskStarter != null;
 
-  bool get _hasPcCapability => _hasPhoneCuDriver || _hasPcTaskCapability;
-
   /// Wires or clears the paired PC agent delegator (`delegate_to_pc`).
   void setPcDelegator(PcDelegator? delegator) {
-    final hadPc = _hasPcCapability;
     final hadTask = _hasPcTaskCapability;
     _pcDelegator = delegator;
     if (delegator == null) {
       _sessionAllowedMcp.remove('delegate_to_pc');
     }
-    if (hadPc != _hasPcCapability || hadTask != _hasPcTaskCapability) {
-      notifyListeners();
-    }
+    if (hadTask != _hasPcTaskCapability) notifyListeners();
   }
 
   /// Wires or clears the paired PC workspace catalog and coding task starter (`pc_workspaces`, `start_pc_task`).
   void setPcTaskHandlers({PcWorkspacesReader? workspaces, PcTaskStarter? startTask}) {
-    final hadPc = _hasPcCapability;
     final hadTask = _hasPcTaskCapability;
     _pcWorkspaces = workspaces;
     _pcTaskStarter = startTask;
-    if (hadPc != _hasPcCapability || hadTask != _hasPcTaskCapability) {
-      notifyListeners();
-    }
+    if (hadTask != _hasPcTaskCapability) notifyListeners();
   }
 
   /// Wires or clears the paired PC direct mobile-brain Computer-Use driver
@@ -1628,7 +1613,6 @@ class DirectAssistantService extends ChangeNotifier {
     PhoneCuStopper? stop,
     Map<String, String> targets = const {},
   }) {
-    final hadPc = _hasPcCapability;
     final hadCu = _hasPhoneCuDriver;
     final changed = !mapEquals(_screenTargets, targets);
     if (changed) _screenTargets = Map.unmodifiable(targets);
@@ -1639,9 +1623,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (_screenTarget != null && (!_hasPhoneCuDriver || !_screenTargets.containsKey(_screenTarget))) {
       _resetScreenTarget();
     }
-    if (changed || hadPc != _hasPcCapability || hadCu != _hasPhoneCuDriver) {
-      notifyListeners();
-    }
+    if (changed || hadCu != _hasPhoneCuDriver) notifyListeners();
   }
 
   void _resetScreenTarget() {
@@ -1686,7 +1668,6 @@ class DirectAssistantService extends ChangeNotifier {
     learnStyle: _memory?.preferences.learn == true,
     recallNotes: _memory?.preferences.useNotes == true,
     noteCards: _localResults || _memory?.preferences.noteCards == true,
-    enabled: _book.tools,
     automation: _book.automation,
     // Private MCP schemas can contain custom server names and file paths.
     mcpTools: _localResults ? const [] : _mcpToolSpecs(),
@@ -2234,11 +2215,6 @@ class DirectAssistantService extends ChangeNotifier {
       'skills': [
         for (final s in _suggestions(session)) {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
       ],
-      'miniAppCount': _cachedMiniApps.length,
-      'miniApps': [
-        for (final a in _cachedMiniApps)
-          {'slug': a.slug, 'name': a.name, 'description': a.description},
-      ],
       'appAccess': ?appAccess,
       'appPlatform': ?appPlatform,
       if (appPlatform != null)
@@ -2249,7 +2225,6 @@ class DirectAssistantService extends ChangeNotifier {
       if (appAccess != null && searchBrowser != null) 'searchApps': searchableApps,
       if (appAccess != null && runScreenTask != null) 'screenActions': true,
       if (appPlatform != null) 'gmail': _gmailState(),
-      'pcAvailable': _hasPcCapability,
       if (!_localResults && _hasPhoneCuDriver) 'screenTargets': _screenTargets,
       'screenTarget': ?_screenTarget,
     };
@@ -2673,9 +2648,6 @@ class DirectAssistantService extends ChangeNotifier {
         return _setAutomation(body);
       case 'setMemory':
         return _setMemory(body);
-      case 'forgetAll':
-        await _memory?.clearAll();
-        return _ok(null, _access());
       case 'rename':
         final named = rename(body['name']);
         return named.status == 200 ? _ok(null) : named;
@@ -2721,7 +2693,6 @@ class DirectAssistantService extends ChangeNotifier {
     if (_agent == null || on is! bool) return _invalid;
     _book.automation = on;
     if (!on) _styleChange = null;
-    _book.tools.clear();
     _invalidateAppAccess();
     if (!on) {
       _resetScreenTarget();
@@ -3846,7 +3817,7 @@ class DirectAssistantService extends ChangeNotifier {
     final spec = toolByWire('device_storage');
     if (spec == null || device == null || !pageOpen()) return 'storage-unavailable';
     final session = tools;
-    if (!session.isOn(spec)) return 'phone-access-off';
+    if (!session.granted) return 'phone-access-off';
     if (!session.isAvailable(spec)) return 'storage-unavailable';
     return null;
   }
@@ -5140,7 +5111,7 @@ class DirectAssistantService extends ChangeNotifier {
     final session = tools;
     final spec = _findSpec(call.name, session);
     if (spec == null) throw ToolInputError('there is no tool named ${call.name}.');
-    if (!session.isOn(spec)) throw ToolAuthorizationError(spec.wire);
+    if (!session.granted) throw ToolAuthorizationError(spec.wire);
     if (!session.isAvailable(spec)) throw ToolUnavailableError('${spec.wire} is not available on this phone now.');
     if (_localResults && spec.deviceAction == DeviceAction.dial) {
       final picked = _picked;
@@ -5184,7 +5155,7 @@ class DirectAssistantService extends ChangeNotifier {
       }
       if (run != _run) return;
       _tool = null;
-      if (card != null && spec != null && (!tools.isOn(spec) || !tools.isAvailable(spec))) {
+      if (card != null && spec != null && (!tools.granted || !tools.isAvailable(spec))) {
         refusal = ToolAuthorizationError(spec.wire).message;
         card = null;
       }
@@ -5216,7 +5187,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (device == null || !pageOpen()) return ToolResult(call, 'The phone cannot do this right now.', error: true);
     // A card may have been prepared before access was withdrawn.
     final session = tools;
-    if (!session.isOn(spec) || !session.isAvailable(spec)) {
+    if (!session.granted || !session.isAvailable(spec)) {
       return ToolResult(call, ToolAuthorizationError(spec.wire).message, error: true);
     }
     final storageEpoch = _storageEpoch;
@@ -5236,7 +5207,7 @@ class DirectAssistantService extends ChangeNotifier {
     _tool = null;
     if (output != null) {
       if ((spec.wire == 'web_search' || spec.wire == 'web_fetch') &&
-          accessEpoch == _appAccessEpoch && pageOpen() && tools.isOn(spec)) {
+          accessEpoch == _appAccessEpoch && pageOpen() && tools.granted) {
         _evidence.add(output.text, read: spec.wire == 'web_fetch');
       }
       _found.addAll(output.places ?? const {});
@@ -5267,7 +5238,7 @@ class DirectAssistantService extends ChangeNotifier {
     }
     _bump();
     if (_localResults && !publicTools.contains(spec.wire)) {
-      final current = accessEpoch == _appAccessEpoch && pageOpen() && tools.isOn(spec);
+      final current = accessEpoch == _appAccessEpoch && pageOpen() && tools.granted;
       if (output == null || !current || (spec.deviceAction == DeviceAction.contact && _picked == null)) {
         return ToolResult(call, '', error: true);
       }

@@ -7249,7 +7249,7 @@ export async function testPhonePage(browser, ok) {
         await answer("personalization", 200, null);
         const profile = (await sent()).find((m) => m.path === "personalization");
         ok("memory management opens a native screen with no text or automatic deletion",
-          profile.method === "DEVICE" && profile.body === null && !(await actions("forgetAll")).length);
+          profile.method === "DEVICE" && profile.body === null);
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
 
         // The PC's stop note is one line that can be put away.
@@ -12783,7 +12783,7 @@ export async function testPhonePage(browser, ok) {
       const sheet = page.locator("dialog.work-sheet[open]");
       const cuCard = sheet.locator('[data-hub-mobile-cu="true"]');
       try {
-        // 1. pcAvailable omitted -> card hidden in MCP tab.
+        // 1. No screen to read -> card hidden in MCP tab.
         await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
         await answer("/api/panes", 200, {
           ...instructList(NOW, [running(12)], { canAnswer: true }),
@@ -12806,7 +12806,7 @@ export async function testPhonePage(browser, ok) {
           ...instructList(NOW + 5000, [running(12)], { canAnswer: true }),
           workVersion: 2,
           mobileAccess: true,
-          assistant: { ...baseDirect, pcAvailable: true, screenTargets: { "phone-ab12": "iOS" } },
+          assistant: { ...baseDirect, screenTargets: { "phone-ab12": "iOS" } },
         });
         await page.locator("[data-open-hub]").click();
         await answer(endpoint, 200, { servers: [] });
@@ -12820,7 +12820,7 @@ export async function testPhonePage(browser, ok) {
           ...instructList(NOW + 10_000, [running(12)], { canAnswer: true }),
           workVersion: 2,
           mobileAccess: true,
-          assistant: { ...baseDirect, pcAvailable: true, screenTargets: { "phone-ab12": "iOS" }, screenTarget: "phone-ab12",
+          assistant: { ...baseDirect, screenTargets: { "phone-ab12": "iOS" }, screenTarget: "phone-ab12",
             tools: [{ tools: [{ wire: "phone_screen_read", on: true, available: true }] }] },
         });
         await page.locator("[data-open-hub]").click();

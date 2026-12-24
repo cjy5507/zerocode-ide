@@ -597,7 +597,7 @@ void main() {
     final body = jsonEncode(provider.asked.single.body);
     expect(body, contains('fresh turn'));
     expect(body, isNot(contains('private-')));
-    expect(await memory.frozenSummary(), contains('private-note'));
+    expect(memory.summary(), contains('private-note'));
   });
 
   test(

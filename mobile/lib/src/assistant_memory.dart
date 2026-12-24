@@ -414,12 +414,6 @@ class AssistantMemoryStore {
     return updated;
   });
 
-  /// Compact bulleted summary of saved notes newest-first, capped at [maxChars].
-  Future<String> frozenSummary({int maxChars = 2000}) async {
-    await load();
-    return summary(maxChars: maxChars);
-  }
-
   /// What the person wrote goes first, then what the phone noted, each
   /// newest first.
   List<MemoryNote> get _ranked => [
@@ -433,19 +427,13 @@ class AssistantMemoryStore {
   int get shared => sharedNotes.isEmpty ? 0 : '\n'.allMatches(sharedNotes).length + 1;
   List<MemoryNote> get told => _ranked.take(shared).toList();
 
+  /// The notes that fit in [maxChars], one to a line.
   String summary({int maxChars = 2000}) {
-    if (_notes.isEmpty || maxChars <= 0) return '';
     final buffer = StringBuffer();
     for (final note in _ranked) {
       final line = '- [${note.id}] ${note.text}';
       final needed = (buffer.isEmpty ? 0 : 1) + line.length;
-      if (buffer.length + needed > maxChars) {
-        if (buffer.isEmpty) {
-          final take = maxChars <= 1 ? maxChars : maxChars - 1;
-          return maxChars <= 1 ? line.substring(0, take) : '${line.substring(0, take)}…';
-        }
-        break;
-      }
+      if (buffer.length + needed > maxChars) break;
       if (buffer.isNotEmpty) buffer.write('\n');
       buffer.write(line);
     }
@@ -735,14 +723,11 @@ class TeamProfiles {
 
 /// The phone's conversations, team settings and preferences, apart from its sign-ins.
 class ThreadBook {
-  ThreadBook({List<AssistantThread>? threads, this.name = '', this.automation, Map<String, bool>? tools})
-    : threads = threads ?? [],
-      tools = tools ?? {};
+  ThreadBook({List<AssistantThread>? threads, this.name = '', this.automation}) : threads = threads ?? [];
 
   final List<AssistantThread> threads;
   String name;
   bool? automation;
-  final Map<String, bool> tools;
   // One saved roster per lead. Disabling it preserves the person's choices.
   final teams = <String, Map<String, dynamic>>{};
   TeamProfiles profiles = const TeamProfiles();
@@ -763,10 +748,7 @@ class ThreadBook {
         if (!threads.any((mine) => mine.id == one.id)) one,
     ]);
     if (name.isEmpty) name = kept.name;
-    if (automation == null) {
-      automation = kept.automation;
-      tools.addAll({...kept.tools, ...tools});
-    }
+    automation ??= kept.automation;
     if (profiles.isEmpty) profiles = kept.profiles;
     agent ??= kept.agent;
     for (final MapEntry(:key, :value) in kept.open.entries) {
@@ -789,7 +771,6 @@ class ThreadBook {
     if (teams.isNotEmpty) 'teams': teams,
     if (!profiles.isEmpty) 'teamProfiles': profiles.toJson(),
     'automation': ?automation,
-    if (tools.isNotEmpty) 'tools': tools,
     'threads': [
       for (final thread in threads)
         if (thread.log.isNotEmpty) thread.toJson(),
@@ -836,14 +817,9 @@ class AssistantThreadStore {
     }
     final record = _decode(text);
     if (record is! Map || record['v'] != 1) return ThreadBook();
-    final tools = record['tools'] is Map ? record['tools'] as Map : const {};
     final book = ThreadBook(
       automation: record['automation'] is bool ? record['automation'] as bool : null,
       name: record['name'] is String ? sanitizeAssistantName(record['name'] as String) : '',
-      tools: {
-        for (final MapEntry(:key, :value) in tools.entries)
-          if (key is String && value is bool) key: value,
-      },
       threads: [
         for (final one in record['threads'] is List ? record['threads'] as List : const []) ?AssistantThread.fromJson(one),
       ],
