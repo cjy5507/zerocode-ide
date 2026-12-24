@@ -256,11 +256,16 @@ pub(crate) fn digest_with(
     health.note_success();
     let kept = fit_budget(kept, budget);
     let kept_count = kept.iter().filter(|line| !line.starts_with(OMITTED_MARK)).count();
+    let chars = output.chars().count();
+    let read = match shown {
+        Cow::Borrowed(_) => format!("{} lines ({chars} chars)", output.lines().count()),
+        Cow::Owned(_) => {
+            format!("the beginning and the end, {DIGEST_INPUT_CAP_CHARS} of {chars} chars,")
+        }
+    };
     let header = format!(
-        "[digest] {} read {} lines ({} chars) of {tool} output and kept {kept_count} verbatim; {OMITTED_MARK} marks omitted runs.",
+        "[digest] {} read {read} of {tool} output and kept {kept_count} verbatim; {OMITTED_MARK} marks omitted runs.",
         digester.model(),
-        output.lines().count(),
-        output.chars().count(),
     );
     let mut content = header;
     for line in kept {
@@ -588,7 +593,8 @@ mod tests {
     }
 
     /// An output past the input cap reaches the digester as head and tail
-    /// with a marker naming the hidden lines; one under it goes whole.
+    /// with a marker naming the hidden lines, and the header says so; one under
+    /// it goes whole.
     #[test]
     fn a_huge_output_is_shown_as_head_and_tail() {
         assert!(matches!(bounded_view("small"), std::borrow::Cow::Borrowed(_)));
@@ -600,5 +606,10 @@ mod tests {
         let hidden: usize = marker.split_whitespace().nth(1).unwrap().parse().unwrap();
         assert!(hidden > 900 && hidden < 1_100, "{hidden}");
         assert!(shown.starts_with(line) && shown.ends_with(line));
+        let health = DigestHealth::new();
+        let digest = digest_with(&Scripted(Ok(line)), &health, "WebFetch", &json!({}), &huge, 30_000)
+            .expect("digest");
+        let read = format!("read the beginning and the end, {DIGEST_INPUT_CAP_CHARS} of {} chars,", huge.len());
+        assert!(digest.contains(&read), "{digest}");
     }
 }

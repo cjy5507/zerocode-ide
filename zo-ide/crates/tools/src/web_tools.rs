@@ -14,7 +14,8 @@ use super::{
 use crate::http_bridge::run_http;
 use runtime::PermissionMode;
 
-const MAX_WEB_RESPONSE_BYTES: u64 = 256 * 1024;
+/// The most that is read of one page. Long reference pages are one to two megabytes of HTML.
+const MAX_WEB_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct WebFetchInput {
@@ -59,9 +60,9 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             description:
                 "Fetch a URL and return its readable page body as lightweight markdown \
                  (headings, lists, links preserved), with a Title/URL/Status header. \
-                 The full body is returned up to a size cap; a larger page is digested \
-                 (head+tail) and the complete text stays recoverable via \
-                 retrieve_tool_output. The body is for you to read; it is not summarised.",
+                 A long page is shortened and its text stays recoverable via \
+                 retrieve_tool_output; the Status line says when only the beginning of \
+                 a page was read. The body is for you to read; it is not summarised.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -126,9 +127,9 @@ pub(crate) fn run_web_search(input: &WebSearchInput) -> Result<String, ToolError
 }
 
 /// Fetch `input.url` and return its readable body as plain-text markdown with a
-/// short metadata header. The full converted body is returned here; the dispatch
-/// truncation seam caps the model-facing size (head+tail digest) and preserves
-/// the whole body as a recoverable artifact — this function does not itself cap.
+/// short metadata header. At most [`MAX_WEB_RESPONSE_BYTES`] of the page are
+/// read; the dispatch truncation seam caps the model-facing size (head+tail
+/// digest) and preserves all that was read as a recoverable artifact.
 fn execute_web_fetch(input: &WebFetchInput) -> Result<String, ToolError> {
     run_http(async {
         let client = shared_http_client();
@@ -150,9 +151,9 @@ fn execute_web_fetch(input: &WebFetchInput) -> Result<String, ToolError> {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        let (body, bytes) = read_response_text_limited(response).await?;
-        let title = extract_title(&body, &content_type);
-        let normalized = normalize_fetched_content(&body, &content_type);
+        let page = read_response_limited(response).await?;
+        let title = extract_title(&page.text, &content_type);
+        let normalized = normalize_fetched_content(&page.text, &content_type);
 
         Ok(render_fetch_result(&FetchMeta {
             url: &final_url,
@@ -160,7 +161,8 @@ fn execute_web_fetch(input: &WebFetchInput) -> Result<String, ToolError> {
             code,
             code_text: &code_text,
             content_type: &content_type,
-            bytes,
+            bytes: page.bytes,
+            goes_on: page.goes_on,
             body: &normalized,
         }))
     })
@@ -175,6 +177,7 @@ struct FetchMeta<'a> {
     code_text: &'a str,
     content_type: &'a str,
     bytes: usize,
+    goes_on: bool,
     body: &'a str,
 }
 
@@ -206,7 +209,14 @@ fn render_fetch_result(meta: &FetchMeta<'_>) -> String {
         header.push_str(content_type);
     }
     header.push_str(" · ");
-    header.push_str(&human_byte_size(meta.bytes));
+    let size = human_byte_size(meta.bytes);
+    if meta.goes_on {
+        header.push_str("only the first ");
+        header.push_str(&size);
+        header.push_str(" of a longer page");
+    } else {
+        header.push_str(&size);
+    }
     header.push('\n');
 
     let body = meta.body.trim();
@@ -246,11 +256,16 @@ fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, ToolErr
         .await?;
 
         let final_url = response.url().clone();
-        let (html, _) = read_response_text_limited(response).await?;
-        let mut hits = extract_search_hits(&html);
+        let page = read_response_limited(response).await?;
+        if page.goes_on {
+            return Err(ToolError::Execution(
+                "the page of search results broke off before its end; retry the request.".to_string(),
+            ));
+        }
+        let mut hits = extract_search_hits(&page.text);
 
         if hits.is_empty() && final_url.host_str().is_some() {
-            hits = extract_search_hits_from_generic_links(&html);
+            hits = extract_search_hits_from_generic_links(&page.text);
         }
 
         Ok(finish_web_search(input, hits, started, None))
@@ -276,8 +291,8 @@ async fn execute_direct_url_search(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let (body, _) = read_response_text_limited(response).await?;
-    let title = extract_title(&body, &content_type)
+    let page = read_response_limited(response).await?;
+    let title = extract_title(&page.text, &content_type)
         .map_or_else(|| final_url.clone(), |title| preview_text(&title, 160));
     let hits = vec![SearchHit {
         title,
@@ -489,35 +504,36 @@ fn compact_error_detail(detail: &str) -> String {
     )
 }
 
-async fn read_response_text_limited(response: Response) -> Result<(String, usize), ToolError> {
-    let bytes = read_response_bytes_limited(response).await?;
-    let length = bytes.len();
-    let body = String::from_utf8_lossy(&bytes).into_owned();
-    Ok((body, length))
+/// What was read of a response's body.
+struct ReadPage {
+    text: String,
+    bytes: usize,
+    /// The body went on: past the limit, or past the end of its connection or time.
+    goes_on: bool,
 }
 
-async fn read_response_bytes_limited(mut response: Response) -> Result<Vec<u8>, ToolError> {
+async fn read_response_limited(mut response: Response) -> Result<ReadPage, ToolError> {
     let mut bytes = Vec::new();
-    let max_bytes = usize::try_from(MAX_WEB_RESPONSE_BYTES)
-        .map_err(|error| ToolError::Execution(error.to_string()))?;
-
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| web_request_error(WebRequestKind::BodyRead, "response body", &error))?
-    {
-        let remaining = max_bytes.saturating_sub(bytes.len());
-        if remaining == 0 {
-            break;
+    let goes_on = loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            Ok(None) => break false,
+            // The beginning of a page is worth more than an error, as long as it is called one.
+            Err(_) if !bytes.is_empty() => break true,
+            Err(error) => {
+                return Err(web_request_error(WebRequestKind::BodyRead, "response body", &error));
+            }
         }
-        let take_len = chunk.len().min(remaining);
-        bytes.extend_from_slice(&chunk[..take_len]);
-        if take_len < chunk.len() || bytes.len() >= max_bytes {
-            break;
+        if bytes.len() > MAX_WEB_RESPONSE_BYTES {
+            bytes.truncate(MAX_WEB_RESPONSE_BYTES);
+            break true;
         }
-    }
-
-    Ok(bytes)
+    };
+    Ok(ReadPage {
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        bytes: bytes.len(),
+        goes_on,
+    })
 }
 
 fn normalize_fetch_url(url: &str) -> Result<String, ToolError> {
@@ -1389,6 +1405,7 @@ mod tests {
             code_text: "OK",
             content_type: "text/html; charset=utf-8",
             bytes: 12_800,
+            goes_on: false,
             body: "# Heading\n\nBody text here.",
         });
 
@@ -1409,6 +1426,7 @@ mod tests {
             code_text: "OK",
             content_type: "application/json",
             bytes: 42,
+            goes_on: false,
             body: "{\"ok\":true}",
         });
         assert!(result.starts_with("URL: https://api.example.com/data.json\n"));
@@ -1450,6 +1468,7 @@ mod tests {
             code_text: "OK",
             content_type: "text/html",
             bytes: body.len(),
+            goes_on: false,
             body: &body,
         });
         let cfg = TruncationConfig::default();

@@ -92,7 +92,7 @@ fn web_fetch_supports_plain_text_and_rejects_invalid_url() {
 }
 
 #[test]
-fn web_fetch_caps_response_body_and_stays_recoverable() {
+fn a_long_page_is_shortened_and_its_whole_text_stays_recoverable() {
     let _local = allow_local_web();
     // Route the recovery artifact to a temp store so the large-body digest does
     // not write into the repo's `.zo/artifacts` (the env_lock held by
@@ -102,9 +102,9 @@ fn web_fetch_caps_response_body_and_stays_recoverable() {
 
     let server = TestServer::spawn(Arc::new(|request_line: &str| {
         assert!(request_line.starts_with("GET /large "));
-        // A long readable body (well over the 256 KiB read cap and the 30k
-        // model-facing cap) so the truncation/artifact seam engages.
-        let body = "word ".repeat(120_000);
+        // A long readable body (well over the 30k model-facing cap) so the
+        // truncation/artifact seam engages.
+        let body = format!("{}the last words", "word ".repeat(120_000));
         HttpResponse::text(200, "OK", &body)
     }));
 
@@ -118,19 +118,64 @@ fn web_fetch_caps_response_body_and_stays_recoverable() {
     .expect("WebFetch should succeed for large content");
     std::env::remove_var("ZO_ARTIFACT_STORE");
 
-    // The read is capped and the model-facing view is the head+tail digest with
-    // a recovery handle; the full body is preserved as an artifact on disk.
+    // The model-facing view is the head+tail digest with a recovery handle; the
+    // full body is preserved as an artifact on disk.
     assert!(result.chars().count() <= 40_000, "digest is bounded: {} chars", result.chars().count());
     assert!(result.contains("URL: http://"));
     assert!(result.contains("retrieve_tool_output"), "recovery handle present");
     assert!(result.contains("page body middle elided"), "head+tail digest marker");
-    assert!(
-        std::fs::read_dir(&artifact_dir)
-            .map(|mut entries| entries.next().is_some())
-            .unwrap_or(false),
-        "the full body was persisted as a recoverable artifact"
-    );
+    let kept = fs::read_dir(&artifact_dir)
+        .expect("artifact folder")
+        .next()
+        .and_then(Result::ok)
+        .and_then(|entry| fs::read_to_string(entry.path()).ok())
+        .expect("the page was persisted as an artifact");
+    assert!(kept.len() > 600_000 && kept.ends_with("the last words"), "{} bytes kept", kept.len());
     let _ = std::fs::remove_dir_all(&artifact_dir);
+}
+
+/// A page that is read only in part must not look like a whole one.
+#[test]
+fn web_fetch_says_when_a_page_goes_on_after_what_was_read() {
+    const LIMIT: usize = 5 * 1024 * 1024;
+    let _local = allow_local_web();
+    let artifact_dir = temp_path("webfetch-longer-artifacts");
+    std::env::set_var("ZO_ARTIFACT_STORE", &artifact_dir);
+    let server = TestServer::spawn(Arc::new(|request_line: &str| {
+        let more = usize::from(request_line.starts_with("GET /longer "));
+        HttpResponse::text(200, "OK", &"a".repeat(LIMIT + more))
+    }));
+    let fetch = |page: &str| {
+        run_tool("WebFetch", &json!({"url": format!("http://{}/{page}", server.addr())}))
+            .expect("WebFetch should succeed")
+    };
+    let (whole, longer) = (fetch("whole"), fetch("longer"));
+    std::env::remove_var("ZO_ARTIFACT_STORE");
+    let _ = std::fs::remove_dir_all(&artifact_dir);
+
+    assert!(whole.contains(" · 5MB\n"), "{}", &whole[..200]);
+    assert!(longer.contains(" · only the first 5MB of a longer page\n"), "{}", &longer[..200]);
+}
+
+/// A connection that ends early costs the rest of the page, not the part that came.
+#[test]
+fn web_fetch_keeps_the_part_of_a_page_that_came() {
+    let _local = allow_local_web();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("a request");
+        let mut request = [0_u8; 4096];
+        assert!(stream.read(&mut request).expect("read request") > 0);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4096\r\n\r\nthe beginning")
+            .expect("write a part");
+    });
+    let page = run_tool("WebFetch", &json!({"url": format!("http://{address}/")}));
+    server.join().expect("served");
+    let page = page.expect("the part that came");
+    assert!(page.contains("only the first 13B of a longer page\n"), "{page}");
+    assert!(page.ends_with("the beginning"), "{page}");
 }
 
 /// `WebFetch` hangs up once it has read its body cap, before the server has
