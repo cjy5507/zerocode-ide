@@ -920,6 +920,9 @@ pub struct ConversationRuntime<C, T> {
     /// (`false`) in `finish_compaction_swap` when a real compaction shrinks the
     /// transcript back below the ceiling, so the next approach warns again.
     precompaction_warned: bool,
+    /// The last warning of a failed hook, by the tool it ran after and whether
+    /// that tool failed (see `failed_hook_warning`).
+    failed_hooks_told: HashMap<(String, bool), String>,
     /// Mid-turn steering messages typed by the user while a streaming turn is
     /// in flight. Drained at each tool-result boundary and folded into the
     /// last (tool-result) message as extra text blocks, so the user/assistant
@@ -1800,6 +1803,7 @@ where
             overflow_recovery: overflow_recovery::OverflowRecovery::default(),
             summary_ahead: None,
             precompaction_warned: false,
+            failed_hooks_told: HashMap::new(),
             steering: Arc::new(Mutex::new(Vec::new())),
             window_notices: WindowNotices::default(),
             steering_observer: None,

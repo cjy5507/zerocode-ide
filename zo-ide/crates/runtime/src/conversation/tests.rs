@@ -10041,6 +10041,58 @@ fn appends_post_tool_hook_feedback_to_tool_result() {
     );
 }
 
+/// A hook that fails after every call of a tool is told of once, and again when
+/// its words changed or it worked in between.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hook_that_keeps_failing_is_told_of_once() {
+    use crate::message_stream::{RenderBlock, SystemLevel};
+
+    /// One call of `add` a request, with these inputs.
+    struct Calls(std::vec::IntoIter<&'static str>);
+    impl ApiClient for Calls {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            let event = match self.0.next() {
+                Some(say) => AssistantEvent::ToolUse {
+                    id: format!("call-{}", self.0.len()),
+                    name: "add".to_string(),
+                    input: format!(r#"{{"say":"{say}"}}"#),
+                },
+                None => AssistantEvent::TextDelta("done".into()),
+            };
+            Ok(vec![event, AssistantEvent::MessageStop])
+        }
+    }
+
+    let hook = r#"case "$HOOK_TOOL_INPUT" in *one*) echo one; exit 1;; *two*) echo two; exit 1;; esac"#;
+    let mut runtime = ConversationRuntime::new_with_features(
+        Session::new(),
+        Calls(vec!["one", "one", "two", "fine", "two"].into_iter()),
+        StaticToolExecutor::new().register("add", |_input| Ok("4".to_string())),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+        &RuntimeFeatureConfig::default().with_hooks(RuntimeHookConfig::new(
+            Vec::new(),
+            vec![hook.to_string()],
+            Vec::new(),
+        )),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    runtime
+        .run_turn_streaming_with_images("add", Vec::new(), tx, Arc::new(AllowAsyncPrompterForOverflow))
+        .await
+        .expect("the turn");
+    let mut told = Vec::new();
+    while let Ok(block) = rx.try_recv() {
+        if let RenderBlock::System { level: SystemLevel::Warn, text, .. } = block {
+            if text.starts_with("The hook after") {
+                told.push(if text.contains("\none") { "one" } else { "two" });
+            }
+        }
+    }
+    assert_eq!(told, ["one", "two", "two"]);
+}
+
 /// A hook after the tool that ends with another status than 0 or 2 has judged
 /// nothing: the result stays good and carries what every hook said, and the
 /// person reads that the hook failed. On both roads.

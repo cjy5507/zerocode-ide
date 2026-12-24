@@ -3787,6 +3787,24 @@ where
         Ok(())
     }
 
+    /// The person's warning that a hook after a tool failed: once, and again
+    /// only when its words changed or that tool's hooks worked in between. A
+    /// broken formatter fails after every edit.
+    fn failed_hook_warning(&mut self, told_name: &str, tool_failed: bool, hooks: &HookRunResult) -> Option<String> {
+        let after = (told_name.to_owned(), tool_failed);
+        if !hooks.is_failed() {
+            self.failed_hooks_told.remove(&after);
+            return None;
+        }
+        let text = format!(
+            "The hook after `{}` failed: {}",
+            core_types::tool_names::wire_tool_name(told_name),
+            core_types::text::truncate_on_char_boundary(&hooks.messages().join("; "), 300, "…"),
+        );
+        let told = self.failed_hooks_told.insert(after, text.clone());
+        (told.as_ref() != Some(&text)).then_some(text)
+    }
+
     async fn finalize_streaming_tool_result(
         &mut self,
         iterations: usize,
@@ -3835,20 +3853,11 @@ where
         };
         // A hook that failed judged nothing: the result stays, and the person
         // reads that the hook is broken.
-        if post_hook_result.is_failed() {
-            let _ = render.render_tx.send(RenderBlock::System {
-                id: render.id_gen.next(),
-                level: SystemLevel::Warn,
-                text: format!(
-                    "The hook after `{}` failed: {}",
-                    core_types::tool_names::wire_tool_name(&told_name),
-                    core_types::text::truncate_on_char_boundary(
-                        &post_hook_result.messages().join("; "),
-                        300,
-                        "…",
-                    ),
-                ),
-            }).await;
+        if let Some(text) = self.failed_hook_warning(&told_name, is_error, &post_hook_result) {
+            let _ = render
+                .render_tx
+                .send(RenderBlock::System { id: render.id_gen.next(), level: SystemLevel::Warn, text })
+                .await;
         }
         let post_hook_is_error = post_hook_result.is_denied() || post_hook_result.is_cancelled();
         if post_hook_is_error {

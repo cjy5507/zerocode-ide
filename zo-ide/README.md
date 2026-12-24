@@ -90,7 +90,7 @@ MCP 도구 호출 하나의 한도는 60초다. 서버 설정의 `toolCallTimeou
 | 사건 | 거절 — 종료 코드 `2`(까닭은 stderr), 또는 `0`과 `{"decision":"block","reason":…}` | 실패 — 다른 종료 코드 · 시간 초과(기본 120초) · 시작 못 함 |
 |---|---|---|
 | `PreToolUse` · `PermissionRequest` | 도구를 돌리지 않는다 | 도구를 돌리지 않는다 |
-| `PostToolUse` · `PostToolUseFailure` | 결과가 오류가 되고 남은 훅은 돌지 않는다 | 결과는 그대로다. 경고 한 줄이 나오고 남은 훅은 돈다 |
+| `PostToolUse` · `PostToolUseFailure` | 결과가 오류가 되고 남은 훅은 돌지 않는다 | 결과는 그대로다. 경고가 한 번 나오고(말이 바뀌거나 그 사이에 성공했으면 다시) 남은 훅은 돈다 |
 | `UserPromptSubmit` | 입력을 보내지 않는다 | 그대로 보낸다 |
 | `TurnEnd`(`Stop`) | 까닭을 새 입력으로 삼아 이어서 일한다 | 턴이 끝난다 |
 | `PreCompact` | 자동 압축을 건너뛴다 | 그대로 압축한다 |
