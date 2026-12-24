@@ -420,8 +420,10 @@ fn spawn_with_worktree_policy(
     let launch = launch.clone();
     let id = job.manifest.agent_id.clone();
     let mut prompt = job.prompt.clone();
+    // The work stands first: the judge that picks the worker's model reads the head of this text only, and a role
+    // before it hid all of the work (the roles are 548 to 741 characters, the head is 400).
     if !job.system_prompt.is_empty() {
-        prompt = format!("{}\n\nTask:\n{prompt}", job.system_prompt.join("\n"));
+        let _ = write!(prompt, "\n\nYour role:\n{}", job.system_prompt.join("\n"));
     }
     if read_only_role && launch.worktree == Some(false) {
         if reviewer {

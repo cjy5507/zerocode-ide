@@ -270,8 +270,7 @@ fn a_ledger_task_carries_the_agent_role_not_a_second_session_prompt() {
     let spec = calls.iter().find(|call| call[0] == "task-create").and_then(|call| call.windows(2).find(|words| words[0] == "--spec")).map(|words| words[1].clone()).expect("task-create carries the task text");
     assert!(calls.iter().any(|call| call[0] == "worker-start" && call.contains(&spec)), "worker-start hands over the same task text");
     let role = super::super::subagent_profile::builtin_harness_instruction("general-purpose");
-    assert!(spec.starts_with(&format!("{role}\n\nTask:\n")), "{spec}");
-    assert!(spec.contains("report the fixture"));
+    assert!(spec.starts_with(&format!("report the fixture\n\nYour role:\n{role}")), "{spec}");
     let session_prompt = runtime::load_system_prompt(std::env::current_dir().unwrap(), core_types::date::current_local_date(), std::env::consts::OS, "unknown", Some("exact-model"), runtime::PromptToolReach::default()).unwrap();
     for section in &session_prompt {
         let section = section.trim();
