@@ -45,7 +45,7 @@ impl Bucket {
         match self {
             Self::System => 5_500,
             // 2,000 until t-5629, and moved by the seven tokens two deferred
-            // names cost — `skill_search` and `skill_load` in the manifest,
+            // names cost — `skill_search` and one that has left since — in the manifest,
             // which is billed here because it is a tool-plane cost. The bucket
             // stood at 1,998 with two tokens of head, and there was no way to
             // pay from inside it: their SCHEMAS are deferred and cost nothing,

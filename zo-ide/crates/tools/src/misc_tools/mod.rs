@@ -97,7 +97,7 @@ pub(crate) use session_recall::{run_session_recall, SessionRecallInput};
 pub(crate) use skill_tools::execute_skill;
 pub(crate) use skill_tools::{
     normalize_skill_slug, parse_skill_frontmatter_field, render_proposed_skill, write_atomic_new,
-    write_atomic_replace, SkillDistillInput, SkillInput, SkillLoadInput, SkillReviewInput,
+    write_atomic_replace, SkillDistillInput, SkillInput, SkillReviewInput,
     SkillSearchInput,
 };
 
@@ -768,20 +768,6 @@ pub(crate) fn run_jev(input: &JevInput, ctx: &ToolContext) -> Result<String, Too
     )
     .map_err(|refused| ToolError::InvalidInput(refused.0))?;
     to_pretty_json(smart_router::jev_decide_with_media(&cwd, JevCaller::Tool, &question, &attachments))
-}
-
-pub(crate) fn run_skill_load(
-    input: &SkillLoadInput,
-    ctx: &ToolContext,
-) -> Result<String, ToolError> {
-    let output = skill_tools::execute_skill_load(input, &tool_cwd(ctx))?;
-    for skill in &output.skills {
-        ctx.note_artifact_skill_read(std::path::Path::new(&skill.path));
-    }
-    if let (Some(cwd), Some(first)) = (graded_turn(ctx), output.skills.first()) {
-        note_loaded_skill(&cwd, &first.skill);
-    }
-    to_pretty_json(&output)
 }
 
 pub(crate) fn run_skill_distill(input: &SkillDistillInput) -> Result<String, ToolError> {

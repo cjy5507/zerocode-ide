@@ -478,8 +478,8 @@ fn a_name_resolves_whatever_its_case_and_separators() {
         "ANTHROPICSKILLSDOCX",
     ] {
         assert_eq!(
-            resolve_skill_names(&[asked.to_string()], &names),
-            vec![NameMatch::Found("anthropic-skills:docx".to_string())],
+            resolve_skill_name(asked, &names).as_deref(),
+            Ok("anthropic-skills:docx"),
             "{asked}"
         );
     }
@@ -491,24 +491,9 @@ fn a_typo_comes_back_with_the_names_it_was_probably_meant_to_be() {
         .into_iter()
         .map(str::to_string)
         .collect();
-    let NameMatch::Unknown { asked, suggestions } =
-        resolve_skill_names(&["dataviznn".to_string()], &names)
-            .pop()
-            .expect("one answer")
-    else {
-        panic!("a name nothing answers to is unknown");
-    };
-    assert_eq!(asked, "dataviznn");
-    assert_eq!(suggestions, vec!["dataviz".to_string()]);
+    assert_eq!(resolve_skill_name("dataviznn", &names), Err(vec!["dataviz".to_string()]));
 
     // A name nothing is close to is answered with no guess at all, rather
     // than with whatever happened to sort first.
-    let NameMatch::Unknown { suggestions, .. } =
-        resolve_skill_names(&["qqqqqqqqqq".to_string()], &names)
-            .pop()
-            .expect("one answer")
-    else {
-        panic!("unknown");
-    };
-    assert!(suggestions.is_empty(), "{suggestions:?}");
+    assert_eq!(resolve_skill_name("qqqqqqqqqq", &names), Err(Vec::new()));
 }

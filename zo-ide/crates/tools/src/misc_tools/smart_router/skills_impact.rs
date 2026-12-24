@@ -12,7 +12,7 @@ use zerocode_core::jev::{JevMode, SKILLS, SKILL_SUGGESTION};
 
 use super::jev_mock::{machine_words, Mock};
 use super::skill_search::{skill_suggestion_path, SkillSuggestionJudge};
-use super::super::skill_tools::{execute_skill_load, execute_skill_search_for_session, SkillLoadInput, SkillSearchInput};
+use super::super::skill_tools::{execute_skill_at, execute_skill_search_for_session, SkillInput, SkillSearchInput};
 
 fn description(index: usize) -> String {
     format!("Fixture topic {index}: {}", "A documented procedure for the named fixture task and its checks. ".repeat(8))
@@ -109,8 +109,8 @@ fn session(cwd: &Path, needed_percent: usize, counts: &Mutex<WireCounts>) -> Val
         if needs_skill {
             expected_loads += 1;
             let (name, output) = match road {
-                SkillsIndexRoad::Index => ("skill_load", serde_json::to_value(execute_skill_load(
-                    &SkillLoadInput { names: vec![wanted.clone()] }, cwd).unwrap()).unwrap()),
+                SkillsIndexRoad::Index => ("Skill", json!({"skills":[execute_skill_at(
+                    SkillInput { skill: wanted.clone(), args: None, offset: None, limit: None }, cwd).unwrap()]})),
                 SkillsIndexRoad::Tools => ("skill_search", serde_json::to_value(execute_skill_search_for_session(
                     &SkillSearchInput { task: task.clone(), max_skills: Some(1) }, cwd, Some("impact-session")).unwrap()).unwrap()),
             };

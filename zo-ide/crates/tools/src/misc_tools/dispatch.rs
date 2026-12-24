@@ -25,7 +25,7 @@ use super::{
     JevInput, MemoryWriteInput, NotebookEditInput, RemoteTriggerInput,
     ListAgentsInput, PushNotificationInput, RetrieveToolOutputInput, ScheduleWakeupInput, SendMessageInput, SendToUserInput,
     SessionRecallInput,
-    SkillDistillInput, SkillInput, SkillLoadInput, SkillReviewInput, SkillSearchInput,
+    SkillDistillInput, SkillInput, SkillReviewInput, SkillSearchInput,
     SleepInput, SpawnMultiAgentInput,
     StopAgentInput,
     StructuredOutputInput, ToolContext, ToolError,
@@ -210,9 +210,6 @@ pub(crate) fn dispatch(
         "skill_search" => Some(from_value::<SkillSearchInput>(input).and_then(|input| {
             super::run_skill_search(&input, ctx)
         })),
-        "skill_load" => Some(
-            from_value::<SkillLoadInput>(input).and_then(|input| super::run_skill_load(&input, ctx)),
-        ),
         "SkillDistill" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<SkillDistillInput>(input).and_then(|inp| run_skill_distill(&inp))

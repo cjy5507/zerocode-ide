@@ -411,10 +411,10 @@ const INDENTED_ENVELOPES: &[&str] = &[
 /// view that dropped that list was taken back out on 2026-11-10 for exactly
 /// that; only the indentation goes.
 fn compress_named_envelope(raw: &str, tool_name: &str) -> CompressionOutcome {
-    // A skill body comes from three tools — `Skill`, and `skill_search` and
-    // `skill_load` behind `CapabilityInvoke` — so it is told by its shape, not
-    // by a name. The two substring checks keep every other result (an MCP
-    // answer of tens of kilobytes) from being parsed just to be turned away.
+    // A skill body comes from two tools — `Skill`, and `skill_search` behind
+    // `CapabilityInvoke` — so it is told by its shape, not by a name. The two
+    // substring checks keep every other result (an MCP answer of tens of
+    // kilobytes) from being parsed just to be turned away.
     if raw.starts_with('{') && raw.contains("\"prompt\"") && raw.contains("\"skill") {
         if let Some(view) = skill_envelope_view(raw) {
             return CompressionOutcome::pick_smaller(raw, view);
@@ -430,11 +430,11 @@ fn compress_named_envelope(raw: &str, tool_name: &str) -> CompressionOutcome {
 /// the file is written.
 ///
 /// Three envelopes carry skill bodies: `Skill` (one skill at the top level),
-/// `skill_load` (`skills`, `unknown`) and `skill_search` (`skills`, `others`,
-/// and how they were ranked). In all of them the body is a JSON string, so
-/// every newline of a procedure the model is about to follow arrives as two
-/// characters on one long line. The description is dropped when the body's
-/// own frontmatter states it, which is the usual case; every other field is
+/// `skill_search` (`skills`, `others`, and how they were ranked) and, in a
+/// conversation saved before it left, `skill_load` (`skills`, `unknown`). In
+/// all of them the body is a JSON string, so every newline of a procedure the
+/// model is about to follow arrives as two characters on one long line. The
+/// description is dropped when the body's own frontmatter states it, which is the usual case; every other field is
 /// kept. `None` when the shape is not one of these or a field is missing —
 /// the caller then leaves the result as it is.
 fn skill_envelope_view(raw: &str) -> Option<String> {
@@ -503,7 +503,8 @@ fn skill_envelope_view(raw: &str) -> Option<String> {
     Some(view)
 }
 
-/// Every key a skill list may carry (`SkillSearchOutput`, `SkillLoadOutput`).
+/// Every key a skill list may carry (`SkillSearchOutput`, and `unknown` of
+/// the `skill_load` older conversations hold).
 const SKILL_LIST_KEYS: &[&str] = &[
     "rankedBy", "outcome", "installed", "skills", "described", "others", "unknown", "note",
 ];
@@ -3085,7 +3086,8 @@ mod tests {
 
     /// A loaded skill reaches the model as the file is written, not as one
     /// JSON string with its newlines escaped; the description its frontmatter
-    /// already states is not sent a second time.
+    /// already states is not sent a second time. The list is what `skill_load`
+    /// left in conversations saved before that tool went.
     #[test]
     fn a_skill_load_result_becomes_the_skill_files_themselves() {
         let body = skill_body("plain-report", "Write a report a person can read.");

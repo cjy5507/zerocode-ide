@@ -2013,7 +2013,7 @@ fn a_section_that_teaches_a_tool_is_sent_only_to_a_session_that_reaches_it() {
     let teaching: [(&str, &[&str]); 4] = [
         ("AskUserQuestion", &["# Clarifying questions"]),
         ("Workflow", &["# Delegation and workflow routing"]),
-        ("skill_load", &["# Skills and library documentation", super::SKILLS_INDEX_HEADING]),
+        ("skill_search", &["# Skills and library documentation", super::SKILLS_INDEX_HEADING]),
         ("MemoryWrite", &["# Persistent memory"]),
     ];
     let taught: Vec<&str> = teaching.iter().flat_map(|(_, headings)| headings.iter().copied()).collect();
@@ -2046,7 +2046,7 @@ fn a_section_that_teaches_a_tool_is_sent_only_to_a_session_that_reaches_it() {
         }
         assert_eq!(one.len(), core.len() + headings.len(), "{tool} keeps {headings:?} alone");
     }
-    for tool in ["Skill", "skill_load", "skill_search"] {
+    for tool in ["Skill", "skill_search"] {
         let one = build(PromptToolReach::from_fn(|name| name == tool));
         assert_eq!(skill_page_bullet(&one), Some(page_bullet), "{tool} keeps the Skill bullet");
         assert!(
@@ -3318,20 +3318,16 @@ fn the_tool_road_gives_descriptions_the_room_the_names_leave() {
     }
 }
 
-/// The tool road names two deferred tools, and a deferred tool whose input the
+/// The tool road names a deferred tool, and a deferred tool whose input the
 /// model was never shown costs a lookup turn before its first use. The
-/// section therefore writes both calls out, and never sends the model to
-/// look the schemas up.
+/// section therefore writes the call out, and never sends the model to
+/// look the schema up.
 #[test]
-fn the_tool_road_shows_both_calls_so_neither_needs_a_lookup_turn() {
+fn the_tool_road_writes_the_search_call_out_so_it_needs_no_lookup_turn() {
     let tools = super::render_skills_tools(&skill_catalog(40, 30));
     assert!(
         tools.contains(r#"{"name":"skill_search","input":{"task":"#),
         "the search call is written out: {tools}"
-    );
-    assert!(
-        tools.contains(r#"{"name":"skill_load","input":{"names":["#),
-        "the load call is written out: {tools}"
     );
     assert!(tools.contains("`CapabilityInvoke`"), "{tools}");
     assert!(
@@ -3365,7 +3361,7 @@ fn a_rendered_prompt_carries_one_road_or_the_other_and_never_both() {
     context.skills_index_road = super::SkillsIndexRoad::Tools;
     let with_tools = rendered(&context);
     assert!(with_tools.contains("`skill-00`"));
-    assert!(with_tools.contains("skill_search") && with_tools.contains("skill_load"));
+    assert!(with_tools.contains("skill_search"));
     // Both still carry the heading the prompt-input report bills by.
     for prompt in [&with_index, &with_tools] {
         assert!(prompt.contains(super::SKILLS_INDEX_HEADING));

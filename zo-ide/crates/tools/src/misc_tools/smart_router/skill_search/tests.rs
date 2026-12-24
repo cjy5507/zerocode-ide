@@ -233,18 +233,18 @@ fn a_loaded_skill_with_no_following_tool_or_body_quote_is_an_unused_proxy() {
         ContentBlock::ToolUse { id: "read-2".into(), name: "read_file".into(), input: "{}".into() },
     ])];
     assert_eq!(skill_used_after_load(&ranged, "docx"), Some(true));
-    // So does a `skill_load`, which names several, in any spelling, and
-    // stands inside the wrapper; loading more is no use of the first.
-    let wrapped = |id: &str, names: Value| ContentBlock::ToolUse {
+    // So does a call in another spelling inside the wrapper; loading more is
+    // no use of the first.
+    let wrapped = |id: &str, skill: &str| ContentBlock::ToolUse {
         id: id.into(),
         name: "CapabilityInvoke".into(),
-        input: json!({"name":"skill_load", "input":{"names":names}}).to_string(),
+        input: json!({"name":"Skill", "input":{"skill":skill}}).to_string(),
     };
-    let several = wrapped("load-4", json!(["pdf", "DocX"]));
-    let more = [ConversationMessage::assistant(vec![several.clone(), wrapped("load-5", json!(["pptx"]))])];
+    let first = wrapped("load-4", "Doc X");
+    let more = [ConversationMessage::assistant(vec![first.clone(), wrapped("load-5", "pptx")])];
     assert_eq!(skill_used_after_load(&more, "docx"), Some(false));
     let worked = [ConversationMessage::assistant(vec![
-        several,
+        first,
         ContentBlock::ToolUse { id: "read-3".into(), name: "read_file".into(), input: "{}".into() },
     ])];
     assert_eq!(skill_used_after_load(&worked, "docx"), Some(true));
@@ -1096,11 +1096,9 @@ fn a_skill_a_turn_loads_with_any_of_its_tools_is_the_turns_first_load() {
     };
     assert_eq!(first_load(&ctx, "Skill", json!({"skill":"/ZQ-DOCX#L1-L2"})).as_deref(), Some("zq-docx"),
         "the catalog's name, however the call spelled it");
-    assert_eq!(first_load(&ctx, "skill_load", json!({"names":["zq pdf", "zq-docx"]})).as_deref(), Some("zq-pdf"));
     assert_eq!(first_load(&ctx, "skill_search", json!({"task":"zqword"})).as_deref(), Some("zq-docx"));
     let helper = ctx.clone().with_subagent_identity("a-1", "helper");
     assert_eq!(first_load(&helper, "Skill", json!({"skill":"zq-docx"})), None, "a helper loads for its own work");
-    assert_eq!(first_load(&helper, "skill_load", json!({"names":["zq-docx"]})), None);
 }
 
 /// A search is graded by the skill the turn loads after it. Graded on the one

@@ -24392,7 +24392,7 @@ impl crate::permission::PermissionPrompter for CountedLastingAllow {
 }
 
 #[tokio::test]
-async fn a_wrapped_skill_load_reports_the_successful_inner_call_once() {
+async fn a_wrapped_skill_search_reports_the_successful_inner_call_once() {
     #[derive(Default)]
     struct Executor(Mutex<Vec<(String, String, String)>>);
     impl ToolExecutor for Executor {
@@ -24406,7 +24406,7 @@ async fn a_wrapped_skill_load_reports_the_successful_inner_call_once() {
     let mut runtime = ConversationRuntime::new(
         Session::new(),
         OneCall { name: "CapabilityInvoke", called: false,
-            input: r#"{"name":"skill_load","input":{"names":["review"]}}"#.into() },
+            input: r#"{"name":"skill_search","input":{"task":"review"}}"#.into() },
         Executor::default(),
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".into()],
@@ -24415,7 +24415,7 @@ async fn a_wrapped_skill_load_reports_the_successful_inner_call_once() {
     runtime.run_turn_streaming_with_images("load review", Vec::new(), tx,
         Arc::new(CountedLastingAllow(Arc::new(Mutex::new(0))))).await.unwrap();
     let calls = runtime.tool_executor_mut().0.get_mut().unwrap();
-    assert_eq!(calls.as_slice(), &[("call-1".into(), "skill_load".into(),
+    assert_eq!(calls.as_slice(), &[("call-1".into(), "skill_search".into(),
         r#"{"skills":[{"skill":"review"}]}"#.into())]);
 }
 

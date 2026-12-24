@@ -1892,7 +1892,7 @@ pub const SKILL_TASK_CHAR_CAP: usize = TASK_CHAR_CAP;
 /// installed on this machine whole (2026-09-21, across `~/.zo/skills`,
 /// `~/.claude/skills` and `~/.codex/skills`; p50 232, p75 405, p90 548, max
 /// 916). Past it a description is a document, and a document is what
-/// `skill_load` hands back.
+/// `Skill` hands back.
 pub const SKILL_DESCRIPTION_CHAR_CAP: usize = 1_200;
 
 /// The second pass reads only the first part of each shortlisted SKILL.md.

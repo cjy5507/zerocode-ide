@@ -369,8 +369,6 @@ impl EventsChannel {
         #[derive(Deserialize)]
         struct Loaded { skill: String }
         #[derive(Deserialize)]
-        struct Batch { skills: Vec<Loaded> }
-        #[derive(Deserialize)]
         struct ReadFile { file: FilePath }
         #[derive(Deserialize)]
         struct FilePath { #[serde(rename = "filePath")] path: String }
@@ -389,12 +387,6 @@ impl EventsChannel {
             if let Ok(loaded) = serde_json::from_str::<Loaded>(output) {
                 let name = loaded.skill.trim().trim_start_matches('/').trim_start_matches('$');
                 publish("name", runtime::SkillRange::split(name).map_or(name, |(base, _)| base));
-            }
-        } else if tool == "skill_load" {
-            if let Ok(batch) = serde_json::from_str::<Batch>(output) {
-                for loaded in batch.skills {
-                    publish("name", &loaded.skill);
-                }
             }
         } else if matches!(tool, "Read" | "read_file")
             && output.contains(SKILL_FILE)
@@ -1126,16 +1118,13 @@ mod tests {
         let path = "/Users/dev/.zo/skills/design/SKILL.md";
         let loaded = json!({"skill":"review#L2-L4","prompt":"body","path":path});
         channel.publish_skill_usage("one", "Skill", &loaded.to_string());
-        let batch = json!({"skills":[{"skill":"design"},{"skill":"review"}],
-            "unknown":[{"asked":"missing"}]});
-        channel.publish_skill_usage("two", "skill_load", &batch.to_string());
+        let batch = json!({"skills":[{"skill":"design"},{"skill":"review"}]});
         channel.publish_skill_usage("search", "skill_search", &batch.to_string());
         channel.publish_skill_usage("three", "read_file",
             &json!({"file":{"filePath":path,"content":"body"}}).to_string());
         channel.publish_skill_usage("ordinary", "Read",
             &json!({"file":{"filePath":"/Users/dev/notes.md","content":path}}).to_string());
-        for (call, field, value) in [("one", "name", "review"), ("two", "name", "design"),
-            ("two", "name", "review"), ("three", "path", path)] {
+        for (call, field, value) in [("one", "name", "review"), ("three", "path", path)] {
             let frame: serde_json::Value = serde_json::from_str(&frames.try_recv().unwrap()).unwrap();
             let at = frame["at_ms"].as_u64().unwrap();
             assert!(at > 0);
