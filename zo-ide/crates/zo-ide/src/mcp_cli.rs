@@ -64,7 +64,8 @@ zo mcp logout <name> [--cwd <dir>]
 
   `login` runs the OAuth flow for a remote server (inside the ZeroCode window
   the consent page opens in the window's own browser, where the person is
-  already signed in) and `logout` forgets that server's token.
+  already signed in) and `logout` forgets that server's token and the client
+  zo registered with it.
 ";
 
 /// The name of the window's browser door, at the head of every pane's `PATH`.

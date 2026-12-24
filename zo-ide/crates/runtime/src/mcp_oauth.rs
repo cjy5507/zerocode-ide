@@ -285,6 +285,18 @@ fn load_registered_client(server_name: &str) -> io::Result<RegisteredClient> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Drop the cached client, so that the next sign-in registers a new one.
+pub(crate) fn forget_registered_client(server_name: &str) -> io::Result<()> {
+    let path = registered_clients_path()?;
+    if !api::oauth_store::read_credentials_root(&path)?.contains_key(server_name) {
+        return Ok(());
+    }
+    api::oauth_store::update_credentials_root(&path, |root| {
+        root.remove(server_name);
+        Ok(())
+    })
+}
+
 fn save_registered_client(server_name: &str, client: &RegisteredClient) -> io::Result<()> {
     api::oauth_store::update_credentials_root(&registered_clients_path()?, |root| {
         let value = serde_json::to_value(client)
@@ -360,10 +372,16 @@ pub fn authenticate_mcp_server_remote_with_scopes(
     // Full PKCE authorization code flow
     match run_pkce_flow(server_name, &remote.url, &config, browser) {
         Ok(result) => result,
-        Err(error) => McpAuthResult::Failed {
-            server: server_name.to_string(),
-            reason: error.to_string(),
-        },
+        Err(error) => {
+            // The server may no longer know the cached client. Its consent page
+            // says so to the person only, and here the sign-in just runs out of
+            // time.
+            let _ = forget_registered_client(server_name);
+            McpAuthResult::Failed {
+                server: server_name.to_string(),
+                reason: error.to_string(),
+            }
+        }
     }
 }
 
@@ -2011,6 +2029,41 @@ mod tests {
         }
         // The second discovery of each round used what the first registered.
         assert_eq!(registrations.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    /// A server may forget the client that zo registered with it. Neither a
+    /// logout nor a sign-in that failed leaves that client to the next login.
+    #[test]
+    fn a_registered_client_is_forgotten_with_its_sign_in() {
+        let home = OwnHome::new();
+        let base = spawn_mock_server(|base| {
+            let base = base.to_owned();
+            move |method: &str, _path: &str, _body: &str| -> MockResponse {
+                if method == "POST" {
+                    return MockResponse::unauthorized("Bearer");
+                }
+                MockResponse::json(&serde_json::json!({
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                }))
+            }
+        });
+        let remote = a_remote_at(&format!("{base}/mcp"));
+        let client = serde_json::json!({"client_id": "client-1", "token_url": format!("{base}/token")});
+        let clients = serde_json::json!({"srv": client, "other": client});
+        let is_kept = |name: &str| load_registered_client(name).is_ok();
+
+        home.write("registered_clients.json", &clients);
+        home.hold(&serde_json::json!({"accessToken": "token-1", "serverUrl": remote.url}));
+        crate::clear_mcp_oauth_token("srv").expect("logout");
+        assert!(!is_kept("srv"), "after a logout");
+        assert!(is_kept("other"));
+
+        home.write("registered_clients.json", &clients);
+        let result = authenticate_mcp_server_remote_with_scopes("srv", &remote, &[], &NoBrowser);
+        assert!(matches!(result, McpAuthResult::Failed { .. }), "{result:?}");
+        assert!(!is_kept("srv"), "after a failed sign-in");
+        assert!(is_kept("other"));
     }
 
     /// A connection that brings nothing does not cost the login: a browser can

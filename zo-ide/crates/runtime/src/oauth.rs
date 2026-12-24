@@ -122,14 +122,16 @@ pub(crate) fn replace_mcp_oauth_token(
     })
 }
 
-/// Remove OAuth tokens for a specific MCP server.
+/// Forget the sign-in to a specific MCP server: its token, and the client that
+/// zo registered with it.
 pub fn clear_mcp_oauth_token(server_name: &str) -> io::Result<()> {
     api::oauth_store::update_credentials_root(&credentials_path()?, |root| {
         if let Some(servers) = root.get_mut(MCP_OAUTH_KEY).and_then(Value::as_object_mut) {
             servers.remove(server_name);
         }
         Ok(())
-    })
+    })?;
+    crate::mcp_oauth::forget_registered_client(server_name)
 }
 
 /// List all MCP servers with stored OAuth tokens.
