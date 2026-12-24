@@ -936,7 +936,7 @@ fn compress_read_file(
             // Non-code files have no reliable outline structure, but the lossless
             // unwrap is unbounded — a large .log/.json would flood the wire. Keep
             // a bounded head+tail and name the exact re-read window so nothing is
-            // lost (full bytes also stay recoverable via the artifact store).
+            // lost.
             return CompressionOutcome::pick_smaller(raw, bounded);
         }
     }
@@ -1002,7 +1002,7 @@ fn elision_pointer(
         return "body already shortened; call retrieve_tool_output for the full file".to_string();
     }
     format!(
-        "re-read: {READ} {} offset={first_elided} limit={elided}, or call retrieve_tool_output",
+        "re-read: {READ} {} offset={first_elided} limit={elided}",
         file.file_path
     )
 }
