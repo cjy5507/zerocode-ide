@@ -4837,6 +4837,7 @@ async function checkDelegation(page, baseUrl) {
         glyph: row.querySelector(".bots-delegation-glyph").textContent,
         glyphHidden: row.querySelector(".bots-delegation-glyph").getAttribute("aria-hidden"),
       })),
+      columns: new Set([...box.querySelectorAll(".bots-delegation-share")].map((share) => Math.round(share.getBoundingClientRect().left))).size,
       caption: box.querySelector(".bots-delegation-caption")?.textContent ?? null,
       phase: bar?.dataset.phase ?? null,
       role: bar?.getAttribute("role") ?? null,
@@ -4999,6 +5000,7 @@ async function checkDelegation(page, baseUrl) {
     await request.waitFor({ state: "hidden" });
     await frames();
     const permitted = await card(7);
+    expect(permitted.rows.length > 1 && permitted.columns === 1, `the words of every share start at one place, whatever its badge says: ${permitted.columns}`);
     expect(permitted.now === "1" && permitted.rows[2].state !== "waiting_person",
       "allowing one tool neither answers the request nor leaves it waiting for permission");
     expect(permitted.rows[1].state === "waiting_person" && await design.locator("input").inputValue() === "First page",

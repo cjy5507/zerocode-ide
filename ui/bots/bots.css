@@ -3347,9 +3347,11 @@ h3.bots-md-h {
   font: var(--type-label-12);
 }
 
+/* The columns are the list's, so the words of every share start at one place whatever its badge says. */
 .bots-delegation-list {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 12fr) auto;
+  column-gap: var(--space-2);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -3357,7 +3359,8 @@ h3.bots-md-h {
 
 .bots-delegation-row {
   display: grid;
-  grid-template-columns: minmax(0, 7fr) minmax(0, 12fr) auto;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   align-items: baseline;
   gap: var(--space-2);
   padding: var(--space-1) 0;
@@ -3403,8 +3406,10 @@ h3.bots-md-h {
 }
 
 @container (max-width: 26rem) {
-  .bots-delegation-row {
+  .bots-delegation-list {
     grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  }
+  .bots-delegation-row {
     row-gap: var(--space-1);
   }
   .bots-delegation-share {
