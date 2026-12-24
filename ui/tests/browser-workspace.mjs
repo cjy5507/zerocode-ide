@@ -127,6 +127,13 @@ export async function testBrowserWorkspace(browser, origin, ok) {
           && quiet.tree === before.tree && quiet.shown.length === 0 && quiet.captures === 0,
         JSON.stringify(quiet));
       ok("the task browser has a visible viewing action beside the run control", quiet.launcher, JSON.stringify(quiet));
+      const seat = await page.evaluate(() => {
+        const box = groupOf(focusedPane).el.getBoundingClientRect();
+        return { width: box.width, height: box.height };
+      });
+      ok("a page an agent opens behind the person's pane is laid out no smaller than a desktop's, however small that pane is",
+        seat.width < 1280 && quiet.opened[0]?.width === 1280 && quiet.opened[0]?.height >= 800,
+        JSON.stringify({ seat, width: quiet.opened[0]?.width, height: quiet.opened[0]?.height }));
       await observe(page, label);
       const unknown = await page.evaluate((label) => ({
         shown: window.__WORKSPACE__.placed.filter((one) => one.label === label && one.shown).length,
