@@ -45,33 +45,6 @@ impl SmartTurnWiring {
     }
 }
 
-/// The routing seat's witness for one turn: whether a model switch unseated
-/// the route the judgment took part in before the turn ended.
-///
-/// Fed by the switch observer, which sees every switch the runtime makes,
-/// and read once when the turn ends. The first unseating switch is kept —
-/// a turn whose quota wall moved it and whose person then moved it again
-/// disagreed with its route at the wall — and the step governor's rung
-/// leaves it untouched (`tools::route_unseated_by`).
-#[derive(Default)]
-pub(crate) struct RouteWatch(std::sync::Mutex<Option<runtime::SwitchTrigger>>);
-
-impl RouteWatch {
-    fn note(&self, trigger: runtime::SwitchTrigger) {
-        if !tools::route_unseated_by(trigger) {
-            return;
-        }
-        let mut held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        held.get_or_insert(trigger);
-    }
-
-    /// The switch that unseated the route, taken so a second reading of the
-    /// same turn finds nothing.
-    pub(crate) fn taken(&self) -> Option<runtime::SwitchTrigger> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
-    }
-}
-
 /// What one turn brings to its Smart install: its size, the effort it
 /// starts on (floor, band ceiling) and where its route facts go (t-5872).
 #[derive(Clone, Copy)]
@@ -81,17 +54,14 @@ pub(crate) struct SmartTurnInput<'a> {
     pub(crate) route_fact: &'a super::route_fact::RouteFactSender,
 }
 
-/// Install this turn's Smart routes, and hand back what the switch observer
-/// will have seen of the route: the first switch that unseated it, if any —
-/// read at the turn's end for the routing seat's label (t-5806,
-/// `tools::note_route_followed`).
+/// Install this turn's Smart routes.
 pub(crate) fn install_smart_turn(
     runtime: &mut BuiltRuntime,
     cwd: &Path,
     session_id: &str,
     allowed_tools: Option<&AllowedToolSet>,
     turn: SmartTurnInput<'_>,
-) -> Arc<RouteWatch> {
+) {
     let SmartTurnInput {
         complexity,
         turn_effort,
@@ -128,23 +98,12 @@ pub(crate) fn install_smart_turn(
             model,
         )
     });
-    let route_watch = Arc::new(RouteWatch::default());
     if let Some(inner) = runtime.try_runtime_mut() {
         wiring.install(inner);
         // Set-or-cleared with the rest of the turn's routes: a runtime a
         // previous turn governed is not governed by a word since erased.
         inner.set_step_effort(step_effort);
-        // Every switch this turn makes — the quota and refusal fallbacks,
-        // the overload demotion — tells the routing seat's witness whether
-        // the route stood (t-5806). Set-or-cleared with the rest of the
-        // turn's routes: the observer is this turn's, and holds this turn's
-        // witness.
-        let watch = Arc::clone(&route_watch);
-        inner.set_switch_observer(Some(Arc::new(move |switch: &runtime::ModelSwitch| {
-            watch.note(switch.trigger);
-        }) as runtime::SwitchObserver));
     }
-    route_watch
 }
 
 /// The step effort governor for this turn

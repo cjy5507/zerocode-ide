@@ -33,25 +33,10 @@ const ERRAND: &str = include_str!("../../src/computer_use/errand.rs");
 const BRANCH: &str = include_str!("../../src/computer_use/errand/branch.rs");
 const COVER_HAND: &str = include_str!("../../src/computer_use/cover.rs");
 const COVER_SEAT: &str = include_str!("../../../zerocode-core/src/jev/cover.rs");
-const ROUTING_STAGE: &str =
-    include_str!("../../../../zo-ide/crates/tools/src/misc_tools/smart_router/decision_shadow.rs");
-const ROUTING_BAND: &str =
-    include_str!("../../../../zo-ide/crates/runtime/src/model_router/decision.rs");
 
 /// Each declaring seat, and where its stage reads the line: the file, and
 /// what it says there.
 const READS: &[(&str, &[(&str, &str)])] = &[
-    (
-        "routing",
-        &[
-            (ROUTING_STAGE, "threshold::line_beside(&ROUTING, &ledger)"),
-            (ROUTING_STAGE, "reading.assessment_at(line)"),
-            (
-                ROUTING_BAND,
-                "ROUTING.band_at(self.band_confidence(), line)",
-            ),
-        ],
-    ),
     (
         "browser",
         &[

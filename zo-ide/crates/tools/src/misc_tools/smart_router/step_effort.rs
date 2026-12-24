@@ -3,14 +3,14 @@
 //!
 //! The runtime decides a request's effort per step and tells an observer;
 //! this module is that observer's pen and the seat the runtime asks. Three
-//! kinds of line share one file, `step-effort-zo.jsonl`, beside the routing
-//! seat's: the governor's own `step` rows (a decision each; no `outcome`, so
+//! kinds of line share one file, `step-effort-zo.jsonl`: the governor's own
+//! `step` rows (a decision each; no `outcome`, so
 //! the seat's counter never reads one as a request), the `judgment` rows a
 //! Jev question left (the same vocabulary every other seat's rows carry), and
 //! the `label` rows written one step after a judgment was consulted — the
 //! seat's own `agreed`, which is what `auto` rises on.
 //!
-//! Every judgment goes through the Jev door (`jev_gate`) as the routing seat's
+//! Every judgment goes through the Jev door (`jev_gate`) as every seat's
 //! does: no key, Jev off, a workspace nobody consented to or a spent day is a
 //! row that names the refusal and sends nothing. The question is detached —
 //! the runtime reads the answer at its next step — so a slow answer costs the
@@ -169,7 +169,7 @@ pub struct JudgedAxis {
 /// The ledger's axes for a verdict: each token and its probability by name.
 pub(super) fn judged_axes(verdict: &DecisionVerdict) -> BTreeMap<String, JudgedAxis> {
     verdict
-        .readings()
+        .readings
         .iter()
         .map(|reading| {
             let axis = reading.axis;
@@ -178,7 +178,7 @@ pub(super) fn judged_axes(verdict: &DecisionVerdict) -> BTreeMap<String, JudgedA
                 probabilities: axis
                     .tokens
                     .iter()
-                    .zip(reading.probabilities)
+                    .zip(&reading.probabilities)
                     .map(|(token, probability)| ((*token).to_string(), *probability))
                     .collect(),
                 confidence: reading.confidence,
@@ -271,7 +271,7 @@ impl StepSeat {
 
 impl StepEffortSeat for StepSeat {
     fn ask(&self, ask: &StepAskContext<'_>) {
-        if telemetry::attest_ablated(telemetry::HarnessFeature::DecisionShadow) {
+        if telemetry::attest_ablated(telemetry::HarnessFeature::StepEffort) {
             return;
         }
         if !self.judgment_current() { return; }
@@ -342,7 +342,7 @@ async fn judge_step(
     let key: StepKey = (door.model_key(), task_fingerprint("", &ask.state.to_string()));
     let recalled = memo().lock().ok().and_then(|memo| memo.get(&key).cloned());
     if let Some(remembered) = recalled {
-        telemetry::attest_fired(telemetry::HarnessFeature::DecisionShadow);
+        telemetry::attest_fired(telemetry::HarnessFeature::StepEffort);
         let mut row = StepJudgmentRow::new(ask, ANSWERED_OUTCOME.to_string());
         row.cached = true;
         row.model = Some(remembered.model);
@@ -356,14 +356,14 @@ async fn judge_step(
     let request = runtime::step_request(SYSTEMONE_MODEL, &ask.state);
     let Some(body) = jev_gate::body_of(&request) else {
         let failure = SystemOneFailure::InvalidRequest;
-        telemetry::attest_failed(telemetry::HarnessFeature::DecisionShadow, failure.token());
+        telemetry::attest_failed(telemetry::HarnessFeature::StepEffort, failure.token());
         return (StepJudgmentRow::new(ask, failure.ledger_token()), None);
     };
     let (cleared, client) = match (door.pass(&ZO_STEP_EFFORT, client.is_some(), body), client) {
         (Ok(cleared), Some(client)) => (cleared, client),
         (passed, _) => {
             let refused = passed.err().unwrap_or(Refused::NoKey);
-            telemetry::attest_declined(telemetry::HarnessFeature::DecisionShadow, refused.token());
+            telemetry::attest_declined(telemetry::HarnessFeature::StepEffort, refused.token());
             return (StepJudgmentRow::new(ask, refused.token().to_string()), None);
         }
     };
@@ -377,9 +377,9 @@ async fn judge_step(
     };
     let (mut row, answer) = match judged {
         Ok((response, verdict)) => {
-            telemetry::attest_fired(telemetry::HarnessFeature::DecisionShadow);
+            telemetry::attest_fired(telemetry::HarnessFeature::StepEffort);
             let jev = judged_axes(&verdict);
-            let complexity = verdict.complexity.choice;
+            let complexity = verdict.complexity;
             if let Ok(mut memo) = memo().lock() {
                 remember_bounded(
                     &mut memo,
@@ -406,7 +406,7 @@ async fn judge_step(
             )
         }
         Err(failure) => {
-            telemetry::attest_failed(telemetry::HarnessFeature::DecisionShadow, failure.token());
+            telemetry::attest_failed(telemetry::HarnessFeature::StepEffort, failure.token());
             let mut row = StepJudgmentRow::new(ask, failure.ledger_token());
             if let Ok(response) = &call.outcome {
                 row.model = Some(response.model.clone());
@@ -663,7 +663,7 @@ mod tests {
         };
         let door = JevDoor::at(settings, Path::new(WORKSPACE), home.path());
         let client = api::SystemOneClient::new(&mock.base_url, "test-key");
-        let words = "w".repeat(zerocode_core::jev::ROUTING_TASK_CHAR_CAP + 500);
+        let words = "w".repeat(zerocode_core::jev::TASK_CHAR_CAP + 500);
         let counts = runtime::StepSignals {
             batch: runtime::StepBatch::ReadOnly,
             repeats: 2,
@@ -696,7 +696,7 @@ mod tests {
         assert_eq!(body["state"]["step"], 5);
         assert_eq!(
             body["state"]["task"].as_str().map(|task| task.chars().count()),
-            Some(zerocode_core::jev::ROUTING_TASK_CHAR_CAP),
+            Some(zerocode_core::jev::TASK_CHAR_CAP),
             "the door cuts the turn's words by their own pointer, and nothing else"
         );
     }

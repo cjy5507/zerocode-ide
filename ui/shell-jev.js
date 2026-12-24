@@ -323,8 +323,8 @@ function jevLineWords(line) {
  * `unseen` and `not_carried`, the effort seats' `not_carried` and
  * `same_as_rule`, the stall seat's `unknown` and `worker_died`, the notice
  * seat's `away`, the summons' and the mention ranking's `not_offered`, the
- * summons' `pinned`, recall's `no_note_touched`, routing's `unanswered`, the
- * claim check's `not_model_comparison`, the tool text guard's `ignored`) —
+ * summons' `pinned`, recall's `no_note_touched`, the claim check's
+ * `not_model_comparison`, the tool text guard's `ignored`) —
  * and why a feature's record draws no confidence bar to act from
  * (`calibration.reason`, the core's `threshold::NoLine::token`). What each
  * means to a person is said once here (t-9935); `jevReasonWords` reads it. */
@@ -339,7 +339,6 @@ const JEV_REASONS = Object.freeze({
   pinned: { key: "jev.reason.pinned", word: "모델 고정" },
   no_teacher: { key: "jev.reason.noTeacher", word: "비교할 깊이 지정 없음" },
   no_note_touched: { key: "jev.reason.noNoteTouched", word: "노트 안 씀" },
-  unanswered: { key: "jev.reason.unanswered", word: "결과 없음" },
   not_model_comparison: { key: "jev.reason.notModelComparison", word: "모델 비교 아님" },
   ignored: { key: "jev.reason.ignored", word: "다음 걸음이 따르지 않음" },
   no_confidence: { key: "jev.reason.noConfidence", word: "답에 확신도가 없음" },
@@ -2927,7 +2926,7 @@ function paintJevDrawer(view, id, held) {
   part("recent").querySelector(".jev-recent-empty").hidden = decisions.length > 0;
 
   // How often its judgment matched: over the window the judge reads, and
-  // over the week — with the control rows the comparison borrowed.
+  // over the week.
   const matched = (agreement) => t("jev.drawer.matched", "{{agreed}}/{{compared}}건 일치", {
     agreed: jevCount(agreement.agreed), compared: jevCount(agreement.compared),
   });
@@ -2937,9 +2936,7 @@ function paintJevDrawer(view, id, held) {
   if (judged?.compared) {
     const bound = judged.lowerBound === null || judged.lowerBound === undefined ? ""
       : ` · ${t("jev.bound", "신뢰 하한 {{pct}}", { pct: jevPercent(judged.lowerBound) })}`;
-    const control = judged.controlRows
-      ? ` · ${t("jev.drawer.controlRows", "대조 표본 {{count}}건 포함", { count: jevCount(judged.controlRows) })}` : "";
-    comparisons.push({ key: "jev.drawer.judged", word: "판정 표본", said: `${matched(judged)}${bound}${control}` });
+    comparisons.push({ key: "jev.drawer.judged", word: "판정 표본", said: `${matched(judged)}${bound}` });
   }
   if (week?.compared) comparisons.push({ key: "jev.drawer.week", word: "지난 7일", said: matched(week) });
   if (comparisons.length === 0) {

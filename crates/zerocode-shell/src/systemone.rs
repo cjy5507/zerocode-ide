@@ -414,8 +414,8 @@ pub fn memo_path(wire: &Wire) -> Option<PathBuf> {
 /// judgment is due (§4): every twenty requests, or at once for an acting seat
 /// that has fallen back three times running. A rise or a fall is written
 /// beside the rows it was decided on, so the seat's standing and the rows it
-/// was earned on cannot be found apart — the same road zo's routing seat
-/// walks (`decision_shadow::judge_ledger`).
+/// was earned on cannot be found apart — the same road zo's own seats walk
+/// (`shadow_ledger::judge_seat_ledger`).
 ///
 /// This is the one road a window seat's rows take: the writer that appended
 /// is the one that judges, so a seat that only ever recorded could not have

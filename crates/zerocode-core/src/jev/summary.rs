@@ -118,7 +118,7 @@ pub const AGREED: LedgerKey = LedgerKey {
 /// Whether the seat's answer is what the product did, as a word: the row's
 /// `routeUse` carries [`crate::jev::ROUTE_USE_APPLIED`] when it was, a
 /// recording seat's mode word or [`crate::jev::ROUTE_USE_FALLBACK`] when it
-/// was not. Written by the routing seat and the screen seats.
+/// was not.
 pub const ROUTE_USE: LedgerKey = LedgerKey {
     canonical: "routeUse",
     also: &[],
@@ -206,8 +206,8 @@ pub const LABEL_AUTHOR: LedgerKey = LedgerKey {
     also: &[],
 };
 /// The part of its request a person's label grades, where it grades one
-/// (t-26584, decision 3): the routing judgment's axis a labels-file entry
-/// names. Of two person labels naming one request and one part, the newest
+/// (t-26584, decision 3): one question of several the request asked. Of two
+/// person labels naming one request and one part, the newest
 /// counts ([`crate::jev::promote::person_labels`]).
 pub const LABEL_PART: LedgerKey = LedgerKey {
     canonical: "labelPart",
@@ -391,15 +391,11 @@ pub const ANSWERED: &str = "answered";
 
 /// The word a control row carries in place of an outcome.
 ///
-/// An acting routing seat skips the chat probe — its rows say `not_run` for
-/// it — so the agreement line, which needs rows where both readers answered,
-/// never fills once the seat acts. zo's `decision_shadow` therefore runs the
-/// probe once more for a sample of its active turns, detached and after the
-/// answer, and writes the result beside the judgment that turn already acted
-/// on. That row is not a request the seat was asked: the judgment on it was
-/// answered on the row before, and counting it again would double the seat's
-/// answers and halve its latency. [`asked_something`] leaves it out of every
-/// window, share and latency; only the agreement reads it.
+/// Code settled the question before anything was asked: the claim check writes
+/// one for a turn whose every claim it could verify itself. That row is not a
+/// request the seat was asked, and counting it would raise the seat's answered
+/// share and halve its latency. [`asked_something`] leaves it out of every
+/// window, share and latency.
 pub const CONTROL: &str = "control";
 
 /// One use's ledger over one window, counted.
@@ -415,7 +411,7 @@ pub struct Tally {
     /// `failures`, and they are left out of the answered share: a refusal
     /// says something about the person's key or consent and nothing about
     /// whether the seat answers when it is asked. Counted against the seat,
-    /// three rows of a missing key held the routing seat at a bound of 0.728
+    /// three rows of a missing key held one seat at a bound of 0.728
     /// on a week it answered 25 of the 25 requests that left (2026-09-20).
     pub refused: usize,
     /// Rows whose judgment went over the wire, answered or not. A memo hit
@@ -575,9 +571,7 @@ pub fn wilson_lower(successes: usize, trials: usize, z: f64) -> f64 {
 ///
 /// A Wilson bound on a window of `n` rows that all answered is `1 / (1 +
 /// z² / n)`, so a floor of 0.95 needs 73 rows and a window of twenty can
-/// never clear it: the routing seat was judged on its last twenty rows against
-/// that floor from 2026-09-17 until this was written, and the perfect window
-/// it was asked for bounded at 0.839 (measured on the 28 rows it had). The
+/// never clear it: a perfect window of twenty bounds at 0.839. The
 /// window is derived from the floor here, once, so a seat is never held to a
 /// line no evidence can reach. A floor of a thousand per thousand has no such
 /// window and returns [`usize::MAX`]; the use table's contract keeps floors
@@ -649,11 +643,10 @@ pub fn percentile(sorted: &[u64], share: f64) -> Option<u64> {
 /// Whether a row is a request this use made, and its outcome if so.
 ///
 /// A ledger holds three kinds of line: the rows a use wrote when it asked
-/// something, the notes the judge wrote about them, and the control rows the
-/// routing seat writes when it runs the probe it skipped ([`CONTROL`]).
-/// Counting the second kind as the first would lower every seat's answered
-/// share by the very act of judging it; counting the third would raise it by
-/// the very act of checking it.
+/// something, the notes the judge wrote about them, and the control rows of
+/// questions code settled without asking ([`CONTROL`]). Counting the second
+/// kind as the first would lower every seat's answered share by the very act
+/// of judging it; counting the third would raise it by rows nobody answered.
 #[must_use]
 pub fn asked_something(row: &Value) -> Option<&str> {
     if TRANSITION.read(row).is_some() {
@@ -665,18 +658,16 @@ pub fn asked_something(row: &Value) -> Option<&str> {
         .filter(|outcome| *outcome != CONTROL)
 }
 
-/// Whether a row is a control row — the probe run once more beside a
-/// judgment already acted on ([`CONTROL`]). Read here, beside the counter
-/// that leaves such a row out, so the reader that joins it back in for the
-/// agreement spells the word the same way.
+/// Whether a row is a control row — a question code settled without asking
+/// ([`CONTROL`]). Read here, beside the counter that leaves such a row out, so
+/// every reader spells the word the same way.
 #[must_use]
 pub fn is_control_row(row: &Value) -> bool {
     OUTCOME.read(row).and_then(Value::as_str) == Some(CONTROL)
 }
 
 /// Whether a row is one the judge weighs: a request ([`asked_something`]), a
-/// mark that grades one ([`AGREED`]), or a control row the routing seat
-/// joins to its agreement ([`is_control_row`]).
+/// mark that grades one ([`AGREED`]), or a control row ([`is_control_row`]).
 ///
 /// A ledger holds other lines beside them — the judge's own notes, and a
 /// seat's bookkeeping that nobody asked or graded, such as the `step` row
@@ -702,8 +693,7 @@ pub fn summarize_last(rows: &[Value], n: usize) -> Tally {
 }
 
 /// The last `n` requests themselves, oldest first — the rows a window is
-/// counted from, for a reader that needs more of them than the tally keeps
-/// (what each answered, beside what the probe answered).
+/// counted from, for a reader that needs more of them than the tally keeps.
 #[must_use]
 pub fn last_asked(rows: &[Value], n: usize) -> Vec<&Value> {
     last_asked_of(rows.iter(), n)

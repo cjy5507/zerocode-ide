@@ -37,7 +37,6 @@ What a row counts as, from its own fields:
 - a sent `http_503` by the code its server named (`serverErrorCode`):
   `none` when the row names none, as every row written before the code
   does, and never read as busy;
-- probed: its `probe` asked a second question (any value but `not_asked`);
 - who it names: an answered row's `model` opens with `<provider identity>:`,
   and a row naming another folder's provider is counted; a window row names
   the route it was sent on (`clientRoute`, written from v1.1.67 on; zo's
@@ -104,13 +103,8 @@ CODE_LIMIT = (
     "client and after it. zo's seat rows keep the code from t-58193 on."
 )
 
-# A decision row's second question, and its word for one never asked
-# (`smart_router::decision_shadow::PROBE_NOT_ASKED`).
-PROBE_KEY = "probe"
-PROBE_NOT_ASKED = "not_asked"
-
 # An answered row's `model` opens with its provider's identity and this
-# mark (the window reads it so: `typesafe_settings`).
+# mark (`crates/judgment-provider/src/protocol.rs` writes it so).
 PROVIDER_MARK = ":"
 
 # A route as `Provider::route_fingerprint` spells it; any other value under
@@ -185,7 +179,6 @@ class Tally:
     answered: int = 0
     applied: int = 0
     retried: int = 0
-    probed: int = 0
     other_provider: int = 0
     unattributed: int = 0
     no_requests: int = 0
@@ -315,7 +308,6 @@ def judge(row: dict, folder: str, tally: Tally) -> None:
             code = row.get(SERVER_ERROR_CODE_KEY)
             tally.codes503[NO_CODE if code is None else word(code)] += 1
     tally.applied += row.get(APPLIED_KEY) is True
-    tally.probed += PROBE_KEY in row and row[PROBE_KEY] != PROBE_NOT_ASKED
     route = row.get(CLIENT_ROUTE_KEY)
     route = route if isinstance(route, str) and ROUTE.fullmatch(route) else None
     if route is not None:
@@ -404,7 +396,6 @@ def rows_of(tallies: dict[tuple[str, str, str, str], Tally], windows: list[Windo
                 "unsent": most_first(tally.unsent),
                 "noRequests": tally.no_requests,
                 "retried": tally.retried,
-                "probed": tally.probed,
                 "otherProvider": tally.other_provider,
                 "unattributed": tally.unattributed,
                 "routes": most_first(tally.routes),
@@ -497,7 +488,7 @@ def render(rows: list[dict], totals: list[dict], reads: list[Read], windows: lis
     ]
     out += table(
         ["seat ledger", "place", "provider folder", "window", "rubric", "judgments", "sent", "attempts",
-         "answered of sent", "share", "applied", "not sent", "retried", "probed", "other provider",
+         "answered of sent", "share", "applied", "not sent", "retried", "other provider",
          "unattributed", "routes", "failures of sent (most first)", "sent 503 by server code", "version its writer ran"],
         [
             [
@@ -514,7 +505,6 @@ def render(rows: list[dict], totals: list[dict], reads: list[Read], windows: lis
                 f"{row['applied']:,}",
                 unsent(row),
                 f"{row['retried']:,}",
-                f"{row['probed']:,}",
                 f"{row['otherProvider']:,}",
                 f"{row['unattributed']:,}",
                 said(row["routes"], short),

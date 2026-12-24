@@ -39,7 +39,7 @@ use zerocode_core::jev::door::{self, Refused};
 use zerocode_core::jev::custom::Input;
 use zerocode_core::jev::tool_guard::asks_about;
 use zerocode_core::jev::{
-    count, Cap, JevMode, CUSTOM_DECISIONS, CUSTOM_EVIDENCE_BYTE_CAP, CUSTOM_FINAL_TEXT_CHAR_CAP, ROUTING_TASK_CHAR_CAP,
+    count, Cap, JevMode, CUSTOM_DECISIONS, CUSTOM_EVIDENCE_BYTE_CAP, CUSTOM_FINAL_TEXT_CHAR_CAP, TASK_CHAR_CAP,
 };
 use zerocode_core::AgentKind;
 
@@ -621,7 +621,7 @@ fn turn_ended(messages: &[ConversationMessage]) -> TurnEnd {
     }
     parts.reverse();
     TurnEnd {
-        task: task.map(|message| words_of(message, ROUTING_TASK_CHAR_CAP)).unwrap_or_default(),
+        task: task.map(|message| words_of(message, TASK_CHAR_CAP)).unwrap_or_default(),
         final_text: answer.map(|message| words_of(message, CUSTOM_FINAL_TEXT_CHAR_CAP)).unwrap_or_default(),
         evidence: parts.join("\n"),
         edited_paths: runtime::edited_file_paths(messages),

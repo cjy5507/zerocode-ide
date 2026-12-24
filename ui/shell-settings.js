@@ -1200,8 +1200,8 @@ function showSettingsPane(pane) {
   if (pane === "orchestration" && orchReport === null && !orchLoading) {
     void refreshOrchestration();
   }
-  // The worker rows and the routing classifier stand here (t-75762 v2,
-  // decision 4) and paint from the same settings answer the model pane reads.
+  // The worker rows stand here (t-75762 v2, decision 4) and paint from the
+  // same settings answer the model pane reads.
   if (pane === "orchestration" && arriving) void refreshTypeSafe();
   if (pane === "computer-use" && arriving) {
     void paintRealPhone({ restore: true });
@@ -8041,17 +8041,6 @@ function initTypeSafeEvents() {
     openJevView();
   });
   el("jev-new-decision")?.addEventListener("click", () => void newJevDecisionFromSettings());
-  el("route-classifier-choices")?.addEventListener("change", (event) => {
-    const mode = event.target.value;
-    void runKeyCardStep(CLASSIFIER_CARD, () => invoke("set_route_classifier", { mode }), (state) => {
-      if (!state.classifier?.reaches) {
-        return t("settings.classifier.nowOff", "바꿨습니다 — 키워드 판정만 쓰고, 「모델 선택 판단」도 판단을 요청하지 않습니다.");
-      }
-      return state.classifier.probes
-        ? t("settings.classifier.nowProbes", "이제 빠른 등급 모델에게도 묻습니다.")
-        : t("settings.classifier.nowQuiet", "바꿨습니다 — 이 방식은 빠른 등급 모델에게 묻지 않습니다.");
-    });
-  });
   el("summon-profiles-table")?.addEventListener("change", workerCellChanged);
   el("summon-profiles-table")?.addEventListener("click", (event) => {
     const reset = event.target.closest?.(".worker-models-reset");
@@ -8507,71 +8496,6 @@ function jevSeatChoice(state, seat) {
   return row?.modes?.find((choice) => choice.mode === row.mode) ?? null;
 }
 
-/* The routing classifier's four choices, each named by what it DOES — the same
- * rule the seat switches keep, and for the same reason: the words a classifier
- * setting may hold live in `zerocode_core::jev::ClassifierMode` and are
- * spelled nowhere else. What this page reads off a choice is whether the
- * classifier asks anything at all, whether it reads markers a person wrote,
- * and whether it calls a probe. Each is a card with what it does under its
- * name, so the four are told apart without opening anything; what the routing
- * seat does under them is a line of its own (`paintClassifierGate`). */
-function paintClassifierChoices(host, classifier) {
-  host.replaceChildren();
-  for (const choice of classifier.modes ?? []) {
-    let name;
-    let about;
-    if (!choice.runs) {
-      name = t("settings.classifier.modeOff", "끔");
-      about = t("settings.classifier.offAbout", "난이도를 정할 때 아무에게도 묻지 않습니다. 모델은 키워드 판정으로 고릅니다.");
-    } else if (choice.probes) {
-      name = t("settings.classifier.modeProbed", "키워드 + 빠른 모델 확인");
-      about = t("settings.classifier.probedAbout", "이 세션 공급자의 빠른 모델에 한 번 더 묻습니다(출력 약 200토큰). 늦거나 실패하면 키워드 판정을 씁니다.");
-    } else if (choice.markers) {
-      name = t("settings.classifier.modeMarkers", "키워드 + 과업 표시");
-      about = t("settings.classifier.markersAbout", "사람이 과업에 적어 둔 표시도 읽습니다. 빠른 모델에는 묻지 않습니다.");
-    } else {
-      name = t("settings.classifier.modeWords", "키워드만");
-      about = t("settings.classifier.wordsAbout", "과업 글의 키워드로 정합니다. 빠른 모델에는 묻지 않습니다.");
-    }
-    const card = workerNode("label", "route-classifier-choice");
-    const input = workerNode("input");
-    input.type = "radio";
-    input.name = "route-classifier";
-    input.value = choice.mode;
-    input.checked = choice.mode === classifier.mode;
-    input.disabled = typesafeBusy;
-    card.append(input, workerNode("span", "route-classifier-name", name), workerNode("span", "route-classifier-about", about));
-    host.append(card);
-  }
-}
-
-/* The feature the classifier gates, as the backend names it, and whether the
- * mode it stands at can reach anything at all. A feature that asks while
- * nothing calls a probe is a promise of a judgment that is never made — said
- * beside the classifier, which is what changes it. */
-function paintClassifierGate(state) {
-  const classifier = state.classifier;
-  const host = el("route-classifier-choices");
-  if (host && classifier) paintClassifierChoices(host, classifier);
-  // The feature is reached under every word but `off` (t-6346); the probe is
-  // a separate question neither line below asks.
-  const asks = Boolean(classifier) && (jevSeatChoice(state, classifier.gates)?.asks ?? false);
-  const notice = el("route-classifier-unreachable");
-  if (notice) notice.hidden = !(asks && !classifier.reaches);
-  // Under a word that reaches it, whether the feature is asked as well — said
-  // as the fact it is now rather than as a condition, because a feature Jev
-  // was never switched on for is off without anybody having turned it off.
-  const seat = el("route-classifier-seat");
-  if (seat) {
-    seat.hidden = !classifier?.reaches;
-    if (!seat.hidden) {
-      seat.textContent = asks
-        ? t("settings.classifier.seatAsks", "「모델 선택 판단」이 꺼져 있지 않아, 그 판단에도 묻습니다.")
-        : t("settings.classifier.seatQuiet", "「모델 선택 판단」은 꺼져 있어 묻지 않습니다.");
-    }
-  }
-}
-
 async function refreshTypeSafe() {
   initTypeSafeEvents();
   const settled = (pending) => new Promise((resolve) => {
@@ -8659,7 +8583,6 @@ function paintTypeSafe(state) {
   }
   paintTypeSafeModel(state);
   paintWorkerModels(state);
-  paintClassifierGate(state);
   paintTypeSafeSave();
   // The dashboard wears the same switch and reads the same features; a press
   // made here, or a fresh count, reaches it through this one paint.
@@ -8680,9 +8603,9 @@ function paintTypeSafeStatus(text, evidence = {}) {
   paintSettingsStatus(el("typesafe-status"), judgmentProviderController.failure(text) ?? text, evidence);
 }
 
-/* The worker rows and the classifier answer beside themselves, on the
- * orchestration pane they moved to (t-75762 v2, decision 4); the rest of
- * their hands are the TypeSafe card's, whose settings answer they paint. */
+/* The worker rows answer beside themselves, on the orchestration pane they
+ * moved to (t-75762 v2, decision 4); the rest of their hands are the TypeSafe
+ * card's, whose settings answer they paint. */
 const WORKER_MODELS_CARD = {
   busy: () => typesafeBusy,
   setBusy: (busy) => {
@@ -8694,13 +8617,6 @@ const WORKER_MODELS_CARD = {
   paint: (state) => paintTypeSafe(state),
   say: (text, evidence) => paintSettingsStatus(el("orch-models-status"), judgmentProviderController.failure(text) ?? text, evidence),
   standing: (state) => typesafeStanding(state),
-};
-
-/* The classifier stands on its own card beside the worker models and
- * answers there; the rest of its hands are the TypeSafe card's. */
-const CLASSIFIER_CARD = {
-  ...WORKER_MODELS_CARD,
-  say: (text, evidence) => paintSettingsStatus(el("route-classifier-status"), judgmentProviderController.failure(text) ?? text, evidence),
 };
 
 /* The switch at the judgment card's head answers beside itself (t-75762

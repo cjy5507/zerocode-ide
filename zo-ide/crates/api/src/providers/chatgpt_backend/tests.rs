@@ -3885,8 +3885,8 @@ fn sse_fold_rebuilds_output_from_text_deltas() {
     // Codex runs with `store: false`: the terminal frame arrives with
     // `"output": []` and the answer exists only in the delta events. Returning
     // that frame as-is produced a well-formed response with NO content, which
-    // is what made every `send_message` caller (the routing probe among them)
-    // read a perfectly good reply as malformed.
+    // is what made every `send_message` caller read a perfectly good reply as
+    // malformed.
     let body = concat!(
         "data: {\"type\":\"response.created\"}\n",
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"complexity\\\":\"}\n",
@@ -3902,6 +3902,52 @@ fn sse_fold_rebuilds_output_from_text_deltas() {
         folded["output"][0]["content"][0]["text"],
         json!("{\"complexity\":\"medium\"}"),
         "the streamed deltas must be folded back into `output`"
+    );
+}
+
+/// The one-shot call against a server that speaks as the backend does: it
+/// refuses a body that does not stream, and its terminal frame leaves the
+/// answer out. A parse of a canned body alone met neither.
+#[tokio::test]
+async fn a_one_shot_call_streams_and_reads_the_answer_its_terminal_frame_left_out() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let asked = read_http_request(&mut socket).await;
+        let body = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"kept \"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"whole\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[],",
+            "\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
+        );
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(body.as_bytes()).await.unwrap();
+        socket.flush().await.unwrap();
+        asked
+    });
+
+    let client = super::ChatGptBackendClient::new("token", None).with_base_url(format!("http://{addr}"));
+    let answer = client
+        .send_message(&request(vec![InputMessage::user_text("hi")], None, None))
+        .await
+        .expect("the answer is read off the stream");
+
+    let asked = server.await.unwrap();
+    let (_, sent) = asked.split_once("\r\n\r\n").expect("a request with a body");
+    let sent: serde_json::Value = serde_json::from_str(sent).expect("a JSON body");
+    assert_eq!(sent["stream"], json!(true), "the backend refuses a body that does not stream");
+    assert!(
+        matches!(answer.content.as_slice(), [OutputContentBlock::Text { text }] if text == "kept whole"),
+        "{:?}",
+        answer.content
     );
 }
 

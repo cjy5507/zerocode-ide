@@ -1,8 +1,7 @@
 use runtime::{
     connected_model_inventory, exploration_slot_for_route, route_model,
     route_model_fallback_candidates, summarize_route_outcomes_with_canonicalizer, EffortCeiling,
-    LaneRouteMetadata, ModelInventory, RouteAutoClassifierMode,
-    RouteDecision, RouteDecisionSource, RouteFeedbackHint, RouteOutcomeSummary,
+    LaneRouteMetadata, ModelInventory, RouteDecision, RouteDecisionSource, RouteFeedbackHint, RouteOutcomeSummary,
     RoutePolicyContext, RouteRequest, RouteRole, RouteTaskComplexity, RouteTaskRisk,
     RoutingTarget, SubagentProfileId,
 };
@@ -16,8 +15,8 @@ use super::evidence::{
 };
 use super::infer::{infer_route_role, role_key};
 use super::metadata::{
-    apply_calibration_to_metadata, apply_probe_to_metadata, classify_task_metadata,
-    TaskMetadataInput, TaskRouteMetadata,
+    apply_calibration_to_metadata, classify_task_metadata, TaskMetadataInput,
+    TaskRouteMetadata,
 };
 use super::planner::plan_agent_needs;
 use super::settings::{read_smart_runtime_settings, SmartRuntimeSettings};
@@ -360,9 +359,6 @@ pub(crate) struct RouteDecisionMeta {
     pub complexity: String,
     pub risk: String,
     pub route_source: String,
-    /// The probe's own stated confidence (`"low"`/`"medium"`/`"high"`), or
-    /// `None` when no probe arrived. Provenance only — nothing routes on it.
-    pub probe_confidence: Option<String>,
 }
 
 /// Projects `RouteRole` to the SAME lowercase label `settings.roles`/
@@ -567,16 +563,6 @@ fn member_route_role(agent: &Value) -> RouteRole {
     infer_route_role(subagent_type, description, prompt)
 }
 
-/// Whether a spawn's task is read by anyone before its model is routed: the
-/// chat probe under the person's probing classifier word, or the routing
-/// seat whenever its mode asks and automatic routing runs at all (t-4727,
-/// t-6346) — the judgment no longer waits on the probe's word.
-fn spawn_is_read(context: &SmartRouteContext, probes: bool) -> bool {
-    probes
-        || (context.settings.auto_classifier != RouteAutoClassifierMode::Off
-            && super::decision_shadow::asks_here())
-}
-
 pub(crate) fn smart_parent_model_for_agent(
     parent_model: Option<&str>,
     input: &AgentInput,
@@ -594,24 +580,6 @@ pub(crate) fn smart_parent_model_for_agent_with_auto_type(
     }
     let parent_model = parent_model.map(str::trim).filter(|model| !model.is_empty())?;
     let context = SmartRouteContext::load(parent_model)?;
-    let probes = context.settings.auto_classifier == RouteAutoClassifierMode::Probed;
-    let probe = spawn_is_read(&context, probes)
-        .then(|| {
-            super::probe_exec::route_probe_assessment(
-                parent_model,
-                &input.description,
-                &input.prompt,
-                runtime::RoutingFacts { retry_of_failed_attempt: input.prior_failures > 0 },
-                // The probe is spent deciding THIS spawn's model, so its tax
-                // is billed to the turn that asked for the spawn.
-                &crate::misc_tools::agent_tools::served_turn_attempt(
-                    input.parent_session_id.as_deref(),
-                )
-                .unwrap_or_default(),
-                super::probe_exec::Admitted::spawn(probes),
-            )
-        })
-        .flatten();
     smart_model_for_fields(
         &context,
         parent_model,
@@ -623,13 +591,12 @@ pub(crate) fn smart_parent_model_for_agent_with_auto_type(
         input.workflow_member,
         input.prior_failures,
         None,
-        probe.as_ref(),
     )
 }
 
 /// [`smart_parent_model_for_agent`] over settings already read — what a
 /// test reads from a workspace of its own, where the spawn reads the process's
-/// working folder — and with no routing probe.
+/// working folder.
 #[cfg(test)]
 pub(super) fn smart_parent_model_for_agent_under(
     settings: SmartRuntimeSettings,
@@ -647,7 +614,6 @@ pub(super) fn smart_parent_model_for_agent_under(
         input.schema.is_some(),
         input.workflow_member,
         input.prior_failures,
-        None,
         None,
     )
 }
@@ -699,48 +665,6 @@ pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
     // Computed once over the whole (read-only at this point) batch, before the
     // mutable per-member loop below inserts the OTHER route smuggle keys.
     apply_planner_bound_judged_agents(&mut input.agents);
-    // Probed mode: fire the WHOLE batch's probes concurrently up front (one
-    // probe of wall-clock, memoized per task fingerprint), instead of one
-    // blocking probe per member inside the routing loop below. Members that
-    // carry an explicit model never probe — they never route.
-    let probes = context.settings.auto_classifier == RouteAutoClassifierMode::Probed;
-    let member_probes: Vec<Option<runtime::ProbeAssessment>> =
-        if spawn_is_read(&context, probes) {
-            // Single borrowed pass: members carrying an explicit model never
-            // route, so they contribute an empty task (skipped by the probe
-            // executor) instead of paying a probe.
-            let tasks: Vec<(&str, &str)> = input
-                .agents
-                .iter()
-                .map(|agent| {
-                    let Some(object) = agent.as_object() else {
-                        return ("", "");
-                    };
-                    let explicit_model = object
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .is_some_and(|model| !model.trim().is_empty());
-                    if explicit_model {
-                        return ("", "");
-                    }
-                    (
-                        object.get("description").and_then(Value::as_str).unwrap_or_default(),
-                        object.get("prompt").and_then(Value::as_str).unwrap_or_default(),
-                    )
-                })
-                .collect();
-            super::probe_exec::route_probe_assessments(
-                parent_model,
-                &tasks,
-                &crate::misc_tools::agent_tools::served_turn_attempt(
-                    input.parent_session_id.as_deref(),
-                )
-                .unwrap_or_default(),
-                super::probe_exec::Admitted::spawn(probes),
-            )
-        } else {
-            vec![None; input.agents.len()]
-        };
     for (index, agent) in input.agents.iter_mut().enumerate() {
         let Some(object) = agent.as_object_mut() else {
             continue;
@@ -786,7 +710,6 @@ pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
             true,
             0,
             Some((index, total_agents)),
-            member_probes.get(index).and_then(Option::as_ref),
         ) {
             // Carry the resolved model only when it is a genuine override; carry
             // fallbacks separately so a parent-selected route can still escape a
@@ -966,7 +889,6 @@ fn smart_model_for_fields(
     workflow_member: bool,
     prior_failures: u32,
     fanout_position: Option<(usize, usize)>,
-    probe: Option<&runtime::ProbeAssessment>,
 ) -> Option<SmartRouteChoice> {
     let settings = &context.settings;
     let SmartRoutingIdentity {
@@ -985,31 +907,10 @@ fn smart_model_for_fields(
         .with_schema(has_schema)
         .with_workflow_member(workflow_member);
     let mut metadata = classify_task_metadata(&metadata_input, effective_role);
-    // Probed mode: one bounded Fast-tier self-assessment call, fused BEFORE
-    // anything downstream reads the metadata — need plans, shape evidence,
-    // the Default-role difficulty gate, and the policy context all see the
-    // fused complexity/risk, so a probe-raised verdict routes exactly like a
-    // keyword-raised one. Any probe failure leaves the deterministic verdict
-    // untouched (`route_probe_assessment` fails open to `None`).
-    let mut probe_informed = false;
-    // What the probe said about ITSELF, kept for every probe that ARRIVED —
-    // including the `low` verdicts `apply_probe_to_metadata` discards on its
-    // first line. `routeSource` already records whether a probe informed the
-    // route; without this, a declined `low` probe looks exactly like no probe
-    // at all, and `low` is the bucket a calibration read needs most: the whole
-    // question is whether a stated confidence predicts being right.
-    let mut probe_confidence = None;
-    if settings.auto_classifier == RouteAutoClassifierMode::Probed {
-        if let Some(probe) = probe {
-            probe_confidence = Some(probe.confidence.as_label().to_string());
-            probe_informed = apply_probe_to_metadata(&mut metadata, *probe);
-        }
-    }
     // Learned complexity calibration: a (role, complexity) class the outcome
-    // log shows keeps failing at its band is floored one band up — after the
-    // probe (so the promotion applies to the fused verdict) and before
+    // log shows keeps failing at its band is floored one band up — before
     // anything downstream reads the metadata. Confidence is recomputed over
-    // the promoted band inside the helper, mirroring probe fusion.
+    // the promoted band inside the helper.
     let calibration_promoted = apply_calibration_to_metadata(
         &mut metadata,
         &context.calibration,
@@ -1023,7 +924,6 @@ fn smart_model_for_fields(
         prompt,
         workflow_member,
         fanout_position,
-        auto_classifier: settings.auto_classifier,
     });
     if calibration_promoted {
         evidence.audit_notes.push(format!(
@@ -1065,7 +965,6 @@ fn smart_model_for_fields(
             settings.allow_cross_provider_diversity,
             settings.provider_allowlist.clone(),
             feedback,
-            settings.auto_classifier,
             route_audit_notes(&shape_decision, evidence.audit_notes),
             context.cooldown_providers.clone(),
             context.provider_headroom.clone(),
@@ -1111,17 +1010,7 @@ fn smart_model_for_fields(
         role: route_role_label(effective_role),
         complexity: metadata.complexity.as_label().to_string(),
         risk: metadata.risk.as_label().to_string(),
-        probe_confidence,
-        // "+probe" marks routes whose classification a live self-assessment
-        // informed, so the outcome store can compare probed vs deterministic
-        // route quality later. Appended to the AUTO pick alone, the one a
-        // probe actually shapes: the remaining labels are availability signals
-        // a probe has no say in.
-        route_source: if probe_informed && decision.source == RouteDecisionSource::AutoSelector {
-            format!("{}+probe", route_source_label(decision.source))
-        } else {
-            route_source_label_for(decision.source, &request).to_string()
-        },
+        route_source: route_source_label_for(decision.source, &request).to_string(),
     };
     Some(SmartRouteChoice {
         model: model_override,
@@ -1241,7 +1130,6 @@ fn route_policy_context(
     allow_cross_provider_diversity: bool,
     provider_allowlist: Vec<String>,
     feedback: RouteFeedbackHint,
-    auto_classifier: RouteAutoClassifierMode,
     mut audit_notes: Vec<String>,
     cooldown_providers: Vec<String>,
     provider_headroom: Vec<(String, u8)>,
@@ -1251,7 +1139,6 @@ fn route_policy_context(
     policy: runtime::SmartPolicy,
 ) -> RoutePolicyContext {
     audit_notes.push(format!("smart-route-confidence:{:?}", metadata.confidence));
-    audit_notes.push(auto_classifier.audit_note().to_string());
     RoutePolicyContext {
         risk: metadata.risk,
         complexity: metadata.complexity,

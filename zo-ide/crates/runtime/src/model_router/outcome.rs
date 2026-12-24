@@ -55,19 +55,14 @@ const OUTCOME_GLOBAL_RETENTION: usize = 2048;
 /// instead of freezing at the full bound forever.
 const FEEDBACK_HALF_LIFE_DAYS: f64 = 14.0;
 
-/// The route key every [`DecisionKind::Classify`] row is filed under. The tax
-/// of deciding is not evidence about any work route, so it has a key of its
-/// own and never lands in a work route's feedback bucket.
-pub const ROUTE_TAX_ROUTE_KEY: &str = "route-tax";
-
 /// The orchestration decisions the accuracy roadmap learns over — not just
 /// "which model" (the original outcome axis) but the full surface: whether to
 /// route to a different AGENT, whether to DECOMPOSE into lanes, whether to
-/// VERIFY a spawn's output, whether a spawn was FOLDED as wasted, and what the
-/// host paid to CLASSIFY before deciding. One table ([`DecisionKind::ALL`]) is
-/// the single source of truth for the set, so adding a kind is a one-line
-/// change here rather than a literal sprinkled across writers (the
-/// no-hardcoding contract, see `decision_kind_registry_is_the_single_source_of_kinds`).
+/// VERIFY a spawn's output, and whether a spawn was FOLDED as wasted. One
+/// table ([`DecisionKind::ALL`]) is the single source of truth for the set, so
+/// adding a kind is a one-line change here rather than a literal sprinkled
+/// across writers (the no-hardcoding contract, see
+/// `decision_kind_registry_is_the_single_source_of_kinds`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecisionKind {
     Model,
@@ -75,14 +70,10 @@ pub enum DecisionKind {
     Decompose,
     Verify,
     Fold,
-    /// The routing tax — a classification call the host paid before it
-    /// decided, such as the difficulty probe. The row's status is the call's own (completed, failed, stopped on a
-    /// timeout), its `duration_ms`/`output_tokens` are the tax, its `run_id`
-    /// names the attempt that paid it, its `target` says which call
-    /// ([`RouteTaxCall`]) and its route key is [`ROUTE_TAX_ROUTE_KEY`]. It
-    /// never teaches the router (the learning mask skips it like a fold) and
-    /// never counts as a work decision in the accuracy report; it exists so
-    /// the cost of deciding is on the record.
+    /// What an earlier release paid to classify a task before it decided — a
+    /// difficulty probe, a decomposition. Nothing writes one now; a ledger
+    /// that still holds one teaches the router nothing by it (the learning
+    /// mask skips it like a fold) and counts it as no work decision.
     Classify,
 }
 
@@ -127,38 +118,6 @@ impl DecisionKind {
     #[must_use]
     pub fn from_label(label: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.as_str() == label)
-    }
-}
-
-/// The classification calls a host pays for before it decides — the
-/// targets a [`DecisionKind::Classify`] row can name.
-///
-/// One table, like every other label set here: a writer names a call by
-/// variant and never spells the string, so the tax ledger cannot grow a third
-/// spelling of the same call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RouteTaxCall {
-    /// The difficulty probe: one bounded Fast-tier call before a route is
-    /// chosen.
-    Probe,
-}
-
-impl RouteTaxCall {
-    /// Every call, the one place the set is enumerated.
-    pub const ALL: [RouteTaxCall; 1] = [Self::Probe];
-
-    /// Canonical label persisted in a tax row's `target` field.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Probe => "probe",
-        }
-    }
-
-    /// Parse a persisted label; `None` for an unknown string.
-    #[must_use]
-    pub fn from_label(label: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|call| call.as_str() == label)
     }
 }
 
@@ -283,25 +242,6 @@ pub struct RouteOutcomeRecord {
     /// audit) so a later learning phase can weight them differently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_source: Option<String>,
-    /// What the routing probe said its OWN confidence was (`"low"` |
-    /// `"medium"` | `"high"`), verbatim from the model's reply — not the
-    /// router's signal-weight confidence, which is a different number derived
-    /// from the deterministic classifier's evidence.
-    ///
-    /// Recorded whenever a probe ARRIVED and parsed, including the `low`
-    /// verdicts fusion discards (`fuse_probe_assessment`'s gate). That is the
-    /// point: `routeSource` already says whether a probe INFORMED the route
-    /// (`auto+probe`), so without this field a declined `low` probe is
-    /// indistinguishable from no probe at all — and the `low` bucket is
-    /// exactly the one a calibration read needs, since the whole question is
-    /// whether the probe's stated confidence predicts whether it was right.
-    ///
-    /// Provenance only: nothing routes on it. It exists so the claimed
-    /// confidence can be checked against decisive outcomes before the
-    /// hand-set fusion gate (high = +/-1 band, medium = raise only) is
-    /// replaced by a measured one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe_confidence: Option<String>,
     // --- P1 decision-surface (orchestration-accuracy roadmap): which KIND of
     // orchestration decision this record is evidence for. OPTIONAL +
     // serde-default, so every pre-existing record parses (a `None` decision
@@ -389,7 +329,6 @@ impl RouteOutcomeRecord {
             effort_level: None,
             duration_ms: None,
             route_source: None,
-            probe_confidence: None,
             decision: None,
             verdict_basis: None,
             verdict_subject: None,
@@ -416,33 +355,6 @@ impl RouteOutcomeRecord {
     pub fn with_attempt(mut self, agent_id: &str, run_generation: u64) -> Self {
         self.run_id = super::spawn_attempt_key(agent_id, run_generation);
         self
-    }
-
-    /// The routing tax one classification call cost, filed under
-    /// [`ROUTE_TAX_ROUTE_KEY`].
-    ///
-    /// The ONE constructor for a [`DecisionKind::Classify`] row, so no writer
-    /// spells the decision label or the route key. The tax is not evidence
-    /// about any work route — a probe that answered in 900 ms says nothing
-    /// about whether the model it named was a good choice — so it gets a key
-    /// of its own and never lands in a work route's feedback bucket. The
-    /// caller adds the attempt that paid (`with_attempt_key`), the wall clock
-    /// (`with_duration_ms`) and the tokens (`with_output_tokens`).
-    #[must_use]
-    pub fn route_tax(
-        call: RouteTaxCall,
-        selected_model: impl Into<String>,
-        status: impl Into<String>,
-    ) -> Self {
-        let mut record = Self::new(
-            DecisionKind::Classify.as_str(),
-            call.as_str(),
-            selected_model,
-            status,
-        );
-        record.route_key = ROUTE_TAX_ROUTE_KEY.to_string();
-        record.decision = Some(DecisionKind::Classify.as_str().to_string());
-        record
     }
 
     /// Stamp an attempt key already spelled out — a main turn's
@@ -580,12 +492,6 @@ impl RouteOutcomeRecord {
     #[must_use]
     pub fn with_route_source(mut self, route_source: Option<String>) -> Self {
         self.route_source = route_source.filter(|value| !value.trim().is_empty());
-        self
-    }
-
-    #[must_use]
-    pub fn with_probe_confidence(mut self, probe_confidence: Option<String>) -> Self {
-        self.probe_confidence = probe_confidence.filter(|value| !value.trim().is_empty());
         self
     }
 }
@@ -2190,45 +2096,8 @@ pub(crate) mod tests {
         assert_eq!(bookkeeping, vec![DecisionKind::Fold, DecisionKind::Classify]);
     }
 
-    #[test]
-    fn route_tax_calls_round_trip_through_one_table() {
-        assert_eq!(RouteTaxCall::ALL.len(), 1);
-        for call in RouteTaxCall::ALL {
-            assert_eq!(RouteTaxCall::from_label(call.as_str()), Some(call));
-        }
-        assert_eq!(RouteTaxCall::from_label("no-such-call"), None);
-    }
-
-    /// The tax row is filed away from every work route: one route key of its
-    /// own, the Classify decision, and the call as its target. A writer that
-    /// had to spell any of those itself would be the second place they live.
-    #[test]
-    fn a_route_tax_row_is_filed_under_its_own_key_and_decision() {
-        let record = RouteOutcomeRecord::route_tax(
-            RouteTaxCall::Probe,
-            "fast-model",
-            OUTCOME_COMPLETED,
-        )
-        .with_attempt_key("session-9@4")
-        .with_duration_ms(Some(870))
-        .with_output_tokens(140);
-
-        assert_eq!(record.route_key, ROUTE_TAX_ROUTE_KEY);
-        assert_eq!(record.target, RouteTaxCall::Probe.as_str());
-        assert_eq!(record.decision_kind(), DecisionKind::Classify);
-        assert!(record.decision_kind().is_bookkeeping());
-        assert_eq!(record.run_id.as_deref(), Some("session-9@4"));
-        assert_eq!(record.duration_ms, Some(870));
-        assert_eq!(record.output_tokens, 140);
-        // The tax says nothing about a work route, so it carries no route
-        // provenance to be mistaken for one.
-        assert_eq!(record.role, None);
-        assert_eq!(record.complexity, None);
-        assert_eq!(record.route_source, None);
-    }
-
-    /// The timed-out probe is `stopped`, not `failed`: a wall cut it off, and
-    /// nothing was learned about the answer it would have given.
+    /// Work a wall cut off is `stopped`, not `failed`: nothing was learned
+    /// about the answer it would have given.
     #[test]
     fn the_three_terminal_statuses_are_named_once() {
         for status in [OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED] {

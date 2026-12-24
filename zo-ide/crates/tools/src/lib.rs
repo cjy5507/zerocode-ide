@@ -97,15 +97,9 @@ pub use misc_tools::{
     AGENT_TOOL_OUTCOME_ANSWERED,
 };
 pub use misc_tools::{
-    basis_points, check_system_one, check_system_one_for, decision_shadow_mode_from, decision_shadow_path,
-    evaluate_decision_labels, note_recall_read, note_route_followed, read_shadow_rows,
-    rerank_shadow_mode_from, rerank_shadow_path, route_unseated_by, summarize_decision_shadow,
-    task_fingerprint, AxisAgreement, AxisEvaluation, CheckFailure, DecisionShadowMode,
-    DecisionShadowRow, DecisionShadowSummary, Judged, JudgedAxis, LabelEvaluation, ProbeCell,
-    RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote, RouteLabelRow, SystemOneCheck, BASIS_POINTS,
-    DECISION_SHADOW_FILE, DECISION_SHADOW_SETTING, KEY_CHECK_TASK, OUTCOME_ANSWERED,
-    RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE,
-    RERANK_SHADOW_SETTING, ROUTE_STOOD,
+    note_recall_read, rerank_shadow_mode_from, rerank_shadow_path,
+    Judged, JudgedAxis, RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote,
+    RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE, RERANK_SHADOW_SETTING,
     merged_settings_root,
 };
 pub use misc_tools::{
@@ -144,7 +138,7 @@ pub use misc_tools::{
     fold_background_completions_into_input, AGENT_NOTIFICATION_EMPTY_RESULT,
 };
 pub use misc_tools::{
-    assess_turn, assess_turn_deterministic, user_named_model,
+    assess_turn, user_named_model,
 };
 pub use misc_tools::{
     smart_turn_routing_and_inventory_for, smart_turn_routing_for, SmartTurnRouting,

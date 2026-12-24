@@ -1,7 +1,7 @@
 use super::*;
 use crate::jev::{
     AGENT_TOOL, BROWSER, CLAIM, COMMAND_GUARD, CUSTOM_DECISIONS, DESKTOP, EMULATOR, JEV_USES,
-    PLACEMENT, ROUTING,
+    PLACEMENT, ZO_STEP_EFFORT,
 };
 use serde_json::json;
 
@@ -102,7 +102,7 @@ fn every_core_owned_registerable_event_offers_framed_owner_wording() {
             }
         }
     }
-    // 17 of the 22 registerable events have core-owned definitions; zo's CLI owns the rest.
+    // 17 of the 21 registerable events have core-owned definitions; zo's CLI owns the rest.
     assert_eq!(events, 17);
     assert_eq!(Suggestion::of(CUSTOM_DECISIONS.id, &[]), None);
 }
@@ -233,14 +233,14 @@ fn a_suggestion_that_no_longer_fits_its_event_is_not_offered() {
         "How much harm if done wrong?",
         &["Low", "High", "Critical"],
     )];
-    let mut scale = Suggestion::of(ROUTING.id, &levels).expect("a scale fits");
+    let mut scale = Suggestion::of(ZO_STEP_EFFORT.id, &levels).expect("a scale fits");
     scale.questions[0]
         .question
         .criteria
         .as_array_mut()
         .unwrap()
         .pop();
-    assert!(!scale.fits(ROUTING.id, &levels));
+    assert!(!scale.fits(ZO_STEP_EFFORT.id, &levels));
     // A dynamic event takes its options from the caller: no typed questions, a nonblank question.
     let mut common = offered(AGENT_TOOL.id);
     assert!(common.fits(AGENT_TOOL.id, &[]));
@@ -272,14 +272,14 @@ fn structured_owner_values_keep_their_json_shape_and_order() {
         &["Low", "Medium", "High", "Critical"],
     );
     let fields = vec![intent, brief, risk];
-    let suggestion = Suggestion::of(ROUTING.id, &fields).expect("a mixed shape still fits");
+    let suggestion = Suggestion::of(ZO_STEP_EFFORT.id, &fields).expect("a mixed shape still fits");
     let [intent, brief, risk] = &suggestion.questions[..] else {
         panic!("three questions");
     };
     assert_eq!(intent.question.criteria, fields[0].question.criteria);
     assert!(text(&intent.question.instructions).starts_with("Event: "));
     assert_eq!(brief.question.instructions, fields[1].question.instructions);
-    assert!(text(&risk.question.instructions).ends_with("it grants no permission."));
+    assert!(text(&risk.question.instructions).ends_with("it grants no tool or permission."));
     assert_eq!(
         risk.question.criteria,
         json!(["Low", "Medium", "High", "Critical"])

@@ -733,7 +733,6 @@ pub const SEAT_LABEL_SOURCE: &[(&str, LabelSource)] = &[
     ("placement", LabelSource::Proxy),
     ("recall", LabelSource::Proxy),
     ("reflex_decide", LabelSource::Executed),
-    ("routing", LabelSource::Proxy),
     ("skill_suggestion", LabelSource::Proxy),
     ("skills", LabelSource::Proxy),
     ("stall", LabelSource::Proxy),

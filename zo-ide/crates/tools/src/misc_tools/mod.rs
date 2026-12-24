@@ -24,7 +24,7 @@ pub(crate) use smart_router::{
     canonicalize_route_model_id, smart_parent_model_for_agent,
 };
 pub use smart_router::{
-    assess_turn, assess_turn_deterministic, user_named_model,
+    assess_turn, user_named_model,
     smart_turn_routing_and_inventory_for, smart_turn_routing_for, SmartTurnRouting,
     merged_settings_root,
 };
@@ -39,15 +39,9 @@ pub use smart_router::{
     TOOL_TEXT_GUARD_FILE,
 };
 pub use smart_router::{
-    basis_points, check_system_one, check_system_one_for, decision_shadow_mode_from, decision_shadow_path,
-    evaluate_decision_labels, note_recall_read, note_route_followed, read_shadow_rows,
-    rerank_shadow_mode_from, rerank_shadow_path, route_unseated_by, summarize_decision_shadow,
-    task_fingerprint, AxisAgreement, AxisEvaluation, CheckFailure, DecisionShadowMode,
-    DecisionShadowRow, DecisionShadowSummary, Judged, JudgedAxis, LabelEvaluation, ProbeCell,
-    RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote, RouteLabelRow, SystemOneCheck, BASIS_POINTS,
-    DECISION_SHADOW_FILE, DECISION_SHADOW_SETTING, KEY_CHECK_TASK, OUTCOME_ANSWERED,
-    RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE,
-    RERANK_SHADOW_SETTING, ROUTE_STOOD,
+    note_recall_read, rerank_shadow_mode_from, rerank_shadow_path,
+    Judged, JudgedAxis, RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote,
+    RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE, RERANK_SHADOW_SETTING,
 };
 pub use smart_router::{
     agent_tool_mode_from, agent_tool_path, jev_decide, AgentToolRow, JevAnswer, JevCaller, JevInvalid,
@@ -1386,7 +1380,6 @@ pub(crate) fn run_spawn_multi_agent(
             let name_for_judged_lookup = name.clone();
 
             let mut agent_input = agent_tools::AgentInput {
-                route_probe_confidence: None,
                 launch,
                 fork_source: None,
                 allow_cross_provider,

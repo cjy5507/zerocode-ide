@@ -4,11 +4,10 @@
 use serde_json::json;
 
 use super::super::{
-    BROWSER, JEV_USES, ROUTING, ROUTING_TASK_CHAR_CAP, STALL, STALL_SCREEN_BYTE_CAP,
-    STALL_TRANSCRIPT_BYTE_CAP, SUMMON,
+    BROWSER, JEV_USES, STALL, STALL_SCREEN_BYTE_CAP, STALL_TRANSCRIPT_BYTE_CAP, SUMMON,
+    TASK_CHAR_CAP, ZO_STEP_EFFORT,
 };
 use super::*;
-use crate::jev::questions::{ROUTING_FACT_RETRY, ROUTING_STATE_FACTS, ROUTING_STATE_TASK};
 use crate::screen_action::{ActionLook, Errand, Where, ask};
 
 const APP: &str = "/work/app";
@@ -32,13 +31,14 @@ fn asking<'a>(settings: &'a JevSettings, workspace: Option<&'a str>, sent: u64) 
     }
 }
 
-/// A routing request's body as the seat builds it (t-6346): the task's head
-/// and the facts code knows, under the catalog's own keys.
-fn routing_body(task: &str) -> Value {
+/// A step judgment's body as zo builds it: the turn's words, the step and the
+/// step's counts, each under its own key.
+fn step_body(task: &str) -> Value {
     json!({
         "state": {
-            ROUTING_STATE_TASK: task,
-            ROUTING_STATE_FACTS: { ROUTING_FACT_RETRY: false },
+            "task": task,
+            "step": 5,
+            "signals": { "batch": "read_only", "check_red": false },
         },
         "model": "jev-latest",
         "questions": {},
@@ -53,8 +53,8 @@ fn the_door_asks_in_order_and_names_each_refusal() {
         enabled: false,
         ..consented.clone()
     };
-    let body = routing_body("rename a variable");
-    let refused = |asking: &Asking<'_>| may_send(&ROUTING, asking, body.clone()).err();
+    let body = step_body("rename a variable");
+    let refused = |asking: &Asking<'_>| may_send(&ZO_STEP_EFFORT, asking, body.clone()).err();
 
     // Every question fails at once: the first one names the refusal.
     let nothing = Asking {
@@ -251,7 +251,7 @@ fn a_worktree_of_a_consented_checkout_is_consented_and_a_strangers_is_not() {
     // 그리고 문은 같은 답을 낸다 — 규칙은 한 함수이고, 문은 그것을 부른다.
     let refused = |workspace: &str| {
         may_send(
-            &ROUTING,
+            &ZO_STEP_EFFORT,
             &Asking {
                 key: true,
                 settings: &settings,
@@ -273,7 +273,7 @@ fn a_worktree_of_a_consented_checkout_is_consented_and_a_strangers_is_not() {
 fn settings_of_the_wrong_shape_never_widen_what_is_sent() {
     let read = |jev: Value| JevSettings::from_root(&json!({ "smart": { "jev": jev } }));
 
-    let absent = JevSettings::from_root(&json!({ "smart": { "decisionShadow": "shadow" } }));
+    let absent = JevSettings::from_root(&json!({ "smart": { "zoStepEffort": "shadow" } }));
     assert_eq!(
         absent,
         JevSettings {
@@ -371,7 +371,6 @@ fn a_persons_file(enabled: Option<bool>) -> Value {
     }
     smart.insert(JEV_SETTINGS_KEY.to_string(), jev);
     smart.insert(crate::jev::MODEL_SETTING.to_string(), json!("jev-1.13.0"));
-    smart.insert(crate::jev::CLASSIFIER_SETTING.to_string(), json!("probed"));
     smart.insert("plan".to_string(), json!({ "minEdge": 3 }));
     json!({ "model": "fable", "providers": [], SMART_SETTINGS_KEY: smart })
 }
@@ -436,11 +435,7 @@ fn one_press_on_and_one_off(enabled: Option<bool>) {
     for kept in ["model", "providers"] {
         assert_eq!(root[kept], before[kept], "{kept} moved");
     }
-    for kept in [
-        crate::jev::MODEL_SETTING,
-        crate::jev::CLASSIFIER_SETTING,
-        "plan",
-    ] {
+    for kept in [crate::jev::MODEL_SETTING, "plan"] {
         assert_eq!(
             root[SMART_SETTINGS_KEY][kept], before[SMART_SETTINGS_KEY][kept],
             "smart.{kept} moved"
@@ -489,7 +484,7 @@ fn one_press_on_and_one_off(enabled: Option<bool>) {
 fn a_press_refuses_a_jev_of_another_shape() {
     let mut smart = serde_json::Map::new();
     smart.insert(JEV_SETTINGS_KEY.to_string(), json!("on please"));
-    smart.insert(ROUTING.setting.to_string(), json!("shadow"));
+    smart.insert(ZO_STEP_EFFORT.setting.to_string(), json!("shadow"));
     let before = smart.clone();
     assert_eq!(switch_on(&mut smart), Err(NotAnObject(JEV_SETTINGS_KEY)));
     assert_eq!(switch_off(&mut smart), Err(NotAnObject(JEV_SETTINGS_KEY)));
@@ -554,30 +549,30 @@ fn the_cut_lands_on_the_cap_and_a_withheld_line_past_it_is_not_counted() {
         .map(|line| format!("line {line} of the brief\n"))
         .chain(std::iter::once("token=sk-live-000".to_string()))
         .collect();
-    let (kept, withheld) = clear_text(&long, Cap::Chars(ROUTING_TASK_CHAR_CAP));
+    let (kept, withheld) = clear_text(&long, Cap::Chars(TASK_CHAR_CAP));
     let (whole, _) = clear_text(&long, Cap::Uncut);
-    assert_eq!(kept, cut(&whole, Cap::Chars(ROUTING_TASK_CHAR_CAP)));
+    assert_eq!(kept, cut(&whole, Cap::Chars(TASK_CHAR_CAP)));
     assert_eq!(withheld, 0, "the secret sat past the cap");
     let (kept, withheld) = clear_text(&long, Cap::Bytes(64));
     assert_eq!(kept, cut(&whole, Cap::Bytes(64)));
     assert_eq!(withheld, 0);
 }
 
-/// With nothing to withhold, the routing state is the task cut exactly as the
-/// chat probe's prompt cuts it — the door changes no byte of an honest task.
+/// With nothing to withhold, what leaves is the head of the task, cut at the
+/// cap — the door changes no byte of an honest task.
 #[test]
-fn an_honest_task_leaves_the_door_as_the_probe_cuts_it() {
-    let task: String = "가".repeat(ROUTING_TASK_CHAR_CAP + 7);
+fn an_honest_task_leaves_the_door_cut_at_its_cap_and_no_byte_changed() {
+    let task: String = "가".repeat(TASK_CHAR_CAP + 7);
     let cleared = may_send(
-        &ROUTING,
+        &ZO_STEP_EFFORT,
         &asking(&settings(None), Some(APP), 0),
-        routing_body(&task),
+        step_body(&task),
     )
     .expect("consented");
     let body: Value = serde_json::from_slice(cleared.bytes()).expect("json");
     assert_eq!(
-        body["state"][ROUTING_STATE_TASK],
-        json!(task.chars().take(ROUTING_TASK_CHAR_CAP).collect::<String>())
+        body["state"]["task"],
+        json!(task.chars().take(TASK_CHAR_CAP).collect::<String>())
     );
     assert_eq!(cleared.withheld_lines(), 0);
     assert_eq!(
@@ -586,32 +581,34 @@ fn an_honest_task_leaves_the_door_as_the_probe_cuts_it() {
     );
 }
 
-/// The routing state is an object (t-6346): the door reaches the task by its
-/// own pointer, withholds a line that may carry a credential and cuts the
-/// rest to the cap, and passes the facts — booleans code wrote — whole. An
+/// A state may be an object (t-6346): the door reaches the task by its own
+/// pointer, withholds a line that may carry a credential and cuts the rest
+/// to the cap, and passes the step's counts — which code wrote — whole. An
 /// object at a pointer that names a string is passed over uncut, so a table
-/// that still said `/state` would send the whole task.
+/// that said `/state` would send the whole task.
 #[test]
-fn the_routing_task_is_cleared_by_its_own_pointer_and_its_facts_pass_whole() {
+fn the_task_is_cleared_by_its_own_pointer_and_the_steps_counts_pass_whole() {
     let task = format!(
         "fix the login flow\ntoken=sk-live-000\n{}",
-        "가".repeat(ROUTING_TASK_CHAR_CAP)
+        "가".repeat(TASK_CHAR_CAP)
     );
-    let mut asked = routing_body(&task);
-    asked["state"][ROUTING_STATE_FACTS][ROUTING_FACT_RETRY] = json!(true);
-    let cleared =
-        may_send(&ROUTING, &asking(&settings(None), Some(APP), 0), asked).expect("consented");
+    let asked = step_body(&task);
+    let counts = asked["state"]["signals"].clone();
+    let cleared = may_send(
+        &ZO_STEP_EFFORT,
+        &asking(&settings(None), Some(APP), 0),
+        asked,
+    )
+    .expect("consented");
     let body: Value = serde_json::from_slice(cleared.bytes()).expect("json");
-    let sent = body["state"][ROUTING_STATE_TASK]
-        .as_str()
-        .expect("the task");
+    let sent = body["state"]["task"].as_str().expect("the task");
     assert!(!sent.contains("sk-live"), "{sent}");
     assert_eq!(cleared.withheld_lines(), 1);
-    assert_eq!(sent.chars().count(), ROUTING_TASK_CHAR_CAP);
+    assert_eq!(sent.chars().count(), TASK_CHAR_CAP);
     assert!(sent.starts_with("fix the login flow\n"));
     assert_eq!(
-        body["state"][ROUTING_STATE_FACTS],
-        json!({ ROUTING_FACT_RETRY: true })
+        (&body["state"]["step"], &body["state"]["signals"]),
+        (&json!(5), &counts)
     );
 }
 
@@ -867,13 +864,13 @@ fn a_cleared_request_names_the_model_the_person_pinned() {
         let mut door = JevSettings::from_root(settings);
         door.decisions = crate::jev::fixtures::asking();
         let cleared = may_send(
-            &ROUTING,
+            &ZO_STEP_EFFORT,
             &asking(&door, Some(APP), 0),
-            routing_body("rename a variable"),
+            step_body("rename a variable"),
         )
         .expect("cleared");
         let checked =
-            may_check_key(&asking(&door, None, 0), &routing_body("a key check")).expect("checked");
+            may_check_key(&asking(&door, None, 0), &step_body("a key check")).expect("checked");
         let model = |bytes: &[u8]| {
             serde_json::from_slice::<Value>(bytes).expect("a body")["model"]
                 .as_str()
@@ -895,7 +892,7 @@ fn a_cleared_request_names_the_model_the_person_pinned() {
     assert_eq!(sent.as_deref(), Some("jev-latest"));
     assert_eq!(
         cleared.bytes(),
-        routing_body("rename a variable").to_string().as_bytes(),
+        step_body("rename a variable").to_string().as_bytes(),
         "an unpinned request is the body the program built, to the byte"
     );
 
@@ -930,21 +927,18 @@ fn changing_a_decision_server_changes_the_door_and_memo_identity() {
         settings.decisions = crate::jev::fixtures::asking();
         let provider = judgment_provider::Provider::from_root(&root).expect("provider");
         let cleared = may_send(
-            &ROUTING,
+            &ZO_STEP_EFFORT,
             &asking(&settings, Some(APP), 0),
-            routing_body("rename a variable"),
+            step_body("rename a variable"),
         )
         .expect("request");
-        let checked = may_check_key(
-            &asking(&settings, None, 0),
-            &routing_body("check connection"),
-        )
-        .expect("check");
+        let checked = may_check_key(&asking(&settings, None, 0), &step_body("check connection"))
+            .expect("check");
         for body in [cleared.bytes(), checked.bytes()] {
             let body: Value = serde_json::from_slice(body).expect("JSON");
             assert_eq!(body["model"], provider.identity());
         }
-        keys.insert(memo::key_of(&ROUTING, cleared.bytes()));
+        keys.insert(memo::key_of(&ZO_STEP_EFFORT, cleared.bytes()));
     }
     assert_eq!(keys.len(), 2);
 }
@@ -954,12 +948,12 @@ fn the_door_counts_only_what_it_lets_through_and_the_last_place_goes_once() {
     let home = tempfile::tempdir().expect("a config home");
     let requests = count::requests_path(home.path(), "2026-09-17");
     let capped = settings(Some(2));
-    let body = routing_body("rename a variable");
-    let routing = |asking: &Asking<'_>| may_send(&ROUTING, asking, body.clone());
+    let body = step_body("rename a variable");
+    let step = |asking: &Asking<'_>| may_send(&ZO_STEP_EFFORT, asking, body.clone());
 
-    assert!(pass(routing, true, &capped, Some(APP), &requests).is_ok());
+    assert!(pass(step, true, &capped, Some(APP), &requests).is_ok());
     assert_eq!(
-        pass(routing, true, &capped, Some("/elsewhere"), &requests).err(),
+        pass(step, true, &capped, Some("/elsewhere"), &requests).err(),
         Some(Refused::NotConsented)
     );
     assert_eq!(
@@ -967,9 +961,9 @@ fn the_door_counts_only_what_it_lets_through_and_the_last_place_goes_once() {
         1,
         "a refused request is not counted"
     );
-    assert!(pass(routing, true, &capped, Some(APP), &requests).is_ok());
+    assert!(pass(step, true, &capped, Some(APP), &requests).is_ok());
     assert_eq!(
-        pass(routing, true, &capped, Some(APP), &requests).err(),
+        pass(step, true, &capped, Some(APP), &requests).err(),
         Some(Refused::Budget)
     );
     assert_eq!(count::sent(&requests), 2);
@@ -980,7 +974,7 @@ fn the_door_counts_only_what_it_lets_through_and_the_last_place_goes_once() {
     count::count_one(&racing).expect("an earlier request");
     let raced = pass(
         |asking: &Asking<'_>| {
-            let cleared = may_send(&ROUTING, asking, body.clone());
+            let cleared = may_send(&ZO_STEP_EFFORT, asking, body.clone());
             count::count_one(&racing).expect("the other program's request");
             cleared
         },
@@ -996,10 +990,10 @@ fn the_door_counts_only_what_it_lets_through_and_the_last_place_goes_once() {
     std::fs::write(&blocked, "").expect("a file where the directory should be");
     let unkept = count::requests_path(&blocked, "2026-09-17");
     assert_eq!(
-        pass(routing, true, &capped, Some(APP), &unkept).err(),
+        pass(step, true, &capped, Some(APP), &unkept).err(),
         Some(Refused::Budget)
     );
-    assert!(pass(routing, true, &settings(None), Some(APP), &unkept).is_ok());
+    assert!(pass(step, true, &settings(None), Some(APP), &unkept).is_ok());
 }
 
 #[test]
@@ -1078,8 +1072,8 @@ fn the_hourly_bound_stops_with_hourly_budget() {
     use crate::jev::custom::{ALL_HOURLY_DEFAULT, EVERY_DECISION, HOURLY_DEFAULT};
     let home = tempfile::tempdir().expect("a config home");
     let today = count::requests_path(home.path(), "2026-10-17");
-    let body = routing_body("rename a variable");
-    let ask = |asking: &Asking<'_>| may_send(&ROUTING, asking, body.clone());
+    let body = step_body("rename a variable");
+    let ask = |asking: &Asking<'_>| may_send(&ZO_STEP_EFFORT, asking, body.clone());
     let every_most = custom_hourly_requests(&json!({}));
     assert_eq!(every_most, ALL_HOURLY_DEFAULT);
     let asks = |decision: &str, hour: &str, settings: &JevSettings| {
@@ -1197,7 +1191,7 @@ fn a_shared_hour_write_failure_returns_the_decisions_place() {
     count::count_one(&today).unwrap();
 
     let result = pass_within_the_hour(
-        |asking| may_send(&ROUTING, asking, routing_body("rename a variable")),
+        |asking| may_send(&ZO_STEP_EFFORT, asking, step_body("rename a variable")),
         true,
         &settings(None),
         Some(APP),
@@ -1228,7 +1222,7 @@ fn a_shared_hour_write_failure_returns_the_decisions_place() {
     readonly.set_readonly(true);
     std::fs::set_permissions(&every, readonly).unwrap();
     let result = pass_within_the_hour(
-        |asking| may_send(&ROUTING, asking, routing_body("rename a variable")),
+        |asking| may_send(&ZO_STEP_EFFORT, asking, step_body("rename a variable")),
         true,
         &settings(None),
         Some(APP),
@@ -1279,7 +1273,7 @@ fn a_lock_held_for_a_moment_is_waited_out_and_the_request_counted() {
         drop(lock);
     });
     let result = pass_within_the_hour(
-        |asking| may_send(&ROUTING, asking, routing_body("rename a variable")),
+        |asking| may_send(&ZO_STEP_EFFORT, asking, step_body("rename a variable")),
         true,
         &settings(None),
         Some(APP),
@@ -1322,7 +1316,7 @@ fn a_day_write_failure_returns_both_hourly_places() {
     let today = count::requests_path(&blocked, "2026-10-17");
 
     let result = pass_within_the_hour(
-        |asking| may_send(&ROUTING, asking, routing_body("rename a variable")),
+        |asking| may_send(&ZO_STEP_EFFORT, asking, step_body("rename a variable")),
         true,
         &settings(Some(HOURLY_DEFAULT)),
         Some(APP),
@@ -1370,7 +1364,7 @@ fn the_shared_hour_is_locked_and_the_loser_spends_no_hourly_place() {
             pass_within_the_hour(
                 |asking| {
                     ready.wait();
-                    may_send(&ROUTING, asking, routing_body("rename a variable"))
+                    may_send(&ZO_STEP_EFFORT, asking, step_body("rename a variable"))
                 },
                 true,
                 &open,
@@ -1447,7 +1441,7 @@ fn losing_the_days_last_place_returns_the_hours_but_keeps_the_daily_rule() {
     let result = pass_within_the_hour(
         |asking| {
             count::count_one(&today).unwrap();
-            may_send(&ROUTING, asking, routing_body("rename a variable"))
+            may_send(&ZO_STEP_EFFORT, asking, step_body("rename a variable"))
         },
         true,
         &settings(Some(1)),
@@ -1472,18 +1466,6 @@ fn losing_the_days_last_place_returns_the_hours_but_keeps_the_daily_rule() {
     );
 }
 
-#[test]
-fn a_row_without_the_doors_count_predates_the_door() {
-    assert!(predates_the_door(
-        r#"{"at":1,"task":"0000000000000001","outcome":"answered"}"#
-    ));
-    assert!(!predates_the_door(
-        r#"{"at":2,"outcome":"not_consented","requests":0,"redactedLines":0}"#
-    ));
-    assert!(!predates_the_door("{\"at\": "), "a torn line says nothing");
-    assert!(!predates_the_door("[1, 2]"));
-}
-
 /// The memo sits between the door's four questions and its count: a hit
 /// under a seat that may apply it is a request that passed and did not
 /// leave — no place taken — while under a seat that only compares the same
@@ -1495,59 +1477,48 @@ fn a_memo_hit_passes_the_door_and_takes_no_place_only_when_it_may_answer() {
     let requests = count::requests_path(home.path(), "2026-09-22");
     let memo_file = home.path().join(count::REQUESTS_DIR).join(memo::MEMO_FILE);
     let capped = settings(Some(3));
-    let body = routing_body("rename a variable");
-    let routing = |asking: &Asking<'_>| may_send(&ROUTING, asking, body.clone());
+    let body = step_body("rename a variable");
+    let step = |asking: &Asking<'_>| may_send(&ZO_STEP_EFFORT, asking, body.clone());
     let memo = |applying: bool| Memo {
         path: &memo_file,
-        seat: &ROUTING,
+        seat: &ZO_STEP_EFFORT,
         applying,
     };
 
     // A miss under an applying seat: looked up, nothing held, counted.
-    let passed = pass_remembering(
-        routing,
-        true,
-        &capped,
-        Some(APP),
-        &requests,
-        Some(memo(true)),
-    )
-    .expect("the door lets it through");
+    let passed = pass_remembering(step, true, &capped, Some(APP), &requests, Some(memo(true)))
+        .expect("the door lets it through");
     let memoed = passed.memo.clone().expect("a memo was asked");
     assert_eq!(memoed.recalled, None);
     assert!(!memoed.answered);
     assert_eq!(count::sent(&requests), 1, "a miss leaves, and is counted");
-    assert_eq!(memoed.key, memo::key_of(&ROUTING, passed.cleared.bytes()));
+    assert_eq!(
+        memoed.key,
+        memo::key_of(&ZO_STEP_EFFORT, passed.cleared.bytes())
+    );
 
     // The wire's answer, remembered under the cleared bytes' key.
-    memo::remember(&memo_file, &ROUTING, &memoed.key, "{\"answers\":{}}", 1).expect("kept");
+    memo::remember(
+        &memo_file,
+        &ZO_STEP_EFFORT,
+        &memoed.key,
+        "{\"answers\":{}}",
+        1,
+    )
+    .expect("kept");
 
     // A hit under a seat that only compares: the request still goes, so it
     // still takes its place.
-    let passed = pass_remembering(
-        routing,
-        true,
-        &capped,
-        Some(APP),
-        &requests,
-        Some(memo(false)),
-    )
-    .expect("the door lets it through");
+    let passed = pass_remembering(step, true, &capped, Some(APP), &requests, Some(memo(false)))
+        .expect("the door lets it through");
     let memoed = passed.memo.expect("a memo was asked");
     assert!(memoed.recalled.is_some());
     assert!(!memoed.answered);
     assert_eq!(count::sent(&requests), 2);
 
     // A hit under an applying seat: passed, not counted.
-    let passed = pass_remembering(
-        routing,
-        true,
-        &capped,
-        Some(APP),
-        &requests,
-        Some(memo(true)),
-    )
-    .expect("the door lets it through");
+    let passed = pass_remembering(step, true, &capped, Some(APP), &requests, Some(memo(true)))
+        .expect("the door lets it through");
     let memoed = passed.memo.expect("a memo was asked");
     assert!(memoed.answered);
     assert_eq!(
@@ -1564,7 +1535,7 @@ fn a_memo_hit_passes_the_door_and_takes_no_place_only_when_it_may_answer() {
     // refused with the memo full, and so is a day with no place left.
     assert_eq!(
         pass_remembering(
-            routing,
+            step,
             true,
             &capped,
             Some("/elsewhere"),
@@ -1575,28 +1546,12 @@ fn a_memo_hit_passes_the_door_and_takes_no_place_only_when_it_may_answer() {
         Some(Refused::NotConsented)
     );
     assert_eq!(
-        pass_remembering(
-            routing,
-            false,
-            &capped,
-            Some(APP),
-            &requests,
-            Some(memo(true))
-        )
-        .err(),
+        pass_remembering(step, false, &capped, Some(APP), &requests, Some(memo(true))).err(),
         Some(Refused::NoKey)
     );
     count::count_one(&requests).expect("the day's last place");
     assert_eq!(
-        pass_remembering(
-            routing,
-            true,
-            &capped,
-            Some(APP),
-            &requests,
-            Some(memo(true))
-        )
-        .err(),
+        pass_remembering(step, true, &capped, Some(APP), &requests, Some(memo(true))).err(),
         Some(Refused::Budget),
         "the budget is asked before the memo"
     );
@@ -1604,7 +1559,7 @@ fn a_memo_hit_passes_the_door_and_takes_no_place_only_when_it_may_answer() {
     // No memo asked: `pass` as it always was.
     let open = settings(None);
     assert_eq!(
-        pass_remembering(routing, true, &open, Some(APP), &requests, None)
+        pass_remembering(step, true, &open, Some(APP), &requests, None)
             .expect("through")
             .memo,
         None

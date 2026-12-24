@@ -1635,7 +1635,7 @@ impl PlainSession {
             .map_or(0, |inner| inner.session().messages.len());
         let turn_message_from = self.runtime.session().first_message_index()
             .saturating_add(u32::try_from(turn_from).unwrap_or(u32::MAX));
-        let route_watch = super::smart_runtime::install_smart_turn(
+        super::smart_runtime::install_smart_turn(
             &mut self.runtime,
             &self.cwd,
             &self.handle.id,
@@ -1669,14 +1669,14 @@ impl PlainSession {
             None => Err(TurnAborted::Failed("runtime not available".to_string())),
         };
         self.finish_workspace_checkpoint(turn_message_from);
-        // The Jev seats' labels for this turn (t-5806): whether the route the
-        // routing seat took part in stood, and whether the note the recall
-        // seat put first was read. Judged on what is already in memory — the
-        // switch the observer saw, and the messages this turn appended — and
-        // not on a cancelled turn, which says nothing about either.
+        // The Jev seats' labels for this turn (t-5806): whether the note the
+        // recall seat put first was read, and what became of each guarded
+        // command. Judged on what is already in memory — the messages this
+        // turn appended — and not on a cancelled turn, which says nothing
+        // about either.
         let aborted = matches!(&result, Err(TurnAborted::UserCancelled))
             || (result.is_err() && hook_abort_signal.is_aborted());
-        self.label_jev_seats(route_watch.taken(), turn_from, aborted);
+        self.label_jev_seats(turn_from, aborted);
         self.clear_notice_mark();
         self.end_task_continuity(origin, matches!(&result, Err(TurnAborted::UserCancelled)));
         let mut summary = match result {
@@ -1917,15 +1917,14 @@ impl PlainSession {
         inner.set_tool_cancel_signal(self.tool_cancel.clone());
     }    }
 
-    /// Write the routing and recall seats' `agreed` marks for the turn that
-    /// just ended: the route stood unless `unseated` says which door moved
-    /// the wire, and the recall's first note was read or cited — as the
-    /// runtime told the recall seat while the turn went (t-6264), not as the
-    /// transcript holds it now. The other seats read the messages from
-    /// `turn_from` on. A session compaction may have shrunk the transcript
-    /// under that index; the turn is then read from its own user message,
-    /// the last one the session holds.
-    fn label_jev_seats(&self, unseated: Option<runtime::SwitchTrigger>, turn_from: usize, cancelled: bool) {
+    /// Write the Jev seats' marks for the turn that just ended: the recall's
+    /// first note was read or cited — as the runtime told the recall seat
+    /// while the turn went (t-6264), not as the transcript holds it now. The
+    /// other seats read the messages from `turn_from` on. A session
+    /// compaction may have shrunk the transcript under that index; the turn
+    /// is then read from its own user message, the last one the session
+    /// holds.
+    fn label_jev_seats(&self, turn_from: usize, cancelled: bool) {
         let Some(inner) = self.runtime.try_runtime() else {
             return;
         };
@@ -1951,8 +1950,6 @@ impl PlainSession {
                 .unwrap_or(0)
         };
         // Whether a row was written is the ledger's business, not the turn's.
-        // The routing seat's label reads what the turn did (t-6346).
-        let _ = tools::note_route_followed(&self.cwd, &attempt, unseated, Some(&messages[from..]));
         let _ = tools::note_recall_read(&self.cwd, &attempt, false);
         // And the tool guards': what became of each guarded command, and
         // whether the next step carried out a guarded text (t-6348).

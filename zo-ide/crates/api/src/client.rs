@@ -305,24 +305,6 @@ impl ProviderClient {
         }
     }
 
-    /// Test/diagnostic seam: a ChatGPT-backend (Codex Responses) client aimed
-    /// at `base_url` with `access_token` supplied verbatim, bypassing every
-    /// credential resolver.
-    ///
-    /// This exists so the *live request path* can be exercised against a local
-    /// endpoint that speaks the real Responses SSE contract. The routing
-    /// probe's wire call failed 100% of the time for weeks — first because a
-    /// `stream: false` body is rejected outright, then because the terminal
-    /// frame carries `"output": []` under `store: false` — and neither failure
-    /// is reachable from a parse-level test. Credential resolution is the only
-    /// reason that path could not be tested, so this constructor removes
-    /// exactly that obstacle and nothing else: no wire behavior differs from a
-    /// normally-built [`Self::ChatGpt`] client.
-    #[must_use]
-    pub fn chatgpt_backend_at(base_url: &str, access_token: &str) -> Self {
-        Self::ChatGpt(ChatGptBackendClient::new(access_token, None).with_base_url(base_url))
-    }
-
     #[must_use]
     pub const fn provider_kind(&self) -> ProviderKind {
         match self {

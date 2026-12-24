@@ -1,4 +1,4 @@
-use runtime::{RouteAutoClassifierMode, RouteTaskComplexity};
+use runtime::RouteTaskComplexity;
 
 use super::infer::infer_route_role;
 use super::metadata::{classify_task_metadata, TaskMetadataInput};
@@ -45,47 +45,9 @@ pub fn user_named_model(user_text: &str) -> Option<&'static str> {
 
 /// A turn's difficulty as the keyword tables read it, asking no provider.
 #[must_use]
-pub fn assess_turn_deterministic(user_text: &str) -> RouteTaskComplexity {
-    todays_rule("", user_text).0
-}
-
-/// The keyword tables' reading of a task's words — today's rule, the routing
-/// seat's baseline (t-6342, t-6346): complexity and risk from the metadata
-/// tables, and the neutral intent they never assign. A turn reads its own
-/// words as the prompt, a spawn its description and prompt, as the judgment
-/// reads them.
-pub(super) fn todays_rule(
-    description: &str,
-    prompt: &str,
-) -> (RouteTaskComplexity, runtime::RouteTaskRisk, runtime::RouteTaskIntent) {
-    let role = infer_route_role(None, description, prompt);
-    let metadata = classify_task_metadata(&TaskMetadataInput::new(None, description, prompt), role);
-    (metadata.complexity, metadata.risk, runtime::RouteTaskIntent::Other)
-}
-
-/// [`assess_turn_deterministic`], and the routing seat's question about the
-/// turn beside it (t-4727, t-6346): when the seat asks (any mode but `off`),
-/// every turn is judged once, detached, under `attempt`. Its row is the record
-/// the seat is judged by; a turn waits for no answer and runs on the tables'
-/// reading.
-#[must_use]
-pub fn assess_turn(user_text: &str, attempt: &str) -> RouteTaskComplexity {
-    // Automatic routing off is nobody's judgment to ask for — the seat's
-    // included.
-    if super::decision_shadow::asks_here()
-        && super::settings::read_smart_runtime_settings().is_some_and(|settings| {
-            settings.enabled && settings.auto_classifier != RouteAutoClassifierMode::Off
-        })
-    {
-        let _ = super::decision_shadow::fire(
-            &[("", user_text)],
-            &[runtime::RoutingFacts::default()],
-            &[],
-            attempt,
-            super::decision_shadow::DECISION_SHADOW_DEADLINE,
-        );
-    }
-    assess_turn_deterministic(user_text)
+pub fn assess_turn(user_text: &str) -> RouteTaskComplexity {
+    let role = infer_route_role(None, "", user_text);
+    classify_task_metadata(&TaskMetadataInput::new(None, "", user_text), role).complexity
 }
 
 #[cfg(test)]
@@ -122,7 +84,7 @@ mod user_named_model_tests {
 
 #[cfg(test)]
 mod assess_turn_tests {
-    use super::{assess_turn, assess_turn_deterministic, todays_rule};
+    use super::assess_turn;
     use runtime::RouteTaskComplexity as C;
 
     /// The r50 bench prompts whose words name documentation ("docstring", "the
@@ -137,83 +99,7 @@ mod assess_turn_tests {
              docs warn against; find them and make the tests pass without rewriting the module.",
             "./run_tests.sh fails. The invoice totals are wrong; fix the rounding in money.py.",
         ] {
-            assert_eq!(assess_turn_deterministic(prompt), C::Medium, "{prompt}");
+            assert_eq!(assess_turn(prompt), C::Medium, "{prompt}");
         }
-    }
-
-    /// A machine that has never met Jev: an empty config home, no key. The
-    /// routing seat reads its settings on every turn (t-6346), so a case
-    /// that means "nothing asks" says whose settings are read.
-    fn quiet_machine() -> (tempfile::TempDir, crate::tests::EnvGuard) {
-        let home = tempfile::tempdir().expect("a config home");
-        let env = crate::tests::EnvGuard::set(core_types::paths::ZO_CONFIG_HOME_ENV, &home.path().to_string_lossy())
-            .set_also(core_types::paths::ZO_HOME_ENV, home.path())
-            .set_also("HOME", home.path())
-            .set_also(core_types::paths::ZO_STATE_DIR_ENV, home.path())
-            .set_also(api::SYSTEMONE_API_KEY_ENV, "");
-        (home, env)
-    }
-
-    /// No seat asks on a machine that never met Jev, so this asks no provider:
-    /// the band is the tables' own.
-    #[test]
-    fn a_turn_nobody_judges_keeps_the_tables_band() {
-        let _machine = quiet_machine();
-        assert_eq!(assess_turn("이 함수의 버그를 수정해줘", ""), C::Medium);
-        assert_eq!(assess_turn("design and build a landing page across the whole repo", ""), C::Large);
-    }
-
-    #[test]
-    fn the_tables_never_assign_a_task_intent() {
-        let prompts = [
-            "랜딩 페이지 디자인 만들어줘",
-            "Improve the design",
-            "디자인 제작해줘",
-            "Redesign the hero",
-            "Create a polished pricing page",
-            "Give the dashboard a cleaner visual hierarchy",
-            "Make this checkout screen feel premium",
-            "이 화면을 더 세련되게 디자인해줘",
-            "모바일 앱 온보딩 화면을 만들어줘",
-            "히어로 섹션을 새롭게 디자인해줘",
-            "버튼과 타이포그래피를 전면 재디자인해줘",
-            "Design and build a visually striking homepage for NOVA",
-            "Design a responsive portfolio page",
-            "implement the retry backoff",
-            "이 함수의 버그를 수정해줘",
-            "reproduce the flaky failure",
-            "이 버그 재현해줘",
-            "review the authentication changes",
-            "verify the migration plan",
-            "what does this flag do",
-            "Explain the design of this trait",
-            "Review the database schema design",
-        ];
-        for prompt in prompts {
-            assert_eq!(
-                todays_rule("", prompt).2,
-                runtime::RouteTaskIntent::Other,
-                "{prompt:?}: deterministic keyword roles must not assign intent"
-            );
-        }
-    }
-
-    /// The verbatim brief from the CC-vs-zo landing-page benchmark. The old
-    /// deterministic path armed `Design` only because two keyword classifiers
-    /// happened to disagree about "build". Intent is a model's judgment, so the
-    /// tables must stay neutral.
-    #[test]
-    fn the_benchmark_landing_page_brief_does_not_arm_design_deterministically() {
-        let (_, _, intent) = todays_rule(
-            "",
-            "Design and build a visually striking single-page landing page for \
-             \"NOVA\", a fictional private spaceflight company offering commercial \
-             journeys around the Moon.",
-        );
-        assert_eq!(
-            intent,
-            runtime::RouteTaskIntent::Other,
-            "keyword text must not arm the model-owned design axis"
-        );
     }
 }

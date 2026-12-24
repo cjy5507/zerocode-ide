@@ -321,11 +321,11 @@ fn a_changed_person_label_counts_once_in_the_bundle() {
         person("second", true),
         person("first", true),
     ];
-    let bundle = bundle_of(&changed, "routing", &HUMAN_BUNDLE);
+    let bundle = bundle_of(&changed, "placement", &HUMAN_BUNDLE);
     assert_eq!(bundle.rows, 2, "{bundle:?}");
     assert_eq!(
         bundle,
-        bundle_of(&changed[1..], "routing", &HUMAN_BUNDLE),
+        bundle_of(&changed[1..], "placement", &HUMAN_BUNDLE),
         "the newest verdict of each part"
     );
 }
@@ -348,7 +348,7 @@ fn a_withdrawn_person_label_leaves_the_bundle() {
         person("second", Some(true)),
         person("first", None),
     ];
-    let bundle = bundle_of(&rows, "routing", &HUMAN_BUNDLE);
+    let bundle = bundle_of(&rows, "placement", &HUMAN_BUNDLE);
     assert_eq!(bundle.rows, 1, "{bundle:?}");
-    assert_eq!(bundle, bundle_of(&rows[1..2], "routing", &HUMAN_BUNDLE));
+    assert_eq!(bundle, bundle_of(&rows[1..2], "placement", &HUMAN_BUNDLE));
 }

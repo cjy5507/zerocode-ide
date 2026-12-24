@@ -68,9 +68,7 @@ pub const CUSTOM_HOURLY_REQUESTS_SETTING: &str = "customHourlyRequests";
 /// The key a ledger row keeps how many requests it sent under: `0` when the
 /// door refused it or a memo answered.
 pub const REQUESTS_KEY: &str = "requests";
-/// The key a ledger row keeps how many lines the door withheld under. Every
-/// row written since the door carries it, so a row without it predates the
-/// door.
+/// The key a ledger row keeps how many lines the door withheld under.
 pub const REDACTED_LINES_KEY: &str = "redactedLines";
 
 /// The key a request body names its model under, and the key the answer
@@ -85,20 +83,6 @@ pub const ANSWERED_OUTCOME: &str = "answered";
 
 /// What a withheld line reads as in what is sent.
 pub const WITHHELD_LINE: &str = MASK;
-
-/// Whether a ledger row was written before the door existed: a JSON object
-/// without [`REDACTED_LINES_KEY`]. A line that is not a JSON object says
-/// nothing either way, and reads as not.
-#[must_use]
-pub fn predates_the_door(row: &str) -> bool {
-    serde_json::from_str::<Value>(row)
-        .ok()
-        .and_then(|row| {
-            row.as_object()
-                .map(|fields| !fields.contains_key(REDACTED_LINES_KEY))
-        })
-        .unwrap_or(false)
-}
 
 /// Whether a person turned Jev on with the switch: `smart.jev.enabled` is
 /// written, and is `true` (2026-09-23, docs/design/jev-settings-20260917.md

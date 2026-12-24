@@ -4398,12 +4398,10 @@ async fn e2e_a_helper_at_work_is_said_once_on_the_screen() {
 /// request: nothing splits it, asks about it or starts a helper of its own
 /// first. Whether the work is shared out is the model's to say, with the
 /// tools it has for it. The prompt is one `tools` reads as `Large` with
-/// lanes named in it, and the difficulty judgment stands at its default,
-/// which this home otherwise turns off.
+/// lanes named in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_broad_turn_reaches_the_model_with_its_first_request() {
     let layout = Layout::new();
-    layout.set_preference("smart", serde_json::json!({"autoClassifier": "probed"}));
     let service = ScriptedAnthropicService::text("### Migrated\n\n- one request was enough\n")
         .await
         .expect("start text script");

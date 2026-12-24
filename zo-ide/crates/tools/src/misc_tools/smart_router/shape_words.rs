@@ -187,34 +187,16 @@ pub(super) const ROUTE_SHAPE_WORDS: &[(RouteShapeKind, &[&str])] = &[
     ]),
 ];
 
-/// Authored lane markers a fan-out prompt carries by convention. Read only
-/// under `RouteAutoClassifierMode::Assisted` — the operator's explicit opt-in
-/// that their prompts carry markers — and by the marker lane COUNTER, which
-/// must look for the same three strings the shape reader does.
-pub(super) const ASSISTED_LANE_MARKERS: &[&str] = &["lanes:", "workstreams:", "tracks:"];
-
 /// The shape a person's own words request, or `None` when they asked for no
 /// particular shape.
 ///
-/// Two haystacks, because they answer to different owners: `requested` is what
-/// the person/parent said this unit IS (name, type, description), while
-/// `authored` additionally folds in the brief text — read ONLY for the
-/// assisted markers, whose whole contract is "my fan-out prompts carry
-/// markers". Natural-language words are read from `requested` alone so a
-/// sentence QUOTED inside a lane's brief cannot flip that lane's own shape.
-pub(super) fn requested_route_shape(
-    requested: &str,
-    authored: &str,
-    assisted: bool,
-) -> Option<RouteShapeKind> {
+/// `requested` is what the person/parent said this unit IS (name, type,
+/// description) and never the brief, so a sentence QUOTED inside a lane's
+/// brief cannot flip that lane's own shape.
+pub(super) fn requested_route_shape(requested: &str) -> Option<RouteShapeKind> {
     ROUTE_SHAPE_WORDS
         .iter()
-        .find(|(kind, words)| {
-            matches_any(requested, words)
-                || (assisted
-                    && *kind == RouteShapeKind::ParallelLanes
-                    && matches_any(authored, ASSISTED_LANE_MARKERS))
-        })
+        .find(|(_, words)| matches_any(requested, words))
         .map(|(kind, _)| *kind)
 }
 
@@ -243,17 +225,17 @@ mod execution_quality_tests {
     use super::*;
     #[test]
     fn explicit_delegate_request_reads_as_delegation() {
-        assert_eq!(requested_route_shape("delegate the survey", "", false), Some(RouteShapeKind::OneSpecialist));
-        assert_eq!(requested_route_shape("do not delegate; commit and cleanup", "", false), Some(RouteShapeKind::Solo));
+        assert_eq!(requested_route_shape("delegate the survey"), Some(RouteShapeKind::OneSpecialist));
+        assert_eq!(requested_route_shape("do not delegate; commit and cleanup"), Some(RouteShapeKind::Solo));
     }
 
     #[test]
     fn housekeeping_requests_solo_unless_lanes_are_requested() {
         for text in ["커밋 푸시 후 정리", "commit push cleanup", "コミット プッシュ 整理", "提交 推送 清理", "commit enviar limpiar"] {
-            assert_eq!(requested_route_shape(text, text, false), Some(RouteShapeKind::Solo), "{text}");
+            assert_eq!(requested_route_shape(text), Some(RouteShapeKind::Solo), "{text}");
             let lanes = format!("{text} parallel");
-            assert_eq!(requested_route_shape(&lanes, &lanes, false), Some(RouteShapeKind::ParallelLanes));
+            assert_eq!(requested_route_shape(&lanes), Some(RouteShapeKind::ParallelLanes));
         }
-        assert_eq!(requested_route_shape("solo commit parallel", "", false), Some(RouteShapeKind::Solo));
+        assert_eq!(requested_route_shape("solo commit parallel"), Some(RouteShapeKind::Solo));
     }
 }

@@ -326,7 +326,6 @@ fn builtin_definition_questions(id: &str) -> Option<Vec<zerocode_core::jev::buil
         id if id == jev::SKILLS.id => runtime::skill_rank::search_question_definitions(),
         id if id == jev::SKILL_SUGGESTION.id => runtime::skill_rank::suggestion_question_definitions(),
         id if id == jev::ZO_STEP_EFFORT.id => D::from_questions(serde_json::to_value(runtime::step_questions()).ok()?).ok()?,
-        id if id == jev::ROUTING.id => D::from_questions(serde_json::to_value(runtime::routing_questions()).ok()?).ok()?,
         _ => return None,
     };
     Some(questions)
@@ -678,18 +677,11 @@ fn render_json(seats: &[SeatReport], act_lines: bool) -> Value {
                 // The window the verdict was read on, and the agreement over
                 // it — the numbers a seat is promoted on, which are not the
                 // week's.
-                "judged": seat.judged.as_ref().map(|judged| {
-                    let mut agreement = agreement_json(&judged.agreement, &judged.not_compared_by);
-                    // Control rows joined to the window for the comparison —
-                    // the probe run once more beside a judgment an active
-                    // turn acted on. They are in no other number here.
-                    agreement["controlRows"] = Value::from(judged.control_rows);
-                    json!({
-                        "window": tally_json(&judged.window),
-                        "windowWanted": judged.window_wanted,
-                        "agreement": agreement,
-                    })
-                }),
+                "judged": seat.judged.as_ref().map(|judged| json!({
+                    "window": tally_json(&judged.window),
+                    "windowWanted": judged.window_wanted,
+                    "agreement": agreement_json(&judged.agreement, &judged.not_compared_by),
+                })),
                 // Today and the six days before it, oldest first — the trend
                 // beside the week, counted by the week's own counter.
                 "days": seat
@@ -704,8 +696,7 @@ fn render_json(seats: &[SeatReport], act_lines: bool) -> Value {
                 // The last requests, newest first, when `--recent` asked.
                 "recent": seat.recent.iter().map(decision_json).collect::<Vec<Value>>(),
                 // Every `agreed` mark of the week, counted whether or not the
-                // seat rises — the recall seat's only agreement number, and
-                // the routing seat's turn labels beside its probe axes.
+                // seat rises.
                 "agreementWeek": agreement_json(&seat.agreement_week, &seat.not_compared_week),
                 // The week's requests by who asked them — zo, or the agent of
                 // a window pane (t-10916).
@@ -829,16 +820,6 @@ fn render_text(seats: &[SeatReport]) -> String {
             }
             if judged.agreement.not_compared > 0 {
                 let _ = write!(notes, " · {} not compared", judged.agreement.not_compared);
-            }
-            // The rows that comparison borrowed from the control sample, when
-            // it borrowed any: an acting seat's own rows compare nothing.
-            if judged.control_rows > 0 {
-                let _ = write!(
-                    notes,
-                    " ({} control row{})",
-                    judged.control_rows,
-                    if judged.control_rows == 1 { "" } else { "s" }
-                );
             }
         }
         if let Some(judged) = seat.judged.as_ref() {

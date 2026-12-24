@@ -109,7 +109,6 @@ mod tests {
 
     fn manifest_at(dir: &std::path::Path, id: &str) -> AgentOutput {
         AgentOutput {
-            route_probe_confidence: None,
             agent_id: id.to_string(),
             parent_session_id: None,
             tool_call_id: None,

@@ -103,7 +103,7 @@ pub(super) fn infer_route_role(
 /// Debugging, ahead of the Writing role a "docs" substring used to hand a
 /// docstring task) and by the complexity ladder (→ Medium, so the r50
 /// bench's `./run_tests.sh fails. Make … obey its docstring` no longer reads
-/// Trivial and no longer buys an easy-band probe round-trip).
+/// Trivial).
 pub(super) fn haystack_has_failing_test_evidence(haystack: &str) -> bool {
     let reports_a_failure = ["fails", "failing", "failed", "failure", "실패"]
         .iter()

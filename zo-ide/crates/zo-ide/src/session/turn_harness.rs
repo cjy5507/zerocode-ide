@@ -20,13 +20,6 @@ impl TurnHarness {
         runtime: &mut BuiltRuntime,
         input: &str,
     ) -> runtime::RouteTaskComplexity {
-        // The attempt the turn ABOUT to start will carry: the question asked
-        // here belongs to that turn, not to the one that just ended.
-        let attempt = runtime
-            .try_runtime()
-            .map(runtime::ConversationRuntime::next_attempt)
-            .unwrap_or_default();
-        let complexity = tools::assess_turn(input, &attempt);
         let policy = tools::TurnAgentPolicy {
             user_named_model: tools::user_named_model(input),
         };
@@ -37,7 +30,7 @@ impl TurnHarness {
                 .context()
                 .set_turn_agent_policy(Some(policy));
         }
-        complexity
+        tools::assess_turn(input)
     }
 
     pub(crate) fn build_live_client(

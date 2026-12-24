@@ -8899,7 +8899,7 @@ mod tests {
     /// interaction this session may not have, a lock another process holds —
     /// is not the answer "this machine keeps no such key". Remembered as one,
     /// zo goes without a key it does have for as long as the process lives,
-    /// which is how a routing judgment writes `no_key` beside a keychain item
+    /// which is how a judgment writes `no_key` beside a keychain item
     /// that is sitting right there. An item that is genuinely absent is still
     /// asked once (`a_router_key_zo_was_not_handed_…`).
     #[test]

@@ -226,7 +226,7 @@ fn a_local_model_cannot_inherit_a_cloud_models_promoted_standing() {
     let home = tempfile::tempdir().expect("home");
     let workspace = tempfile::tempdir().expect("workspace");
     let path = home.path().join("settings.json");
-    let seat = zerocode_core::jev::ROUTING;
+    let seat = zerocode_core::jev::STALL;
     assert_eq!(seat.auto_starts, Stand::Recording);
     let cloud = zerocode_core::jev::fixtures::selected(
         json!({"smart":{"jev":{"enabled":true,"workspaces":[door::resolved_path(workspace.path())]},(seat.setting):"auto"}}),

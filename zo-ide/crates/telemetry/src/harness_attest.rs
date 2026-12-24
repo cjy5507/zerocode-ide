@@ -1,14 +1,14 @@
 //! Harness attestation ledger — proof that a harness feature actually RAN.
 //!
 //! Every routing / reasoning / context feature in zo is deliberately
-//! fail-open: a routing probe that 400s, a reminder whose gate never opens, a
+//! fail-open: a judgment that 400s, a reminder whose gate never opens, a
 //! reasoning replay with nothing to replay — each degrades to "the plain path"
 //! instead of surfacing an error. That is the right RUNTIME behavior and the
 //! wrong OBSERVABILITY behavior, because it makes a dead feature
 //! indistinguishable from an idle one. Real regressions hid in exactly that
-//! gap for weeks at a time: the routing probe failed 100% of the time on a
-//! wire error (see `smart_router::probe_exec`'s own post-mortem), and the
-//! design-guidance reminder was structurally unreachable under a pinned
+//! gap for weeks at a time: a routing probe since removed failed 100% of the
+//! time on a wire error, and the design-guidance reminder was structurally
+//! unreachable under a pinned
 //! effort — both silent, both fail-open, both invisible until someone thought
 //! to grep for a string that turned out to have zero occurrences.
 //!
@@ -38,7 +38,7 @@
 //! the table; fold real failures in with declines and the defect hides again.
 //!
 //! Deliberate non-goals: no timings, no payloads, no per-call detail. Those
-//! already live in `ZO_ROUTE_DEBUG` and the route-outcome JSONL. This is a
+//! already live in the route-outcome JSONL. This is a
 //! counter table, so its footprint is bounded by the code's own cardinality —
 //! which is exactly why a reason is a `&'static str` and never a formatted
 //! string. A caller that formats reasons would grow this table without bound;
@@ -48,7 +48,7 @@
 //! is a plain value with no clock, no I/O, and no globals, so it can be tested
 //! in full isolation. The process-wide instance is a thin wrapper on top —
 //! necessary because the recording sites (the Responses wire in `api`, the
-//! probe executor in `tools`, the turn controller in `zo-cli`) sit on pure
+//! judgments in `tools`, the turn controller in `zo-cli`) sit on pure
 //! function paths that carry no shared context to thread a handle through.
 
 use std::collections::BTreeMap;
@@ -61,14 +61,10 @@ use std::sync::{Mutex, OnceLock};
 /// fail-open branch becomes observable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HarnessFeature {
-    /// The Fast-tier routing probe (`smart.autoClassifier: "probed"`) that
-    /// fuses a model self-assessment over the deterministic classifier.
-    RoutingProbe,
-    /// The typed routing judgment: in record-only mode it runs beside the chat
-    /// probe; in actual-use mode it runs first and validated answers feed the
-    /// same conservative fusion boundary. Declined `off` and `no_key`; failed
-    /// under the adapter's token.
-    DecisionShadow,
+    /// The step effort judgment (`smart.zoStepEffort`): what a tool step
+    /// still needs, read by a System One between a turn's requests. Declined
+    /// `off` and the door's refusals; failed under the adapter's token.
+    StepEffort,
     /// The memory rerank in shadow (`smart.rerankShadow: "shadow"`): every
     /// recall's notes put to a System One judgment off the turn's thread, the
     /// order it would have proposed written beside recall's, and nothing the
@@ -141,8 +137,7 @@ impl HarnessFeature {
     #[must_use]
     pub const fn key(self) -> &'static str {
         match self {
-            Self::RoutingProbe => "routing_probe",
-            Self::DecisionShadow => "decision_shadow",
+            Self::StepEffort => "step_effort",
             Self::RerankShadow => "rerank_shadow",
             Self::SkillSearch => "skill_search",
             Self::AgentTool => "agent_tool",
@@ -160,8 +155,7 @@ impl HarnessFeature {
     #[must_use]
     pub const fn all() -> &'static [Self] {
         &[
-            Self::RoutingProbe,
-            Self::DecisionShadow,
+            Self::StepEffort,
             Self::RerankShadow,
             Self::SkillSearch,
             Self::AgentTool,
@@ -445,8 +439,8 @@ impl HarnessAttestLedger {
 }
 
 /// Process-wide ledger. Shared across every recording site and every spawned
-/// sub-agent in this process — deliberately, since a sub-agent's probe firing
-/// is as much evidence that the probe works as a foreground one is. A child
+/// sub-agent in this process — deliberately, since a sub-agent's judgment
+/// firing is as much evidence that it works as a foreground one is. A child
 /// `zo` process gets its own ledger, which is correct: nothing is inherited
 /// through the environment, so this cannot repeat the class of bug where
 /// per-session state leaked into a child CLI through an env var.
@@ -554,16 +548,16 @@ mod tests {
 
     #[test]
     fn repeated_failure_with_no_firing_is_the_defect_signature() {
-        // The exact shape of the multi-week probe regression: the path ran
-        // every time and produced nothing every time.
+        // The exact shape of a multi-week regression: the path ran every
+        // time and produced nothing every time.
         let mut ledger = HarnessAttestLedger::new();
         for _ in 0..16 {
-            ledger.record_failed(HarnessFeature::RoutingProbe, "provider_failure");
+            ledger.record_failed(HarnessFeature::StepEffort, "provider_failure");
         }
-        let probe = ledger.attestation(HarnessFeature::RoutingProbe);
-        assert_eq!(probe.fired, 0);
-        assert_eq!(probe.failed, BTreeMap::from([("provider_failure", 16)]));
-        assert!(probe.declined.is_empty());
+        let steps = ledger.attestation(HarnessFeature::StepEffort);
+        assert_eq!(steps.fired, 0);
+        assert_eq!(steps.failed, BTreeMap::from([("provider_failure", 16)]));
+        assert!(steps.declined.is_empty());
     }
 
     #[test]
@@ -586,35 +580,35 @@ mod tests {
     #[test]
     fn a_firing_does_not_erase_the_failure_history() {
         let mut ledger = HarnessAttestLedger::new();
-        ledger.record_failed(HarnessFeature::RoutingProbe, "timeout");
-        ledger.record_declined(HarnessFeature::RoutingProbe, "not_worth_it");
-        ledger.record_fired(HarnessFeature::RoutingProbe);
-        let probe = ledger.attestation(HarnessFeature::RoutingProbe);
-        assert_eq!(probe.fired, 1);
-        assert_eq!(probe.failed, BTreeMap::from([("timeout", 1)]));
-        assert_eq!(probe.declined, BTreeMap::from([("not_worth_it", 1)]));
+        ledger.record_failed(HarnessFeature::StepEffort, "timeout");
+        ledger.record_declined(HarnessFeature::StepEffort, "not_worth_it");
+        ledger.record_fired(HarnessFeature::StepEffort);
+        let steps = ledger.attestation(HarnessFeature::StepEffort);
+        assert_eq!(steps.fired, 1);
+        assert_eq!(steps.failed, BTreeMap::from([("timeout", 1)]));
+        assert_eq!(steps.declined, BTreeMap::from([("not_worth_it", 1)]));
     }
 
     #[test]
     fn reasons_are_tallied_per_kind() {
         let mut ledger = HarnessAttestLedger::new();
         for _ in 0..3 {
-            ledger.record_failed(HarnessFeature::RoutingProbe, "timeout");
+            ledger.record_failed(HarnessFeature::StepEffort, "timeout");
         }
         for _ in 0..5 {
-            ledger.record_failed(HarnessFeature::RoutingProbe, "malformed");
+            ledger.record_failed(HarnessFeature::StepEffort, "malformed");
         }
-        ledger.record_failed(HarnessFeature::RoutingProbe, "join_failure");
+        ledger.record_failed(HarnessFeature::StepEffort, "join_failure");
         for _ in 0..7 {
-            ledger.record_declined(HarnessFeature::RoutingProbe, "not_worth_it");
+            ledger.record_declined(HarnessFeature::StepEffort, "not_worth_it");
         }
-        let probe = ledger.attestation(HarnessFeature::RoutingProbe);
+        let steps = ledger.attestation(HarnessFeature::StepEffort);
         assert_eq!(
-            probe.failed,
+            steps.failed,
             BTreeMap::from([("join_failure", 1), ("malformed", 5), ("timeout", 3)]),
             "declines must not leak into the failures"
         );
-        assert_eq!(probe.declined, BTreeMap::from([("not_worth_it", 7)]));
+        assert_eq!(steps.declined, BTreeMap::from([("not_worth_it", 7)]));
     }
 
     #[test]
@@ -656,9 +650,9 @@ mod tests {
 
     #[test]
     fn an_ablation_spec_parses_keys_tolerating_spacing_and_expands_all() {
-        let parsed = AblationSet::parse(" routing_probe , skill_search ,")
+        let parsed = AblationSet::parse(" step_effort , skill_search ,")
             .expect("spacing and a trailing comma are not errors");
-        assert!(parsed.contains(HarnessFeature::RoutingProbe));
+        assert!(parsed.contains(HarnessFeature::StepEffort));
         assert!(parsed.contains(HarnessFeature::SkillSearch));
         assert!(!parsed.contains(HarnessFeature::InformationTopology));
         assert_eq!(parsed.features.len(), 2);
@@ -675,7 +669,7 @@ mod tests {
     fn an_unknown_ablation_token_is_an_error_that_names_it_and_the_alternatives() {
         // A typo'd treatment that silently applied nothing would report a
         // completed experiment measuring the production arm twice.
-        let error = AblationSet::parse("routing_probe,skil_search")
+        let error = AblationSet::parse("step_effort,skil_search")
             .expect_err("a misspelled feature must not be skipped");
         assert_eq!(error.token, "skil_search");
         let rendered = error.to_string();
@@ -734,7 +728,7 @@ mod tests {
             "an ablated feature must report that the caller skips it"
         );
         assert!(
-            !ledger.record_ablation(HarnessFeature::RoutingProbe),
+            !ledger.record_ablation(HarnessFeature::StepEffort),
             "a feature outside the ablation must run normally"
         );
 
@@ -743,7 +737,7 @@ mod tests {
         assert!(topology.failed.is_empty(), "an ablation is not a defect");
         assert_eq!(topology.leaked, 0);
         assert_eq!(
-            ledger.attestation(HarnessFeature::RoutingProbe),
+            ledger.attestation(HarnessFeature::StepEffort),
             FeatureAttestation::default(),
             "consulting the ablation must not record anything for an unablated feature"
         );
@@ -755,13 +749,13 @@ mod tests {
         // treatment. Counting this as an ordinary firing would publish a
         // difference that the experiment did not actually isolate.
         let mut ledger = HarnessAttestLedger::with_ablation(AblationSet::all());
-        assert!(ledger.record_ablation(HarnessFeature::RoutingProbe));
-        ledger.record_fired(HarnessFeature::RoutingProbe);
+        assert!(ledger.record_ablation(HarnessFeature::StepEffort));
+        ledger.record_fired(HarnessFeature::StepEffort);
 
-        let probe = ledger.attestation(HarnessFeature::RoutingProbe);
-        assert_eq!(probe.leaked, 1);
+        let steps = ledger.attestation(HarnessFeature::StepEffort);
+        assert_eq!(steps.leaked, 1);
         assert!(
-            probe.failed.is_empty(),
+            steps.failed.is_empty(),
             "a leak is its own count, not a fail-open failure"
         );
     }
@@ -787,7 +781,7 @@ mod tests {
     #[test]
     fn a_firing_outside_the_ablation_is_never_marked_as_a_leak() {
         let mut ledger =
-            HarnessAttestLedger::with_ablation(AblationSet::parse("routing_probe").expect("spec"));
+            HarnessAttestLedger::with_ablation(AblationSet::parse("step_effort").expect("spec"));
         ledger.record_fired(HarnessFeature::SkillSearch);
 
         let guidance = ledger.attestation(HarnessFeature::SkillSearch);
@@ -799,9 +793,9 @@ mod tests {
     fn an_ablation_never_buries_a_real_failure_and_a_failure_is_not_a_leak() {
         // Ablated, never fired, but a path attested a failure. The breakage is
         // the finding, so it must not be masked — AND it must not be promoted
-        // to a leak either: `smart_router::turn` attests probe failures
-        // upstream of `probe_exec`'s gate, so a failure under a holdout is not
-        // evidence that anything bypassed the gate.
+        // to a leak either: a path may attest its failure upstream of the
+        // gate, so a failure under a holdout is not evidence that anything
+        // bypassed the gate.
         let mut ledger = HarnessAttestLedger::with_ablation(AblationSet::all());
         assert!(ledger.record_ablation(HarnessFeature::SkillSearch));
         ledger.record_failed(HarnessFeature::SkillSearch, "settings_unavailable");

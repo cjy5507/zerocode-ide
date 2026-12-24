@@ -6,7 +6,7 @@ the ledgers' raw rows (t-55423).
 It must count a row by its own fields: a judgment only when it carries an
 outcome; sent and attempts by `requests`; a memo hit and an outcome decided
 before sending apart from what was sent; answered and failures of what was
-sent; applied, retried and probed rows; a row naming another folder's
+sent; applied and retried rows; a row naming another folder's
 provider, the request-time routes rows name, and a sent judgment naming
 neither; every seat and place summed by provider folder and window; and per
 file the corrupt and untimed lines beside the sha256 of the very bytes
@@ -77,14 +77,10 @@ class TheNamesAreTheRusts(unittest.TestCase):
             self.assertIn(f'pub const {name}: LedgerKey = LedgerKey {{\n    canonical: "{canonical}",\n    also: &[{spelled}],', summary)
         self.assertIn(f'pub const ANSWERED: &str = "{answered.ANSWERED}";', summary)
 
-    def test_the_probe_word_and_the_provider_mark_are_the_products(self) -> None:
+    def test_the_provider_mark_is_the_products(self) -> None:
         self.assertIn(
-            f'const PROBE_NOT_ASKED: &str = "{answered.PROBE_NOT_ASKED}";',
-            rust("zo-ide/crates/tools/src/misc_tools/smart_router/decision_shadow.rs"),
-        )
-        self.assertIn(
-            f'model.starts_with(&format!("{{}}{answered.PROVIDER_MARK}", provider.identity()))',
-            rust("crates/zerocode-shell/src/typesafe_settings.rs"),
+            f'let model = format!("{{}}{answered.PROVIDER_MARK}{{model}}", self.identity());',
+            rust("crates/judgment-provider/src/protocol.rs"),
         )
 
     def test_the_provider_folder_is_the_one_the_evidence_goes_to(self) -> None:
@@ -145,10 +141,10 @@ class TheCount(unittest.TestCase):
                 [{"at": before, "outcome": outcome, "requests": 1}],
             )
         write(
-            self.home / "projects" / "Users-dev-a-0123456789abcdef" / Path(*replay.PROJECT_LEDGERS) / replay.PROVIDER_LEDGERS / PROVIDER / "decision-shadow.jsonl",
+            self.home / "projects" / "Users-dev-a-0123456789abcdef" / Path(*replay.PROJECT_LEDGERS) / replay.PROVIDER_LEDGERS / PROVIDER / "step-effort-zo.jsonl",
             [
-                {"at": before, "outcome": "answered", "requests": 1, "probe": answered.PROBE_NOT_ASKED, "model": own},
-                {"at": before + 1, "outcome": "http_503", "requests": 1, "probe": "timeout"},
+                {"at": before, "outcome": "answered", "requests": 1, "model": own},
+                {"at": before + 1, "outcome": "http_503", "requests": 1},
             ],
         )
         self.windows = [answered.window("before=2026-10-14T19:10..2026-10-15T07:10"), answered.window("after=2026-10-15T07:12..")]
@@ -167,7 +163,7 @@ class TheCount(unittest.TestCase):
         self.assertEqual((held["sent"], held["attempts"], held["answered"]), (5, 6, 2))
         self.assertEqual(held["share"], 0.4, "answered of what was sent; a memo hit is not sent")
         self.assertEqual(held["unsent"], {"cached": 1, "http_503": 1})
-        self.assertEqual((held["noRequests"], held["retried"], held["applied"], held["probed"]), (1, 1, 1, 0))
+        self.assertEqual((held["noRequests"], held["retried"], held["applied"]), (1, 1, 1))
         self.assertEqual((held["otherProvider"], held["unattributed"]), (1, 2), "a sent failure naming no route and no provider")
         self.assertEqual(held["routes"], {self.route: 1}, "a value that is not a route is none")
         self.assertEqual(list(held["failures"].items()), [("http_503", 2), ("timeout", 1)], "most first")
@@ -177,7 +173,6 @@ class TheCount(unittest.TestCase):
         self.assertEqual((jev["answered"], jev["unattributed"]), (1, 0), "in Jev's own folder the model names Jev")
         projects = rows[("projects", "rerank-shadow", PROVIDER, "before")]
         self.assertEqual((projects["sent"], projects["answered"]), (2, 1), "every project's folder is summed")
-        self.assertEqual(rows[("projects", "decision-shadow", PROVIDER, "before")]["probed"], 1, "not_asked asked nothing")
         self.assertNotIn("decision-labels.draft", {key[1] for key in rows}, "a file with no judgment is no seat")
 
     def test_each_file_is_named_by_the_hash_of_the_bytes_counted(self) -> None:
@@ -233,7 +228,7 @@ class TheCount(unittest.TestCase):
         text = answered.render(rows, answered.totals_of(rows, self.windows), self.reads, self.windows, counted)
         self.assertIn(
             f"| command-guard | window | judgment-{'ab' * 4} | before | 2,3 | 8 | 5 | 6 | 2 | 40.0% | 1 "
-            f"| cached 1 · http_503 1 · no requests count 1 | 1 | 0 | 1 | 2 | route-{'ef' * 4} 1 | http_503 2 · timeout 1 |",
+            f"| cached 1 · http_503 1 · no requests count 1 | 1 | 1 | 2 | route-{'ef' * 4} 1 | http_503 2 · timeout 1 |",
             text,
         )
         self.assertIn(
@@ -290,7 +285,7 @@ class TheCount(unittest.TestCase):
     def test_a_named_project_is_read_alone_by_zos_slug_and_an_unknown_one_is_refused(self) -> None:
         named = self.table([Path("/Users/dev/a")])
         projects = sorted((row["seat"], row["sent"], row["answered"]) for row in named if row["place"] == answered.PROJECTS_PLACE)
-        self.assertEqual(projects, [("decision-shadow", 2, 1), ("rerank-shadow", 1, 1)])
+        self.assertEqual(projects, [("rerank-shadow", 1, 1), ("step-effort-zo", 2, 1)])
         self.assertTrue(any(row["place"] == answered.WINDOW_PLACE for row in named), "the window's folder is read still")
         with self.assertRaises(SystemExit):
             answered.count(self.home, self.windows, [Path("/Users/dev/elsewhere")])

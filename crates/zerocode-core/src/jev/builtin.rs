@@ -543,7 +543,6 @@ mod tests {
         // Adding a seat is fine; renaming one requires a settings migration,
         // and a seat taken out of the table moves to `retired` below.
         let ids = [
-            "routing",
             "recall",
             "skills",
             "skill_suggestion",
@@ -581,6 +580,7 @@ mod tests {
             ("model_tiers", "jevModelTiers"),
             ("patch_review", "jevPatchReview"),
             ("project_rules", "projectRules"),
+            ("routing", "decisionShadow"),
             ("vault_pairs", "jevVaultPairs"),
         ];
         let deleted: serde_json::Map<String, Value> = ids

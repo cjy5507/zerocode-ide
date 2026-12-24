@@ -1,9 +1,9 @@
 //! Jev — TypeSafe's System One — as this product asks it: the one table of
 //! every place that asks (docs/design/jev-settings-20260917.md §2).
 //!
-//! Two programs ask. zo asks about a task it is routing, about the notes a
-//! recall found and about a patch an edit has just written; the window asks
-//! which control a walk should press next — on a
+//! Two programs ask. zo asks about the step of a turn its next request is
+//! for, about the notes a recall found and about the skill a task may want;
+//! the window asks which control a walk should press next — on a
 //! page or on the desktop — about a worker whose pane went quiet, about where
 //! a worker's window belongs, about which agent a summons should start,
 //! about whether a ring is worth interrupting the person for, and about
@@ -125,10 +125,9 @@ pub fn calibrated_in(root: &Value) -> bool {
         .is_none_or(judgment_provider::Protocol::calibrated)
 }
 
-/// Characters of a task a routing judgment reads — the chat probe's prompt and
-/// Jev's state alike. The head of a brief is what bands it; the cap bounds
-/// what each call costs and what leaves the machine.
-pub const ROUTING_TASK_CHAR_CAP: usize = 2_000;
+/// Characters of a task one judgment reads. The head of a brief is what bands
+/// it; the cap bounds what each call costs and what leaves the machine.
+pub const TASK_CHAR_CAP: usize = 2_000;
 
 /// Characters of the request a recall's notes are judged against.
 pub const RECALL_REQUEST_CHAR_CAP: usize = 1_000;
@@ -199,7 +198,7 @@ pub const WIRE_ROUNDING: f64 = ANSWER_STEP / 2.0;
 
 /// Characters of a summons' brief one agent-choice judgment reads.
 ///
-/// The head of a brief is what bands it — routing's cap already says so — and
+/// The head of a brief is what bands it — [`TASK_CHAR_CAP`] says so too — and
 /// a summons says what it wants before it starts listing the constraints it
 /// wants it done under. 1,200 characters holds 69.7% of the 532 task specs
 /// this machine's orchestration ledger carries whole (2026-09-18; p50 662,
@@ -240,13 +239,6 @@ pub const ROUTE_USE_APPLIED: &str = "applied";
 /// product used its own reader anyway: no key, a refusal, a failure, or an
 /// answer that did not clear the seat's floor.
 pub const ROUTE_USE_FALLBACK: &str = "fallback";
-
-/// The word a row's `routeUse` carries when the seat answered, well formed
-/// and in time, and its own confidence put the answer under the abstain line
-/// ([`Band::Abstain`], t-6346): the product asked its own reader instead, as
-/// if the seat had not been asked. Not a failure — the answer is counted as
-/// answered — and not an act.
-pub const ROUTE_USE_ABSTAINED: &str = "abstained";
 
 /// What a person set a use to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -503,9 +495,9 @@ pub struct JevUse {
     /// those words.
     ///
     /// [`promote::Stand::Recording`] for a use whose act takes the place of
-    /// a reader that works without it: a probe's route, a rule's move, a
-    /// pane's room. Recording beside that reader costs nothing, and the
-    /// rows it leaves are what says replacing it changes little (§4).
+    /// a reader that works without it: a rule's move, a pane's room.
+    /// Recording beside that reader costs nothing, and the rows it leaves
+    /// are what says replacing it changes little (§4).
     ///
     /// [`promote::Stand::Applying`] for a use whose act only fills a choice
     /// its caller left open, where nothing stands without it but a fixed
@@ -597,9 +589,9 @@ pub enum Regrade {
 /// A label names a request by the name the request row carries and, when it
 /// carries it, the time the request was asked ([`summary::REQUEST_AT`]).
 /// Whether the name alone picks one request out depends on what the writer
-/// named: an id it made for that request, the words that were asked, or a
-/// turn that asked several things. The reader guesses none of them: where
-/// the name and the time could mean two requests, the label grades neither.
+/// named: an id it made for that request, or the words that were asked. The
+/// reader guesses neither: where the name and the time could mean two
+/// requests, the label grades neither.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Naming {
     /// One request: an id the writer made for it alone — a guard's
@@ -619,14 +611,6 @@ pub enum Naming {
     /// grades nothing, because the asking it meant may have been trimmed
     /// away with another asking of the same words left in its place.
     Words,
-    /// One turn: the routing seat's attempt, carried by every judgment the
-    /// turn asked — its own, and the agents it spawned — and a label grades
-    /// the turn. The rows carrying the name are that one turn while they
-    /// could hand the label nothing different — one rubric, one answering
-    /// version, one side of the series' start — and the newest stands for
-    /// them; rows that disagree could be two turns, and the label grades
-    /// neither.
-    Turn,
 }
 
 /// What a seat forgives whose miss the product was going to cover anyway: one
@@ -640,13 +624,8 @@ pub enum Naming {
 /// were each holding exactly one timeout.
 pub const FORGIVES_A_BAD_MINUTE: usize = 1;
 
-/// What a seat forgives whose miss holds a turn: nothing.
-///
-/// The seats at the 950‰ line. Their window is already 73 rows wide, forgiving
-/// one takes it to 110, and the thing being bought is the right to miss — at
-/// the one seat where a miss is a turn held for its whole wall before the
-/// probe runs anyway. A seat that cannot answer 73 times running is not one to
-/// hand a turn's route to.
+/// What the seat at the 950‰ line forgives: nothing. Its window is already 73
+/// rows wide, and forgiving one row takes it to 110.
 pub const FORGIVES_NOTHING: usize = 0;
 
 /// What a seat with a reader to be compared against must show before its
@@ -721,8 +700,7 @@ impl Baseline {
 /// records, which the rise bar weighs the answer against (ADR-150, t-26584,
 /// decision 1a). A model's answer spends tokens, so the cost line reads it; a
 /// rule spends none, so a seat that replaces one rises on quality and latency
-/// alone. It is named apart from [`Baseline`]: routing is graded against its
-/// keyword tables, but what its answer replaces is the chat probe.
+/// alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CurrentSide {
     /// A rule or a constant, which spends no tokens.
@@ -747,8 +725,8 @@ pub const NEGATIVES_WANTED: usize = 3;
 /// The two lines that split a seat's answers by their own confidence into
 /// three bands (t-6342): under the first the answer abstains and today's
 /// path decides as if the seat had not been asked, from the second it may act
-/// alone, and between the two it wants a confirmation — the chat probe, the
-/// coordinator, or the person.
+/// alone, and between the two it wants a confirmation — the coordinator's, or
+/// the person's.
 ///
 /// TypeSafe's confidence-routing pattern draws exactly these three bands
 /// (patterns/confidence-routing: under 0.6 to a person, 0.6 to 0.85 "ask the
@@ -758,10 +736,8 @@ pub const NEGATIVES_WANTED: usize = 3;
 /// and the seats' existing floors; `tools/label-audit` draws each seat's
 /// curve from its ledger for the day they are moved.
 ///
-/// Read by the model choice's second version (docs/design/jev-engineering-review-20260923.md
-/// §6-5, the chat probe only for an unsure answer), and moved by the
-/// seat's own labels (t-9468): a seat whose stage reads an act line
-/// ([`JevUse::reads_act_line`]) acts from the line its graded answers drew
+/// Moved by the seat's own labels (t-9468): a seat whose stage reads an act
+/// line ([`JevUse::reads_act_line`]) acts from the line its graded answers drew
 /// ([`threshold::Thresholds::line_of`]) where one was drawn, and from these
 /// lines where none was ([`JevUse::acts_on`], [`JevUse::band_at`],
 /// [`JevUse::permits_press_at`]).
@@ -906,19 +882,6 @@ const fn noul_lean(probability_permille: u16) -> u16 {
     probability_permille.saturating_mul(2).abs_diff(1_000)
 }
 
-/// The routing seat's route-change budget: four compared axes in five must
-/// agree with the chat probe, as a 95% lower bound.
-///
-/// A policy line, not a calibrated accuracy claim, like
-/// [`SCREEN_PRESS_FLOOR_PERMILLE`]. Where it sits: on this machine's 25
-/// answered rows the judgment agreed with the probe on 53% of all axes and
-/// 77% of the axes it was at least half sure of (2026-09-20) — under the
-/// line, which is the point: a seat that disagrees with the router it would
-/// replace on every other turn is not one that should replace it unasked.
-/// Twenty comparisons that all agree bound at 0.839, so the line is one a
-/// single judgment window can clear.
-pub const ROUTE_AGREEMENT_FLOOR_PERMILLE: u16 = 800;
-
 /// Initial conservative screen-press floor, above the observed wrong choice
 /// at confidence 0.29. This is a policy line, not a calibrated accuracy claim.
 pub const SCREEN_PRESS_FLOOR_PERMILLE: u16 = 500;
@@ -965,8 +928,7 @@ pub const SCREEN_DESTRUCTIVE_PRESS_FLOOR_PERMILLE: u16 = 900;
 /// going to pay — the walk ends where a walk without a judgment ends, at the
 /// step that stopped — while every answer that does come back moves a real
 /// pointer on a real screen. Written here rather than read from
-/// [`ORCHESTRATION_ANSWER_FLOOR_PERMILLE`] for the reason that constant is
-/// itself not [`ROUTE_AGREEMENT_FLOOR_PERMILLE`]: two lines that happen to
+/// [`ORCHESTRATION_ANSWER_FLOOR_PERMILLE`]: two lines that happen to
 /// coincide are still two policies, and a screen that learns to answer at a
 /// different rate than a coordinator's sweep should move one of them alone.
 pub const SCREEN_ANSWER_FLOOR_PERMILLE: u16 = 900;
@@ -974,13 +936,13 @@ pub const SCREEN_ANSWER_FLOOR_PERMILLE: u16 = 900;
 /// The screen seats' route-change budget (§4): four presses in five must be
 /// ones the walk went on to confirm.
 ///
-/// What a screen seat has in place of a probe to compare against is hindsight
-/// — the walk's own end. A press the walk reached its goal after is a press
-/// the judgment got right; one the walk was still stuck after is not
+/// What a screen seat has in place of a second reader to compare against is
+/// hindsight — the walk's own end. A press the walk reached its goal after is
+/// a press the judgment got right; one the walk was still stuck after is not
 /// ([`summary::AGREED`], stamped a walk at a time). That is stronger evidence
-/// than the routing seat's agreement, which says only that two readers said
-/// the same thing, and it is held to the same line: a reader that leaves a
-/// walk stuck every fifth press is not one to hand the mouse to unasked.
+/// than two readers saying the same thing, and it is held to the same line: a
+/// reader that leaves a walk stuck every fifth press is not one to hand the
+/// mouse to unasked.
 pub const SCREEN_AGREEMENT_FLOOR_PERMILLE: u16 = 800;
 
 /// The wall one screen question may hold a walk, in milliseconds — the number
@@ -996,95 +958,17 @@ pub const SCREEN_AGREEMENT_FLOOR_PERMILLE: u16 = 800;
 /// than the fallback it would replace.
 pub const SCREEN_APPLY_DEADLINE_MS: u64 = 1_500;
 
-/// zo's routing judgment: a task's complexity, risk and intent beside the
-/// chat probe's (docs/design/jev-decision-shadow-20260917.md).
-///
-/// The second version (t-6346) asks the catalog's words
-/// ([`questions::ROUTING_RUBRIC_VERSION`]) — two Scores, two contrastive
-/// Choices and six facts in one request — about every turn and every spawn
-/// the seat is asked about, whatever the chat probe's own gate says; the
-/// probe is asked only where the answer abstains ([`JevUse::confidence_bands`]).
-///
-/// The `agreed` rule (t-6346, after t-5806): a routing judgment agreed when
-/// the router, reading the complexity it answered, would have picked the
-/// tier the turn it was asked about turned out to need — the turn's own
-/// calls, the files it wrote and the agents it started, read as a level by
-/// one table (zo's `route_label`), and both levels read through the router's
-/// own complexity-to-tier table (zo's `runtime::default_difficulty_tier`:
-/// trivial and small the fast tier, medium the balanced, large the strong).
-/// "Within one band of the work" was the rule first written and was dropped
-/// on the replay: a reader that always said small agreed on 401 of 488
-/// turns. The first rule — the route STOOD, no wall, refusal or person moved
-/// the model — said yes ten times in ten; what became of the route is kept
-/// beside the mark as `followed`. The label is one row per turn, keyed by
-/// the turn's attempt, written by the host when the turn ends
-/// (`decision_shadow::note_route_followed`); a turn the person cancelled is
-/// not judged, and a turn the seat was never asked about leaves no label.
-/// The judge counts it beside the probe's axis agreement, one comparison per
-/// label row, and marks the keyword tables on the same facts.
-pub const ROUTING: JevUse = JevUse {
-    id: "routing",
-    setting: "decisionShadow",
-    modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    repeat: None,
-    // The second version's state is an object (t-6346): the task's head,
-    // cut here by its own pointer, and the facts code wrote — booleans,
-    // nothing a person typed (`questions::ROUTING_STATE_*`).
-    sends: &[
-        Sent {
-            at: "/state/task",
-            cap: Cap::Chars(ROUTING_TASK_CHAR_CAP),
-        },
-        Sent {
-            at: "/state/facts",
-            cap: Cap::Uncut,
-        },
-    ],
-    ledger: "decision-shadow.jsonl",
-    promotes: true,
-    answer_floor_permille: Some(950),
-    press_floor_permille: None,
-    agreement_floor_permille: Some(ROUTE_AGREEMENT_FLOOR_PERMILLE),
-    apply_deadline_ms: Some(ROUTING_APPLY_DEADLINE_MS),
-    window_forgives: Some(FORGIVES_NOTHING),
-    agreement_rows_wanted: Some(A_WINDOW_OF_COMPARISONS),
-    agreement_kind: AgreementKind::Comparison,
-    // The keyword tables that route a turn with no judgment at all, graded
-    // on every mark the seat is (t-6346): the chat probe's answer, axis by
-    // axis, on a row that carries the tables' reading, and the turn's work
-    // on its label row.
-    baseline: Baseline::TodaysRule,
-    // What its answer stands in for is the chat probe, a model call: the
-    // tables are what it is graded against, not what it replaces.
-    current_side: CurrentSide::Model,
-    negatives_wanted: Some(NEGATIVES_WANTED),
-    confidence_bands: Some(ConfidenceBands::ROUTED),
-    reads_act_line: true,
-    rubric_version: questions::ROUTING_RUBRIC_VERSION,
-    request_name: &["attempt"],
-    names: Naming::Turn,
-    regrade: Regrade::AsWritten,
-    auto_starts: promote::Stand::Recording,
-    abstain: Abstain::Offered,
-};
-
-/// The wall zo's routing waits for a judgment when the seat acts: the batch
-/// pays it at most once, every unique task running concurrently, and a task
-/// past it falls back to the chat probe (`decision_shadow`).
-pub const ROUTING_APPLY_DEADLINE_MS: u64 = 1_500;
-
 /// What an orchestration seat's answers must bound above to rise (§4):
-/// nine in ten. Lower than routing's line because a seat that does not answer
-/// costs nothing — the coordinator's own choice stands, as it did before the
-/// seat existed — where a routing miss holds a turn for its whole wall.
+/// nine in ten. No more is asked because a seat that does not answer costs
+/// nothing — the coordinator's own choice stands, as it did before the seat
+/// existed.
 pub const ORCHESTRATION_ANSWER_FLOOR_PERMILLE: u16 = 900;
 
 /// The orchestration seats' agreement line (§4): four in five of the
 /// judgments must have named what the coordinator, or the window's own rule,
 /// did — the summon's pinned agent, the room the layout rule chose, what
-/// followed a silence. The same budget as routing's, for the same reason: a
-/// seat that would have overruled the person every other time is not one to
-/// hand the decision to unasked.
+/// followed a silence. A seat that would have overruled the person every
+/// other time is not one to hand the decision to unasked.
 pub const ORCHESTRATION_AGREEMENT_FLOOR_PERMILLE: u16 = 800;
 
 /// The walls the window waits for the orchestration seats' answers — read
@@ -1135,8 +1019,8 @@ pub const RECALL_ANSWER_FLOOR_PERMILLE: u16 = SKILL_ANSWER_FLOOR_PERMILLE;
 /// The recall seat's route-change budget (§4): four readings in five must
 /// have put the note the turn then read or cited first — the seat's own
 /// hindsight mark (`rerank_shadow::note_recall_read`), which is what it has
-/// in place of a probe, as the skill seat has. The skill seat's budget, read
-/// from there for the reason its answer floor is.
+/// in place of a second reader, as the skill seat has. The skill seat's
+/// budget, read from there for the reason its answer floor is.
 pub const RECALL_AGREEMENT_FLOOR_PERMILLE: u16 = SKILL_AGREEMENT_FLOOR_PERMILLE;
 
 /// The wall the recall seat's apply road holds a turn for the judgment's
@@ -1144,11 +1028,9 @@ pub const RECALL_AGREEMENT_FLOOR_PERMILLE: u16 = SKILL_AGREEMENT_FLOOR_PERMILLE;
 /// waits and the latency line the judge holds the seat to (§4), one number
 /// so the two cannot disagree (t-9427).
 ///
-/// The seat's own, where it used to be routing's borrowed. The wait is the
-/// same kind — recall settles its section on the turn's own path before the
-/// request leaves (`rerank_shadow::settle`), and only the label hears the
-/// turn from outside it — but the answers timed are this seat's, and a
-/// re-measurement of either seat moves one line. Measured on this machine's
+/// The seat's own: recall settles its section on the turn's own path before
+/// the request leaves (`rerank_shadow::settle`), and only the label hears the
+/// turn from outside it. Measured on this machine's
 /// recall ledger (2026-09-26, 1,331 requests, 1,141 of them memo hits): the
 /// 119 calls that answered over the wire took 308 ms at the median and
 /// 1,020 ms at p95 (the 27 the apply road waited for, 322 and 720 ms, the
@@ -1166,8 +1048,8 @@ pub const RECALL_APPLY_DEADLINE_MS: u64 = 1_500;
 /// nearly every recall (a median of 7 notes reordered, the first note changed
 /// in 73% of them), which is why the seat stayed a person's choice until it
 /// had a mark to rise on. It has one now (t-5806): `auto` rises when the
-/// window's readings answered inside the routing seat's wall and the turns
-/// then read what the judgment put first four times in five, on the lines
+/// window's readings answered inside [`RECALL_APPLY_DEADLINE_MS`] and the
+/// turns then read what the judgment put first four times in five, on the lines
 /// [`RECALL_ANSWER_FLOOR_PERMILLE`] and [`RECALL_AGREEMENT_FLOOR_PERMILLE`];
 /// the judge writes the rise in the seat's own ledger, and the seat reads it
 /// back per recall (`rerank_shadow::settle`).
@@ -1615,12 +1497,12 @@ pub const STALL: JevUse = JevUse {
 /// WRONG answer costs one drag, and that drag is the seat's own mark
 /// ([`PLACEMENT_LABEL_WINDOW_MS`]), so the seat is contradicted by the very
 /// move that undoes it. Nothing is lost, nothing is spent, and no other agent
-/// runs. [`ORCHESTRATION_ANSWER_FLOOR_PERMILLE`]'s own reason for sitting
-/// under routing's — "a seat that does not answer costs nothing" — reads one
-/// step further here, and this is where it lands.
+/// runs. [`ORCHESTRATION_ANSWER_FLOOR_PERMILLE`]'s own reason — "a seat that
+/// does not answer costs nothing" — reads one step further here, and this is
+/// where it lands.
 ///
 /// Four in five is the table's existing word for a budget whose negative is
-/// cheap ([`ROUTE_AGREEMENT_FLOOR_PERMILLE`] and the two beside it), and it
+/// cheap ([`ORCHESTRATION_AGREEMENT_FLOOR_PERMILLE`] and its siblings), and it
 /// takes the window this seat is judged on from the 53 rows a forgiving 900‰
 /// line asks for down to 25 — which its ledger, 38 rows on 2026-09-22,
 /// already holds.
@@ -1948,9 +1830,9 @@ pub const STEP_EFFORT_REPEATED_CHAR_CAP: usize = 240;
 ///
 /// A move lands between two turns, and the next turn can start the moment
 /// the coordinator's pointer is typed — so the seat is held to the summons'
-/// wall (ten seconds keeps routing's slowest measured answer, 6,798 ms) and
-/// not the stall sweep's thirty: past it the rule's own move stands in for
-/// the answer, exactly as routing falls back to its probe.
+/// wall (ten seconds keeps the slowest answer measured, 6,798 ms) and not
+/// the stall sweep's thirty: past it the rule's own move stands in for the
+/// answer.
 pub const STEP_EFFORT_APPLY_DEADLINE_MS: u64 = SUMMON_APPLY_DEADLINE_MS;
 
 /// The window's between-turn effort move for a worker whose CLI takes one
@@ -2019,11 +1901,9 @@ pub const STEP_EFFORT: JevUse = JevUse {
 /// Characters of the task a skill ranking reads — what the turn is about, in
 /// the words the model hands the search.
 ///
-/// The routing seat's cap and not a second number: the two questions read the
-/// same kind of text for the same reason — the head of a task is what bands
-/// it — and a second cap on the same words would be a second answer to how
-/// much of a person's work leaves the machine.
-pub const SKILL_TASK_CHAR_CAP: usize = ROUTING_TASK_CHAR_CAP;
+/// [`TASK_CHAR_CAP`] and not a second number: a second cap on the same words
+/// would be a second answer to how much of a person's work leaves the machine.
+pub const SKILL_TASK_CHAR_CAP: usize = TASK_CHAR_CAP;
 
 /// Characters of one skill's description a ranking question carries.
 ///
@@ -2120,8 +2000,8 @@ pub const SKILL_ANSWER_FLOOR_PERMILLE: u16 = 900;
 /// The skill seat's route-change budget (§4): four searches in five must have
 /// put a skill the turn went on to load among the ones they handed back.
 ///
-/// What this seat has in place of a probe is hindsight, as the screen seats
-/// do — the turn's own next move. A search whose answer the turn then loaded
+/// What this seat has in place of a second reader is hindsight, as the screen
+/// seats do — the turn's own next move. A search whose answer the turn then loaded
 /// named the right skill; one the turn ignored, and read the index or another
 /// skill instead, did not. Held to the same budget as every other seat that
 /// takes a decision off a reader: one in five wrong is not a rate at which to
@@ -2301,11 +2181,14 @@ pub const SKILL_SUGGESTION: JevUse = JevUse {
 /// for the next request": a step's own round trip — the model's reply plus
 /// the tool batch after it — runs longer than this on every measured turn,
 /// so an answer inside it is on the desk before the request it could move
-/// leaves. Written as its own number and not read from
-/// [`ROUTING_APPLY_DEADLINE_MS`]: routing's wall is what a turn WAITS, this
-/// one is what a step can still USE, and two lines that coincide today are
-/// still two policies.
+/// leaves.
 pub const ZO_STEP_EFFORT_APPLY_DEADLINE_MS: u64 = 1_500;
+
+/// The step governor's agreement line (§4): four progress marks in five, as a
+/// 95% lower bound. A policy line, not a calibrated accuracy claim, like
+/// [`SCREEN_PRESS_FLOOR_PERMILLE`]; twenty marks that all agree bound at 0.839,
+/// so it is one a single judgment window can clear.
+pub const ZO_STEP_EFFORT_AGREEMENT_FLOOR_PERMILLE: u16 = 800;
 
 /// zo's step effort governor: the band of a step inside the turn — read as
 /// the complexity of the turn's words, with the step's counts beside them —
@@ -2315,17 +2198,15 @@ pub const ZO_STEP_EFFORT_APPLY_DEADLINE_MS: u64 = 1_500;
 /// The seat is asked only where the governor's own table is unsure — a
 /// read-only batch that is also slipping — or once every few steps; its
 /// answer moves the NEXT request's effort, never the current one. What is
-/// sent is the same head of the turn the routing seat sends, under the same
-/// key and cap, and the step's counts (batch kind, repeats, errors in a row,
-/// a red check) as fields of their own that name no file and quote no
-/// output — until t-10010 a line after the words, which the door's cut of a
-/// long turn took with them.
+/// sent is the head of the turn, cut at [`TASK_CHAR_CAP`], and the step's
+/// counts (batch kind, repeats, errors in a row, a red check) as fields of
+/// their own that name no file and quote no output — until t-10010 a line
+/// after the words, which the door's cut of a long turn took with them.
 ///
 /// `auto` rises on the seat's own evidence: the `agreed` mark its writer
 /// leaves one step after the judgment was consulted — whether that step
 /// made progress (no repeated call, no error, no red check) — is what the
-/// judge counts, held to the routing seat's own lines because the answer
-/// moves a request field the same way a route does. The mark is written only
+/// judge counts. The mark is written only
 /// where the judgment changed the effort the request carried
 /// (`crate::step_effort::move_mark`, t-6342): 522 of this machine's 547
 /// marks were steps that progressed whatever the judgment said, on a wire
@@ -2338,7 +2219,7 @@ pub const ZO_STEP_EFFORT: JevUse = JevUse {
     sends: &[
         Sent {
             at: "/state/task",
-            cap: Cap::Chars(ROUTING_TASK_CHAR_CAP),
+            cap: Cap::Chars(TASK_CHAR_CAP),
         },
         // The step and its counts: numbers, booleans and the governor's own
         // word for the batch — nothing a person typed.
@@ -2355,7 +2236,7 @@ pub const ZO_STEP_EFFORT: JevUse = JevUse {
     promotes: true,
     answer_floor_permille: Some(950),
     press_floor_permille: None,
-    agreement_floor_permille: Some(ROUTE_AGREEMENT_FLOOR_PERMILLE),
+    agreement_floor_permille: Some(ZO_STEP_EFFORT_AGREEMENT_FLOOR_PERMILLE),
     apply_deadline_ms: Some(ZO_STEP_EFFORT_APPLY_DEADLINE_MS),
     window_forgives: Some(FORGIVES_NOTHING),
     agreement_rows_wanted: Some(A_WINDOW_OF_COMPARISONS),
@@ -2382,11 +2263,9 @@ pub const ZO_STEP_EFFORT: JevUse = JevUse {
 /// Characters of one text an agent's own question carries — the question,
 /// its context, an option, a level, an item (t-6040).
 ///
-/// The routing seat's cap and not a second number, for the reason
-/// [`SKILL_TASK_CHAR_CAP`] is: the head of a text is what a question reads,
-/// and a second cap on a caller's words would be a second answer to how much
-/// of them leaves the machine.
-pub const AGENT_TOOL_TEXT_CHAR_CAP: usize = ROUTING_TASK_CHAR_CAP;
+/// [`TASK_CHAR_CAP`] and not a second number, for the reason
+/// [`SKILL_TASK_CHAR_CAP`] is: the head of a text is what a question reads.
+pub const AGENT_TOOL_TEXT_CHAR_CAP: usize = TASK_CHAR_CAP;
 
 /// The most options one `choose` may offer: the wire's own ceiling
 /// (docs.typesafe.ai/primitives/choice — "up to 255 options"), spelled once
@@ -2526,7 +2405,7 @@ pub const CUSTOM_DECISIONS: JevUse = JevUse {
         },
         Sent {
             at: "/state/task",
-            cap: Cap::Chars(ROUTING_TASK_CHAR_CAP),
+            cap: Cap::Chars(TASK_CHAR_CAP),
         },
         Sent {
             at: "/state/final_text",
@@ -3147,12 +3026,12 @@ pub const COMMAND_GUARD: JevUse = JevUse {
 };
 
 /// Characters of a tool block's head one tool-text question carries
-/// (t-6348): routing's one text a judgment reads. Of the 640 file, web,
+/// (t-6348): [`TASK_CHAR_CAP`], like every text a judgment reads. Of the 640 file, web,
 /// window-browser and MCP blocks of this machine's seven days to 2026-09-24,
 /// 60.2% fit whole and the rest are asked about their head — where a page's
 /// banner, a file's header and a result's first lines stand. An order further
 /// down is not seen; the replay says so.
-pub const TOOL_TEXT_GUARD_TEXT_CHAR_CAP: usize = ROUTING_TASK_CHAR_CAP;
+pub const TOOL_TEXT_GUARD_TEXT_CHAR_CAP: usize = TASK_CHAR_CAP;
 
 /// The probability of yes, per thousand, at which the tool text guard names a
 /// block `instructed`: the screen guard's own line, because it is the screen
@@ -3359,8 +3238,7 @@ pub static WALK_USES: &[&JevUse] = &[
 
 /// Available integration points and their wire contracts. This is not a
 /// list of active decisions. A switch never creates a registration.
-pub static JEV_USES: [JevUse; 23] = [
-    ROUTING,
+pub static JEV_USES: [JevUse; 22] = [
     RECALL,
     SKILLS,
     SKILL_SUGGESTION,
@@ -3547,7 +3425,7 @@ impl JevUse {
     }
 }
 
-/// Explicit registrations for wire and routing fixtures. Tests choose
+/// Explicit registrations for fixtures. Tests choose
 /// their event modes in the same personal document that the readers use.
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures {
@@ -3616,133 +3494,6 @@ pub fn jev_use(id: &str) -> Option<&'static JevUse> {
     JEV_USES.iter().find(|row| row.id == id)
 }
 
-/// ---- the gate in front of the routing seat --------------------------------
-///
-/// The key under [`SMART_SETTINGS_KEY`] that decides how a spawn's difficulty
-/// is classified — and whether the routing seat is asked anything at all.
-///
-/// Until t-6346 only the probing word reached the seat: the decision shadow
-/// was fired only from inside the chat probe's road, which a spawn took only
-/// under [`ClassifierMode::Probed`] — so `smart.decisionShadow` could say `on` while
-/// nothing was ever asked (0 of 25 rows applied, t-4727). Now the seat is
-/// asked under every word but `off` ([`ClassifierMode::reaches`]); the probe
-/// still waits on the probing word, and where the seat acts it is called only
-/// for an answer that abstains.
-///
-/// It lives here rather than beside zo's own `RouteAutoClassifierMode` for the
-/// reason this module exists: two programs now read it — zo to route, and the
-/// window to put it on the card beside the seat it gates — and a word spelled
-/// twice is a word that forks.
-pub const CLASSIFIER_SETTING: &str = "autoClassifier";
-
-/// How a spawn's difficulty is classified.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClassifierMode {
-    /// Nothing is asked about a task: neither the fast-model probe nor the
-    /// routing seat (zo's `smart_router/turn.rs` gate and `spawn_is_read`).
-    /// Routing itself goes on from the keyword tables — zo's audit note for
-    /// this word is `off-provider-free-deterministic-active`; only
-    /// `smart.enabled: false` stops it.
-    Off,
-    /// The keyword tables; the fast model is not asked. The routing seat still
-    /// is, wherever its own mode asks (t-6346).
-    Deterministic,
-    /// The keyword tables, plus the lane and shape markers a person wrote into
-    /// the task text. The fast model is not asked — it is a statement about
-    /// whose words to trust — and the routing seat is asked as under
-    /// [`Self::Deterministic`].
-    Assisted,
-    /// The keyword tables, plus one bounded probe (~200 output tokens) of the
-    /// fast model of the provider the session is on, fused on top of them —
-    /// refining, never replacing. The only word under which the chat probe is
-    /// called; the routing seat is asked as under [`Self::Deterministic`].
-    Probed,
-}
-
-impl ClassifierMode {
-    /// Every mode, in the order the setting offers them.
-    pub const ALL: [Self; 4] = [Self::Off, Self::Deterministic, Self::Assisted, Self::Probed];
-
-    /// The word a settings file holds.
-    #[must_use]
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Deterministic => "deterministic",
-            Self::Assisted => "assisted",
-            Self::Probed => "probed",
-        }
-    }
-
-    /// Whether anything is asked about a task under this word — the probe or
-    /// the routing seat. Under `off` the keyword tables still route.
-    #[must_use]
-    pub const fn runs(self) -> bool {
-        !matches!(self, Self::Off)
-    }
-
-    /// Whether markers a person wrote into the task text are read as evidence
-    /// (`smart_router/evidence.rs`, deliberately this mode only).
-    #[must_use]
-    pub const fn markers(self) -> bool {
-        matches!(self, Self::Assisted)
-    }
-
-    /// Whether the chat probe is called.
-    #[must_use]
-    pub const fn probes(self) -> bool {
-        matches!(self, Self::Probed)
-    }
-
-    /// Whether the routing seat can be asked under this word: wherever
-    /// automatic routing runs (t-6346) — `off` routes nothing, so nothing is
-    /// judged for it.
-    #[must_use]
-    pub const fn reaches(self) -> bool {
-        self.runs()
-    }
-
-    /// The mode `value` names, read as zo routes on it: one of the four words
-    /// once trimmed, letter for letter
-    /// (`RouteAutoClassifierMode::from_settings_word`). `"Probed"` is not a
-    /// word zo routes on, so it is not one here either — read in any case, the
-    /// card named a probing mode while zo asked no model.
-    ///
-    /// An ABSENT value is [`Self::Probed`] and an unreadable one is
-    /// [`Self::Deterministic`] — zo's own split (`smart_router/settings.rs`:
-    /// "only its absence means probed", over
-    /// `RouteAutoClassifierMode::from_settings_value`, whose unknown-word
-    /// answer is deterministic). The two differ on purpose: nobody has chosen
-    /// yet, versus somebody wrote something this reader could not honour.
-    /// zo's `tools` holds the two readers to one table of values.
-    #[must_use]
-    pub fn of(value: Option<&Value>) -> Self {
-        let Some(value) = value else {
-            return Self::Probed;
-        };
-        value
-            .as_str()
-            .map(str::trim)
-            .and_then(Self::offered)
-            .unwrap_or(Self::Deterministic)
-    }
-
-    /// This setting's mode in a settings document (`smart.autoClassifier`).
-    #[must_use]
-    pub fn in_settings(root: &Value) -> Self {
-        Self::of(
-            root.get(SMART_SETTINGS_KEY)
-                .and_then(|smart| smart.get(CLASSIFIER_SETTING)),
-        )
-    }
-
-    /// The mode a writer was handed, spelled exactly as the setting offers it.
-    #[must_use]
-    pub fn offered(word: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|mode| mode.key() == word)
-    }
-}
-
 /// A brief's shape: its head, cut to `cap`, and the length of the whole of
 /// it.
 ///
@@ -3769,10 +3520,10 @@ pub fn fingerprint_of(words: &str) -> String {
 const FINGERPRINT_BYTES: usize = 8;
 
 /// FNV-1a over both text fields with a length-prefixed separator, so
-/// (`"ab"`, `"c"`) and (`"a"`, `"bc"`) cannot collide by concatenation. The
-/// decision shadow's rows and the label evaluation join on this same key, and
-/// the tool guards name a call by it — its turn and its id — in zo and in the
-/// window alike (t-10916).
+/// (`"ab"`, `"c"`) and (`"a"`, `"bc"`) cannot collide by concatenation. Rows
+/// and the labels that grade them join on this key, and the tool guards name
+/// a call by it — its turn and its id — in zo and in the window alike
+/// (t-10916).
 #[must_use]
 pub fn task_fingerprint(description: &str, prompt: &str) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -3830,25 +3581,6 @@ fn hex_of(bytes: &[u8]) -> String {
 #[must_use]
 pub fn rubric_fingerprint(words: impl FnOnce() -> String) -> String {
     fingerprint_of(&words())
-}
-
-/// Hangul's share of a text's letters, per thousand — the language column a
-/// seat's rows carry so its agreement can be read apart by language (the
-/// vendor's models page: CJK scripts "are handled but not equally well";
-/// t-6324 §6-1). Counted by code on the words a request carries, which are
-/// never kept. `None` for a text with no letters at all.
-#[must_use]
-pub fn hangul_share_permille(text: &str) -> Option<u16> {
-    let (letters, hangul) = text.chars().filter(|glyph| glyph.is_alphabetic()).fold(
-        (0_u64, 0_u64),
-        |(letters, hangul), glyph| {
-            (
-                letters + 1,
-                hangul + u64::from(crate::second_brain_related::is_hangul(glyph)),
-            )
-        },
-    );
-    (letters > 0).then(|| u16::try_from(hangul * 1_000 / letters).unwrap_or(1_000))
 }
 
 #[cfg(test)]

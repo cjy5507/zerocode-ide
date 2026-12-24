@@ -198,8 +198,7 @@ pub(crate) use typesafe::tidy_decision_store_at_start;
 pub(crate) use typesafe::{
     builtin_decision_definition, jev_day, jev_review, jev_review_outcome, jev_summary,
     refresh_summon_lineup, remove_typesafe_key, save_typesafe_key, set_jev_enabled,
-    set_jev_review_enabled, set_route_classifier, set_summon_profile, typesafe_settings,
-    update_builtin_decision,
+    set_jev_review_enabled, set_summon_profile, typesafe_settings, update_builtin_decision,
 };
 pub(crate) use typesafe::{
     check_custom_decision, delete_custom_decision, list_custom_decisions, save_custom_decision,

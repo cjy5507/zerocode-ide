@@ -212,15 +212,6 @@ fn load_builtin_definition(
     typesafe_settings::companion_definition(id, &body).ok_or_else(unavailable)
 }
 
-/// Move the routing classifier — the gate in front of the routing seat. Its
-/// own door, because it is zo's routing setting rather than a row of the use
-/// table, and its words are the classifier's own.
-#[tauri::command(async)]
-pub(crate) fn set_route_classifier(mode: String) -> Result<TypeSafeSettings, RouterRefusal> {
-    typesafe_settings::set_classifier(&settings_path()?, &mode)?;
-    settings_now()
-}
-
 /// Write one agent's worker model at one difficulty — a field left empty
 /// follows the lineup, both empty clear the row — checked against the
 /// lineup this window holds; the answer's row is what the next summons runs.
@@ -459,9 +450,9 @@ pub(crate) async fn jev_summary(
     let sessions = state
         .local_data_root()
         .join(crate::computer_use::evidence::SESSIONS_DIR);
-    // The project whose ledgers are counted: zo's routing and recall seats
-    // append under the project's own state directory, so the card asks about
-    // the checkout the person is looking at, not the window's cwd.
+    // The project whose ledgers are counted: zo's own seats append under the
+    // project's state directory, so the card asks about the checkout the
+    // person is looking at, not the window's cwd.
     let workspace = state.active_root();
     // The folders the window knows: a checkout whose zo state only its
     // panes' rows filled has no zo session naming it (t-11349).

@@ -77,7 +77,7 @@ impl RouteTaskRisk {
         [Self::Low, Self::Medium, Self::High, Self::Critical, Self::Unknown];
 
     /// The lowercase label a route-outcome record persists in `risk`, and the
-    /// token the routing rubric offers.
+    /// token a typed judgment is offered.
     #[must_use]
     pub const fn as_label(self) -> &'static str {
         match self {
@@ -87,12 +87,6 @@ impl RouteTaskRisk {
             Self::Critical => "critical",
             Self::Unknown => "unknown",
         }
-    }
-
-    /// Parse a lowercase label; `None` for an unknown string.
-    #[must_use]
-    pub fn from_label(label: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|risk| risk.as_label() == label)
     }
 }
 
@@ -159,27 +153,6 @@ pub enum RouteDiversityNeed { None, Helpful, Required }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteConfidence { High, Medium, Low }
 
-impl RouteConfidence {
-    /// Every confidence, ascending — the one place the set is listed.
-    pub const ALL: [RouteConfidence; 3] = [Self::Low, Self::Medium, Self::High];
-
-    /// The lowercase label the routing probe states its confidence in.
-    #[must_use]
-    pub const fn as_label(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        }
-    }
-
-    /// Parse a lowercase label; `None` for an unknown string.
-    #[must_use]
-    pub fn from_label(label: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|confidence| confidence.as_label() == label)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteSignalSource {
     SubagentType,
@@ -188,89 +161,6 @@ pub enum RouteSignalSource {
     ToolSchema,
     WorkflowContext,
     UserDirective,
-    /// A model-verbalized difficulty/risk self-assessment from the routing
-    /// probe (`smart.autoClassifier: "probed"`): the only signal source that
-    /// comes from a live model read of the task rather than static text
-    /// matching. Bounded on purpose — fusion clamps its complexity influence
-    /// to ±1 band around the deterministic classifier (see
-    /// `fuse_probe_assessment`), so a hallucinated probe can never swing a
-    /// trivial task to the Deep tier or vice versa.
-    SelfAssessment,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RouteAutoClassifierMode {
-    Off,
-    #[default]
-    Deterministic,
-    Assisted,
-    /// Deterministic classification plus a single bounded Fast-tier model
-    /// probe (~200 output tokens) whose verbalized `{complexity, risk,
-    /// confidence}` self-assessment is fused on top of the keyword verdict.
-    /// The deterministic classifier always runs first and remains the
-    /// fallback whenever the probe fails, times out, or returns malformed
-    /// JSON — this mode can only refine, never replace, the provider-free
-    /// path.
-    Probed,
-}
-
-impl RouteAutoClassifierMode {
-    /// What a `smart` object that does not say `autoClassifier` runs as: the
-    /// settings reader's answer for an absent key (`tools` `smart_router`),
-    /// which spells it out for the window's card to read, and a test holds
-    /// the two together.
-    pub const UNSAID: Self = Self::Probed;
-
-    #[must_use]
-    pub fn from_settings_value(value: Option<&serde_json::Value>) -> Self {
-        Self::from_settings_word(value.and_then(serde_json::Value::as_str))
-    }
-
-    /// The mode a settings document's word names. Anything that is not one
-    /// of the words — no string at all, another case, a word nobody knows —
-    /// is `Deterministic`.
-    #[must_use]
-    pub fn from_settings_word(word: Option<&str>) -> Self {
-        // Compared word by word as written: the window's card is held to
-        // these comparisons (`zerocode-core` `jev::tests`).
-        let Some(value) = word.map(str::trim) else {
-            return Self::Deterministic;
-        };
-        if value == "off" {
-            Self::Off
-        } else if value == "assisted" {
-            Self::Assisted
-        } else if value == "probed" {
-            Self::Probed
-        } else {
-            Self::Deterministic
-        }
-    }
-
-    /// How much a session under this mode asks outside itself, for telling
-    /// whether one document's word asks more than another's. `Off` asks
-    /// nobody. `Deterministic` and `Assisted` ask no model about a task (a
-    /// Jev seat the person switched on may still be asked). `Probed` asks
-    /// the fast model as well.
-    #[must_use]
-    pub const fn asks(self) -> u8 {
-        match self {
-            Self::Off => 0,
-            Self::Deterministic | Self::Assisted => 1,
-            Self::Probed => 2,
-        }
-    }
-
-    #[must_use]
-    pub fn audit_note(self) -> &'static str {
-        match self {
-            Self::Off => "smart-auto-classifier:off-provider-free-deterministic-active",
-            Self::Deterministic => "smart-auto-classifier:deterministic-provider-free",
-            Self::Assisted => "smart-auto-classifier:assisted-provider-free-deterministic",
-            Self::Probed => "smart-auto-classifier:probed-model-fused-deterministic-floor",
-        }
-    }
-
 }
 
 /// `smart.policy` — the execution-contract flavor Smart routing runs under.

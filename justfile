@@ -98,13 +98,11 @@ tools-test:
     t tools/computer-bench/long-form/test_long_form.py; \
     t tools/game-state-probe/test_summarize.py; \
     macos beside "builds the game-state probe with swiftc and the helper's Core sources" tools/game-state-probe/test_probe.py; \
-    t tools/tests/test_decision_shadow_summary.py; \
     t tools/tests/test_summon_replay_seed.py; \
     t tools/tests/test_summon_difficulty_replay_seed.py; \
     t tools/tests/test_agent_tool_replay_seed.py; \
     t tools/tests/test_notify_replay_seed.py; \
     t tools/tests/test_branching_replay_seed.py; \
-    t tools/tests/test_routing_replay_seed.py; \
     t tools/tests/test_label_audit_seed.py; \
     t tools/tests/test_jev_seat_replay.py; \
     t tools/tests/test_jev_answered.py; \

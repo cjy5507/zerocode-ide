@@ -197,9 +197,8 @@ pub(crate) fn is_cjk(ch: char) -> bool {
 }
 
 /// Whether a character is Hangul — a syllable, a Jamo, or a compatibility
-/// Jamo. One table for the tokenizer above and the Jev rows' language
-/// column (`crate::jev::hangul_share_permille`).
-pub(crate) fn is_hangul(ch: char) -> bool {
+/// Jamo.
+fn is_hangul(ch: char) -> bool {
     matches!(u32::from(ch),
         0xAC00..=0xD7A3      // Hangul syllables
         | 0x1100..=0x11FF    // Hangul Jamo

@@ -837,7 +837,6 @@ fn route_outcome_record(
     .with_complexity(manifest.route_complexity.clone())
     .with_risk(manifest.route_risk.clone())
     .with_route_source(manifest.route_source.clone())
-    .with_probe_confidence(manifest.route_probe_confidence.clone())
     .with_effort_level(effort_level_label(route_effort))
     .with_duration_ms(run_duration_ms(manifest))
     .with_attempt(&attempt.agent_id, attempt.run_generation)
@@ -1938,7 +1937,6 @@ mod tests {
 
     fn empty_result_manifest(dir: &std::path::Path, id: &str) -> AgentOutput {
         let manifest = AgentOutput {
-            route_probe_confidence: None,
             agent_id: id.to_string(),
             parent_session_id: None,
             tool_call_id: None,
@@ -3038,7 +3036,6 @@ mod tests {
 
     fn verdict_test_manifest(id: &str, subagent_type: &str) -> AgentOutput {
         AgentOutput {
-            route_probe_confidence: None,
             agent_id: id.to_string(),
             parent_session_id: None,
             tool_call_id: None,

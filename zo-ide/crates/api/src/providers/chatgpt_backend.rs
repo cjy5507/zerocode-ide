@@ -2188,9 +2188,7 @@ impl ChatGptBackendClient {
     /// one-shot endpoint would have returned.
     ///
     /// Before this, every `send_message` caller on a ChatGPT-subscription model
-    /// failed 100% of the time. The routing probe was the load-bearing one: it
-    /// fails open, so `/smart classifier probed` looked enabled while never
-    /// once producing an assessment.
+    /// failed 100% of the time, and silently where the caller fails open.
     pub async fn send_message(
         &self,
         request: &MessageRequest,
@@ -2366,8 +2364,7 @@ fn image_generation_failure(event: &Value) -> ApiError {
 ///    false`, and its terminal frame carries `"output": []` — the answer exists
 ///    only in the `response.output_text.delta` events. Returning the terminal
 ///    frame verbatim therefore yields a well-formed response whose content is
-///    empty, which is exactly what made the routing probe parse every reply as
-///    malformed and fall back, silently, on every single call.
+///    empty, which a caller reads as a malformed reply.
 ///
 /// A terminal frame that *does* carry `output` is left untouched, so this only
 /// fills a gap and never overwrites a real payload. Non-JSON frames,

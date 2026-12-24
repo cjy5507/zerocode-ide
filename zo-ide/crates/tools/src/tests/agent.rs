@@ -738,7 +738,6 @@ fn agent_input_cwd_threads_into_job() {
 
     execute_agent_with_spawn(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -821,7 +820,6 @@ fn agent_hook_config_threads_into_job() {
 
     execute_agent_with_spawn_and_parent_model_and_hooks(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -895,7 +893,6 @@ fn agent_manifest_records_requested_and_resolved_model_separately() {
 
     let output = execute_agent_with_spawn_and_parent_model_and_hooks(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -994,7 +991,6 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
 
     let completed = execute_agent_with_spawn(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -1061,7 +1057,6 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
 
     let failed = execute_agent_with_spawn(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -1137,7 +1132,6 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
 
     let spawn_error = execute_agent_with_spawn(
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -1500,7 +1494,6 @@ fn a_spawn_writes_into_the_sessions_registry_root_not_the_process_store() {
         let captured_for_spawn = Arc::clone(&captured);
         let manifest = execute_agent_with_spawn(
             AgentInput {
-                route_probe_confidence: None,
                 launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
                 fork_source: None,
                 allow_cross_provider: false,
@@ -1647,7 +1640,6 @@ fn fork_parent_transcript(dir: &Path) -> (PathBuf, core_types::session::Session)
 /// and a route (both to be ignored), the parent's mode, and its own call id.
 fn fork_agent_input(source: Option<crate::ForkSource>) -> AgentInput {
     AgentInput {
-        route_probe_confidence: None,
         launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
         fork_source: source,
         allow_cross_provider: false,

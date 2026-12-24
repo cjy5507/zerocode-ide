@@ -682,7 +682,7 @@ fn clean() -> Evidence<'static> {
         labels: Some(Labels {
             compared: 40,
             judgment_right: 34,
-            probe_right: 31,
+            current_right: 31,
         }),
         fallbacks_in_a_row: 0,
         negatives_wanted: crate::jev::NEGATIVES_WANTED,
@@ -763,7 +763,7 @@ fn a_thin_window_holds_but_never_takes_back_a_seat_that_already_earned_its_place
 fn the_window_is_as_wide_as_its_floor_needs_so_a_perfect_one_can_clear_it() {
     // The share is read as a bound, and twenty of twenty bound at 0.839: a
     // window of the judgment's cadence could never clear a floor of 0.95, and
-    // the routing seat was held to exactly that for three days. The window
+    // one seat was held to exactly that for three days. The window
     // is sized to the floor, so a perfect window of that size rises and one
     // row short of it is named short of rows, never short of answers.
     assert!(
@@ -804,7 +804,7 @@ fn the_window_is_as_wide_as_its_floor_needs_so_a_perfect_one_can_clear_it() {
 
 #[test]
 fn a_door_refusal_is_not_a_row_the_seat_was_asked() {
-    // Three rows of a missing key beside 25 answers held the routing seat at
+    // Three rows of a missing key beside 25 answers held one seat at
     // a bound of 0.728 (2026-09-20). The door's refusals sit in `rows` for the
     // screen and outside the population the line is read over.
     let mut refused = window(wanted() + 3, wanted(), Some(10));
@@ -867,15 +867,14 @@ fn a_seat_falls_on_the_line_it_breaks_and_the_first_one_is_the_one_named() {
 #[test]
 fn with_no_labels_a_seat_rises_on_its_route_change_budget_and_holds_under_it() {
     // Nobody labelled anything, and nobody has to: a clean window whose
-    // judgment names what the probe names four times in five rises.
+    // marks agree with the judgment four times in five rises.
     let unlabelled = Evidence {
         labels: None,
         ..clean()
     };
     assert_eq!(judge(Stand::Recording, &unlabelled), Verdict::Rise);
-    // Too few rows where both readers answered say nothing yet — the probe
-    // times out on a third of them (11 of 28 on this machine) — and a seat
-    // already acting is not taken back on a thin comparison.
+    // Too few comparisons say nothing yet, and a seat already acting is not
+    // taken back on a thin comparison.
     let thin = Evidence {
         labels: None,
         agreement: Agreement {
@@ -893,8 +892,8 @@ fn with_no_labels_a_seat_rises_on_its_route_change_budget_and_holds_under_it() {
         })
     );
     assert_eq!(judge(Stand::Applying, &thin), Verdict::Keep);
-    // Half the axes: the seat this machine has (53% over 30 axes) — a
-    // different router, not a faster probe. It holds, and an acting one falls.
+    // Half of them: a different reader, not a cheaper one. It holds, and an
+    // acting one falls.
     let half = Evidence {
         labels: None,
         agreement: Agreement {
@@ -946,13 +945,13 @@ fn a_persons_labels_outrank_agreement_and_thin_ones_fall_through_to_it() {
     assert_eq!(
         judge(Stand::Recording, &disagreeing_but_right),
         Verdict::Rise,
-        "labels said it is righter than the probe it disagrees with"
+        "labels said it is righter than the reader it disagrees with"
     );
     let thin_labels = Evidence {
         labels: Some(Labels {
             compared: JUDGED_EVERY_ROWS - 1,
             judgment_right: 19,
-            probe_right: 0,
+            current_right: 0,
         }),
         agreement: Agreement {
             compared: 30,
@@ -972,7 +971,7 @@ fn a_persons_labels_outrank_agreement_and_thin_ones_fall_through_to_it() {
         labels: Some(Labels {
             compared: 40,
             judgment_right: 30,
-            probe_right: 31,
+            current_right: 31,
         }),
         ..clean()
     };
@@ -980,14 +979,14 @@ fn a_persons_labels_outrank_agreement_and_thin_ones_fall_through_to_it() {
         judge(Stand::Recording, &worse),
         Verdict::Hold(Line::Labels {
             judgment_right: 30,
-            probe_right: 31
+            current_right: 31
         })
     );
     let tied = Evidence {
         labels: Some(Labels {
             compared: 40,
             judgment_right: 31,
-            probe_right: 31,
+            current_right: 31,
         }),
         ..clean()
     };
@@ -1001,7 +1000,7 @@ fn a_persons_labels_outrank_agreement_and_thin_ones_fall_through_to_it() {
 #[test]
 fn a_seat_that_never_had_labels_keeps_acting_but_a_worse_one_falls() {
     // Labels going missing is not the seat getting worse: it is judged on its
-    // agreement instead. Labels saying the probe is righter is.
+    // agreement instead. Labels saying the other reader is righter is.
     assert_eq!(
         judge(
             Stand::Applying,
@@ -1016,7 +1015,7 @@ fn a_seat_that_never_had_labels_keeps_acting_but_a_worse_one_falls() {
         labels: Some(Labels {
             compared: 40,
             judgment_right: 10,
-            probe_right: 31,
+            current_right: 31,
         }),
         ..clean()
     };
@@ -1024,7 +1023,7 @@ fn a_seat_that_never_had_labels_keeps_acting_but_a_worse_one_falls() {
         judge(Stand::Applying, &worse),
         Verdict::Fall(Line::Labels {
             judgment_right: 10,
-            probe_right: 31
+            current_right: 31
         })
     );
 }
@@ -1232,7 +1231,7 @@ fn every_line_names_itself_with_a_word_that_carries_nothing_of_the_ask() {
         },
         Line::Labels {
             judgment_right: 1,
-            probe_right: 2,
+            current_right: 2,
         },
         Line::Fallbacks { in_a_row: 3 },
     ];
@@ -1284,24 +1283,6 @@ fn a_verdict_and_its_row_call_a_rise_and_a_fall_the_same_thing() {
     // standing at, so the two cannot come to say different things about the
     // same seat.
     assert!(SEAT_RECORDING.ends_with(Stand::Recording.token()));
-}
-
-#[test]
-fn the_labels_file_is_named_in_the_settings_or_nowhere() {
-    use serde_json::json;
-    assert_eq!(labels_path_in(&json!({})), None);
-    assert_eq!(labels_path_in(&json!({"smart": {}})), None);
-    assert_eq!(labels_path_in(&json!({"smart": {"jev": {}}})), None);
-    assert_eq!(
-        labels_path_in(&json!({"smart": {"jev": {"labels": "  "}}})),
-        None,
-        "blank is unnamed"
-    );
-    assert_eq!(
-        labels_path_in(&json!({"smart": {"jev": {"labels": " /a/labels.jsonl "}}})),
-        Some("/a/labels.jsonl"),
-        "a path is read without the spaces around it"
-    );
 }
 
 #[test]
@@ -2485,42 +2466,6 @@ fn a_label_of_a_name_two_requests_carry_grades_neither() {
     );
 }
 
-/// A turn is the one name several requests carry by design (t-6877 round
-/// 3, astra R1b): the routing seat's label names a turn's attempt, and
-/// every judgment the turn asked — its own, the agents it spawned — carries
-/// it. The label grades the turn while its rows could hand it nothing
-/// different — one rubric, one answering version, one side of the series'
-/// start — and nothing when they could.
-#[test]
-fn a_turns_label_grades_the_turn_its_several_requests_are() {
-    use serde_json::json;
-    let seat = &crate::jev::ROUTING;
-    let asked = |at: u64, model: &str| {
-        json!({"at": at, "outcome": "answered", "requests": 1, "elapsedMs": 1, "attempt": "s@1",
-               "rubricVersion": seat.rubric_version, "model": model})
-    };
-    let label = json!({"at": 30, "labelSource": "executed", "label": "s@1", "attempt": "s@1", "agreed": true});
-    let graded = |rows: &[Value]| {
-        on_the_newest_version(seat, rows)
-            .marks
-            .iter()
-            .any(|row| LABEL.read(row).is_some())
-    };
-    assert!(
-        graded(&[
-            asked(10, "M"),
-            asked(11, "M"),
-            asked(12, "M"),
-            label.clone()
-        ]),
-        "one turn of three judgments, one comparison"
-    );
-    assert!(
-        !graded(&[asked(10, "M"), asked(11, "N"), label]),
-        "a turn two versions answered hands its label two versions: it grades neither"
-    );
-}
-
 /// The text reader and the row reader agree on what fences a series
 /// (t-6877 round 2, astra R2): a request of newer words fences the seat
 /// behind it, and nothing else does — not a label spelling a newer version,
@@ -3480,7 +3425,7 @@ fn risen_reads_only_a_rise_the_judge_recorded_under_the_words_asked_now() {
         "rubricVersion": seat.rubric_version + 1});
     assert!(!risen(seat, &[rose(seat), newer]), "behind a newer series");
 
-    let recording_seat = &crate::jev::ROUTING;
+    let recording_seat = &crate::jev::ZO_STEP_EFFORT;
     assert_eq!(recording_seat.auto_starts, Stand::Recording);
     for rows in [Vec::new(), vec![rose(recording_seat)]] {
         assert_eq!(
@@ -3674,7 +3619,7 @@ fn person_rows_in_the_ledger_reach_the_labels_line() {
         verdict,
         Verdict::Hold(Line::Labels {
             judgment_right: 0,
-            probe_right: JUDGED_EVERY_ROWS,
+            current_right: JUDGED_EVERY_ROWS,
         }),
         "{verdict:?}"
     );
@@ -3707,7 +3652,7 @@ fn the_labels_line_counts_requests_not_their_parts() {
         Some(Labels {
             compared: 7,
             judgment_right: 0,
-            probe_right: 21,
+            current_right: 21,
         })
     );
 }
@@ -3746,7 +3691,7 @@ fn a_withdrawn_person_label_stops_counting_and_another_versions_never_counts() {
         Some(Labels {
             compared: requests,
             judgment_right: 0,
-            probe_right: requests,
+            current_right: requests,
         }),
         "version b's rows count nothing for version a"
     );
@@ -3760,7 +3705,7 @@ fn a_withdrawn_person_label_stops_counting_and_another_versions_never_counts() {
         Some(Labels {
             compared: requests - 1,
             judgment_right: 0,
-            probe_right: requests - 1,
+            current_right: requests - 1,
         }),
         "the withdrawn label no longer counts"
     );
@@ -3800,7 +3745,7 @@ fn a_person_row_of_another_rubric_does_not_count_on_the_labels_line() {
     };
     let held = Verdict::Hold(Line::Labels {
         judgment_right: 0,
-        probe_right: JUDGED_EVERY_ROWS,
+        current_right: JUDGED_EVERY_ROWS,
     });
     assert_eq!(verdict_beside(None), held, "a row naming no rubric counts");
     assert_eq!(

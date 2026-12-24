@@ -1669,7 +1669,6 @@ mod tests {
     #[test]
     fn workflow_smart_resolver_does_not_override_explicit_model() {
         let mut input = AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -1771,7 +1770,6 @@ mod tests {
         api::refresh_custom_providers_from_env();
 
         let mut input = AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,

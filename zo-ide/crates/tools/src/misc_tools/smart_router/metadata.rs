@@ -92,40 +92,10 @@ pub(super) fn classify_task_metadata(input: &TaskMetadataInput<'_>, fallback_rol
     }
 }
 
-/// Fuse a routing-probe self-assessment over the deterministic verdict
-/// (`smart.autoClassifier: "probed"`). The bounded arithmetic lives in
-/// `runtime::fuse_probe_assessment` (±1 complexity band, risk only rises);
-/// this layer records the probe as a first-class [`RouteSignal`] so an
-/// agreeing probe legitimately raises route confidence, and recomputes the
-/// scored confidence over the fused complexity.
-pub(super) fn apply_probe_to_metadata(
-    metadata: &mut TaskRouteMetadata,
-    probe: runtime::ProbeAssessment,
-) -> bool {
-    if matches!(probe.confidence, RouteConfidence::Low) {
-        return false;
-    }
-    let fusion = runtime::fuse_probe_assessment(metadata.complexity, metadata.risk, &probe);
-    metadata.signals.push(RouteSignal::new(
-        RouteSignalSource::SelfAssessment,
-        "probe",
-        format!(
-            "{:?}·{:?}·{:?}",
-            probe.complexity, probe.risk, probe.confidence
-        )
-        .to_ascii_lowercase(),
-        70,
-    ));
-    metadata.complexity = fusion.complexity;
-    metadata.risk = fusion.risk;
-    metadata.confidence = confidence_from_signals(metadata.complexity, &metadata.signals);
-    true
-}
-
 /// Apply the learned complexity calibration (one-band floor promotion for a
-/// failing (role, complexity) class) at the same altitude as probe fusion:
-/// the scored confidence is recomputed over the promoted complexity, so
-/// every downstream consumer sees a confidence that matches the final band.
+/// failing (role, complexity) class): the scored confidence is recomputed over
+/// the promoted complexity, so every downstream consumer sees a confidence
+/// that matches the final band.
 /// Returns whether a promotion happened (for the audit note).
 pub(super) fn apply_calibration_to_metadata(
     metadata: &mut TaskRouteMetadata,

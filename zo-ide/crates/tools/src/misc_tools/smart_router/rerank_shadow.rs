@@ -11,15 +11,13 @@
 //! all belong to `runtime::memory::rerank`. This file owns only what running it
 //! needs: the seat beside recall ([`RerankShadow`]), the
 //! setting that says which road a recall takes, the call, the memo, and the
-//! ledger row — the same shape as the routing shadow next door
-//! (`decision_shadow.rs`), so a reader of one can read the other.
+//! ledger row.
 //!
 //! Putting a recall's notes to the judgment sends the vault's own summaries off
-//! the machine. That is a different thing to consent to than the routing
-//! shadow's task text, so it has its own switch, `smart.rerankShadow`, and is
-//! off unless a person writes one of its other words. Each request then goes
-//! through the Jev door (`jev_gate`), as the routing shadow's do: consent,
-//! budget, withheld lines and caps.
+//! the machine, so it has its own switch, `smart.rerankShadow`, and is off
+//! unless a person writes one of its other words. Each request then goes
+//! through the Jev door (`jev_gate`), as every seat's does: consent, budget,
+//! withheld lines and caps.
 //!
 //! # Nothing gets worse for asking
 //!
@@ -217,9 +215,7 @@ impl Judged {
 }
 
 impl RerankShadowRow {
-    /// What this row's call cost, as the client counted it — the same account
-    /// the routing row keeps (`decision_shadow::DecisionShadowRow::spent`),
-    /// so a reader of one ledger can read the other.
+    /// What this row's call cost, as the client counted it.
     fn spent(&mut self, call: &SystemOneCall, withheld: u32) {
         self.elapsed_ms = jev_gate::millis(call.elapsed);
         self.retries = call.retries;
@@ -433,8 +429,7 @@ pub(super) fn judge_ledger(ledger: &Path, now_ms: i64) -> Option<zerocode_core::
 }
 
 /// The judge, off the turn: it reads the whole ledger — 4.5 ms on this
-/// machine's 1,005-row, 1.4 MB recall ledger (measured 2026-09-22,
-/// `measure_what_a_label_and_a_judge_cost_on_this_machines_ledgers`) — and
+/// machine's 1,005-row, 1.4 MB recall ledger (measured 2026-09-22) — and
 /// the road that asks for it is either holding the turn's recall thread or
 /// ending the turn, neither of which should pay a file parse for a verdict
 /// the NEXT recall reads. The record-only road judges inline, because it is

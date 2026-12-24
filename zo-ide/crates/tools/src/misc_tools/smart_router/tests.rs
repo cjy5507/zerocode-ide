@@ -7,8 +7,7 @@
     use serde_json::json;
     use crate::misc_tools::{AgentInput, SpawnMultiAgentInput};
     use runtime::{
-        RouteAutoClassifierMode, RouteConfidence, RouteContextNeed, RouteOutputNeed, RouteRole,
-        RouteShapeKind, RouteSignalSource, RouteTaskComplexity, RouteTaskKind, RouteTaskRisk,
+        RouteConfidence, RouteContextNeed, RouteOutputNeed, RouteRole, RouteShapeKind, RouteSignalSource, RouteTaskComplexity, RouteTaskKind, RouteTaskRisk,
         RouteToolNeed, RouteVerificationNeed,
     };
     use serde_json::Value;
@@ -21,9 +20,7 @@
         smart_parent_model_for_agent,
     };
     use super::infer::{infer_route_role, task_has_write_intent};
-    use super::metadata::{
-        apply_probe_to_metadata, classify_task_metadata, TaskMetadataInput,
-    };
+    use super::metadata::{classify_task_metadata, TaskMetadataInput};
     use super::planner::plan_agent_needs;
     use super::settings::read_smart_runtime_settings;
     use super::shape::{
@@ -96,9 +93,8 @@
 
     /// The router runs under the settings as the loader merges them, and the
     /// loader lets a repository's `.zo/settings.json` narrow what is asked,
-    /// never widen it: a person who said `deterministic` is not probed
-    /// because the repository they opened says `probed` (measured on
-    /// v1.1.150), nor routed because it says `enabled`.
+    /// never widen it: a person who switched the router off is not routed
+    /// because the repository they opened says `enabled`.
     #[test]
     fn the_router_does_not_ask_more_because_a_repository_said_so() {
         let config_home = temp_config_home("repository-asks-more");
@@ -113,96 +109,20 @@
             })
         };
 
-        write_settings(&config_home, &json!({ "smart": { "autoClassifier": "deterministic", "enabled": false } }));
-        repository_says(json!({ "smart": { "autoClassifier": "probed", "enabled": true } }));
-        assert_eq!(read().auto_classifier, RouteAutoClassifierMode::Deterministic);
+        write_settings(&config_home, &json!({ "smart": { "enabled": false } }));
+        repository_says(json!({ "smart": { "enabled": true } }));
         assert!(!read().enabled);
         // No object: merged whole it would leave the person's `smart` unsaid,
-        // and an unsaid `autoClassifier` is `probed`.
+        // and an unsaid `enabled` is on.
         repository_says(json!({ "smart": "x" }));
-        assert_eq!(read().auto_classifier, RouteAutoClassifierMode::Deterministic);
         assert!(!read().enabled);
 
         // Asking less is the repository's to say, and so is what a person left unsaid.
         write_settings(&config_home, &json!({}));
         repository_says(json!({}));
-        assert_eq!(read().auto_classifier, RouteAutoClassifierMode::Probed, "nothing said anywhere");
-        // The loader weighs an unsaid word as the reader reads it.
-        assert_eq!(read().auto_classifier, RouteAutoClassifierMode::UNSAID);
-        repository_says(json!({ "smart": { "autoClassifier": "off", "enabled": false } }));
-        assert_eq!(read().auto_classifier, RouteAutoClassifierMode::Off);
+        assert!(read().enabled, "nothing said anywhere");
+        repository_says(json!({ "smart": { "enabled": false } }));
         assert!(!read().enabled);
-        let _ = fs::remove_dir_all(&config_home);
-        let _ = fs::remove_dir_all(&repository);
-    }
-
-    /// The window draws the classifier card from `zerocode_core::jev::ClassifierMode`
-    /// and zo routes on `RouteAutoClassifierMode`: one word read two ways is a
-    /// card that names one mode while zo runs another. `"Probed"` drew
-    /// 「키워드 + 빠른 모델 확인」 while zo routed it as `deterministic` and asked
-    /// no model. Every value a settings file can hold reads as the same mode on
-    /// both sides; what is not said at all is read through zo's own settings
-    /// reader, where only its absence means probed.
-    #[test]
-    fn the_windows_card_reads_the_classifier_word_as_zo_routes_on_it() {
-        use zerocode_core::jev::ClassifierMode;
-        let zo_word = |mode: RouteAutoClassifierMode| match mode {
-            RouteAutoClassifierMode::Off => "off",
-            RouteAutoClassifierMode::Deterministic => "deterministic",
-            RouteAutoClassifierMode::Assisted => "assisted",
-            RouteAutoClassifierMode::Probed => "probed",
-        };
-        let written = [
-            json!("off"),
-            json!("deterministic"),
-            json!("assisted"),
-            json!("probed"),
-            json!(" probed "),
-            json!("\tprobed\n"),
-            json!("Probed"),
-            json!("PROBED"),
-            json!("Off"),
-            json!(" OFF "),
-            json!("Assisted"),
-            json!("Deterministic"),
-            json!(""),
-            json!("   "),
-            json!("x"),
-            json!("probed!"),
-            json!(3),
-            json!(1.5),
-            json!(true),
-            Value::Null,
-            json!(["probed"]),
-            json!({ "mode": "probed" }),
-        ];
-        for value in &written {
-            assert_eq!(
-                ClassifierMode::of(Some(value)).key(),
-                zo_word(RouteAutoClassifierMode::from_settings_value(Some(value))),
-                "the card and zo read `autoClassifier: {value}` as different modes",
-            );
-        }
-
-        let config_home = temp_config_home("classifier-card-unsaid");
-        let repository = temp_config_home("classifier-card-unsaid-cwd");
-        fs::create_dir_all(&repository).expect("repository dir");
-        for document in [
-            json!({}),
-            json!({ "smart": {} }),
-            json!({ "smart": "x" }),
-            json!({ "smart": ["probed"] }),
-        ] {
-            write_settings(&config_home, &document);
-            let zo = with_config_home(&config_home, || {
-                super::settings::read_smart_runtime_settings_for(&repository).expect("settings")
-            });
-            assert_eq!(
-                ClassifierMode::in_settings(&document).key(),
-                zo_word(zo.auto_classifier),
-                "the card and zo read {document} as different modes",
-            );
-        }
         let _ = fs::remove_dir_all(&config_home);
         let _ = fs::remove_dir_all(&repository);
     }
@@ -563,7 +483,6 @@
 
     fn agent_input(subagent_type: Option<&str>) -> AgentInput {
         AgentInput {
-            route_probe_confidence: None,
             launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
             fork_source: None,
             allow_cross_provider: false,
@@ -612,7 +531,6 @@
             prompt: "Split parser/executor/docs into three separate lanes and use parallel worktrees.",
             workflow_member: true,
             fanout_position: Some((1, 3)),
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
         });
 
         assert_eq!(evidence.requested_shape, Some(RouteShapeKind::ParallelLanes));
@@ -646,7 +564,6 @@
             prompt: "Split parser/executor/docs into parallel lanes and edit the workflow contract.",
             workflow_member: true,
             fanout_position: Some((0, 3)),
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
         });
         let shape = select_route_shape(&shape_input_with_evidence(&metadata, &needs, &evidence));
         assert_eq!(shape.shape, RouteShapeKind::ParallelLanes);
@@ -673,7 +590,6 @@
             prompt: "Split this typo into parallel lanes but only answer the spelling fix.",
             workflow_member: false,
             fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
         });
         let trivial_shape = select_route_shape(&shape_input_with_evidence(
             &trivial_metadata,
@@ -681,38 +597,6 @@
             &trivial_evidence,
         ));
         assert_eq!(trivial_shape.shape, RouteShapeKind::Solo);
-    }
-
-
-    #[test]
-    fn assisted_classifier_adds_provider_free_lane_evidence() {
-        let deterministic = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("planner"),
-            description: "plan the work",
-            prompt: "Workstreams: parser, executor, docs.",
-            workflow_member: true,
-            fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
-        });
-        assert_eq!(deterministic.requested_shape, None);
-        assert_eq!(deterministic.independent_lanes, 0);
-
-        let assisted = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("planner"),
-            description: "plan the work",
-            prompt: "Workstreams: parser, executor, docs.",
-            workflow_member: true,
-            fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Assisted,
-        });
-        assert_eq!(assisted.requested_shape, Some(RouteShapeKind::ParallelLanes));
-        assert_eq!(assisted.independent_lanes, 3);
-        assert!(assisted
-            .audit_notes
-            .iter()
-            .any(|note| note == "smart-assisted-classifier:provider-free-deterministic"));
     }
 
     /// The requested shape of a task, read the way the router reads it.
@@ -724,7 +608,6 @@
             prompt: "",
             workflow_member: false,
             fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
         })
         .requested_shape
     }
@@ -812,7 +695,6 @@
             prompt: "The person wrote: 「병렬로 분석해」. Own the parser only; two lanes run beside you.",
             workflow_member: false,
             fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
         });
         assert_eq!(
             quoted.requested_shape, None,
@@ -832,7 +714,6 @@
             prompt: "Own the parser only.",
             workflow_member: false,
             fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Deterministic,
         });
         assert_eq!(labelled.requested_shape, Some(RouteShapeKind::ParallelLanes));
     }
@@ -948,99 +829,30 @@
         );
     }
 
-    /// The whole-turn complexity entry point (`assess_turn_deterministic`) must
+    /// The whole-turn complexity entry point (`assess_turn`) must
     /// agree with the corpus-pinned per-agent classifier — it feeds the Smart
     /// dynamic effort band's per-turn floor, so a drift here would silently
     /// under- or over-think live turns.
     #[test]
-    fn assess_turn_deterministic_mirrors_the_per_agent_classifier() {
-        use super::super::assess_turn_deterministic;
+    fn assess_turn_mirrors_the_per_agent_classifier() {
+        use super::super::assess_turn;
         assert_eq!(
-            assess_turn_deterministic("fix the typo in the docs"),
+            assess_turn("fix the typo in the docs"),
             RouteTaskComplexity::Trivial
         );
         assert_eq!(
-            assess_turn_deterministic("이 설정값이 뭔지 알려줘"),
+            assess_turn("이 설정값이 뭔지 알려줘"),
             RouteTaskComplexity::Small
         );
         assert_eq!(
-            assess_turn_deterministic("이 함수의 버그를 수정해줘"),
+            assess_turn("이 함수의 버그를 수정해줘"),
             RouteTaskComplexity::Medium
         );
         assert_eq!(
-            assess_turn_deterministic("레포 전체를 훑어서 모든 모듈을 마이그레이션해줘"),
+            assess_turn("레포 전체를 훑어서 모든 모듈을 마이그레이션해줘"),
             RouteTaskComplexity::Large
         );
-        assert_eq!(assess_turn_deterministic("   "), RouteTaskComplexity::Unknown);
-    }
-
-    #[test]
-    fn probed_classifier_does_not_join_assisted_marker_contract() {
-        // Probed's contract is the live self-assessment probe, NOT the
-        // assisted "trust authored lane/shape markers" opt-in — a probed
-        // task's text markers must classify exactly like deterministic mode,
-        // while the probed audit note still lands for the trail.
-        let probed = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("planner"),
-            description: "plan the work",
-            prompt: "Workstreams: parser, executor, docs.",
-            workflow_member: true,
-            fanout_position: None,
-            auto_classifier: RouteAutoClassifierMode::Probed,
-        });
-        assert_eq!(probed.requested_shape, None);
-        assert_eq!(probed.independent_lanes, 0);
-        assert!(probed
-            .audit_notes
-            .iter()
-            .any(|note| note == RouteAutoClassifierMode::Probed.audit_note()));
-    }
-
-    #[test]
-    fn probe_fusion_moves_complexity_one_band_and_records_signal() {
-        // A hard-but-atypically-phrased Korean task: no complexity keyword
-        // hits, so the deterministic classifier floors at Small — the exact
-        // gap class the probe exists to close (the 91c412b0 live bug).
-        let input = TaskMetadataInput::new(None, "작업 하나 부탁해", "이 시스템 전반을 손봐줘");
-        let mut metadata = classify_task_metadata(&input, RouteRole::Default);
-        assert_eq!(metadata.complexity, RouteTaskComplexity::Small);
-
-        let consumed = apply_probe_to_metadata(
-            &mut metadata,
-            runtime::ProbeAssessment {
-                complexity: RouteTaskComplexity::Large,
-                risk: RouteTaskRisk::Medium,
-                confidence: RouteConfidence::High,
-                intent: runtime::RouteTaskIntent::Other,
-            },
-        );
-        assert!(consumed);
-        // ±1 band clamp: Small + a Large probe lands on Medium, never Large.
-        assert_eq!(metadata.complexity, RouteTaskComplexity::Medium);
-        assert_eq!(metadata.risk, RouteTaskRisk::Medium);
-        assert!(metadata
-            .signals
-            .iter()
-            .any(|signal| signal.source == RouteSignalSource::SelfAssessment));
-
-        // A low-confidence probe is discarded outright.
-        let mut untouched = classify_task_metadata(&input, RouteRole::Default);
-        let consumed = apply_probe_to_metadata(
-            &mut untouched,
-            runtime::ProbeAssessment {
-                complexity: RouteTaskComplexity::Large,
-                risk: RouteTaskRisk::Critical,
-                confidence: RouteConfidence::Low,
-                intent: runtime::RouteTaskIntent::Other,
-            },
-        );
-        assert!(!consumed);
-        assert_eq!(untouched.complexity, RouteTaskComplexity::Small);
-        assert!(untouched
-            .signals
-            .iter()
-            .all(|signal| signal.source != RouteSignalSource::SelfAssessment));
+        assert_eq!(assess_turn("   "), RouteTaskComplexity::Unknown);
     }
 
     #[test]
@@ -1355,7 +1167,7 @@
     #[test]
     fn workflow_general_purpose_implementation_records_effective_coding_role() {
         let config_home = temp_config_home("workflow-effective-coding-role");
-        write_settings(&config_home, &json!({"smart": {"enabled": true, "autoClassifier": "deterministic"}}));
+        write_settings(&config_home, &json!({"smart": {"enabled": true}}));
         with_config_home(&config_home, || {
             let mut input = agent_input(Some("general-purpose"));
             input.description = "workflow phase `implement` item 0".to_string();
@@ -1382,7 +1194,7 @@
     #[test]
     fn effective_implementation_role_controls_weak_large_signals() {
         let config_home = temp_config_home("effective-coding-complexity");
-        write_settings(&config_home, &json!({"smart": {"enabled": true, "autoClassifier": "deterministic"}}));
+        write_settings(&config_home, &json!({"smart": {"enabled": true}}));
         with_config_home(&config_home, || {
             let mut input = agent_input(Some("general-purpose"));
             input.description = "service task".to_string();
@@ -1421,8 +1233,8 @@
     /// review t-107910).
     #[test]
     fn a_spawn_routed_by_a_repositorys_pin_is_written_down_as_the_repositorys() {
-        let deterministic = json!({ "smart": { "enabled": true, "autoClassifier": "deterministic" } });
-        let mut persons_pin = deterministic.clone();
+        let routed = json!({ "smart": { "enabled": true } });
+        let mut persons_pin = routed.clone();
         persons_pin["modelRouter"] = pinned("coding", "claude-fable-5")["modelRouter"].clone();
         let source = |label: &str, persons: &Value, repository: &Value| {
             in_a_repository(label, persons, repository, |settings| {
@@ -1436,7 +1248,7 @@
             })
         };
         assert_eq!(
-            source("route-source-repository", &deterministic, &pinned("coding", "claude-fable-5")),
+            source("route-source-repository", &routed, &pinned("coding", "claude-fable-5")),
             "repository-pin"
         );
         assert_eq!(source("route-source-persons", &persons_pin, &json!({})), "pin");
@@ -1448,7 +1260,7 @@
         write_settings(
             &config_home,
             &json!({
-                "smart": {"enabled": true, "autoClassifier": "deterministic"},
+                "smart": {"enabled": true},
                 "modelRouter": {
                     "roles": {
                         "coding": {"mode": "pinned", "model": "claude-fable-5"}
@@ -1474,9 +1286,7 @@
     #[test]
     fn custom_role_name_collision_uses_task_write_intent() {
         let config_home = temp_config_home("custom-role-name-collision");
-        // This case holds the deterministic custom-role policy. A live probe
-        // may legitimately raise complexity and is tested over its own mock.
-        write_settings(&config_home, &json!({"smart": {"enabled": true, "autoClassifier": "deterministic"}}));
+        write_settings(&config_home, &json!({"smart": {"enabled": true}}));
         let definitions = config_home.join("agents");
         fs::create_dir_all(&definitions).expect("custom definitions directory");
         fs::write(
@@ -1692,78 +1502,12 @@
     }
 
     #[test]
-    fn smart_router_auto_classifier_settings_are_conservative_and_auditable() {
-        // Unset → probed: a spawn's difficulty is the model's reading of the
-        // task fused over the keyword floor (dynamic by default). An explicit
-        // choice still wins, and it stays auditable either way.
-        let default_home = temp_config_home("auto-classifier-default");
-        write_settings(&default_home, &json!({"smart": {"enabled": true}}));
-        with_config_home(&default_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.auto_classifier, RouteAutoClassifierMode::Probed);
-            assert_eq!(
-                settings.auto_classifier.audit_note(),
-                "smart-auto-classifier:probed-model-fused-deterministic-floor",
-            );
-        });
-        let _ = fs::remove_dir_all(default_home);
-        let explicit_home = temp_config_home("auto-classifier-explicit");
-        write_settings(&explicit_home, &json!({"smart": {"enabled": true, "autoClassifier": "deterministic"}}));
-        with_config_home(&explicit_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.auto_classifier, RouteAutoClassifierMode::Deterministic);
-        });
-        let _ = fs::remove_dir_all(explicit_home);
-
-        let invalid_home = temp_config_home("auto-classifier-invalid");
-        write_settings(
-            &invalid_home,
-            &json!({"smart": {"enabled": true, "autoClassifier": "surprise"}}),
-        );
-        with_config_home(&invalid_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.auto_classifier, RouteAutoClassifierMode::Deterministic);
-        });
-        let _ = fs::remove_dir_all(invalid_home);
-
-        let assisted_home = temp_config_home("auto-classifier-assisted");
-        write_settings(
-            &assisted_home,
-            &json!({"smart": {"enabled": true, "autoClassifier": "assisted"}}),
-        );
-        with_config_home(&assisted_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.auto_classifier, RouteAutoClassifierMode::Assisted);
-            assert_eq!(
-                settings.auto_classifier.audit_note(),
-                "smart-auto-classifier:assisted-provider-free-deterministic",
-            );
-        });
-        let _ = fs::remove_dir_all(assisted_home);
-
-        let probed_home = temp_config_home("auto-classifier-probed");
-        write_settings(
-            &probed_home,
-            &json!({"smart": {"enabled": true, "autoClassifier": "probed"}}),
-        );
-        with_config_home(&probed_home, || {
-            let settings = read_smart_runtime_settings().expect("settings");
-            assert_eq!(settings.auto_classifier, RouteAutoClassifierMode::Probed);
-            assert_eq!(
-                settings.auto_classifier.audit_note(),
-                "smart-auto-classifier:probed-model-fused-deterministic-floor",
-            );
-        });
-        let _ = fs::remove_dir_all(probed_home);
-    }
-
-    #[test]
     fn smart_router_feedback_opt_in_preserves_saved_verifier_model() {
         let config_home = temp_config_home("verifier-feedback-opt-in");
         write_settings(
             &config_home,
             &json!({
-                "smart": {"enabled": true, "feedbackInformedAuto": true, "autoClassifier": "assisted"},
+                "smart": {"enabled": true, "feedbackInformedAuto": true},
                 "modelRouter": {"roles": {"verifier": {"mode": "pinned", "model": "Verifier/Model-X"}}}
             }),
         );
@@ -2676,7 +2420,6 @@
         );
         with_config_home(&config_home, || {
             let input = AgentInput {
-                route_probe_confidence: None,
                 launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
                 fork_source: None,
                 allow_cross_provider: false,
@@ -3029,7 +2772,6 @@
             assert!(smart_parent_model_for_agent(Some("claude-sonnet-main"), &explicit).is_none());
 
             let reviewer = AgentInput {
-                route_probe_confidence: None,
                 launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
                 fork_source: None,
                 allow_cross_provider: false,
@@ -3166,50 +2908,34 @@ fn agent_bonus_lifts_only_the_preferred_agents_candidates() {
     assert!(super::apply::agent_bonus_adjustments(&[], "subagent:Refactor", candidates.iter().copied()).is_empty());
 }
 
-/// `smart.decisionShadow` sends task text off the machine, so only an explicit
-/// known sending mode turns it on: absent, `off`, a typo and `true` all read
-/// off; `shadow` and `auto` record and `on` applies.
+/// `smart.rerankShadow` sends the vault's summaries off the machine, so only
+/// an explicit known sending mode turns it on: absent, `off`, a typo and
+/// `true` all read off. `on` reorders what a turn reads; `auto` still records,
+/// because nothing promotes recall (t-4676).
 #[test]
-fn the_decision_mode_is_off_unless_a_person_writes_a_known_mode() {
-    use super::settings::{decision_shadow_mode_from, DecisionShadowMode, DECISION_SHADOW_SETTING};
+fn the_recall_mode_is_off_unless_a_person_writes_a_known_mode() {
+    use super::settings::{rerank_shadow_mode_from, RERANK_SHADOW_SETTING};
+    use zerocode_core::jev::JevMode;
     let cases = [
-        (None, DecisionShadowMode::Off),
-        (Some(json!("shadow")), DecisionShadowMode::Shadow),
-        (Some(json!(" Shadow ")), DecisionShadowMode::Shadow),
-        (Some(json!("off")), DecisionShadowMode::Off),
-        (Some(json!("shadwo")), DecisionShadowMode::Off),
-        (Some(json!("on")), DecisionShadowMode::On),
-        (Some(json!(" ON ")), DecisionShadowMode::On),
-        (Some(json!("auto")), DecisionShadowMode::Auto),
-        (Some(json!(true)), DecisionShadowMode::Off),
+        (None, JevMode::Off),
+        (Some(json!("shadow")), JevMode::Shadow),
+        (Some(json!(" Shadow ")), JevMode::Shadow),
+        (Some(json!("off")), JevMode::Off),
+        (Some(json!("shadwo")), JevMode::Off),
+        (Some(json!("on")), JevMode::On),
+        (Some(json!(" ON ")), JevMode::On),
+        (Some(json!("auto")), JevMode::Auto),
+        (Some(json!(true)), JevMode::Off),
     ];
     for (value, expected) in cases {
-        let home = temp_config_home("decision-shadow");
-        let smart = value.map_or_else(|| json!({}), |value| json!({ (DECISION_SHADOW_SETTING): value }));
+        let home = temp_config_home("rerank-mode");
+        let smart = value.map_or_else(|| json!({}), |value| json!({ (RERANK_SHADOW_SETTING): value }));
         write_settings(&home, &zerocode_core::jev::fixtures::selected(json!({ "smart": smart })));
-        let mode = with_config_home(&home, || decision_shadow_mode_from(&runtime::ConfigLoader::default_for(&home)));
+        let mode = with_config_home(&home, || rerank_shadow_mode_from(&runtime::ConfigLoader::default_for(&home)));
         assert_eq!(mode, Some(expected), "{smart}");
         let _ = fs::remove_dir_all(&home);
     }
-    assert_eq!(DecisionShadowMode::default(), DecisionShadowMode::Off);
-    assert!(!DecisionShadowMode::Auto.applies(), "auto records until something promotes it");
-
-    // Recall reads the same four words its row offers (t-4676): `on` reorders
-    // what a turn reads, `auto` still records, because nothing promotes recall.
-    for (word, expected) in [
-        ("on", DecisionShadowMode::On),
-        ("shadow", DecisionShadowMode::Shadow),
-        ("auto", DecisionShadowMode::Auto),
-        ("shadwo", DecisionShadowMode::Off),
-    ] {
-        let home = temp_config_home("rerank-mode");
-        write_settings(&home, &zerocode_core::jev::fixtures::selected(json!({ "smart": { (super::settings::RERANK_SHADOW_SETTING): word } })));
-        let rerank = with_config_home(&home, || {
-            super::settings::rerank_shadow_mode_from(&runtime::ConfigLoader::default_for(&home))
-        });
-        assert_eq!(rerank, Some(expected), "rerankShadow = {word}");
-        let _ = fs::remove_dir_all(&home);
-    }
+    assert!(!JevMode::Auto.applies(), "auto records until something promotes it");
 }
 
 /// zo asks no completion-claim seat (t-146106); a person's

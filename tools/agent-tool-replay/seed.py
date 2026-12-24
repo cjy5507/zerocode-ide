@@ -30,7 +30,7 @@ import re
 import sys
 
 #: Characters of one context the seat's door lets through — the core table's
-#: `AGENT_TOOL_TEXT_CHAR_CAP`, which is `ROUTING_TASK_CHAR_CAP`.
+#: `AGENT_TOOL_TEXT_CHAR_CAP`, which is `TASK_CHAR_CAP`.
 TEXT_CHAR_CAP = 2_000
 
 #: The most options a `choose` may offer — the core table's

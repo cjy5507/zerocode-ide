@@ -60,7 +60,6 @@ impl Drop for TempAgentStore {
 
 fn sample_agent_input() -> AgentInput {
     AgentInput {
-        route_probe_confidence: None,
         launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
         fork_source: None,
         allow_cross_provider: false,
@@ -1771,7 +1770,6 @@ fn explicit_custom_agent_wins_before_alias_normalization() {
 #[test]
 fn subagent_hook_context_includes_status_and_agent_metadata() {
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: "agent-1".to_string(),
         parent_session_id: None,
         tool_call_id: None,
@@ -1914,7 +1912,6 @@ fn record_current_tool_stamps_manifest() {
 fn a_stop_is_written_once_and_only_beside_its_own_manifest() {
     fn manifest(dir: &std::path::Path, id: &str) -> AgentOutput {
         AgentOutput {
-            route_probe_confidence: None,
             agent_id: id.to_string(),
             parent_session_id: None,
             tool_call_id: None,
@@ -2153,7 +2150,6 @@ fn a_live_zo_under_a_path_with_spaces_is_alive() {
 fn orphan_reap_settles_dead_owner_pids_and_spares_live_and_terminal() {
     fn manifest(dir: &std::path::Path, id: &str, status: &str, owner_pid: Option<u32>) -> AgentOutput {
         AgentOutput {
-            route_probe_confidence: None,
             agent_id: id.to_string(),
             parent_session_id: None,
             tool_call_id: None,
@@ -2250,7 +2246,6 @@ fn completion_publication_stamps_the_manifest() {
     let manifest_path = store.path.join(format!("{agent_id}.json"));
     let output_path = store.path.join(format!("{agent_id}.md"));
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: agent_id.clone(),
         parent_session_id: Some("session-parent".to_string()),
         tool_call_id: None,
@@ -2341,7 +2336,6 @@ fn interactive_channel_send_failure_leaves_delivery_unstamped() {
     let manifest_path = store.path.join(format!("{agent_id}.json"));
     let output_path = store.path.join(format!("{agent_id}.md"));
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: agent_id.clone(),
         parent_session_id: Some("session-parent".to_string()),
         tool_call_id: None,
@@ -2440,7 +2434,6 @@ fn stale_generation_publication_does_not_stamp_a_resumed_manifest() {
     // exactly the state a SendMessage resume leaves while generation 1's
     // delayed publication is still in flight.
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: agent_id.clone(),
         parent_session_id: Some("session-parent".to_string()),
         tool_call_id: None,
@@ -2612,7 +2605,6 @@ fn parent_session_belongs_covers_the_full_filter_matrix() {
 fn agent_partial_result_salvages_streamed_output_tail() {
     fn manifest(dir: &std::path::Path, id: &str, tail: &str) -> AgentOutput {
         AgentOutput {
-            route_probe_confidence: None,
             agent_id: id.to_string(),
             parent_session_id: None,
             tool_call_id: None,
@@ -2704,7 +2696,6 @@ fn cancel_and_salvage_preserves_a_completed_agent_and_returns_full_result() {
 
     let id = "raced-completed";
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: id.to_string(),
         parent_session_id: None,
         tool_call_id: None,
@@ -2784,7 +2775,6 @@ fn cancel_and_salvage_of_a_stopped_agent_returns_the_streamed_tail_not_boilerpla
     let id = "self-stopped";
     let partial = "PARTIAL FINDINGS: api.rs:42 drops a guard under load";
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: id.to_string(),
         parent_session_id: None,
         tool_call_id: None,
@@ -2857,7 +2847,6 @@ fn collection_window_timeout_is_not_a_terminal_completion() {
 fn route_outcome_record_is_aggregate_safe_completion_metadata() {
     let dir = std::env::temp_dir().join("zo-route-outcome-record-test");
     let manifest = AgentOutput {
-        route_probe_confidence: None,
         agent_id: "agent-1".to_string(),
         parent_session_id: Some("session-1".to_string()),
         tool_call_id: None,
@@ -2957,7 +2946,6 @@ fn route_outcome_record_is_aggregate_safe_completion_metadata() {
 
 fn recorder_manifest(dir: &std::path::Path, agent_id: &str) -> AgentOutput {
     AgentOutput {
-        route_probe_confidence: None,
         agent_id: agent_id.to_string(),
         parent_session_id: None,
         tool_call_id: None,
@@ -3209,7 +3197,6 @@ impl IsolatedStore {
     /// output file beside it.
     pub(super) fn running_manifest(&self, agent_id: &str) -> AgentOutput {
         let manifest = AgentOutput {
-            route_probe_confidence: None,
             agent_id: agent_id.to_string(),
             parent_session_id: Some("session-pane-test".to_string()),
             tool_call_id: None,

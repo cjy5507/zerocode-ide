@@ -481,7 +481,7 @@ fn a_call_carries_out_a_command_or_the_words_it_writes() {
 /// why they are not asked; a seat no moment asks has no sight at all.
 #[test]
 fn a_seat_reads_what_each_agents_row_shows_it() {
-    use crate::jev::{COMMAND_GUARD, ROUTING, TOOL_TEXT_GUARD};
+    use crate::jev::{COMMAND_GUARD, TOOL_TEXT_GUARD, ZO_STEP_EFFORT};
     let of = |seat, agent| seat_sight(seat, agent).expect("a guard seat");
     assert_eq!(
         of(&COMMAND_GUARD, AgentKind::Claude),
@@ -535,7 +535,7 @@ fn a_seat_reads_what_each_agents_row_shows_it() {
             assert!(of(seat, agent).asked.yes(), "{agent:?} {}", seat.id);
         }
     }
-    assert_eq!(seat_sight(&ROUTING, AgentKind::Claude), None);
+    assert_eq!(seat_sight(&ZO_STEP_EFFORT, AgentKind::Claude), None);
 }
 
 /// An answer that keeps its text under a field of its own — Copilot's

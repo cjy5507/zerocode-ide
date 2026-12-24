@@ -2,7 +2,7 @@
 //!
 //! The first-token axis of the scoreboard is read off pty captures in a
 //! bench; a live session has nothing that says whether a slow first token
-//! was spent before the request left (assembly, recall, a routing probe), on
+//! was spent before the request left (assembly, recall), on
 //! the wire before the first byte, or in the model before the first visible
 //! block. This ledger writes one line per provider request into
 //! `<project state>/request-timings/timings.jsonl` with those three waits

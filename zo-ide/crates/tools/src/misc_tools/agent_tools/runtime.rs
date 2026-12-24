@@ -847,7 +847,6 @@ mod tests {
 
     fn manifest_with_parent_session(parent_session_id: Option<&str>) -> AgentOutput {
         AgentOutput {
-            route_probe_confidence: None,
             agent_id: "agent-1".to_string(),
             parent_session_id: parent_session_id.map(str::to_string),
             tool_call_id: None,

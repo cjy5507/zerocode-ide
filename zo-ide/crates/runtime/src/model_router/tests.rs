@@ -323,27 +323,6 @@ fn genuinely_unknown_main_model_id_still_degrades_to_unknown() {
 }
 
 #[test]
-fn route_auto_classifier_mode_is_provider_free_and_fail_closed() {
-    assert_eq!(RouteAutoClassifierMode::from_settings_value(None), RouteAutoClassifierMode::Deterministic);
-    assert_eq!(
-        RouteAutoClassifierMode::from_settings_value(Some(&serde_json::json!(" surprise "))),
-        RouteAutoClassifierMode::Deterministic,
-    );
-    assert_eq!(
-        RouteAutoClassifierMode::from_settings_value(Some(&serde_json::json!(" off "))),
-        RouteAutoClassifierMode::Off,
-    );
-    assert_eq!(
-        RouteAutoClassifierMode::from_settings_value(Some(&serde_json::json!("assisted"))),
-        RouteAutoClassifierMode::Assisted,
-    );
-    assert_eq!(
-        RouteAutoClassifierMode::Assisted.audit_note(),
-        "smart-auto-classifier:assisted-provider-free-deterministic",
-    );
-}
-
-#[test]
 fn subagent_profile_id_normalizes_builtin_and_custom_keys() {
     let verification = SubagentProfileId::parse("verification").expect("builtin");
     assert_eq!(verification.key(), "Verification");

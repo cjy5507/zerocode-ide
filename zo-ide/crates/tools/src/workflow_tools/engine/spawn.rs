@@ -748,7 +748,6 @@ fn repair_agent_input(
 ) -> AgentInput {
     let model = step.model.clone().or_else(|| phase.model.clone());
     AgentInput {
-        route_probe_confidence: None,
         launch: step.launch.inherit(&phase.launch),
         fork_source: None,
         allow_cross_provider: model.is_some(),

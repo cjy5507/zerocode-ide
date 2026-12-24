@@ -203,7 +203,6 @@ fn prepare_agent_input_routing(
         inp.route_complexity = Some(choice.decision_meta.complexity);
         inp.route_risk = Some(choice.decision_meta.risk);
         inp.route_source = Some(choice.decision_meta.route_source);
-        inp.route_probe_confidence = choice.decision_meta.probe_confidence;
     }
     // The person's own words are the strongest pin. A model they named in this
     // turn ("fable 검토 받아") is the model that runs — over the router's

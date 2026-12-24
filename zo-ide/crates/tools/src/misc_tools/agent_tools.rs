@@ -328,14 +328,6 @@ pub(crate) struct AgentInput {
     /// provenance/visibility as [`Self::route_role`].
     #[serde(skip)]
     pub route_source: Option<String>,
-    /// What the routing probe said its OWN confidence was (`"low"` |
-    /// `"medium"` | `"high"`), or `None` when no probe arrived — same
-    /// provenance/visibility as [`Self::route_role`]. Kept for every ARRIVED
-    /// probe, including the `low` ones fusion discards, because
-    /// [`Self::route_source`] already says whether a probe informed the route
-    /// and cannot distinguish a declined probe from no probe.
-    #[serde(skip)]
-    pub route_probe_confidence: Option<String>,
     /// The ATTEMPT of the worker member this agent's route need judges (Phase
     /// 4 verdict channel — planner-bound reviewer→worker pairing): that
     /// worker's manifest as it stood when this verifier was BOUND to it, so
@@ -498,12 +490,6 @@ pub(crate) struct AgentOutput {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) route_source: Option<String>,
-    #[serde(
-        rename = "routeProbeConfidence",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) route_probe_confidence: Option<String>,
     /// Names of the prior agents whose deliverables were injected into this
     /// agent's prompt as shared context (information-topology `sees` edges),
     /// in declaration order after dedupe. Durable so the topology is
@@ -1628,7 +1614,6 @@ where
         route_complexity: input.route_complexity.clone(),
         route_risk: input.route_risk.clone(),
         route_source: input.route_source.clone(),
-        route_probe_confidence: input.route_probe_confidence.clone(),
         sees: sees_names,
         model: Some(model),
         status: String::from("running"),
@@ -2629,7 +2614,7 @@ fn schedule_external_stop_fallback(manifest: AgentOutput, reason: String) {
 /// new has to be threaded from the host down to a spawn. An unstamped
 /// manifest (a bare harness) or a session that declared no attempt yields
 /// `None`, and the spawn record simply names no parent — never a guess.
-pub(crate) fn served_turn_attempt(parent_session_id: Option<&str>) -> Option<String> {
+fn served_turn_attempt(parent_session_id: Option<&str>) -> Option<String> {
     let session_id = parent_session_id.map(str::trim).filter(|id| !id.is_empty())?;
     let attempt = api::attempt_for_session(session_id);
     (!attempt.is_empty()).then_some(attempt)

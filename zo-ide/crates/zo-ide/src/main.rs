@@ -157,7 +157,6 @@ const ANSWERED_BEFORE_A_SESSION: &[(&str, Answer)] = &[
     ("line", run_line),
     ("cron", run_cron),
     ("scoreboard", run_scoreboard),
-    ("decision-shadow", run_decision_shadow),
     ("jev", run_jev),
     ("mcp", run_mcp),
     ("session", run_session),
@@ -439,24 +438,6 @@ fn run_jev(args: &[String]) -> Result<(&'static str, u8), Box<dyn std::error::Er
         Err(refused) => {
             eprintln!("zo jev: {}", refused.message);
             ("jev-refused", refused.exit)
-        }
-    })
-}
-
-fn run_decision_shadow(args: &[String]) -> Result<(&'static str, u8), Box<dyn std::error::Error>> {
-    let cwd = std::env::current_dir()?;
-    Ok(match zo_ide::decision_shadow_cli::run(args, &cwd) {
-        Ok(report) => {
-            println!("{}", report.text);
-            if report.answered {
-                success("decision-shadow")
-            } else {
-                ("decision-shadow-unanswered", 1)
-            }
-        }
-        Err(message) => {
-            eprintln!("zo decision-shadow: {message}");
-            ("decision-shadow-refused", 1)
         }
     })
 }

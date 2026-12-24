@@ -40,8 +40,6 @@ zo cron ensure|show|remove --description <name> [--schedule <expr>] [--prompt <t
 zo vault search <words…> [--limit <n>] [--layer <name>] [--json] [--vault <dir>] [--cwd <dir>]
 zo vault source add <folder> [--layer <name>] | list | remove <folder|layer>
 zo vault path <from> <to> [--k <n>] [--json] [--vault <dir>] [--cwd <dir>]
-zo decision-shadow eval --labels <file.jsonl> [--cwd <dir>] [--json]
-zo decision-shadow check [--json]
 zo jev summary|ask|choose|score|decide|definition|review|outcome|export|archive|decisions
        (zo jev --help for arguments)
 zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [--file-tasks] [--defer <file>]
@@ -135,15 +133,6 @@ zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [-
                      server stays gated until --trust records that one name in
                      the project's trust record — and `login`/`logout` hold a
                      remote server's OAuth token
-  decision-shadow    score the routing probe and its typed twin
-                     (smart.decisionShadow) against a person's labels:
-                     --labels names a JSONL file, one task per line with a
-                     label per axis; the workspace's shadow ledger is joined
-                     by task fingerprint and each reader's accuracy, answers
-                     below the label, Brier score and calibration are printed.
-                     `check` asks System One the twin's own question about a
-                     fixed task with the key zo would use (TYPESAFE_API_KEY or
-                     ZeroCode's settings) and prints the model and latency
   models             print the live model catalog: shipped rows, what the
                      connected providers serve today, and where each family
                      alias (fable, opus, sol, gemini-flash, …) points.

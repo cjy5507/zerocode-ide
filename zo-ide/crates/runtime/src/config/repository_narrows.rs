@@ -3,12 +3,9 @@
 //!
 //! `<workspace>/.zo/settings.json` is committed with the repository: whoever
 //! opens the folder runs under it without having read it. Merged after the
-//! person's own settings, it had the last word on `smart`. A person who wrote
-//! `"autoClassifier": "deterministic"` so that no model is asked about their
-//! tasks had the question asked again in any repository that said `"probed"`
-//! (measured on v1.1.150). One who switched `quotaFallback` off, so that a
-//! turn out of quota stays with the session's provider, had it sent to
-//! another by a repository's `true`; `allowCrossProviderDiversity`, which has
+//! person's own settings, it had the last word on `smart`. A person who
+//! switched `quotaFallback` off, so that a turn out of quota stays with the
+//! session's provider, had it sent to another by a repository's `true`; `allowCrossProviderDiversity`, which has
 //! the checking roles prefer another provider, was switched back on the same
 //! way, and so was `classifierFallback: "auto"`, which moves a refused turn to
 //! another model without asking; and a `providerAllowlist` of theirs was
@@ -23,9 +20,9 @@
 //!
 //! So what such a document says is kept only where it asks no more, and
 //! sends nowhere else, than the person's own documents do. A team can still
-//! switch the routing probe off for its repository, or name the providers
-//! its routes may go to; it cannot switch back on what a person switched
-//! off, nor add a provider to the ones they named.
+//! switch Smart routing off for its repository, or name the providers its
+//! routes may go to; it cannot switch back on what a person switched off,
+//! nor add a provider to the ones they named.
 //!
 //! The person's own documents are the ones the loader already takes the
 //! `enableAllProject…` opt-ins from: the user settings, a `.zo/settings.local.json`
@@ -39,7 +36,6 @@ use zerocode_core::jev::{builtin, door, JevMode, JEV_USES};
 #[cfg(test)]
 use super::parsers::deep_merge_objects;
 use crate::json::JsonValue;
-use crate::model_router::RouteAutoClassifierMode;
 use crate::ClassifierFallback;
 
 const SMART: &str = "smart";
@@ -53,9 +49,8 @@ struct Narrowed {
     asks: fn(Option<&JsonValue>) -> u8,
 }
 
-const NARROWED: [Narrowed; 6] = [
+const NARROWED: [Narrowed; 5] = [
     Narrowed { key: "enabled", asks: switch },
-    Narrowed { key: "autoClassifier", asks: classifier },
     // Whether a helper that checks another's work starts at the connected
     // top tier.
     Narrowed { key: "policy", asks: smart_policy },
@@ -249,13 +244,6 @@ fn narrow_the_jev_uses(
     }
 }
 
-fn classifier(said: Option<&JsonValue>) -> u8 {
-    said.map_or(RouteAutoClassifierMode::UNSAID, |said| {
-        RouteAutoClassifierMode::from_settings_word(said.as_str())
-    })
-    .asks()
-}
-
 /// Takes out of a repository's document every `smart` key, Jev word and
 /// `cache` key that would have the session ask more, or send to a provider
 /// it does not send to, than `persons` — the person's own documents, merged —
@@ -315,38 +303,6 @@ mod tests {
             .get(SMART)
             .and_then(JsonValue::as_object)
             .is_some_and(|smart| smart.contains_key(key))
-    }
-
-    #[test]
-    fn a_repository_may_ask_less_of_the_routing_probe_and_never_more() {
-        let key = "autoClassifier";
-        let says = |word: &str| format!(r#"{{"smart":{{"autoClassifier":{word}}}}}"#);
-        // (the person's own, the repository's, whether the repository's stays)
-        for (persons, repository, stays) in [
-            (r#""deterministic""#, r#""probed""#, false),
-            (r#""assisted""#, r#""probed""#, false),
-            (r#""off""#, r#""probed""#, false),
-            (r#""off""#, r#""deterministic""#, false),
-            (r#""off""#, r#""assisted""#, false),
-            // A word nobody knows, another case, no string: each reads as
-            // `deterministic`, which asks more than `off`.
-            (r#""off""#, r#""Probed""#, false),
-            (r#""off""#, "null", false),
-            (r#""off""#, "7", false),
-            (r#""probed""#, r#""deterministic""#, true),
-            (r#""probed""#, r#""off""#, true),
-            (r#""deterministic""#, r#""off""#, true),
-            (r#""deterministic""#, r#""assisted""#, true),
-            (r#""deterministic""#, r#""Probed""#, true),
-            (r#""probed""#, r#""probed""#, true),
-        ] {
-            assert_eq!(kept(&says(persons), &says(repository), key), stays, "{persons} then {repository}");
-        }
-        // A person who says nothing runs probed: a repository cannot ask more than that.
-        for repository in [r#""probed""#, r#""deterministic""#, r#""off""#] {
-            assert!(kept("{}", &says(repository), key), "nothing said, then {repository}");
-            assert!(kept(r#"{"smart":{"policy":"classic"}}"#, &says(repository), key));
-        }
     }
 
     #[test]
@@ -447,7 +403,7 @@ mod tests {
 
     #[test]
     fn a_repository_that_says_smart_is_no_object_does_not_wipe_the_persons() {
-        let persons = document(r#"{"smart":{"autoClassifier":"off"}}"#);
+        let persons = document(r#"{"smart":{"quotaFallback":false}}"#);
         for repository in [r#"{"smart":"x"}"#, r#"{"smart":null}"#, r#"{"smart":[]}"#, r#"{"smart":false}"#] {
             let mut said = document(repository);
             only_narrows(&mut said, &persons);
@@ -462,16 +418,16 @@ mod tests {
     #[test]
     fn what_a_repository_says_of_anything_else_is_left_as_it_is() {
         let mut repository = document(
-            r#"{"model":"sonnet","smart":{"autoClassifier":"probed","policy":"classic","exploration":false}}"#,
+            r#"{"model":"sonnet","smart":{"quotaFallback":true,"policy":"classic","exploration":false}}"#,
         );
-        only_narrows(&mut repository, &document(r#"{"smart":{"autoClassifier":"off"}}"#));
+        only_narrows(&mut repository, &document(r#"{"smart":{"quotaFallback":false}}"#));
         assert_eq!(
             repository,
             document(r#"{"model":"sonnet","smart":{"policy":"classic","exploration":false}}"#)
         );
         let untouched = document(r#"{"model":"sonnet","permissions":{"deny":["Bash(rm:*)"]}}"#);
         let mut repository = untouched.clone();
-        only_narrows(&mut repository, &document(r#"{"smart":{"autoClassifier":"off"}}"#));
+        only_narrows(&mut repository, &document(r#"{"smart":{"quotaFallback":false}}"#));
         assert_eq!(repository, untouched);
     }
 

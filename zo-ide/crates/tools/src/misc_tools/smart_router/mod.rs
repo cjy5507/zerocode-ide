@@ -2,34 +2,24 @@ mod agent_tool;
 mod apply;
 mod canonical;
 mod custom_decisions;
-mod decision_report;
-mod decision_shadow;
 mod evidence;
 mod infer;
 mod jev_gate;
 #[cfg(test)]
 mod jev_mock;
-#[cfg(test)]
-mod replay_support;
 mod metadata;
 pub mod jev_summary;
 mod planner;
-mod probe_exec;
 mod seat_mode;
 mod settings;
 mod shadow_ledger;
 mod rerank_shadow;
-#[cfg(test)]
-mod roads_tests;
-mod route_label;
 #[cfg(test)]
 mod question_discovery;
 #[cfg(test)]
 mod review_replay;
 #[cfg(test)]
 mod skills_impact;
-#[cfg(test)]
-mod routing_replay;
 mod skill_search;
 mod shape;
 mod shape_words;
@@ -61,16 +51,6 @@ pub(crate) use apply::{
 };
 pub(crate) use apply::route_source_is_a_persons;
 pub(crate) use canonical::canonicalize_route_model_id;
-pub use decision_report::{
-    basis_points, evaluate_decision_labels, summarize_decision_shadow, AxisAgreement,
-    AxisEvaluation, DecisionShadowSummary, LabelEvaluation, BASIS_POINTS,
-};
-pub use decision_shadow::{
-    check_system_one, check_system_one_for, decision_shadow_path, note_route_followed, route_unseated_by, CheckFailure,
-    DecisionShadowRow, ProbeCell, RouteLabelRow, SystemOneCheck, DECISION_SHADOW_FILE,
-    KEY_CHECK_TASK, OUTCOME_ANSWERED, ROUTE_STOOD,
-};
-pub use probe_exec::task_fingerprint;
 pub use rerank_shadow::{
     note_recall_read, rerank_shadow_path, Judged, RerankLabelRow, RerankShadow, RerankShadowRow, ShownNote,
     RERANK_OUTCOME_ANSWERED, RERANK_OUTCOME_UNORDERABLE, RERANK_SHADOW_FILE,
@@ -85,7 +65,6 @@ pub use skill_search::{
     skill_search_path, Chosen, Searched, SkillLabelRow, SkillRequestName, SkillSearchRow,
     SkillSuggestionJudge, SKILL_OUTCOME_ANSWERED, SKILL_SEARCH_DEADLINE, SKILL_SEARCH_FILE,
 };
-pub use shadow_ledger::read_shadow_rows;
 pub use step_effort::{
     judge_ledger as judge_step_effort_ledger, record_step_event, step_effort_path, step_effort_raised,
     step_effort_word, step_effort_word_in, JudgedAxis, StepEffortWord, StepJudgmentRow, StepSeat,
@@ -93,10 +72,10 @@ pub use step_effort::{
 };
 pub(crate) use settings::live_agent_model_policy;
 pub use settings::{
-    agent_tool_mode_from, decision_shadow_mode_from,
+    agent_tool_mode_from,
     jev_command_guard_mode_from, jev_tool_text_guard_mode_from,
     rerank_shadow_mode_from,
-    skill_search_mode_from, DecisionShadowMode, DECISION_SHADOW_SETTING,
+    skill_search_mode_from,
     RERANK_SHADOW_SETTING,
     cache_settings_for, cache_settings_from_root, CACHE_ANCHOR_TTL_ENV,
     smart_turn_routing_and_inventory_for, smart_turn_routing_for,
@@ -104,7 +83,7 @@ pub use settings::{
     merged_settings_root,
 };
 pub use turn::{
-    assess_turn, assess_turn_deterministic, user_named_model,
+    assess_turn, user_named_model,
 };
 
 pub(crate) fn agent_task_has_write_intent(description: &str, prompt: &str) -> bool {

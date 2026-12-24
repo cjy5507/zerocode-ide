@@ -14,7 +14,6 @@ mod decision;
 mod inventory;
 mod outcome;
 mod policy;
-mod probe;
 mod selector;
 mod switch;
 mod target;
@@ -36,11 +35,8 @@ pub use agent_route::{
 };
 pub use completion::{completion_ceiling_for, completion_loop_step, CompletionStep};
 pub use decision::{
-    axis_metrics, decision_questions, decision_request, judged_axes, routing_questions, routing_request,
-    routing_state, validate_decision, validate_routing, LevelReading, OptionReading, RoutingFacts,
-    RoutingReading,
-    AxisMetrics, AxisReading, AxisSample, DecisionAnswer, DecisionRejection, DecisionVerdict,
-    CALIBRATION_BINS, PROBABILITY_SUM_TOLERANCE,
+    validate_decision, AxisReading, DecisionRejection, DecisionVerdict, RubricAxis, COMPLEXITY_AXIS,
+    INTENT_AXIS, RISK_AXIS,
 };
 pub use outcome::{
     is_terminal_outcome_status, read_route_outcomes,
@@ -49,7 +45,7 @@ pub use outcome::{
     summarize_route_outcomes_with_canonicalizer, verify_metrics, weakest_decision_kind,
     weighted_feedback_hint_for_route_key, DecisionKind, DecisionOutcomeStat,
     RouteOutcomeBucket, RouteOutcomeRecord, RouteOutcomeSummary, VerdictBasis, VerdictSubject,
-    VerifyMetrics, RouteTaxCall, CONFIDENT_DECISIVE_SAMPLES, ROUTE_TAX_ROUTE_KEY,
+    VerifyMetrics, CONFIDENT_DECISIVE_SAMPLES,
     OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED,
 };
 pub use policy::{
@@ -58,7 +54,7 @@ pub use policy::{
     implementation_escalation_allowed, implementation_route_model_allowed, is_reserved_orchestrator_model,
     recommended_effort_for,
     route_model, route_model_fallback_candidates, EffortCeiling, FreshnessPolicy, LaneRouteMetadata, ModelCapability, ModelStatus,
-    ModelTier, RouteAudit, RouteAutoClassifierMode, RouteConfidence, RouteContextNeed,
+    ModelTier, RouteAudit, RouteConfidence, RouteContextNeed,
     RouteDecision, RouteDecisionSource, RouteDiversityNeed, RouteFeedbackHint,
     RouteOutputNeed, RoutePolicyContext, RouteRequest, RouteShapeKind,
     RouteSignalSource, RouteTaskComplexity, RouteTaskKind, RouteTaskRisk, RouteToolNeed,
@@ -66,12 +62,6 @@ pub use policy::{
 };
 pub use calibration::{
     ComplexityCalibration, CALIBRATION_FAILURE_SHARE, CALIBRATION_MIN_SAMPLES,
-};
-pub use probe::{
-    fuse_probe_assessment, parse_probe_response, probe_prompt, rubric_task_text, rubric_task_whole,
-    ProbeAssessment, ProbeFusion, RouteTaskIntent, RubricAxis,
-    COMPLEXITY_AXIS, CONFIDENCE_AXIS, DECISION_RUBRIC_VERSION, INTENT_AXIS, RISK_AXIS,
-    ROUTING_RUBRIC, RUBRIC_TASK_CHAR_CAP,
 };
 pub use selector::{RoleOverride, RoleSelector};
 pub use switch::SwitchTrigger;

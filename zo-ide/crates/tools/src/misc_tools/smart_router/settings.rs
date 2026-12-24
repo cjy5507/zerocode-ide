@@ -3,13 +3,13 @@ use std::path::Path;
 
 use runtime::{
     connected_model_inventory, default_config_home, route_model, route_model_fallback_candidates,
-    FreshnessPolicy, RoleOverride, RoleSelector, RouteAutoClassifierMode,
-    RouteContextNeed, RouteDecision, RouteDecisionSource, RouteFeedbackHint, RoutePolicyContext,
-    RouteRequest, RouteRole,
+    FreshnessPolicy, RoleOverride, RoleSelector, RouteContextNeed, RouteDecision,
+    RouteDecisionSource, RouteFeedbackHint, RoutePolicyContext, RouteRequest, RouteRole,
     RouteTaskComplexity, RouteTaskRisk, RouteToolNeed, RouteVerificationNeed, RoutingTarget,
     SmartPolicy, SubagentProfileId,
 };
 use serde_json::Value;
+use zerocode_core::jev::JevMode;
 
 use super::infer::{role_key, route_role_from_key};
 use crate::misc_tools::agent_tools::same_provider_family;
@@ -83,7 +83,6 @@ pub(super) struct SmartRuntimeSettings {
     /// main-model fallback are never constrained by this.
     pub provider_allowlist: Vec<String>,
     pub feedback_informed_auto: bool,
-    pub auto_classifier: RouteAutoClassifierMode,
     pub subagents: BTreeMap<String, RoleOverride>,
     pub roles: BTreeMap<String, RoleOverride>,
     /// The keys of `subagents` and of `roles` whose override a repository's
@@ -126,56 +125,33 @@ pub(super) struct SmartRuntimeSettings {
     pub classifier_fallback: runtime::ClassifierFallback,
 }
 
-/// How a Jev use is set (`smart.decisionShadow`, `smart.rerankShadow`) — the
-/// use table's modes. `off`, the default, sends nothing. `shadow` and `auto`
-/// record the judgment beside the product's own answer and act on nothing.
-/// `on` acts on a validated judgment — routing folds it through the existing
-/// conservative fusion rules and falls back to the chat probe per task, recall
-/// reads the judgment's graph-safe order — and every road back from a judgment
-/// that did not arrive or did not check out is the answer the product already
-/// had. Which words each switch takes is its row in
-/// `zerocode_core::jev::JEV_USES`, not this file's.
-pub type DecisionShadowMode = zerocode_core::jev::JevMode;
-
-/// The settings key the routing judgment's mode is read from, under `smart`.
-pub const DECISION_SHADOW_SETTING: &str = zerocode_core::jev::ROUTING.setting;
-
-/// Routing registration after applying repository limits. A sending mode
-/// carries at most [`runtime::RUBRIC_TASK_CHAR_CAP`] characters of each task.
-#[must_use]
-pub fn decision_shadow_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
-    merged_settings_root_from(loader).map(|root| zerocode_core::jev::ROUTING.mode_in(&root))
-}
-
 /// `smart.rerankShadow`: whether every recall's notes are put to a System One
-/// judgment. Its own switch, not the decision shadow's, because it sends
-/// something else off the machine — the vault's summaries rather than the
-/// task's text — and consent to one is not consent to the other.
+/// judgment. Its own switch, because it sends the vault's summaries off the
+/// machine, and consent to one thing is not consent to another.
 pub const RERANK_SHADOW_SETTING: &str = zerocode_core::jev::RECALL.setting;
 
-/// `smart.rerankShadow` from the settings `loader` merges, on the same terms
-/// as [`decision_shadow_mode_from`]. `on` is recall's apply stage: the
-/// judgment's graph-safe order is the order a turn reads
-/// (`rerank_shadow::settle`). `auto` still records, because nothing promotes
-/// recall — the row's `promotes` says so.
+/// `smart.rerankShadow` from the settings `loader` merges — `None` when they
+/// cannot be read. `on` is recall's apply stage: the judgment's graph-safe
+/// order is the order a turn reads (`rerank_shadow::settle`). `auto` still
+/// records, because nothing promotes recall — the row's `promotes` says so.
 #[must_use]
-pub fn rerank_shadow_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
+pub fn rerank_shadow_mode_from(loader: &runtime::ConfigLoader) -> Option<JevMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::RECALL.mode_in(&root))
 }
 
 /// `smart.skillSearch`: whether the installed skills are ranked against the
-/// task by a judgment. Its own switch, not the other two's, because it sends
-/// something else off the machine — the name and description of every skill
-/// this machine has installed — and consent to one is not consent to another.
+/// task by a judgment. Its own switch, because it sends something else off the
+/// machine — the name and description of every skill this machine has
+/// installed — and consent to one is not consent to another.
 ///
 /// `smart.skillSearch` from the settings `loader` merges, on the same terms
-/// as [`decision_shadow_mode_from`]. `on`, and an `auto` this seat's own
+/// as [`rerank_shadow_mode_from`]. `on`, and an `auto` this seat's own
 /// evidence has raised, are its apply stage — and what they apply is the
 /// prompt: the skill index comes out and the two tools go in its place
 /// (`runtime::prompt`). `shadow` leaves the index where it is and records
 /// what the search would have handed back.
 #[must_use]
-pub fn skill_search_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
+pub fn skill_search_mode_from(loader: &runtime::ConfigLoader) -> Option<JevMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::SKILLS.mode_in(&root))
 }
 
@@ -188,7 +164,7 @@ pub fn skill_search_mode_from(loader: &runtime::ConfigLoader) -> Option<Decision
 ///
 /// Only a separate registration can add a suggestion at the start of a turn.
 #[must_use]
-pub fn skill_suggestion_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
+pub fn skill_suggestion_mode_from(loader: &runtime::ConfigLoader) -> Option<JevMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::SKILL_SUGGESTION.mode_in(&root))
 }
 
@@ -196,14 +172,14 @@ pub fn skill_suggestion_mode_from(loader: &runtime::ConfigLoader) -> Option<Deci
 /// guard before it runs (t-6348), from the same merged root as the other Jev
 /// seats — `None` when the settings cannot be read.
 #[must_use]
-pub fn jev_command_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
+pub fn jev_command_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<JevMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::COMMAND_GUARD.mode_in(&root))
 }
 
 /// `smart.jevToolTextGuard`: whether a text a tool hands back is put to the
 /// tool text guard before the model reads it (t-6348).
 #[must_use]
-pub fn jev_tool_text_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
+pub fn jev_tool_text_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<JevMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::TOOL_TEXT_GUARD.mode_in(&root))
 }
 
@@ -214,10 +190,10 @@ pub fn jev_tool_text_guard_mode_from(loader: &runtime::ConfigLoader) -> Option<D
 /// consent to one is not consent to the other.
 ///
 /// `smart.agentTool` from the settings `loader` merges, on the same terms as
-/// [`decision_shadow_mode_from`]. `on` hands the answer to the agent; `shadow`
+/// [`rerank_shadow_mode_from`]. `on` hands the answer to the agent; `shadow`
 /// asks, writes the row and hands over nothing; `off` sends nothing.
 #[must_use]
-pub fn agent_tool_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
+pub fn agent_tool_mode_from(loader: &runtime::ConfigLoader) -> Option<JevMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::AGENT_TOOL.mode_in(&root))
 }
 
@@ -276,14 +252,6 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         // is bounded + confidence-weighted (see `RouteOutcomeBucket`), and the user
         // can still disable it with `smart.feedbackInformedAuto: false`.
         .unwrap_or(true);
-    // Dynamic by default: a spawn's complexity is the fused verdict of the
-    // keyword tables and one bounded Fast-tier probe (`Probed`), so "easy"
-    // and "large" are the model's reading of the task, not a word count. An
-    // explicit `autoClassifier` still chooses; only its absence means probed.
-    let auto_classifier = match smart.and_then(|smart| smart.get("autoClassifier")) {
-        None => RouteAutoClassifierMode::Probed,
-        value @ Some(_) => RouteAutoClassifierMode::from_settings_value(value),
-    };
     let classifier_fallback = smart
         .and_then(|smart| smart.get("classifierFallback"))
         .and_then(Value::as_str)
@@ -313,7 +281,6 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
         quota_wait_band_minutes,
         provider_allowlist,
         feedback_informed_auto,
-        auto_classifier,
         repository_subagents: not_the_persons(&subagents, &own_subagents),
         repository_roles: not_the_persons(&roles, &own_roles),
         persons_deep_tier_models: deep_tier_models_from_smart(persons.get("smart").and_then(Value::as_object)),

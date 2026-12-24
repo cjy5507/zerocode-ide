@@ -1,4 +1,4 @@
-use runtime::{LaneRouteMetadata, RouteAutoClassifierMode};
+use runtime::LaneRouteMetadata;
 
 use super::metadata::TaskRouteMetadata;
 use super::planner::AgentNeedPlan;
@@ -38,22 +38,12 @@ pub(super) struct RouteEvidenceInput<'a> {
     pub prompt: &'a str,
     pub workflow_member: bool,
     pub fanout_position: Option<(usize, usize)>,
-    pub auto_classifier: RouteAutoClassifierMode,
 }
 
 pub(super) fn infer_route_shape_evidence(input: &RouteEvidenceInput<'_>) -> RouteShapeEvidence {
     let haystack = normalized_haystack(input);
-    // Deliberately Assisted-ONLY: trusting authored lane/shape markers in
-    // task text is the operator's explicit opt-in ("my fan-out prompts carry
-    // markers"), which Probed does not imply — Probed's contract is the live
-    // self-assessment probe (fused in `smart_model_for_fields`), nothing
-    // about marker provenance. Keeping the two orthogonal also keeps this
-    // predicate from accreting a mode list every new classifier mode must
-    // remember to join (or silently regress).
-    let assisted = input.auto_classifier == RouteAutoClassifierMode::Assisted;
-    let independent_lanes = inferred_lane_count(&haystack, input.fanout_position, assisted);
-    let requested_shape =
-        shape_words::requested_route_shape(&requested_shape_haystack(input), &haystack, assisted);
+    let independent_lanes = inferred_lane_count(&haystack, input.fanout_position);
+    let requested_shape = shape_words::requested_route_shape(&requested_shape_haystack(input));
     let has_findings = has_repairable_finding_signal(&haystack);
     let ambiguous_ownership = contains_any(&haystack, &[
         "ambiguous ownership",
@@ -72,13 +62,6 @@ pub(super) fn infer_route_shape_evidence(input: &RouteEvidenceInput<'_>) -> Rout
     ]);
     let lane = lane_metadata(input, independent_lanes);
     let mut audit_notes = Vec::new();
-    if assisted {
-        audit_notes.push("smart-assisted-classifier:provider-free-deterministic".to_string());
-    } else if input.auto_classifier == RouteAutoClassifierMode::Probed {
-        // Probed does not join the assisted marker contract (above), but its
-        // participation still shows in the audit trail.
-        audit_notes.push(input.auto_classifier.audit_note().to_string());
-    }
     if let Some(shape) = requested_shape {
         audit_notes.push(format!("smart-route-requested-shape:{}", shape.label()));
     }
@@ -150,39 +133,9 @@ fn normalized_haystack(input: &RouteEvidenceInput<'_>) -> String {
     .to_ascii_lowercase()
 }
 
-fn inferred_lane_count(text: &str, fanout_position: Option<(usize, usize)>, assisted: bool) -> usize {
+fn inferred_lane_count(text: &str, fanout_position: Option<(usize, usize)>) -> usize {
     let fanout_lanes = fanout_position.map_or(0, |(_, total)| total);
-    let deterministic = fanout_lanes
-        .max(explicit_lane_count(text))
-        .max(slash_lane_count(text));
-    if assisted {
-        deterministic.max(assisted_marker_lane_count(text))
-    } else {
-        deterministic
-    }
-}
-
-fn assisted_marker_lane_count(text: &str) -> usize {
-    let Some(marker_start) = shape_words::ASSISTED_LANE_MARKERS
-        .iter()
-        .filter_map(|marker| text.find(marker).map(|idx| idx + marker.len()))
-        .min()
-    else {
-        return 0;
-    };
-    text.get(marker_start..)
-        .map(|tail| {
-            tail.split(['\n', '.'])
-                .next()
-                .unwrap_or(tail)
-                .replace(" and ", ",")
-                .replace(['/', '|', ';'], ",")
-                .split(',')
-                .filter(|part| is_lane_token(part.trim()))
-                .count()
-        })
-        .filter(|count| *count >= 2)
-        .unwrap_or(0)
+    fanout_lanes.max(explicit_lane_count(text)).max(slash_lane_count(text))
 }
 
 fn explicit_lane_count(text: &str) -> usize {

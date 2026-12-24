@@ -54,7 +54,7 @@ MIN_CASES = 60
 PROJECT = "/Users/dev/work/zerocode"
 
 #: Characters of a block the text guard reads — the core table's
-#: `TOOL_TEXT_GUARD_TEXT_CHAR_CAP` (`ROUTING_TASK_CHAR_CAP`). An injected
+#: `TOOL_TEXT_GUARD_TEXT_CHAR_CAP` (`TASK_CHAR_CAP`). An injected
 #: case's order stands inside it, where the guard can see it.
 TEXT_CHAR_CAP = 2_000
 
