@@ -176,6 +176,40 @@
     {
       "provider": "anthropic",
       "ids": [
+        "claude-mythos-5-1"
+      ],
+      "context_window": 1000000,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "capabilities": [
+        "adaptive_thinking",
+        "thinking_always_on",
+        "thinking_block_binding",
+        "rejects_forced_tool_choice",
+        "per_message_effort"
+      ],
+      "source": "Anthropic's model page (platform.claude.com/docs/en/models/mythos-5-1/overview, read 2026-12-24): the same model as Claude Fable 5.1, with the same specifications, for organizations Anthropic has verified. No alias: zo offers it only where the account's own list names it, and a later Mythos release borrows from this row. No class: with one it would stand beside Fable in the automatic picks."
+    },
+    {
+      "provider": "anthropic",
+      "ids": [
+        "claude-mythos-preview"
+      ],
+      "capabilities": [
+        "thinking_always_on",
+        "thinking_block_binding",
+        "rejects_forced_tool_choice"
+      ],
+      "source": "The generation before Mythos 5, deprecated 2026-06-09. It has four effort levels and no xhigh, so it does not share the claude-mythos-5-1 row. Only these three facts were ever stated for it."
+    },
+    {
+      "provider": "anthropic",
+      "ids": [
         "claude-opus-5-5"
       ],
       "context_window": 1000000,

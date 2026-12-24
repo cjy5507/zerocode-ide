@@ -3149,17 +3149,22 @@ pub fn overlay(catalog: &DiscoveredCatalog, policy: UpdatePolicy) -> Overlay {
 /// to `model`. The head alone can be a generation behind: `opus` names
 /// `claude-opus-5`, and the API takes `claude-opus-5-6` as it takes
 /// `claude-opus-5-5` (thinking stays on and is bound to the turns before it).
-fn nearest_described(model: &DiscoveredModel, head: &str) -> String {
-    let family = family_key(&model.provider, &model.id);
-    let between = rank(head)..=rank(&model.id);
+/// No alias names Mythos, which zo describes and does not offer: there every
+/// row of the family with a release number counts. The lineup word of a GPT id
+/// is no family.
+fn nearest_described(model: &DiscoveredModel, family: &str, head: Option<&str>) -> Option<String> {
+    if head.is_none() && api::is_openai_lineup_word(family) {
+        return None;
+    }
+    let between = head.map_or(1, rank)..=rank(&model.id);
     shipped_rows()
         .iter()
         .filter(|row| row.provider == model.provider)
         .flat_map(|row| &row.ids)
-        .filter(|id| between.contains(&rank(id)) && family_key(&model.provider, id) == family)
+        .filter(|id| between.contains(&rank(id)) && family_key(&model.provider, id).as_deref() == Some(family))
         .max_by_key(|id| rank(id))
         .cloned()
-        .unwrap_or_else(|| head.to_string())
+        .or_else(|| head.map(str::to_string))
 }
 
 /// A release no shipped alias names, as its row and its own name.
@@ -3179,10 +3184,9 @@ fn push_release(
     // `thinking_block_binding` once `claude-opus-5` declared a capability).
     let own_row = api::shipped_catalog_describes(&model.id).then(|| model.id.clone());
     let head = own_row.or_else(|| {
-        provider
-            .zip(family.as_ref())
-            .and_then(|(provider, family)| shipped.heads.get(&(provider, family.clone())))
-            .map(|head| nearest_described(model, head))
+        let family = family.as_deref()?;
+        let head = provider.and_then(|provider| shipped.heads.get(&(provider, family.to_string())));
+        nearest_described(model, family, head.map(String::as_str))
     });
     let prior = head
         .clone()
@@ -3764,6 +3768,25 @@ mod tests {
 
     fn overlay_value(catalog: &DiscoveredCatalog, policy: UpdatePolicy) -> Value {
         serde_json::from_str(&overlay(catalog, policy).json.expect("an overlay")).unwrap()
+    }
+
+    /// No alias names Mythos, but the model catalog has its row: a later
+    /// release borrows from that row and not from the provider's default,
+    /// which binds no thinking block and takes a forced tool choice. The row
+    /// has no class, so the release has none either. `gpt-6` names a lineup
+    /// and no family, so it borrows nothing from `gpt-5.5`.
+    #[test]
+    fn a_release_of_a_family_no_alias_names_borrows_from_the_familys_row() {
+        let catalog = catalog(vec![model("anthropic", "claude-mythos-5-2", 20_261_109), model("openai", "gpt-6", 0)]);
+        let value = overlay_value(&catalog, UpdatePolicy::Auto);
+        let rows = value["models"].as_array().unwrap();
+        let of = |id: &str| rows.iter().find(|row| row["ids"][0] == id).expect("the release's row");
+        let mythos = of("claude-mythos-5-2");
+        for capability in ["thinking_block_binding", "rejects_forced_tool_choice", "per_message_effort"] {
+            assert!(mythos["capabilities"].as_array().unwrap().contains(&json!(capability)), "{capability}: {mythos}");
+        }
+        assert_eq!(mythos["context_window"], 1_000_000);
+        assert!(mythos["class"].is_null() && of("gpt-6")["class"].is_null(), "{rows:?}");
     }
 
     /// `claude-opus-5-5` is newer than the `opus` head every shipped alias

@@ -4172,7 +4172,7 @@ pub fn uses_adaptive_thinking(model: &str) -> bool {
 #[must_use]
 pub fn thinking_always_on(model: &str) -> bool {
     let id = thinking_lookup_id(model);
-    model_has_capability(&id, "thinking_always_on") || unlisted_mythos_generation(&id)
+    model_has_capability(&id, "thinking_always_on")
 }
 
 /// Whether `model` returns 400 on a forced tool choice (`tool_choice:
@@ -4181,7 +4181,7 @@ pub fn thinking_always_on(model: &str) -> bool {
 #[must_use]
 pub fn rejects_forced_tool_choice(model: &str) -> bool {
     let id = thinking_lookup_id(model);
-    model_has_capability(&id, "rejects_forced_tool_choice") || unlisted_mythos_generation(&id)
+    model_has_capability(&id, "rejects_forced_tool_choice")
 }
 
 /// Whether `model` binds each thinking block to the model and the conversation
@@ -4190,7 +4190,7 @@ pub fn rejects_forced_tool_choice(model: &str) -> bool {
 #[must_use]
 pub fn preserved_thinking_generation(model: &str) -> bool {
     let id = thinking_lookup_id(model);
-    model_has_capability(&id, "thinking_block_binding") || unlisted_mythos_generation(&id)
+    model_has_capability(&id, "thinking_block_binding")
 }
 
 /// `model` as the catalog's id matcher reads it: resolved through the alias
@@ -4200,15 +4200,6 @@ fn thinking_lookup_id(model: &str) -> String {
     resolve_catalog_alias(model)
         .to_ascii_lowercase()
         .replace('.', "-")
-}
-
-/// Mythos 5.1 has no row in the shipped catalog (its access is vetted, so zo
-/// does not list it), so its id is the only place its facts are stated.
-fn unlisted_mythos_generation(id: &str) -> bool {
-    let bare = id.split('[').next().unwrap_or_default();
-    ["claude-mythos-5-1", "claude-mythos-preview"]
-        .iter()
-        .any(|generation| model_id_matches_prefix_segment(bare, generation))
 }
 
 fn adaptive_thinking_for_canonical(canonical_lower: &str) -> bool {
@@ -5612,7 +5603,7 @@ mod tests {
             let models = expected["models"].as_array().expect("model rows");
             let aliases = expected["aliases"].as_array().expect("alias rows");
             // The fixture freezes the 20 model rows and 40 aliases shipped in
-            // v1.1.155; the catalog may add newer model rows (currently 22), so
+            // v1.1.155; the catalog may add newer model rows (currently 24), so
             // check every frozen row by id and every shipped row against the
             // v155 edit-tool rule, while keeping the alias count exact.
             assert_eq!(models.len(), 20);
