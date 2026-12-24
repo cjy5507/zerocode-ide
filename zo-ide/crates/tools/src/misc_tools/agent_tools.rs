@@ -115,7 +115,7 @@ use serde::{Deserialize, Serialize};
 use api::resolve_model_alias;
 use super::{epoch_seconds_now, mvp_tool_specs, ToolError};
 use runtime::{
-    ContentBlock, LaneEvent, LaneEventBlocker, PermissionMode, PermissionPolicy, RuntimeHookConfig,
+    ContentBlock, LaneEvent, PermissionMode, PermissionPolicy, RuntimeHookConfig,
 };
 
 pub(crate) use self::agent_runtime::SubagentToolExecutor;
@@ -137,8 +137,7 @@ pub(crate) use self::completion::{
     lock_completion_store_for_tests, publish_agent_completion_for_tests,
 };
 pub(crate) use self::manifest::{
-    AgentActivitySnapshot, agent_activity_snapshot_by_id, classify_lane_failure,
-    persist_agent_terminal_state,
+    AgentActivitySnapshot, agent_activity_snapshot_by_id, persist_agent_terminal_state,
 };
 pub(crate) use self::provider_client::{
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
@@ -379,18 +378,19 @@ pub(crate) struct AgentInput {
 /// diagnosis.  Keep these separate from the presentation-oriented manifest
 /// fields (`currentTool`, `outputTail`, ...): a transport heartbeat is proof of
 /// life, not proof that the delegated task is progressing.
+///
+/// The whole object also goes to the model, in the live brief of a batch member
+/// that timed out ([`agent_live_brief`]). The stop clears the phase before that
+/// brief is read, so `retry_cause`, `quiet_notice_count` and `reconnect_count`
+/// are what still says why the helper was stuck, though no code names them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct AgentActivityTelemetry {
     pub(crate) stream_open_at: Option<u64>,
-    pub(crate) first_provider_event_at: Option<u64>,
-    pub(crate) last_transport_at: Option<u64>,
-    pub(crate) quiet_stream_since_at: Option<u64>,
     pub(crate) last_reasoning_at: Option<u64>,
     pub(crate) first_task_action_at: Option<u64>,
     pub(crate) last_task_progress_at: Option<u64>,
     pub(crate) effective_effort: Option<String>,
-    pub(crate) thinking_budget_tokens: Option<u32>,
     pub(crate) retry_cause: Option<String>,
     pub(crate) quiet_notice_count: u32,
     pub(crate) reconnect_count: u32,
@@ -403,14 +403,10 @@ pub(crate) struct AgentActivityTelemetry {
 impl AgentActivityTelemetry {
     fn is_empty(&self) -> bool {
         self.stream_open_at.is_none()
-            && self.first_provider_event_at.is_none()
-            && self.last_transport_at.is_none()
-            && self.quiet_stream_since_at.is_none()
             && self.last_reasoning_at.is_none()
             && self.first_task_action_at.is_none()
             && self.last_task_progress_at.is_none()
             && self.effective_effort.is_none()
-            && self.thinking_budget_tokens.is_none()
             && self.retry_cause.is_none()
             && self.quiet_notice_count == 0
             && self.reconnect_count == 0
@@ -527,10 +523,13 @@ pub(crate) struct AgentOutput {
     #[serde(rename = "completedAt", skip_serializing_if = "Option::is_none")]
     pub(crate) completed_at: Option<String>,
     /// Epoch-seconds stamp of the most recent completion publication for the
-    /// CURRENT `run_generation` (cleared on resume). A terminal manifest
-    /// without this stamp is the "died without delivering a result"
-    /// signature that made today's silent-death incident undiagnosable
-    /// post-mortem. Best-effort: publication never fails on a stamp error.
+    /// CURRENT `run_generation` (cleared on resume). No code reads it; a person
+    /// does, after the fact: completions live in memory, so a terminal manifest
+    /// without this stamp is the only mark on disk of a helper that died
+    /// without handing over its answer. The stamp does not say the answer was
+    /// read: a run without a screen stamps at publication, whether or not
+    /// anything there collects it. Best-effort: publication never fails on a
+    /// stamp error.
     #[serde(
         rename = "completionPublishedAt",
         default,
@@ -539,8 +538,6 @@ pub(crate) struct AgentOutput {
     pub(crate) completion_published_at: Option<String>,
     #[serde(rename = "laneEvents", default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) lane_events: Vec<LaneEvent>,
-    #[serde(rename = "currentBlocker", skip_serializing_if = "Option::is_none")]
-    pub(crate) current_blocker: Option<LaneEventBlocker>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
     /// Per-turn output-token counts captured from `AssistantEvent::Usage`.
@@ -1589,7 +1586,6 @@ where
         completed_at: None,
         completion_published_at: None,
         lane_events: vec![LaneEvent::started(epoch_seconds_now())],
-        current_blocker: None,
         error: None,
         token_history: Vec::new(),
         current_tool: None,
@@ -1601,7 +1597,6 @@ where
         last_activity_at: None,
         activity: AgentActivityTelemetry {
             effective_effort: route_effort.map(|effort| effort.label().to_string()),
-            thinking_budget_tokens,
             fallback_models: route_fallback_models.clone(),
             ..AgentActivityTelemetry::default()
         },

@@ -27,7 +27,7 @@ pub mod usage;
 pub use card::{CardElement, CardModel, CardTone};
 pub use json::{JsonError, JsonValue};
 pub use lane_events::{
-    LaneEvent, LaneEventBlocker, LaneEventName, LaneEventStatus, LaneFailureClass,
+    LaneEvent, LaneEventName, LaneEventStatus, LaneFailureClass,
 };
 pub use memory::{MemoryEntry, MemoryHit, MemoryRetriever};
 pub use oauth::{

@@ -669,7 +669,7 @@ fn a_refused_worker_start_comes_back_through_the_completion_channel() {
 /// as `worker_died` "the terminal holding this worker exited" — each because the window closed the
 /// worker's tab while it ran (its close record names the same second; its log names a person's click
 /// on the close button for the one it still holds). The manifest takes the shape those seven left:
-/// lane.started → lane.blocked → lane.failed, class infra. The failure is what the main model reads,
+/// lane.started → lane.blocked → lane.failed. The failure is what the main model reads,
 /// and the ledger's notice alone named no next step: after two of the seven the main model delegated
 /// the same work again within half a minute, and the person closed that tab too.
 #[cfg(unix)]
@@ -689,7 +689,6 @@ fn a_worker_whose_tab_closed_tells_the_main_model_what_to_do_before_delegating_a
     let stored = stored_manifest(&manifest);
     let events: Vec<&str> = stored["laneEvents"].as_array().unwrap().iter().map(|event| event["event"].as_str().unwrap()).collect();
     assert_eq!(events, ["lane.started", "lane.blocked", "lane.failed"], "{stored}");
-    assert_eq!(stored["laneEvents"][1]["failureClass"], "infra", "{stored}");
     assert!(failure.contains("`zerocode-orc worker-read --worker w-2 --run run-1`"), "{failure}");
     assert!(failure.contains("A person closing the worker's tab ends it this same way; if they did, ask them"), "{failure}");
     assert!(failure.contains(r#""heldByGate":"g-5""#), "the ledger's notice keeps its ids: {failure}");

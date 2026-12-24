@@ -966,7 +966,7 @@ mod tests {
         );
         assert_eq!(job.route_effort, Some(api::EffortLevel::High));
         assert_eq!(manifest.activity.effective_effort.as_deref(), Some("high"));
-        assert_eq!(manifest.activity.thinking_budget_tokens, Some(10_000));
+        assert_eq!(job.thinking_budget_tokens, Some(10_000));
         assert!(
             job.route_fallback_models.is_empty(),
             "pinned helper model must not silently substitute fallback models"
@@ -1065,14 +1065,16 @@ mod tests {
         low_inp.registry = Some(super::super::AgentRegistry::unowned_from_cwd());
         let manifest_low = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(
             low_inp,
-            |_job| Ok(()),
+            |job| {
+                assert_eq!(job.thinking_budget_tokens, Some(1_024));
+                Ok(())
+            },
             ctx_low.spawn_parent_model().as_deref(),
             None,
         )
         .expect("low-effort spawn succeeds");
         assert_eq!(manifest_low.model.as_deref(), Some("claude-sonnet-4-6"));
         assert_eq!(manifest_low.activity.effective_effort.as_deref(), Some("low"));
-        assert_eq!(manifest_low.activity.thinking_budget_tokens, Some(1_024));
     }
 
     #[test]

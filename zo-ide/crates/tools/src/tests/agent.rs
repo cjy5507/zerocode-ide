@@ -484,7 +484,6 @@ fn agent_persists_handoff_metadata() {
     assert!(manifest_contents.contains("\"status\": \"running\""));
     assert_eq!(manifest_json["laneEvents"][0]["event"], "lane.started");
     assert_eq!(manifest_json["laneEvents"][0]["status"], "running");
-    assert!(manifest_json["currentBlocker"].is_null());
     let captured_job = captured.expect("spawn job should be captured");
     assert_eq!(captured_job.prompt, "Check tests and outstanding work.");
     assert!(captured_job.allowed_tools.contains("read_file"));
@@ -876,7 +875,6 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
         completed_manifest_json["laneEvents"][1]["event"],
         "lane.finished"
     );
-    assert!(completed_manifest_json["currentBlocker"].is_null());
 
     let failed = execute_agent_with_spawn(
         AgentInput {
@@ -934,11 +932,10 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
         std::fs::read_to_string(&failed.output_file).expect("failed output should exist");
     assert!(failed_manifest.contains("\"status\": \"failed\""));
     assert!(failed_manifest.contains("simulated failure"));
-    assert!(failed_output.contains("simulated failure"));
-    assert!(failed_output.contains("failure_class: tool_runtime"));
     assert_eq!(
-        failed_manifest_json["currentBlocker"]["failureClass"],
-        "tool_runtime"
+        failed_output.matches("simulated failure").count(),
+        1,
+        "the file says the failure once: {failed_output}"
     );
     assert_eq!(
         failed_manifest_json["laneEvents"][1]["event"],
@@ -949,8 +946,8 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
         "lane.failed"
     );
     assert_eq!(
-        failed_manifest_json["laneEvents"][2]["failureClass"],
-        "tool_runtime"
+        failed_manifest_json["laneEvents"][2]["detail"],
+        "tool failed: simulated failure"
     );
 
     let spawn_error = execute_agent_with_spawn(
@@ -1008,79 +1005,11 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
                 .then_some(contents)
         })
         .expect("failed manifest should still be written");
-    let spawn_error_manifest_json: serde_json::Value =
-        serde_json::from_str(&spawn_error_manifest).expect("spawn error manifest json");
     assert!(spawn_error_manifest.contains("\"status\": \"failed\""));
     assert!(spawn_error_manifest.contains("thread creation failed"));
-    assert_eq!(
-        spawn_error_manifest_json["currentBlocker"]["failureClass"],
-        "infra"
-    );
 
     std::env::remove_var("ZO_AGENT_STORE");
     let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn lane_failure_taxonomy_normalizes_common_blockers() {
-    let cases = [
-        (
-            "prompt delivery failed in tmux pane",
-            LaneFailureClass::PromptDelivery,
-        ),
-        (
-            "trust prompt is still blocking startup",
-            LaneFailureClass::TrustGate,
-        ),
-        (
-            "branch stale against main after divergence",
-            LaneFailureClass::BranchDivergence,
-        ),
-        (
-            "compile failed after cargo check",
-            LaneFailureClass::Compile,
-        ),
-        ("targeted tests failed", LaneFailureClass::Test),
-        ("plugin bootstrap failed", LaneFailureClass::PluginStartup),
-        ("mcp handshake timed out", LaneFailureClass::McpHandshake),
-        (
-            "mcp startup failed before listing tools",
-            LaneFailureClass::McpStartup,
-        ),
-        (
-            "gateway routing rejected the request",
-            LaneFailureClass::GatewayRouting,
-        ),
-        (
-            "api returned 401 Unauthorized (authentication_error): Invalid authentication credentials",
-            LaneFailureClass::GatewayRouting,
-        ),
-        (
-            "api returned 403 Forbidden (permission_error): OAuth token does not meet scope requirement",
-            LaneFailureClass::GatewayRouting,
-        ),
-        (
-            "api failed after 6 attempts: api returned 429 Too Many Requests (rate_limit_error)",
-            LaneFailureClass::GatewayRouting,
-        ),
-        (
-            "tool failed: denied tool execution from hook",
-            LaneFailureClass::ToolRuntime,
-        ),
-        (
-            "conversation loop exceeded the maximum number of iterations",
-            LaneFailureClass::ToolRuntime,
-        ),
-        (
-            "agent exceeded its time budget",
-            LaneFailureClass::ToolRuntime,
-        ),
-        ("thread creation failed", LaneFailureClass::Infra),
-    ];
-
-    for (message, expected) in cases {
-        assert_eq!(classify_lane_failure(message), expected, "{message}");
-    }
 }
 
 #[test]

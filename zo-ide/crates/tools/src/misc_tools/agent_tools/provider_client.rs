@@ -13,7 +13,7 @@ use super::super::{ToolSpec, mvp_tool_specs};
 use super::completion::{notify_agent_starvation, starvation_notice};
 use super::manifest::epoch_seconds_now_u64;
 use super::manifest::{
-    append_agent_output_tail, record_agent_phase, record_agent_provider_event,
+    append_agent_output_tail, record_agent_phase,
     record_agent_reasoning_activity, record_agent_retry_cause, record_agent_runtime_model,
     record_agent_stream_notice, record_agent_stream_open, record_agent_task_activity,
     record_provider_request_finished, retain_output_tail_window, trim_agent_output_tail_suffix,
@@ -199,10 +199,9 @@ impl ProviderRequestGuard {
     fn open(
         manifest_path: Option<std::path::PathBuf>,
         effective_effort: Option<&str>,
-        thinking_budget_tokens: Option<u32>,
     ) -> Self {
         if let Some(path) = manifest_path.as_deref() {
-            record_agent_stream_open(path, effective_effort, thinking_budget_tokens);
+            record_agent_stream_open(path, effective_effort);
         }
         Self { manifest_path }
     }
@@ -1293,7 +1292,6 @@ impl ProviderRuntimeClient {
                 let _provider_request = ProviderRequestGuard::open(
                     manifest_path.clone(),
                     effective_effort_label.as_deref(),
-                    self.thinking_budget_tokens,
                 );
                 let mut request_usage = super::usage::RequestUsageGuard::open(
                     manifest_path.as_deref(),
@@ -1391,7 +1389,6 @@ impl ProviderRuntimeClient {
                 // arrives complete on `content_block_start` via `push_output_block`.)
                 let mut pending_thinking: BTreeMap<u32, (String, Option<String>)> = BTreeMap::new();
                 let mut saw_stop = false;
-                let mut saw_provider_event = false;
                 let mut saw_task_action = false;
                 let mut last_reasoning_flush: Option<std::time::Instant> = None;
                 // (error, capacity_scope, retry_after, retryable). The scope is
@@ -1436,12 +1433,6 @@ impl ProviderRuntimeClient {
                     // live stamps as defense in depth.
                     if self.is_cancelled() {
                         return Err(RuntimeError::new("agent cancelled"));
-                    }
-                    if !saw_provider_event {
-                        if let Some(path) = manifest_path.as_deref() {
-                            record_agent_provider_event(path);
-                        }
-                        saw_provider_event = true;
                     }
                     match event {
                         ApiStreamEvent::MessageStart(start) => {

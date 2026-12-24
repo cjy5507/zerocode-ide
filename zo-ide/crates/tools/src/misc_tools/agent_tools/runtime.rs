@@ -847,7 +847,6 @@ mod tests {
             completed_at: None,
             completion_published_at: None,
             lane_events: Vec::new(),
-            current_blocker: None,
             error: None,
             token_history: Vec::new(),
             current_tool: None,

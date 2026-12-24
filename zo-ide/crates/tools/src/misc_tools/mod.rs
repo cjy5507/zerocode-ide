@@ -65,7 +65,7 @@ pub(crate) use agent_tools::{
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
     goes_the_sessions_way, agent_permission_policy, allowed_tools_for_subagent, apply_helper_model_to_agent_input,
     custom_agent_declares_model, inspection_shell_for_subagent, cancel_and_salvage_agent,
-    classify_lane_failure, execute_agent_with_parent_model_and_hooks, execute_agent_with_spawn,
+    execute_agent_with_parent_model_and_hooks, execute_agent_with_spawn,
     execute_agent_with_spawn_and_parent_model_and_hooks, final_assistant_text,
     normalize_subagent_type, persist_agent_terminal_state, push_output_block,
     wait_for_agent_completions_cancellable, workflow_concurrency_limit,

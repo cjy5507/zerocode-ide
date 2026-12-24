@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use super::misc_tools::{
     AgentInput, AgentJob, MAX_SPAWN_MULTI_AGENT_AGENTS, SubagentToolExecutor,
-    agent_permission_policy, allowed_tools_for_subagent, classify_lane_failure,
+    agent_permission_policy, allowed_tools_for_subagent,
     effective_spawn_window, execute_agent_with_spawn,
     execute_agent_with_spawn_and_parent_model_and_hooks, final_assistant_text,
     persist_agent_terminal_state, push_output_block, workflow_concurrency_limit,
@@ -21,7 +21,7 @@ use super::{
 };
 use api::OutputContentBlock;
 use runtime::{
-    ApiRequest, AssistantEvent, ConversationRuntime, LaneEventName, LaneFailureClass,
+    ApiRequest, AssistantEvent, ConversationRuntime, LaneEventName,
     PermissionMode, PermissionPolicy, RuntimeError, RuntimePermissionRuleConfig, Session,
     ToolExecutor, permission_enforcer::PermissionEnforcer,
 };
