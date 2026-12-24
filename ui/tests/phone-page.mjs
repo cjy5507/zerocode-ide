@@ -6385,6 +6385,32 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "what a choice writes in the message is typed on at once", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const agent = { id: "direct:gemini", name: "Gemini" };
+      const assistant = { direct: true, key: "typed", scope: "conversation", automation: true, agent: agent.id, providers: [agent] };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, standalone: true, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer("/api/assistant", 200, { ...assistant, page: { next: 0, status: "idle", live: "", events: [] } });
+        const menu = page.locator(`.work-private button[aria-label="${await said(page, "assistant.actions")}"]`);
+        // By key: a tap gives a button the focus in Chrome, and none in Safari.
+        await menu.press("Enter");
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        ok("a sheet put away gives the focus back to the button that opened it", await menu.evaluate((el) => document.activeElement === el));
+        await menu.press("Enter");
+        await page.getByRole("button", { name: await said(page, "mention.invite"), exact: true }).click();
+        await page.clock.runFor(400);
+        await page.keyboard.type("Ge");
+        const typed = await page.locator(".work-private .work-entry").inputValue();
+        ok("a choice that writes in the message leaves the keyboard there", typed === "@Ge" && !phone.faults.length,
+          JSON.stringify({ typed, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "a dictated question is answered in writing, and only the opening of the answer is read aloud", async () => {
       const phone = await oneAction({ next: 0, status: "idle", skipped: false, live: "", events: [] });
       const { page, answer, sent } = phone;

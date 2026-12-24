@@ -942,7 +942,6 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function sheet(label, ...children) {
-    const previous = document.activeElement;
     const close = button("work-icon", t("work.close"), () => leave(dialog), "close", true);
     const handle = node("div", "work-sheet-handle");
     handle.setAttribute("aria-hidden", "true");
@@ -953,10 +952,9 @@ self.phoneWork = function phoneWork(context) {
       event.preventDefault();
       leave(dialog);
     });
-    dialog.addEventListener("close", () => {
-      dialog.remove();
-      if (previous?.isConnected && !document.querySelector("dialog.work-sheet[open]")) previous.focus({ preventScroll: true });
-    });
+    // close() itself gives the focus back, at once. Given back again here, a
+    // moment later, it was taken from the message a choice had just written in.
+    dialog.addEventListener("close", () => dialog.remove());
     dismiss();
     document.body.append(dialog);
     dialog.showModal();
