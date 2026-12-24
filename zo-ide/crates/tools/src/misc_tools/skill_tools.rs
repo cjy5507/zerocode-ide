@@ -207,7 +207,7 @@ pub(crate) fn execute_skill_at(input: SkillInput, cwd: &Path) -> Result<SkillOut
     // `offset` and `limit`, the call v1.1.166's note named, ask a range the
     // same code reads.
     let range = range.or_else(|| offset_range(input.offset, input.limit));
-    let description = parse_skill_description(&found.body);
+    let description = runtime::skill_description(&found.body);
     let prompt = match range {
         Some(range) => range_text(&found.body, name, range)?,
         None => found.body,
@@ -733,8 +733,7 @@ fn resolve_skill_path(skill: &str, cwd: &Path) -> Result<ResolvedSkill, ToolErro
     }
 
     // The catalog is the single source of trusted roots shared with the prompt
-    // index and the per-turn router: project Zo → global Zo → enabled Claude →
-    // enabled Codex, with provider roots canonicalized and containment-checked.
+    // index and the per-turn router: project Zo → global Zo → the common store.
     let catalog = runtime::SkillCatalog::discover(cwd);
     match catalog.resolve(requested) {
         Some(candidate) => Ok(ResolvedSkill {
@@ -987,18 +986,6 @@ fn yaml_scalar(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn parse_skill_description(contents: &str) -> Option<String> {
-    for line in contents.lines() {
-        if let Some(value) = line.strip_prefix("description:") {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
 fn is_proposed_skill(contents: &str) -> bool {
     parse_skill_frontmatter_field(contents, "state")
         .as_deref()
@@ -1077,7 +1064,8 @@ mod tests {
     // ---- the two tools that replace the prompt's index (t-5629) ------------
 
     use super::{
-        execute_skill_load, execute_skill_search, SkillLoadInput, SkillSearchInput, ToolError,
+        execute_skill_load, execute_skill_search, load_named_skill, SkillLoadInput,
+        SkillSearchInput, ToolError,
     };
 
     /// A project whose `.zo/skills` holds `skills`, each with a body long
@@ -1115,6 +1103,16 @@ mod tests {
             .expect("write skill");
         }
         (root.clone(), cwd)
+    }
+
+    /// A description its file folds over lines is its words, not the mark
+    /// that opens the fold.
+    #[test]
+    fn a_folded_description_comes_back_as_its_words() {
+        let (root, cwd) = project_with_skills(&[("zqfold", ">-\n  Runs zqfold\n  over zqrecords")]);
+        let loaded = load_named_skill("zqfold", &cwd).expect("a load");
+        assert_eq!(loaded.description.as_deref(), Some("Runs zqfold over zqrecords"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// (c) The search hands back the top skills WHOLE and names the rest —

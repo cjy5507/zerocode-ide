@@ -1118,6 +1118,16 @@ pub fn skill_body(content: &str) -> &str {
     parse_frontmatter(content).map_or(content, |(_fields, body)| body)
 }
 
+/// What a `SKILL.md` says it is for, read as the index reads it: from its
+/// frontmatter, and a text folded over lines as its words.
+#[must_use]
+pub fn skill_description(content: &str) -> Option<String> {
+    parse_frontmatter_fields(content)
+        .into_iter()
+        .rfind(|(key, value)| key == "description" && !value.trim().is_empty())
+        .map(|(_key, value)| value)
+}
+
 fn discover_skills_up_to(cwd: &Path, cap: usize) -> Vec<SkillIndexEntry> {
     let mut entries = Vec::new();
     // The catalog is the single source of trusted skill candidates in precedence

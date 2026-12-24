@@ -808,7 +808,9 @@ fn truncation_note(total_sessions: usize, before_days: Option<f64>) -> String {
         );
     }
     format!(
-        "(scanned the {MAX_SEARCH_SESSIONS} most recent of {total_sessions} sessions —          {skipped} older session(s) were NOT searched. To search them, re-run with          `before_days: <N>` to move the window back past the newest N days.)"
+        "(scanned the {MAX_SEARCH_SESSIONS} most recent of {total_sessions} sessions — \
+         {skipped} older session(s) were NOT searched. To search them, re-run with \
+         `before_days: <N>` to move the window back past the newest N days.)"
     )
 }
 
@@ -2295,6 +2297,7 @@ mod tests {
             note.contains("before_days"),
             "it names the one field that reaches them: {note}"
         );
+        assert!(!note.contains("  "), "one space between two words: {note}");
     }
 
     /// …and stays quiet about it for a caller already steering the window.

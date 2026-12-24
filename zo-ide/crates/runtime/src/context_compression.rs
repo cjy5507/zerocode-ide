@@ -547,8 +547,10 @@ fn push_skill(
     if let Some(args) = skill.get("args").and_then(|v| v.as_str()) {
         let _ = writeln!(view, "[args] {args}");
     }
+    // Word by word: a file folds a long description over lines.
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some(description) = skill.get("description").and_then(|v| v.as_str()) {
-        if !prompt.contains(description) {
+        if !words(prompt).contains(&words(description)) {
             let _ = writeln!(view, "[description] {description}");
         }
     }
@@ -3189,6 +3191,22 @@ mod tests {
                 "[skill] second-brain · /Users/dev/.zo/skills/second-brain/SKILL.md · global-zo\n[args] ingest raw\n{body}"
             )
         );
+    }
+
+    /// A description its file folds over lines is not sent a second time
+    /// either.
+    #[test]
+    fn a_folded_description_is_stated_once() {
+        let raw = pretty(&serde_json::json!({
+            "skill": "plain-report",
+            "path": "/Users/dev/.zo/skills/plain-report/SKILL.md",
+            "description": "Write a report a person can read.",
+            "origin": "global-zo",
+            "prompt": skill_body("plain-report", ">-\n  Write a report\n  a person can read."),
+        }));
+        let wired = wire_tool_output(&raw, "Skill", false, WireRewrite::Full);
+        assert!(wired.starts_with("[skill] plain-report"), "{wired}");
+        assert!(!wired.contains("[description]"), "{wired}");
     }
 
     /// The view is built from named fields. An envelope carrying a field this
