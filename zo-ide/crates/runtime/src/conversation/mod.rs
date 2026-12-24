@@ -1000,9 +1000,9 @@ pub struct ConversationRuntime<C, T> {
     /// How many tool batches in a row held exactly one read-only call. The
     /// prompt asks for independent reads in one message; the day before r40
     /// had 83% of tool batches carrying a single call (694 of 837, counted by
-    /// `docs/analysis/tools/tool-habits-r40.py`). At
-    /// [`repetition::SERIAL_READS_NUDGE_AT`] the harness says so once, on the
-    /// result the model is about to read. Reset with the other per-turn tallies.
+    /// `tools/tool-habits-r40.py`). At [`repetition::SERIAL_READS_NUDGE_AT`]
+    /// the harness says so once, on the result the model is about to read.
+    /// Reset with the other per-turn tallies.
     serial_read_batches: u8,
     /// Whether this turn already had its one nudge.
     serial_reads_nudged: bool,

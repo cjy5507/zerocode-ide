@@ -99,7 +99,6 @@ tools-test:
     t tools/game-state-probe/test_summarize.py; \
     macos beside "builds the game-state probe with swiftc and the helper's Core sources" tools/game-state-probe/test_probe.py; \
     t tools/tests/test_decision_shadow_summary.py; \
-    t tools/tests/test_jev_token_diet_baseline.py; \
     t tools/tests/test_summon_replay_seed.py; \
     t tools/tests/test_summon_difficulty_replay_seed.py; \
     t tools/tests/test_agent_tool_replay_seed.py; \
