@@ -1237,22 +1237,6 @@ fn handle_slash<W: Write>(
             match session.goal_command(arg) {
                 Ok(result) => {
                     note(renderer, &result.notice);
-                    if let Some(reporter) = reporter {
-                        let event = if result.notice.starts_with("goal: running") {
-                            Some("GoalStarted")
-                        } else if result.notice.contains("paused")
-                            || result.notice.contains("stopped")
-                        {
-                            Some("GoalPaused")
-                        } else if result.notice.contains("completed") {
-                            Some("GoalAchieved")
-                        } else {
-                            None
-                        };
-                        if let Some(event) = event {
-                            reporter.autonomy_goal(event, &session.handle.id, &result.notice);
-                        }
-                    }
                     if let Some(channel) = events::channel() {
                         channel.publish_status(&session.status(), &session.cwd);
                     }
@@ -2112,10 +2096,6 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
 
     fn note(&mut self, level: SystemLevel, text: &str) {
         let _ = self.renderer.push(system_note(level, text));
-    }
-
-    fn reporter(&self) -> Option<&HookReporter> {
-        self.reporter
     }
 
     async fn run_turn(

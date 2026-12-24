@@ -1082,7 +1082,7 @@ async fn recv_agent_followup(pump: &mut Option<AgentCompletionPump>) -> AgentFol
 type AppEvents = PeekableEvents<InboxEvents, InputEvent>;
 
 /// What the shared autonomy driver borrows from the TUI: the app (session,
-/// screen, reporter) and the event stream a turn reads.
+/// screen) and the event stream a turn reads.
 struct TuiFrontend<'a> {
     app: &'a mut App,
     events: &'a mut AppEvents,
@@ -1099,10 +1099,6 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
 
     fn note(&mut self, level: SystemLevel, text: &str) {
         self.app.ui.note(level, text);
-    }
-
-    fn reporter(&self) -> Option<&HookReporter> {
-        self.app.ui.reporter.as_ref()
     }
 
     async fn run_turn(
@@ -8707,23 +8703,8 @@ impl App {
     }
 
     fn apply_goal_command(&mut self, raw: &str) {
-        let reporter = self.ui.reporter.clone();
         match self.session_mut().goal_command(raw) {
-            Ok(result) => {
-                self.ui.note(SystemLevel::Info, &result.notice);
-                let event = if result.notice.starts_with("goal: running") {
-                    Some("GoalStarted")
-                } else if result.notice.contains("paused") || result.notice.contains("stopped") {
-                    Some("GoalPaused")
-                } else if result.notice.contains("completed") {
-                    Some("GoalAchieved")
-                } else {
-                    None
-                };
-                if let (Some(reporter), Some(event)) = (reporter.as_ref(), event) {
-                    reporter.autonomy_goal(event, &self.ui.session_id, &result.notice);
-                }
-            }
+            Ok(result) => self.ui.note(SystemLevel::Info, &result.notice),
             Err(error) => self
                 .ui
                 .note(SystemLevel::Error, &format!("goal command failed: {error}")),
