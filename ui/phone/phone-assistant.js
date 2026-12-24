@@ -1713,10 +1713,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (binding?.direct && !isPairedIde() && !activeTeam()) {
       const document = button("work-choice", t("web.document"), async (event) => {
         if (!event.isTrusted || !ready() || pending || waiting || asking || activeTeam()) return;
+        dismiss();
         if (photo) return fail("apps.photoExists");
         const start = generation;
         const key = binding.key;
-        dismiss();
         if (listening || liveVoice) stopAudio();
         const { status, value } = await device("pickDocument", {});
         if (start !== generation || !visible || !ready() || binding?.key !== key || activeTeam() || status === 204) return;
@@ -6474,16 +6474,13 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function addPhoto(source) {
+    if (photo) return fail("apps.photoExists");
     const start = generation;
     picking = true;
     const { status, value } = await device(source);
     picking = false;
     if (start !== generation || status === 204) return;
-    if (status !== 200 || !value) return fail("assistant.noPhoto");
-    photo = { source, data: value };
-    paintPhoto();
-    paintInput();
-    editor.focus();
+    attach(source, status === 200 ? value : "");
   }
 
   async function addLocation() {

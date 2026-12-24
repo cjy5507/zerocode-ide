@@ -6023,6 +6023,11 @@ export async function testPhonePage(browser, ok) {
         const preview = page.locator(".work-attachment img");
         ok("the chosen photo waits for review before sending", await preview.count() === 1 &&
           !(await sentMessages()).length && await editor.locator(".work-send").isDisabled());
+        const pickers = async () => (await sent()).filter((m) => m.method === "DEVICE" && ["photo", "camera"].includes(m.path)).length;
+        await open();
+        await option("사진 촬영").click();
+        ok("a second photo asks to take out the first one, before the camera opens", await pickers() === 1 &&
+          (await page.locator(".work-private").innerText()).includes(await said(page, "apps.photoExists")) && await preview.count() === 1);
         await open();
         await option("현재 위치").click();
         await answer("location", 200, "0.000, 0.000");
