@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ContentBlockDelta, EffortLevel, StreamEvent};
+use crate::types::{model_id_matches_family, ContentBlockDelta, EffortLevel, StreamEvent};
 use anthropic::keychain::KeychainAnswer;
 
 pub mod anthropic;
@@ -734,8 +734,8 @@ impl ModelContextCatalog {
                 // unknown future GPT id. Versioned/model-specific ids retain
                 // segment-delimited suffix matching.
                 if id != "gpt"
-                    && (model_id_matches_prefix_segment(&raw, &id)
-                        || model_id_matches_prefix_segment(&canonical, &id))
+                    && (model_id_matches_family(&raw, &id)
+                        || model_id_matches_family(&canonical, &id))
                 {
                     let specificity = id.len();
                     if best.is_none_or(|(best_specificity, _)| specificity > best_specificity) {
@@ -809,8 +809,8 @@ impl ModelContextCatalog {
             for id in &entry.ids {
                 let id = id.trim().to_ascii_lowercase();
                 if id != "gpt"
-                    && (model_id_matches_prefix_segment(&raw, &id)
-                        || model_id_matches_prefix_segment(&canonical, &id))
+                    && (model_id_matches_family(&raw, &id)
+                        || model_id_matches_family(&canonical, &id))
                     && best.as_ref().is_none_or(|current| id.len() > current.len())
                 {
                     best = Some(id);
@@ -2073,7 +2073,6 @@ pub const ANTHROPIC_LATEST_MODEL_ALIAS: &str = "anthropic-latest";
 pub const ANTHROPIC_OPUS_MODEL_ALIAS: &str = "opus";
 pub const ANTHROPIC_FABLE_MODEL_ALIAS: &str = "fable";
 pub const OPENAI_LATEST_MODEL_ALIAS: &str = "openai-latest";
-pub const OPENAI_FAST_MODEL_ALIAS: &str = "spark";
 pub const GOOGLE_LATEST_MODEL_ALIAS: &str = "google-latest";
 pub const XAI_LATEST_MODEL_ALIAS: &str = "xai-latest";
 
@@ -4069,13 +4068,6 @@ impl std::fmt::Debug for StreamRetryNotifier {
     }
 }
 
-fn model_id_matches_prefix_segment(model_id: &str, prefix: &str) -> bool {
-    model_id == prefix
-        || model_id
-            .strip_prefix(prefix)
-            .is_some_and(|suffix| matches!(suffix.as_bytes().first(), Some(b'-' | b'@' | b'[')))
-}
-
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 64_000;
 const EXTENDED_MAX_OUTPUT_TOKENS: u32 = 128_000;
 const LEGACY_OPUS_MAX_OUTPUT_TOKENS: u32 = 32_000;
@@ -4122,18 +4114,18 @@ fn max_output_tokens_for_model_id(
     // old 32k mid-tool-call truncation without over-claiming unknown providers.
     if model_id.contains("fable")
         || model_id.contains("mythos")
-        || model_id_matches_prefix_segment(model_id, "claude-sonnet-5")
-        || model_id_matches_prefix_segment(model_id, "claude-opus-5")
-        || model_id_matches_prefix_segment(model_id, "claude-opus-4-8")
-        || model_id_matches_prefix_segment(model_id, "claude-opus-4-7")
-        || model_id_matches_prefix_segment(model_id, "claude-opus-4-6")
+        || model_id_matches_family(model_id, "claude-sonnet-5")
+        || model_id_matches_family(model_id, "claude-opus-5")
+        || model_id_matches_family(model_id, "claude-opus-4-8")
+        || model_id_matches_family(model_id, "claude-opus-4-7")
+        || model_id_matches_family(model_id, "claude-opus-4-6")
     {
         return (EXTENDED_MAX_OUTPUT_TOKENS, HarnessValueSource::Declared);
     }
-    if model_id_matches_prefix_segment(model_id, "claude-opus-4-1")
-        || model_id_matches_prefix_segment(model_id, "claude-opus-4-0")
+    if model_id_matches_family(model_id, "claude-opus-4-1")
+        || model_id_matches_family(model_id, "claude-opus-4-0")
         || model_id == "claude-opus-4"
-        || model_id_matches_prefix_segment(model_id, "claude-opus-4-20250514")
+        || model_id_matches_family(model_id, "claude-opus-4-20250514")
     {
         return (LEGACY_OPUS_MAX_OUTPUT_TOKENS, HarnessValueSource::Declared);
     }
@@ -4848,7 +4840,7 @@ fn context_window_guess(canonical_lower: &str) -> u64 {
     // 1M default/max window; older Sonnet and Haiku variants stay capped below.
     if canonical_lower.contains("fable")
         || canonical_lower.contains("opus")
-        || model_id_matches_prefix_segment(canonical_lower, "claude-sonnet-5")
+        || model_id_matches_family(canonical_lower, "claude-sonnet-5")
     {
         return 1_000_000;
     }
@@ -4877,7 +4869,7 @@ fn context_window_guess(canonical_lower: &str) -> u64 {
     // xAI Grok 3: 131k. Do not project that limit onto newer custom Grok ids;
     // use a custom-provider override or the conservative unknown-model fallback
     // until a docs-verified catalog entry exists.
-    if model_id_matches_prefix_segment(canonical_lower, "grok-3") {
+    if model_id_matches_family(canonical_lower, "grok-3") {
         return 131_072;
     }
 
