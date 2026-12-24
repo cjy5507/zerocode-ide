@@ -1148,7 +1148,7 @@ fn whitespace_tolerant_replace(
 
 const MAX_GLOB_BRACE_EXPANSIONS: usize = 128;
 
-fn expand_glob_braces(pattern: &str) -> io::Result<Vec<String>> {
+pub(crate) fn expand_glob_braces(pattern: &str) -> io::Result<Vec<String>> {
     let mut pending = vec![pattern.to_owned()];
     let mut expanded = Vec::new();
 

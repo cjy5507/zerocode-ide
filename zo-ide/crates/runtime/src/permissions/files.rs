@@ -144,7 +144,7 @@ fn places(path: &Path, folder: &Path) -> (PathBuf, PathBuf) {
     (normalize_path_components(&path), resolve_for_boundary_check(&path))
 }
 
-fn whole(path: &Path) -> String {
+pub(super) fn whole(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
@@ -157,7 +157,7 @@ fn seen_from(folder: &Path, path: &Path) -> String {
 }
 
 /// `path` with a `~` it begins with read as the person's home.
-fn from_home(path: &str) -> PathBuf {
+pub(super) fn from_home(path: &str) -> PathBuf {
     let path = Path::new(path);
     match (path.strip_prefix("~"), user_home()) {
         (Ok(rest), Some(home)) => home.join(rest),

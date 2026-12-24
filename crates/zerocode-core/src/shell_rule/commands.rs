@@ -27,6 +27,10 @@ pub struct CommandRead {
     /// Every program it is seen to run, its wrappers first: the command word as
     /// written, then the letters of its arguments.
     pub runs: Vec<Vec<String>>,
+    /// The files its redirections read.
+    pub from: Vec<String>,
+    /// The files its redirections write.
+    pub into: Vec<String>,
     /// It may run more than `runs` says: a script nested too deep to read, more
     /// wrappers than are kept, or a name that braces make (`sudo {rm,} x`).
     pub more: bool,
@@ -70,7 +74,7 @@ impl Commands {
             self.last().more = true;
             return;
         }
-        let run = words.iter().map(|word| word.text.clone()).collect();
+        let run = words.iter().map(Word::letters).collect();
         self.last().runs.push(run);
     }
 
@@ -109,11 +113,14 @@ impl Walker for Commands {
             let closes = matches!(command.typed.as_str(), "fi" | "done" | "esac");
             self.read.push(CommandRead {
                 typed: command.typed.clone(),
-                plain: !command.writes,
-                reads: !command.writes && (closes || only_reads(command)),
+                plain: command.into.is_empty(),
+                reads: command.into.is_empty() && (closes || only_reads(command)),
                 ..CommandRead::default()
             });
         }
+        let last = self.last();
+        last.from.extend_from_slice(&command.from);
+        last.into.extend_from_slice(&command.into);
     }
 
     fn starts(&mut self, words: &[Word], script: bool) {
@@ -160,6 +167,8 @@ impl Walker for Commands {
             for command in commands_read(script) {
                 last.more |= command.more;
                 last.runs.extend(command.runs);
+                last.from.extend(command.from);
+                last.into.extend(command.into);
             }
         }
     }

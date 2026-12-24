@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use core_types::tool_input::{parse_sent_json, parse_tool_arguments};
 use core_types::tool_names::{
@@ -1155,10 +1156,10 @@ impl RuleSet {
         self.ordered.is_empty() && [&self.allow, &self.deny, &self.ask].iter().all(|rules| rules.is_empty())
     }
 
-    /// Whether a rule names a command of the shell tool `tool`.
-    fn name_a_command_of(&self, tool: &str) -> bool {
+    /// Whether one of the rules is as `is` says.
+    fn any(&self, is: impl Fn(&PermissionRule) -> bool) -> bool {
         let ordered = self.ordered.iter().map(|ordered| &ordered.rule);
-        [&self.allow, &self.deny, &self.ask].into_iter().flatten().chain(ordered).any(|rule| rule.tool_name == tool && rule.shell.is_some())
+        [&self.allow, &self.deny, &self.ask].into_iter().flatten().chain(ordered).any(is)
     }
 
     /// What the rules say of one act, under any name it goes by.
@@ -1265,7 +1266,7 @@ struct ActName<'a> {
     by_path: bool,
     /// The program of a shell line it is, which a rule that names a command is
     /// compared with in place of `about`.
-    ran: Option<shell::Ran>,
+    ran: Option<Rc<shell::Ran>>,
 }
 
 /// The texts a rule's subject is matched against.
@@ -1281,14 +1282,20 @@ struct About<'a> {
 /// What a call does, act by act, read as its tool reads it, so that what is
 /// judged is what runs. Each file a patch changes is an act of its own, and so
 /// is each helper a `SpawnMultiAgent` starts and, where one of the `rules` names
-/// a command, each program a shell line runs. Every other call is one act.
+/// a command or a file, each program a shell line runs. Every other call is one
+/// act.
 fn acts<'a>(tool_name: &str, input: &'a str, folders: Folders<'_>, rules: &RuleSet) -> Vec<Act<'a>> {
     let tool = tool_key(tool_name);
     let arguments = arguments_as_read(tool_name, input).unwrap_or_default();
+    let of_files = || rules.any(|rule| matches!(rule.matcher, PermissionRuleMatcher::Files(_)));
     let several = match tool.as_str() {
         APPLY_PATCH => files_patched(tool_name, &arguments, input, folders),
         SPAWN_MULTI_AGENT => helpers_started(tool_name, &arguments, input),
-        tool if rules.name_a_command_of(tool) => shell::programs_run(tool_name, &arguments),
+        shell if shell::is_shell(shell) => {
+            let files = of_files().then_some(folders);
+            let read = files.is_some() || rules.any(|rule| rule.tool_name == shell && rule.shell.is_some());
+            if read { shell::programs_run(tool_name, &arguments, files) } else { Vec::new() }
+        }
         _ => Vec::new(),
     };
     if !several.is_empty() {
@@ -1328,10 +1335,16 @@ fn held_by(tool: &str) -> Option<&'static str> {
     }
 }
 
+/// Every way to say the file or the folder at `path`, for a refusal or a
+/// question: each with a slash at its end as well, the way a rule about all that
+/// a folder holds has it, `Read(secrets/**)`.
+fn place(path: &Path, folders: Folders<'_>) -> impl Iterator<Item = Cow<'static, str>> {
+    let About { named, also } = files::touched(path, folders);
+    named.into_iter().chain(also).flat_map(|place| [Cow::Owned(format!("{}/", place.trim_end_matches('/'))), place])
+}
+
 /// What a search reads: the folder or the file it looks in, and in it the folder
-/// its file pattern starts from, never what it looks for. Each with a slash at
-/// its end as well, the way a rule about all that a folder holds has it,
-/// `Read(secrets/**)`.
+/// its file pattern starts from, never what it looks for.
 fn places_searched(tool: &str, arguments: &Value, folders: Folders<'_>) -> About<'static> {
     let text = |field: &str| arguments.get(field).and_then(Value::as_str).map(str::trim);
     let base = Path::new(text("path").unwrap_or_default());
@@ -1339,9 +1352,7 @@ fn places_searched(tool: &str, arguments: &Value, folders: Folders<'_>) -> About
     let below = text(pattern).filter(|pattern| !pattern.starts_with('!')).map(glob_roots);
     let named = std::iter::once(PathBuf::new())
         .chain(below.unwrap_or_default())
-        .map(|root| files::touched(&base.join(root), folders))
-        .flat_map(|About { named, also }| named.into_iter().chain(also))
-        .flat_map(|place| [Cow::Owned(format!("{}/", place.trim_end_matches('/'))), place])
+        .flat_map(|root| place(&base.join(root), folders))
         .collect();
     About { named, ..About::default() }
 }

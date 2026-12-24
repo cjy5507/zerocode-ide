@@ -198,6 +198,30 @@ fn output_into_a_file_is_not_plain_and_output_that_goes_nowhere_is() {
 }
 
 #[test]
+fn a_command_tells_the_files_its_redirections_read_and_write() {
+    for (line, from, into) in [
+        ("cat < a > b 2>> c", &["a"][..], &["b", "c"][..]),
+        ("sh -c 'cat < a > b'", &["a"], &["b"]),
+        ("(cat; ls) < a", &["a"], &[]),
+        ("cat < $HOME/a > \"${HOME}/b\"", &["~/a"], &["~/b"]),
+        ("cat < /dev/null 2>&1 > /dev/null", &[], &[]),
+        ("trap 'cat < a' 0", &["a"], &[]),
+        ("cat <<E\na\nE", &[], &[]),
+        ("> b", &[], &["b"]),
+    ] {
+        let read = commands_read(line);
+        let (last, rest) = read.split_last().unwrap();
+        assert_eq!(last.from, from, "{line}");
+        assert_eq!(last.into, into, "{line}");
+        assert!(
+            rest.iter()
+                .all(|read| read.from.is_empty() && read.into.is_empty()),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn a_line_the_shells_may_read_apart_has_nothing_plain_and_nothing_that_reads() {
     for line in [
         "ls \r#; rm x",

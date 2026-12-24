@@ -70,8 +70,10 @@ pub(crate) struct Command {
     pub(crate) filled: bool,
     /// Its text as typed, from its first assignment or word to its last word.
     pub(crate) typed: String,
-    /// A redirection sends output of it into a file.
-    pub(crate) writes: bool,
+    /// The files a redirection has it read.
+    pub(crate) from: Vec<String>,
+    /// The files a redirection sends output of it into.
+    pub(crate) into: Vec<String>,
 }
 
 /// One word as the shell hands it to a command.
@@ -111,6 +113,12 @@ impl Word {
     /// Its letters, when nothing of it is filled in at run time.
     pub(crate) fn literal(&self) -> Option<&str> {
         (!self.expands()).then_some(self.text.as_str())
+    }
+
+    /// Its letters, `~/x` for a `$HOME/x`.
+    pub(crate) fn letters(&self) -> String {
+        let in_home = self.text.starts_with('/') && self.params.iter().any(|name| name == "HOME");
+        format!("{}{}", if in_home { "~" } else { "" }, self.text)
     }
 }
 
@@ -502,10 +510,16 @@ impl Reader<'_> {
                 return;
             }
         }
-        let target = self.redirect_target(command);
-        let descriptor = |to: &str| copies && to.bytes().all(|byte| byte.is_ascii_digit());
-        command.writes |= writes
-            && !target.is_some_and(|(to, sure)| sure && (descriptor(&to) || is_no_file(&to)));
+        let (file, sure) = self.redirect_target(command).unwrap_or_default();
+        let descriptor = copies && sure && file.bytes().all(|byte| byte.is_ascii_digit());
+        if !descriptor && !(sure && is_no_file(&file)) {
+            let files = if writes {
+                &mut command.into
+            } else {
+                &mut command.from
+            };
+            files.push(file);
+        }
     }
 
     /// `&>file`: a redirection of both streams, its `&` passed. dash ends the
@@ -515,8 +529,10 @@ impl Reader<'_> {
         if self.peek() == Some('>') {
             self.at += 1;
         }
-        let target = self.redirect_target(command);
-        command.writes |= !target.is_some_and(|(to, sure)| sure && is_no_file(&to));
+        let (file, sure) = self.redirect_target(command).unwrap_or_default();
+        if !(sure && is_no_file(&file)) {
+            command.into.push(file);
+        }
         self.skip_blanks();
         self.unsure |= self
             .peek()
@@ -536,10 +552,10 @@ impl Reader<'_> {
         self.unsure |= ["/dev/tcp/", "/dev/udp/"]
             .iter()
             .any(|net| target.text.starts_with(net));
-        let sure = !target.expands();
+        let (text, sure) = (target.letters(), !target.expands());
         command.filled |= !sure;
         command.nested.extend(target.subs);
-        Some((target.text, sure))
+        Some((text, sure))
     }
 
     /// Read the bodies of the here-documents opened on the line just ended.
@@ -1196,13 +1212,13 @@ impl Reader<'_> {
             || taken.filled
         {
             pipeline.push(taken);
-        } else if taken.writes {
-            // `> file` behind a group is the group's, and alone it empties
-            // the file.
-            match pipeline.last_mut() {
-                Some(group) => group.writes = true,
-                None => pipeline.push(taken),
-            }
+        } else if let Some(group) = pipeline.last_mut() {
+            // `> file` behind a group is the group's.
+            group.from.append(&mut taken.from);
+            group.into.append(&mut taken.into);
+        } else if !taken.into.is_empty() {
+            // Alone it empties the file.
+            pipeline.push(taken);
         }
     }
 }

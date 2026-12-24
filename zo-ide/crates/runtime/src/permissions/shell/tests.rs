@@ -219,14 +219,16 @@ fn a_powershell_line_is_held_to_its_rules_too() {
     assert_eq!(line("PowerShell(Remove-Item *)=deny", "cd x; REMOVE-ITEM y"), "deny");
 }
 
-/// With no rule that names a command, a line is one act and is not read.
+/// With no rule that names a command or a file, a line is one act and is not
+/// read.
 #[test]
-fn a_line_is_read_only_for_a_rule_that_names_a_command() {
+fn a_line_is_read_only_for_a_rule_that_needs_it() {
     let input = json!({ "command": "ls; pwd" }).to_string();
     let folder = std::path::Path::new("/p");
     let count = |rules: &[&str]| acts("Bash", &input, Folders { calls: folder, rules: folder }, &listed(rules).rules).len();
-    assert_eq!(count(&["read_file(x)=deny", "bash=allow"]), 1);
+    assert_eq!(count(&["webfetch(domain:example.com)=deny", "read_file=ask", "bash=allow"]), 1);
     assert_eq!(count(&["bash(rm *)=deny"]), 2);
+    assert_eq!(count(&["read_file(x)=deny"]), 2);
 }
 
 /// Every way to run `rm x` there is a name for, joined to a harmless command by
