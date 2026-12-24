@@ -22448,11 +22448,24 @@ mod tests {
         );
         assert_eq!(
             window.matches("dropWorktreeSurfaces(").count(),
-            4,
+            5,
             "a road that removes a checkout is sweeping it by hand again \
              instead of through the one door (one declaration, and one call \
-             in each of the removal dialog, the cleanup table and the space \
-             page)"
+             in each of the removal dialog, the cleanup table, the space \
+             page and the look for checkouts another hand removed)"
+        );
+        // A checkout no door of this window removed — the beat's reclaim, an
+        // agent's `git worktree remove` — is met by the refresh its row leaves
+        // on, and only on the disk's word: a list that failed says the same.
+        let vanished = block_after(window, "async function dropVanishedCheckouts() {");
+        let asked = vanished.find("await invoke(\"checkouts_gone\"");
+        assert!(
+            block_after(window, "async function refreshWorktrees() {")
+                .contains("void dropVanishedCheckouts();")
+                && asked.is_some()
+                && asked < vanished.find("await dropWorktreeSurfaces(path);"),
+            "a checkout removed by another hand leaves its pages running, or \
+             loses them on the list's word alone:\n{vanished}"
         );
 
         // And the language registry holds handles, never elements. Every list

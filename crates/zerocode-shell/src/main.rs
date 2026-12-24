@@ -295,6 +295,7 @@ use browser_guest_runtime::*;
 use browser_nav_state::*;
 use browser_runtime::*;
 use cmd::approve_automation_flow;
+use cmd::checkouts_gone;
 use cmd::judgment_latest_request;
 use cmd::note_term_detached;
 use cmd::{
@@ -3007,6 +3008,7 @@ fn main() -> ExitCode {
             list_worktrees,
             worktree_stamp,
             worktree_landing_stamp,
+            checkouts_gone,
             create_worktree,
             plan_worktree,
             worktree_prefs,

@@ -18,6 +18,7 @@ import { chromium, createWindowServer, openWindowTestPage } from "./window-boot.
  *   1. Escape는 「읽는 문서」만 닫는다 — 살아 있는 표면은 제 닫기 문으로만 간다.
  *   2. 저장된 `open_tabs`는 사람이 닫은 탭만 잃는다 — 창이 뒤치다꺼리로
  *      걷어간 탭(디스크에서 사라진 체크아웃 따위)은 기록에 그대로 남는다.
+ * 그리고 반대쪽 하나 — 자리째 사라진 탭의 페이지는 남아 돌지 않는다(7절).
  *
  * 그리고 사건의 이웃들 — 다른 판의 설정 쓰기, 되풀이되는 `emulator open`(같은
  * 스트림이 다른 판으로 re-home 되는 길) — 이 판도 기록도 건드리지 못한다는
@@ -238,6 +239,68 @@ export async function testBrowserPanesSurvive(browser, origin, ok) {
       hiddenClose.tabKept && hiddenClose.focusKept && hiddenClose.stageKept
         && hiddenClose.receiverKept && hiddenClose.removed && hiddenClose.nativeClosed && hiddenClose.nativeCloseCount === 1
         && keptTyping === "kept", JSON.stringify({ hiddenClose, keptTyping }));
+
+    /* ---- 7. 이 창의 문을 지나지 않고 사라진 체크아웃 -------------------- */
+    /* 끝난 워커의 체크아웃은 박자가 거두고(`worktree:removed`), 에이전트는 제
+       손으로 `git worktree remove`를 친다. 행이 목록에서 빠지면 그 자리의 탭에는
+       아무도 닿지 못하는데 페이지는 계속 돌았다(2026-12-24: 탭 몇 개 뒤에 157개).
+       걷는 근거는 디스크의 답이지 목록이 아니고, 아직 무엇이 살아 있는 자리는
+       그것이 떠난 다음으로 미룬다. */
+    const vanished = await page.evaluate(async () => {
+      const at = (name) => `/tmp/zerocode-window-test/checkouts/${name}`;
+      const fire = (name, payload) => (window.__LISTENERS__[name] ?? []).forEach((hear) => hear({ payload }));
+      const settle = () => new Promise((done) => setTimeout(done, 150));
+      const names = ["removed", "unread", "typing", "working", "visited", "talking"];
+      const term = (name) => 9600 + names.indexOf(name);
+      const label = (name) => `browser-${term(name)}`;
+      const from = window.__PANES__.closed.length;
+      const closed = () => window.__PANES__.closed.slice(from).map((one) => names.find((name) => label(name) === one) ?? one);
+      const opened = window.__ANSWER__.open_browser_pane;
+      window.__ANSWER__.open_browser_pane = (args) => args.label ?? opened(args);
+      window.__ANSWER__.get_browser_workspaces = () => names.map((name) => ({
+        label: label(name), mode: "agent", revision: 1, inFlight: 0, needsObservation: false,
+        snapshotSupported: false, ownerTerm: String(term(name)),
+      }));
+      /* 저마다 제 체크아웃에 선 에이전트가 제 문으로 연 페이지 하나씩. */
+      for (const name of names) {
+        mountTermTab(term(name), { agent: "Zo", worktree: at(name) }, { placement: "tab", focus: false });
+        fire("browser:agent-open", { label: label(name), url: `https://example.com/${name}`, term: term(name) });
+      }
+      await settle();
+      const seated = names.filter((name) => tabs.find((one) => one.label === label(name))?.worktree === at(name)).length;
+      const owned = names.filter((name) => tabs.find((one) => one.label === label(name))?.workspace?.ownerTerm === String(term(name))).length;
+      /* 저장하지 않은 글 하나, 제 탭을 두고 다른 자리로 옮겨 간 에이전트 하나,
+         터미널 없이 선으로 도는 대화 하나. */
+      await openPath("/tmp/zerocode-window-test/unsaved.md");
+      Object.assign(currentTab(), { worktree: at("typing"), draft: "never saved" });
+      tabOfTerm(term("visited")).worktree = activeWorktreePath;
+      const talk = await openWirePage("codex", at("talking"), { attached: { id: 9605, session: "wire-t", protocol: "app-server" } });
+      for (const name of ["removed", "unread", "typing", "talking"]) fire("term:exited", { term: term(name) });
+      await settle();
+
+      window.__ANSWER__.checkouts_gone = ({ paths }) => paths.filter((path) => path !== at("unread"));
+      window.__FAIL__.add("checkouts_gone");
+      fire("worktree:removed", at("removed"));
+      await settle();
+      const unanswered = closed();
+      window.__FAIL__.delete("checkouts_gone");
+      fire("worktree:removed", at("removed"));
+      await settle();
+      const first = closed();
+      for (const name of ["working", "visited"]) fire("term:exited", { term: term(name) });
+      /* 대화가 벌써 걷혔으면 여기서 멈추지 않고, 아래 두 줄이 그렇게 말한다. */
+      const talking = tabs.find((one) => one.id === talk);
+      if (talking) talking.worker.endedAt = Date.now();
+      await settle();
+      await refreshWorktrees();
+      await settle();
+      return { seated, owned, unanswered, first, then: closed(), left: names.filter((name) => tabs.some((one) => one.label === label(name))) };
+    });
+    ok("a checkout removed by another hand takes its pages down with its row",
+      vanished.seated === 6 && vanished.owned === 6 && vanished.first.join() === "removed", JSON.stringify(vanished));
+    ok("…never on the list's word alone, and where something still lives only after it has gone",
+      vanished.unanswered.length === 0 && [...vanished.then].sort().join() === "removed,talking,visited,working"
+        && vanished.left.join() === "unread,typing", JSON.stringify(vanished));
 
     ok("the pane survival suite raised no page errors", faults.length === 0, faults.join("\n"));
   } finally {

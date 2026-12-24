@@ -6966,6 +6966,8 @@ async function refreshWorktrees() {
     noteArtifactLandings();
     if (!projectsRead) seedStartupProjectFolds(projects);
     projectsRead = true;
+    // Here, on every list read: below, a list that draws the same rows returns early.
+    void dropVanishedCheckouts();
     worktreePoll.sync();
     // 새로 나타난 행은 얼려 둔 판에 없다. 멤버십이 움직인 것은 에이전트가 한 턴
     // 돈 것과 다른 사건이므로 정착을 기다리지 않고 여기서 곧바로 다시 잰다.
@@ -14686,6 +14688,33 @@ async function dropWorktreeSurfaces(path, hand) {
   if (tabs.some((one) => one.worktree === path)) return false;
   stageTrees.delete(path);
   return true;
+}
+
+/* A checkout can also go by a hand that is none of the three doors above: the
+ * beat takes a finished worker's back (`worktree:removed`), an agent gives its
+ * own to `git worktree remove`. Its row leaves the list, so nobody can reach
+ * the tabs this window still holds for it — and a browser tab's page ran on
+ * there unseen, kept its memory and its seat among the work browsers until no
+ * agent could open another (2026-12-24: 157 pages behind a handful of tabs).
+ *
+ * The list alone is not the word for it: a repository git could not read loses
+ * its rows in the same shape, so the disk is asked. And a checkout where
+ * something still lives — a terminal, a conversation on a wire, a document
+ * whose text was never saved, a tab of an agent that runs elsewhere — waits for
+ * a refresh after that is gone. */
+async function dropVanishedCheckouts() {
+  const listed = new Set(projects.flatMap((project) => (project.worktrees ?? []).map((one) => one.path)));
+  const left = [...new Set(tabs.map((one) => one.worktree))].filter((path) => path && !listed.has(path));
+  if (left.length === 0) return;
+  const gone = new Set(await invoke("checkouts_gone", { paths: left }).catch(() => []));
+  for (const path of detachedAgents.values()) gone.delete(path);
+  for (const one of tabs) {
+    const owner = Number(one.workspace?.ownerTerm ?? NaN);
+    const talks = one.worker?.wire && !one.worker.endedAt;
+    if (one.kind === "term" || one.kind === "lane" || talks || isDirty(one)
+      || tabOfTerm(owner) || detachedAgents.has(owner)) gone.delete(one.worktree);
+  }
+  for (const path of gone) await dropWorktreeSurfaces(path);
 }
 
 /* `hand` is the removal's (`flowHand`): the shells standing in the checkout

@@ -1139,6 +1139,25 @@ fn a_root_with_no_repository_contributes_nothing() {
     );
 }
 
+/// What the screen takes a checkout's tabs down on is a folder that is not
+/// there, not a list that lost its row: one that stands, one whose own place
+/// cannot be seen (a drive that is away) and a name that is no path are not
+/// said to be gone.
+#[test]
+fn a_checkout_is_gone_only_where_the_folder_it_stood_in_still_is() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    std::fs::create_dir_all(path("stands")).expect("a checkout");
+    let said = checkouts_gone(vec![
+        path("stands"),
+        path("removed"),
+        path("drive-away/checkout"),
+        "removed".to_string(),
+        String::new(),
+    ]);
+    assert_eq!(said, [path("removed")]);
+}
+
 mod answer_media {
     use crate::cmd::answer_media::{project_pdf, save_in};
 

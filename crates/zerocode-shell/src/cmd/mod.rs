@@ -280,6 +280,8 @@ pub(crate) use update::{
     patch_update_prefs, update_check, update_download, update_history, update_install,
 };
 
+pub(crate) use worktree::checkouts_gone;
+
 pub(crate) use worktree::{
     commit_landings, create_worktree, github_assignable_users, github_comment_work_item,
     github_merge_pr, github_preset_query, github_set_work_item_open, github_web_urls,
