@@ -994,14 +994,14 @@ fn bounded_text_view(file: &crate::file_ops::TextFilePayload) -> Option<String> 
 /// marker (r27), every line after it sits at a different offset — and a marker
 /// naming the WRONG window is worse than one naming none, because the model
 /// re-reads and silently gets other lines. So a capped body gets the pointer
-/// that is still true: the artifact holds the whole thing.
+/// that is still true: the file, read again in a narrower window.
 fn elision_pointer(
     file: &crate::file_ops::TextFilePayload,
     first_elided: usize,
     elided: usize,
 ) -> String {
     if file.content_truncated {
-        return "body already shortened; call retrieve_tool_output for the full file".to_string();
+        return format!("body already shortened; re-read a narrower window with {READ} offset/limit");
     }
     format!(
         "re-read: {READ} {} offset={first_elided} limit={elided}",
@@ -1070,8 +1070,7 @@ fn outline_view(file: &crate::file_ops::TextFilePayload) -> Option<String> {
         let _ = writeln!(
             out,
             "[file:outline] {} · {} lines · body already shortened, then deep bodies elided — \
-             call retrieve_tool_output for the full file, or re-read a narrower window with \
-             {READ} offset/limit",
+             re-read a narrower window with {READ} offset/limit",
             file.file_path, file.total_lines
         );
     } else {
@@ -1099,9 +1098,9 @@ fn outline_view(file: &crate::file_ops::TextFilePayload) -> Option<String> {
         let count = idx - run_start;
         if file.content_truncated {
             // Line arithmetic is off once the body itself was cut, so the
-            // marker states the size and points at the artifact instead of
-            // naming a window that does not exist (see `elision_pointer`).
-            let _ = writeln!(out, "    ⟨{count} lines elided · retrieve_tool_output⟩");
+            // marker states the size alone instead of naming a window that
+            // does not exist (see `elision_pointer`).
+            let _ = writeln!(out, "    ⟨{count} lines elided⟩");
         } else {
             let _ = writeln!(
                 out,
@@ -2859,8 +2858,8 @@ mod tests {
              naming a window here would send the model to other lines"
         );
         assert!(
-            out.content.contains("retrieve_tool_output"),
-            "so the marker must point at what is still true"
+            out.content.contains("re-read a narrower window"),
+            "so the view must point at what is still true"
         );
     }
 

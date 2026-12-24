@@ -365,7 +365,10 @@ pub(crate) fn finish_successful_tool_output(
         return enriched;
     }
     let truncated = truncate_tool_output(text.unwrap_or(&enriched), canonical_ref, global_truncation_config());
-    if !truncated.was_truncated {
+    // A read that was cut is read again, as its note says: the file is there,
+    // and its lines have one count. A copy kept here would start at the line
+    // the read started at, and count that one as its first.
+    if !truncated.was_truncated || canonical_ref == crate::file_tools::READ_FILE_TOOL_NAME {
         return truncated.content;
     }
 
@@ -375,7 +378,7 @@ pub(crate) fn finish_successful_tool_output(
     // `retrieve_tool_output` nor invisible to the digester.
     let raw_spill = shell_run.as_ref().and_then(|run| run.raw_output_path.as_deref()).and_then(read_spill);
     let whole = raw_spill.as_deref().map_or_else(
-        || uncut_text(canonical_ref, &enriched, text, shell_run.as_ref()),
+        || uncut_text(&enriched, text, shell_run.as_ref()),
         Cow::Borrowed,
     );
     // r41: an over-cap result of a line-stream tool is folded by the provider's
@@ -396,10 +399,10 @@ pub(crate) fn finish_successful_tool_output(
     match crate::artifacts::keep_cut_output(artifact_dir, &whole) {
         // `embed_recovery_notice` splices the notice into a JSON object and
         // falls back to appending it otherwise, so one call covers both
-        // shapes: an over-cap `read_file` keeps its envelope (its `content`
-        // field is what was cut), and raw text after that envelope would hand
-        // the model — and the wire seam's re-parse — invalid JSON. Every
-        // non-JSON result takes the fallback.
+        // shapes: an over-cap skill keeps its envelope (its `prompt` field is
+        // what was cut), and raw text after that envelope would hand the model
+        // — and the wire seam's re-parse — invalid JSON. Every non-JSON result
+        // takes the fallback.
         Some(sha256) => embed_recovery_notice(content, &recovery_notice(&sha256)),
         None => content,
     }
@@ -421,28 +424,17 @@ fn is_read_as_text(canonical_ref: &str) -> bool {
 }
 
 /// The whole of a result as lines `retrieve_tool_output` can give by number:
-/// what a run printed, a file's own text, a search's rows. In the JSON that
-/// carries them each is one string on one line, and a call that named lines
-/// got all of the JSON: 64 of the 163 such calls in the 30 days to 2026-12-24.
+/// what a run printed, a search's rows. In the JSON that carries them each is
+/// one string on one line, and a call that named lines got all of the JSON: 64
+/// of the 163 such calls in the 30 days to 2026-12-24.
 fn uncut_text<'a>(
-    canonical_ref: &str,
     enriched: &'a str,
     text: Option<&'a str>,
     run: Option<&runtime::BashCommandOutput>,
 ) -> Cow<'a, str> {
-    use core_types::tool_names::CoreTool;
-    if let Some(text) = text {
-        return Cow::Borrowed(text);
-    }
-    let read = || {
-        (CoreTool::of(canonical_ref) == Some(CoreTool::Read))
-            .then(|| serde_json::from_str::<runtime::ReadFileOutput>(enriched).ok())
-            .flatten()
-            .map(|read| read.file.content)
-    };
-    run.and_then(runtime::BashCommandOutput::printed)
-        .or_else(read)
-        .map_or(Cow::Borrowed(enriched), Cow::Owned)
+    text.map(Cow::Borrowed)
+        .or_else(|| run.and_then(runtime::BashCommandOutput::printed).map(Cow::Owned))
+        .unwrap_or(Cow::Borrowed(enriched))
 }
 
 /// Whether a run's result holds all it printed, so its text is measured as
@@ -1379,8 +1371,8 @@ mod auto_format_guard_tests {
     /// envelope cut mid-string. The old path char-truncated the envelope
     /// (`chars().take(30_000)`), storing invalid JSON, which then made the wire
     /// compressor fail-open so the outline never fired. This reproduces the
-    /// exact dispatch combination (truncate → recovery-notice embed) and then
-    /// the wire seam, asserting both invariants.
+    /// truncation dispatch does and then the wire seam, asserting both
+    /// invariants.
     ///
     /// r27 changed what "not cut mid-string" is achieved BY: the envelope is no
     /// longer exempt from the cap, its `content` FIELD is shortened and the
@@ -1427,8 +1419,8 @@ mod auto_format_guard_tests {
             "fixture must exceed the truncation ceiling"
         );
 
-        // Dispatch step 1: truncation caps the envelope's BODY, never the
-        // envelope, so the stored JSON stays parseable.
+        // Truncation caps the envelope's BODY, never the envelope, so the
+        // stored JSON stays parseable.
         let truncated =
             truncate_tool_output(&envelope, "read_file", &TruncationConfig::default());
         assert!(
@@ -1443,29 +1435,18 @@ mod auto_format_guard_tests {
         assert!(body.starts_with("fn item_0() {"), "the head survives");
         assert!(body.ends_with("}\n"), "the tail survives");
 
-        // Dispatch step 2: the recovery notice is embedded as a structured
-        // field, keeping the content valid JSON even though it WAS truncated.
-        let stored = super::embed_recovery_notice(
-            truncated.content,
-            &super::recovery_notice(
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            ),
-        );
-        serde_json::from_str::<serde_json::Value>(&stored)
-            .expect("stored output with recovery notice must remain valid JSON");
-
         // Wire seam: because the stored JSON is valid, the compressor can parse
         // it and emit the outline view (full file structure, deep bodies elided
         // with re-read instructions) instead of failing open.
-        let wired = wire_tool_output(&stored, "read_file", false, runtime::context_compression::WireRewrite::Full);
+        let wired = wire_tool_output(&truncated.content, "read_file", false, runtime::context_compression::WireRewrite::Full);
         let preview: String = wired.chars().take(200).collect();
         assert!(
             wired.contains("[file:outline]"),
             "the wire view must be the outline, got: {preview}"
         );
         assert!(
-            wired.contains("retrieve_tool_output"),
-            "the wire view must still tell the model how to recover full bytes"
+            wired.contains("re-read a narrower window"),
+            "the wire view must still tell the model how to get the rest"
         );
     }
 
@@ -1546,8 +1527,8 @@ mod auto_format_guard_tests {
         assert!(!shown.contains("retrieve_tool_output"), "nothing is missing from it");
     }
 
-    /// What was cut can be asked for by line: a run is kept as what it printed
-    /// and a read as the file's text, not as the JSON that carried them.
+    /// What was cut can be asked for by line: a run is kept as what it printed,
+    /// not as the JSON that carried it, and a read is read again.
     #[test]
     fn a_cut_result_is_kept_as_lines() {
         let folder = unique_temp_path("kept-as-lines");
@@ -1574,13 +1555,22 @@ mod auto_format_guard_tests {
         assert_eq!((lines.len(), lines[449]), (1801, "out 0449 detail"));
         assert_eq!((lines[900], lines[901]), ("── stderr ──", "err 0000 detail"));
 
+        // The read starts past the file's first line, where a kept copy of it
+        // would count its lines as no one else does.
         let path = folder.join("rows.txt");
-        let rows: Vec<String> = (1..=1_900).map(|n| format!("row {n:04} of a file")).collect();
+        let rows: Vec<String> = (1..=2_600).map(|n| format!("row {n:04} of a file")).collect();
         std::fs::write(&path, rows.join("\n")).expect("rows");
-        let read: serde_json::Value =
-            serde_json::from_str(&ask("read_file", serde_json::json!({ "path": path }))).expect("an envelope");
-        let read = kept(read["recoveryNotice"].as_str().expect("the read was cut"));
-        assert_eq!(read.lines().nth(999), Some("row 1000 of a file"));
+        let read = |window: serde_json::Value| {
+            let content = ask("read_file", window);
+            assert!(!content.contains("retrieve_tool_output"), "one way back: {content}");
+            serde_json::from_str::<runtime::ReadFileOutput>(&content).expect("a read").file
+        };
+        let cut = read(serde_json::json!({ "path": path, "offset": 701 }));
+        assert!(cut.content_truncated && cut.start_line == 701);
+        assert!(cut.notice.is_some_and(|note| note.contains("re-read a narrower window with offset/limit")));
+        let again = read(serde_json::json!({ "path": path, "offset": 1200, "limit": 2 }));
+        assert_eq!(again.content.trim_end(), "row 1200 of a file\nrow 1201 of a file");
+        assert_eq!(std::fs::read_dir(&kept_in).expect("the store").count(), 1, "the run alone is kept");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
