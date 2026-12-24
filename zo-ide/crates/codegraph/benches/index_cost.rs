@@ -167,14 +167,6 @@ fn load(options: &Options) -> PhaseResult {
     let matches = graph.find_references(&names[0]).map_err(describe)?.len();
     let first_query_ms = elapsed_ms(started);
     let resident_after_query = resident_mb();
-    drop(graph);
-    // What a file read pays for an index it did not open: open what is on
-    // disk, never build.
-    let started = Instant::now();
-    let opened = CodeGraph::open_existing(&workspace, &cache)
-        .map_err(describe)?
-        .is_some();
-    let open_existing_ms = elapsed_ms(started);
     Ok(json!({
         "phase": "load",
         "load_ms": load_ms,
@@ -182,8 +174,6 @@ fn load(options: &Options) -> PhaseResult {
         "first_query_ms": first_query_ms,
         "first_query_matches": matches,
         "resident_after_query_mb": resident_after_query,
-        "open_existing_ms": open_existing_ms,
-        "open_existing_found": opened,
     }))
 }
 
@@ -229,8 +219,8 @@ fn query(options: &Options) -> PhaseResult {
             .map_or(0, |symbols| symbols.len());
         outline_samples.push(elapsed_ms(started));
     }
-    // The neighbour list's question, every link kept: the cost does not
-    // depend on how many the caller shows.
+    // What the code lens asks for each file it draws, every link kept: the
+    // cost does not depend on how many the caller takes.
     let mut links_samples = Vec::new();
     let mut links_found = (0, 0);
     for _ in 0..repetitions {
@@ -349,8 +339,9 @@ fn count_functions(graph: &mut CodeGraph, name: &str) -> Result<usize, String> {
         .map_err(describe)
 }
 
-/// Every indexed file's links, every link kept — the neighbour list's source,
-/// dumped for the truth script to check file by file.
+/// Every indexed file's links, every link kept — the source of the code
+/// lens's lines between files, dumped for the truth script to check file by
+/// file.
 fn links(options: &Options) -> PhaseResult {
     let workspace = options.workspace()?;
     let (_, cache) = options.cache()?;

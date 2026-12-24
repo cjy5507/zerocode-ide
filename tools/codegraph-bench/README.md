@@ -50,19 +50,13 @@ tools/codegraph-bench/run.py --no-run --compare v1-1.json … --compare v2-3.jso
 ## rust-analyzer와 대조하기 (`truth.py`)
 
 인덱스는 이름 철자만으로 잇는다. rust-analyzer의 LSIF는 Rust 식별자 하나하나가 어느 정의로 풀리는지
-알므로, 인덱스가 내놓는 답의 정밀도·재현율을 재는 기준이 된다. 같은 스냅샷 하나에서 셋을 뽑는다:
+알므로, 인덱스가 내놓는 답의 정밀도·재현율을 재는 기준이 된다. 같은 스냅샷 하나에서 둘을 뽑는다:
 
 ```sh
 rust-analyzer lsif <스냅샷>/zo-ide > truth.lsif          # stable 툴체인의 rust-analyzer, 이 저장소 ~2분
 index_cost build  --workspace <스냅샷> --cache-dir <c>
 index_cost links  --workspace <스냅샷> --cache-dir <c> > links.json    # 파일마다 file_links 전부
-python3 -c "import json;print('\n'.join(e['file'] for e in json.load(open('links.json'))['files']))" > files.txt
-ZO_MEASURE_NEIGHBOURS_ROOT=<스냅샷> ZO_MEASURE_NEIGHBOURS_FILES=files.txt ZO_MEASURE_NEIGHBOURS_OUT=neighbours.json \
-  cargo test -p runtime --test neighbours_measure -- --ignored          # 본문만의 이웃(전)
-tools/codegraph-bench/truth.py --lsif truth.lsif --root <스냅샷> \
-  --links links.json --neighbours neighbours.json
+tools/codegraph-bench/truth.py --lsif truth.lsif --root <스냅샷> --links links.json
 ```
 
 - **links**: 「F가 G를 쓴다」·「시험 T가 F를 쓴다」 링크 중 LSIF가 실제 의존으로 확인하는 몫.
-- **neighbours**: 읽기 한 번의 이웃 줄 — 전(본문만)과 후(본문 다음 인덱스, 관계당 8개) — 의 정밀도와
-  실제 의존 재현율, 진짜 시험 수.

@@ -146,7 +146,7 @@ class Truth(unittest.TestCase):
         }]}
         report = truth.judge_links(links, self.lsif)
         # nowhere.rs is not an LSIF document: not judged, not counted.
-        self.assertEqual(report["uses_all"], {"links": 1, "confirmed": 1, "precision": 1.0})
+        self.assertEqual(report["uses"], {"links": 1, "confirmed": 1, "precision": 1.0})
         self.assertEqual(report["uses_recall"], 1.0)
 
 

@@ -530,25 +530,3 @@ fn file_links_never_describe_a_file_saved_since_the_last_refresh() {
         Some(FileLinks::default())
     );
 }
-
-#[test]
-fn open_existing_reads_a_built_index_and_never_builds_one() {
-    let workspace = tempfile::tempdir().expect("temp workspace");
-    fs::write(workspace.path().join("lib.rs"), "fn built() {}\n").expect("fixture");
-    let cache = workspace.path().join("state").join(DEFAULT_CACHE_FILE_NAME);
-    assert!(CodeGraph::open_existing(workspace.path(), &cache)
-        .expect("open")
-        .is_none());
-    assert!(!cache.exists(), "a missing index stays missing");
-
-    drop(CodeGraph::load_or_build(workspace.path(), &cache).expect("build"));
-    let mut opened = CodeGraph::open_existing(workspace.path(), &cache)
-        .expect("open")
-        .expect("built index");
-    assert!(has_symbol(&mut opened, "built", SymbolKind::Function));
-
-    let other = tempfile::tempdir().expect("other workspace");
-    assert!(CodeGraph::open_existing(other.path(), &cache)
-        .expect("open")
-        .is_none());
-}

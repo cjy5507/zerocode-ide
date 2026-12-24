@@ -159,34 +159,6 @@ impl CodeGraph {
         })
     }
 
-    /// The index at `cache_path` when one was already built for this
-    /// workspace; `None` otherwise. Never builds and never walks — for a
-    /// caller that must not pay for a first index, like a file read.
-    pub fn open_existing(
-        workspace_root: impl AsRef<Path>,
-        cache_path: impl AsRef<Path>,
-    ) -> Result<Option<Self>, CodeGraphError> {
-        let workspace_root = canonicalize(workspace_root.as_ref())?;
-        let cache_path = cache_path.as_ref();
-        if !cache_path.is_file() {
-            return Ok(None);
-        }
-        let mut store = Store::open(cache_path)?;
-        if !store.matches(&workspace_root)? {
-            return Ok(None);
-        }
-        store.sync()?;
-        Ok(Some(Self {
-            workspace_root,
-            store,
-        }))
-    }
-
-    #[must_use]
-    pub fn workspace_root(&self) -> &Path {
-        &self.workspace_root
-    }
-
     /// Bring the index up to date with the workspace: parse and store the
     /// files whose fingerprint moved or that are new, forget the ones that are
     /// gone. Parsing happens before the write lock is taken, so another

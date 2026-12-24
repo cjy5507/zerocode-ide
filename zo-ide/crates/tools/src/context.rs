@@ -559,11 +559,6 @@ pub struct ToolContext {
     pub file_reads: Arc<Mutex<runtime::FileReadRegistry>>,
     workspace_checkpoints: Arc<Mutex<WorkspaceCheckpointStore>>,
     workspace_hunk_attribution: Arc<Mutex<crate::HunkAttributionLedger>>,
-    /// Lazily initialized code-symbol graph for this session's workspace.
-    ///
-    /// The cell is shared across registry clones, while a fresh
-    /// [`ToolContext::new`] gives a sub-agent its own index handle.
-    pub(crate) codegraph: Arc<Mutex<Option<codegraph::CodeGraph>>>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -600,7 +595,6 @@ impl fmt::Debug for ToolContext {
             .field("hypothesis_sink", &"..")
             .field("file_reads", &"..")
             .field("workspace_checkpoints", &"..")
-            .field("codegraph", &"..")
             .finish_non_exhaustive()
     }
 }
@@ -793,7 +787,6 @@ impl ToolContext {
             workspace_hunk_attribution: Arc::new(Mutex::new(
                 crate::HunkAttributionLedger::default(),
             )),
-            codegraph: Arc::new(Mutex::new(None)),
         }
     }
 
