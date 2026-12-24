@@ -63,13 +63,14 @@ const DIGESTIBLE_TOOLS: &[&str] = &[
 /// the same 16 KiB on the first and last pages of the log.
 const DIGEST_BUDGET_DIVISOR: usize = 2;
 
-/// Beyond this many characters the digester is shown the head and tail of the
+/// Beyond this many bytes the digester is shown the head and tail of the
 /// output with a marker between — a 400,000-char result (r27's maximum) is
 /// real, and the fast tiers' contexts are large but not that large at a price
-/// worth paying for one tool result.
-const DIGEST_INPUT_CAP_CHARS: usize = 240_000;
+/// worth paying for one tool result. Bytes, because tokens follow them closer
+/// than characters: 240,000 characters of Korean are 720,000 bytes.
+const DIGEST_INPUT_CAP_BYTES: usize = 240_000;
 
-/// Share of the shown characters given to the head when the input is folded.
+/// Share of the shown bytes given to the head when the input is folded.
 const DIGEST_INPUT_HEAD_PERCENT: usize = 60;
 
 /// Wall-clock allowance for the fold. It sits on the tool's critical path, but
@@ -256,11 +257,12 @@ pub(crate) fn digest_with(
     health.note_success();
     let kept = fit_budget(kept, budget);
     let kept_count = kept.iter().filter(|line| !line.starts_with(OMITTED_MARK)).count();
-    let chars = output.chars().count();
     let read = match shown {
-        Cow::Borrowed(_) => format!("{} lines ({chars} chars)", output.lines().count()),
+        Cow::Borrowed(_) => {
+            format!("{} lines ({} chars)", output.lines().count(), output.chars().count())
+        }
         Cow::Owned(_) => {
-            format!("the beginning and the end, {DIGEST_INPUT_CAP_CHARS} of {chars} chars,")
+            format!("the beginning and the end, {DIGEST_INPUT_CAP_BYTES} of {} bytes,", output.len())
         }
     };
     let header = format!(
@@ -305,18 +307,17 @@ fn user_prompt(tool: &str, input: &Value, shown: &str) -> String {
 }
 
 /// The output as the digester sees it: whole when it fits
-/// [`DIGEST_INPUT_CAP_CHARS`], otherwise head and tail cut at line boundaries
+/// [`DIGEST_INPUT_CAP_BYTES`], otherwise head and tail cut at line boundaries
 /// with a marker naming how many lines fell between.
 fn bounded_view(output: &str) -> Cow<'_, str> {
-    if output.chars().count() <= DIGEST_INPUT_CAP_CHARS {
+    if output.len() <= DIGEST_INPUT_CAP_BYTES {
         return Cow::Borrowed(output);
     }
-    let head_chars = DIGEST_INPUT_CAP_CHARS * DIGEST_INPUT_HEAD_PERCENT / 100;
-    let tail_chars = DIGEST_INPUT_CAP_CHARS - head_chars;
-    let head_end = byte_offset_of_char(output, head_chars);
+    let head_bytes = DIGEST_INPUT_CAP_BYTES * DIGEST_INPUT_HEAD_PERCENT / 100;
+    let tail_bytes = DIGEST_INPUT_CAP_BYTES - head_bytes;
+    let head_end = output.floor_char_boundary(head_bytes);
     let head_end = output[..head_end].rfind('\n').unwrap_or(head_end);
-    let total_chars = output.chars().count();
-    let tail_start = byte_offset_of_char(output, total_chars - tail_chars);
+    let tail_start = output.ceil_char_boundary(output.len() - tail_bytes);
     let tail_start = output[tail_start..]
         .find('\n')
         .map_or(tail_start, |at| tail_start + at + 1);
@@ -327,12 +328,6 @@ fn bounded_view(output: &str) -> Cow<'_, str> {
         &output[..head_end],
         &output[tail_start..]
     ))
-}
-
-fn byte_offset_of_char(text: &str, char_index: usize) -> usize {
-    text.char_indices()
-        .nth(char_index)
-        .map_or(text.len(), |(at, _)| at)
 }
 
 /// The reply's lines that the source really contains (compared trimmed), plus
@@ -392,7 +387,7 @@ mod tests {
 
     use super::{
         bounded_view, digest_with, is_digestible, DigestHealth, Digester, ToolDigestMode,
-        DIGEST_INPUT_CAP_CHARS, GIVE_UP_AFTER_FAILURES, OMITTED_MARK,
+        DIGEST_INPUT_CAP_BYTES, GIVE_UP_AFTER_FAILURES, OMITTED_MARK,
     };
 
     struct Scripted(Result<&'static str, &'static str>);
@@ -599,7 +594,7 @@ mod tests {
     fn a_huge_output_is_shown_as_head_and_tail() {
         assert!(matches!(bounded_view("small"), std::borrow::Cow::Borrowed(_)));
         let line = "0123456789abcdef\n";
-        let huge = line.repeat(DIGEST_INPUT_CAP_CHARS / line.len() + 1_000);
+        let huge = line.repeat(DIGEST_INPUT_CAP_BYTES / line.len() + 1_000);
         let shown = bounded_view(&huge);
         assert!(shown.chars().count() < huge.chars().count());
         let marker = shown.lines().find(|l| l.starts_with(OMITTED_MARK)).expect("marker");
@@ -609,7 +604,18 @@ mod tests {
         let health = DigestHealth::new();
         let digest = digest_with(&Scripted(Ok(line)), &health, "WebFetch", &json!({}), &huge, 30_000)
             .expect("digest");
-        let read = format!("read the beginning and the end, {DIGEST_INPUT_CAP_CHARS} of {} chars,", huge.len());
+        let read = format!("read the beginning and the end, {DIGEST_INPUT_CAP_BYTES} of {} bytes,", huge.len());
         assert!(digest.contains(&read), "{digest}");
+    }
+
+    /// A Korean text of the size an English one goes whole at holds three times
+    /// the bytes, so it is shown in part, cut between characters.
+    #[test]
+    fn a_long_korean_output_is_measured_by_its_bytes() {
+        let korean = format!("a{}", "가".repeat(DIGEST_INPUT_CAP_BYTES / 2));
+        let shown = bounded_view(&korean);
+        assert!(shown.starts_with("a가") && shown.ends_with('가'));
+        let room = DIGEST_INPUT_CAP_BYTES - 3..=DIGEST_INPUT_CAP_BYTES + 100;
+        assert!(room.contains(&shown.len()), "{}", shown.len());
     }
 }
