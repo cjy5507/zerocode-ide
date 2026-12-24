@@ -1654,11 +1654,6 @@ class DirectAssistantService extends ChangeNotifier {
     return _ok(null);
   }
 
-  void _notifyMcpChanged({bool clearSessionAllow = false}) {
-    if (clearSessionAllow) _sessionAllowedMcp.clear();
-    notifyListeners();
-  }
-
   void _notifyStateChanged() => notifyListeners();
 
   /// What decides the tools of this conversation now.
@@ -2642,16 +2637,8 @@ class DirectAssistantService extends ChangeNotifier {
         return _gmailInbox(body);
       case 'gmailRead':
         return _gmailRead(body);
-      case 'mcpList':
-        return _mcpList();
-      case 'mcpSave':
-        return _mcpSave(body);
-      case 'mcpToggle':
-        return _mcpToggle(body);
-      case 'mcpRefresh':
-        return _mcpRefresh(body);
-      case 'mcpDelete':
-        return _mcpDelete(body);
+      case 'mcpList' || 'mcpSave' || 'mcpToggle' || 'mcpRefresh' || 'mcpDelete':
+        return _mcpPressed(body);
       case 'imapStatus':
         return _ok(null, _imapStatusMap());
       case 'imapConnect':
@@ -3432,157 +3419,117 @@ class DirectAssistantService extends ChangeNotifier {
     }
   }
 
-  Map<String, Object?> _mcpSummary() => {
-    'servers': [for (final s in _mcpServers) s.toJson()],
-  };
-
-  Reply _mcpList() => _ok(null, _mcpSummary());
-
-  Future<Reply> _mcpSave(Map<String, dynamic> body) async {
-    final rawUrl = body['url'];
-    if (rawUrl is! String) return _invalid;
-    final rawId = body['id'];
-    if (rawId != null && (rawId is! String || !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(rawId))) {
-      return _invalid;
-    }
-    final rawName = body['name'];
-    if (rawName != null && rawName is! String) return _invalid;
-    final allowLanHttp = body['allowLanHttp'] is bool ? body['allowLanHttp'] as bool : false;
-    final rawEnabled = body['enabled'];
-    if (rawEnabled != null && rawEnabled is! bool) return _invalid;
-    final rawToken = body['authToken'];
-    if (rawToken != null && rawToken is! String) return _invalid;
-
-    final existing = rawId is String ? _mcpServers.where((s) => s.id == rawId).firstOrNull : null;
-    final serverId = existing?.id ?? (rawId is String ? rawId : 'mcp_${_token()}');
-
-    final String? effectiveToken;
-    if (body.containsKey('authToken')) {
-      final token = (rawToken as String?)?.trim() ?? '';
-      if (token.isNotEmpty && _control.hasMatch(token)) {
-        return _refuse('invalid-url');
-      }
-      effectiveToken = token.isEmpty ? null : token;
-    } else if (existing != null) {
-      String? newHost;
-      try {
-        final previewUrl = normalizeMcpUrl(rawUrl, allowLanHttp: allowLanHttp, hasAuth: false);
-        newHost = Uri.parse(previewUrl).host;
-      } on McpError {
-        newHost = null;
-      }
-      final oldHost = Uri.tryParse(existing.url)?.host;
-      effectiveToken = (newHost != null && oldHost != null && newHost == oldHost)
-          ? await _mcpStore.readAuth(existing.id)
-          : null;
-    } else {
-      effectiveToken = null;
-    }
-
-    final String normalizedUrl;
+  /// One press in the tools sheet, answered with the servers after it.
+  Future<Reply> _mcpPressed(Map<String, dynamic> body) async {
+    final id = body['id'], url = body['url'], name = body['name'], token = body['authToken'], on = body['enabled'];
     try {
-      normalizedUrl = normalizeMcpUrl(
-        rawUrl,
-        allowLanHttp: allowLanHttp,
-        hasAuth: effectiveToken != null,
-      );
+      switch (body['action']) {
+        case 'mcpSave' when url is String && name is String? && token is String?:
+          await _connectMcp(url, name: name, token: token, allowLanHttp: body['allowLanHttp'] == true);
+        case 'mcpToggle' when id is String && on is bool:
+          await _changeMcp(id, (now) => now.copyWith(enabled: on), forget: !on);
+        case 'mcpRefresh' when id is String:
+          await _rereadMcp(id);
+        case 'mcpDelete' when id is String:
+          await _removeMcp(id);
+        case 'mcpList':
+          break;
+        default:
+          return _invalid;
+      }
     } on McpError catch (error) {
       return _refuse(error.code);
+    } on ListFullError catch (error) {
+      return _full(error.most);
     }
+    return _ok(null, {
+      'servers': [for (final s in _mcpServers) s.toJson()],
+    });
+  }
 
-    final cleanNameInput = (rawName as String?)?.replaceAll(_control, ' ').trim() ?? '';
-    final cleanName = cleanNameInput.isNotEmpty
-        ? (cleanNameInput.length <= 64 ? cleanNameInput : cleanNameInput.substring(0, 64))
-        : Uri.parse(normalizedUrl).host;
-
-    final List<McpToolSpec> discovered;
-    try {
-      discovered = await _mcpClient.discover(normalizedUrl, authToken: effectiveToken);
-    } on McpError catch (error) {
-      return _refuse(error.code);
+  /// Connects the tool server at [url]. One already there is read again, with
+  /// the key saved for it when none is given; a key unlike the saved one is
+  /// another account, and stands beside the first. The sheet and the chat
+  /// both come here and to the three below; [allowed] is asked again once the
+  /// server has answered.
+  Future<McpServerProfile> _connectMcp(
+    String url, {
+    String? name,
+    String? token,
+    required bool allowLanHttp,
+    bool Function()? allowed,
+  }) async {
+    var key = token?.trim();
+    if (key == '') key = null;
+    if (key != null && _control.hasMatch(key)) throw const McpError('invalid-url');
+    final address = normalizeMcpUrl(url, allowLanHttp: allowLanHttp, hasAuth: key != null);
+    McpServerProfile? known;
+    for (final server in _mcpServers.where((s) => s.url == address)) {
+      final saved = await _mcpStore.readAuth(server.id);
+      if (key != null && saved != null && key != saved) continue;
+      known = server;
+      key ??= saved;
+      break;
     }
-
-    final profile = McpServerProfile(
-      id: serverId,
-      name: cleanName,
-      url: normalizedUrl,
-      enabled: rawEnabled as bool? ?? existing?.enabled ?? true,
+    final found = await _mcpClient.discover(address, authToken: key);
+    if (allowed?.call() == false) throw const ToolUnavailableError();
+    final words = (name ?? '').replaceAll(_control, ' ').trim();
+    final server = McpServerProfile(
+      id: known?.id ?? 'mcp_${_token()}',
+      name: words.isEmpty ? known?.name ?? Uri.parse(address).host : words.substring(0, min(64, words.length)),
+      url: address,
       allowLanHttp: allowLanHttp,
-      tools: List<McpToolSpec>.unmodifiable(discovered),
-      hasAuth: effectiveToken != null,
+      tools: List.unmodifiable(found),
+      hasAuth: key != null,
     );
-
-    final next = <McpServerProfile>[
-      for (final s in _mcpServers)
-        if (s.id == serverId) profile else s,
-      if (existing == null) profile,
+    // In its place: a tool is named by where its server stands.
+    final next = [
+      for (final s in _mcpServers) s.id == server.id ? server : s,
+      if (!_mcpServers.any((s) => s.id == server.id)) server,
     ];
-    if (next.length > 16) return _full(16);
-
-    await _mcpStore.writeAuth(serverId, effectiveToken);
-    await _mcpStore.save(next);
-    _mcpServers = next;
-    _sessionAllowedMcp.clear();
-    notifyListeners();
-    return _ok(null, {'server': profile.toJson(), ..._mcpSummary()});
+    if (next.length > 16) throw const ListFullError(16);
+    await _mcpStore.writeAuth(server.id, key);
+    await _keepMcp(next, forget: true);
+    return server;
   }
 
-  Future<Reply> _mcpToggle(Map<String, dynamic> body) async {
-    final id = body['id'];
-    if (id is! String || id.isEmpty) return _invalid;
-    final idx = _mcpServers.indexWhere((s) => s.id == id);
-    if (idx < 0) return _refuse('mcp-not-found');
-    final rawEnabled = body['enabled'];
-    if (rawEnabled != null && rawEnabled is! bool) return _invalid;
-
-    final existing = _mcpServers[idx];
-    final nextEnabled = rawEnabled as bool? ?? !existing.enabled;
-    final updated = existing.copyWith(enabled: nextEnabled);
-    final next = [..._mcpServers]..[idx] = updated;
-    await _mcpStore.save(next);
-    _mcpServers = next;
-    if (!nextEnabled) _sessionAllowedMcp.clear();
-    notifyListeners();
-    return _ok(null, _mcpSummary());
+  Future<McpServerProfile> _rereadMcp(String id, {bool Function()? allowed}) async {
+    final server = _mcpServers.where((s) => s.id == id).firstOrNull ?? (throw const McpError('mcp-not-found'));
+    final key = await _mcpStore.readAuth(id);
+    normalizeMcpUrl(server.url, allowLanHttp: server.allowLanHttp, hasAuth: key != null);
+    final found = await _mcpClient.discover(server.url, authToken: key);
+    if (allowed?.call() == false) throw const ToolUnavailableError();
+    return _changeMcp(id, (now) => now.copyWith(tools: List.unmodifiable(found), hasAuth: key != null));
   }
 
-  Future<Reply> _mcpRefresh(Map<String, dynamic> body) async {
-    final id = body['id'];
-    if (id is! String || id.isEmpty) return _invalid;
-    final idx = _mcpServers.indexWhere((s) => s.id == id);
-    if (idx < 0) return _refuse('mcp-not-found');
-
-    final existing = _mcpServers[idx];
-    final token = await _mcpStore.readAuth(existing.id);
-    final List<McpToolSpec> discovered;
-    try {
-      normalizeMcpUrl(existing.url, allowLanHttp: existing.allowLanHttp, hasAuth: token != null);
-      discovered = await _mcpClient.discover(existing.url, authToken: token);
-    } on McpError catch (error) {
-      return _refuse(error.code);
-    }
-    final currentIdx = _mcpServers.indexWhere((s) => s.id == id);
-    if (currentIdx < 0) return _refuse('mcp-not-found');
-    final updated = _mcpServers[currentIdx].copyWith(
-      tools: List<McpToolSpec>.unmodifiable(discovered),
-      hasAuth: token != null,
-    );
-    final next = [..._mcpServers]..[currentIdx] = updated;
-    await _mcpStore.save(next);
-    _mcpServers = next;
-    notifyListeners();
-    return _ok(null, {'server': updated.toJson(), ..._mcpSummary()});
+  /// Keeps [change] of a server as it is by now.
+  Future<McpServerProfile> _changeMcp(
+    String id,
+    McpServerProfile Function(McpServerProfile now) change, {
+    bool forget = false,
+  }) async {
+    final at = _mcpServers.indexWhere((s) => s.id == id);
+    if (at < 0) throw const McpError('mcp-not-found');
+    final changed = change(_mcpServers[at]);
+    await _keepMcp([..._mcpServers]..[at] = changed, forget: forget);
+    return changed;
   }
 
-  Future<Reply> _mcpDelete(Map<String, dynamic> body) async {
-    final id = body['id'];
-    if (id is! String || id.isEmpty) return _invalid;
-    final next = _mcpServers.where((s) => s.id != id).toList();
-    await _mcpStore.deleteServer(id);
+  Future<void> _removeMcp(String id) async {
+    await _mcpStore.writeAuth(id, null);
+    await _keepMcp([
+      for (final s in _mcpServers)
+        if (s.id != id) s,
+    ], forget: true);
+  }
+
+  /// [forget] ends the approvals given for the rest of the conversation: a
+  /// tool's number may now name another tool.
+  Future<void> _keepMcp(List<McpServerProfile> next, {required bool forget}) async {
+    await _mcpStore.save(next);
     _mcpServers = next;
-    _sessionAllowedMcp.clear();
+    if (forget) _sessionAllowedMcp.clear();
     notifyListeners();
-    return _ok(null, _mcpSummary());
   }
 
   Map<String, Object?> _imapStatusMap() {
@@ -5534,158 +5481,47 @@ class _Runtime implements ToolRuntime {
     bool allowLanHttp = false,
   }) async {
     if (!allowed) throw const ToolUnavailableError();
+    Map<String, Object?> told(McpServerProfile s) => {
+      'id': s.id,
+      'name': s.name,
+      'url': s.url,
+      'enabled': s.enabled,
+      'tools': [for (final t in s.tools) t.name],
+    };
     if (action == 'status') {
-      final enabledMcpCount = _service._mcpServers.where((s) => s.enabled).length;
-      final activeMcpToolCount = _service._mcpServers
-          .where((s) => s.enabled)
-          .fold<int>(0, (sum, s) => sum + s.tools.length);
+      final on = _service._mcpServers.where((s) => s.enabled);
       return jsonEncode({
-        'mcpCount': enabledMcpCount,
-        'mcpToolCount': activeMcpToolCount,
-        'servers': [
-          for (final s in _service._mcpServers)
-            {
-              'id': s.id,
-              'name': s.name,
-              'url': s.url,
-              'enabled': s.enabled,
-              'tools': [for (final t in s.tools) t.name],
-            },
-        ],
+        'mcpCount': on.length,
+        'mcpToolCount': on.fold<int>(0, (sum, s) => sum + s.tools.length),
+        'servers': [for (final s in _service._mcpServers) told(s)],
       });
     }
-
-    if (action == 'install') {
-      if (url == null || url.isEmpty) {
-        throw const ToolInputError('url is required for install.');
-      }
-      final String normalized;
-      try {
-        normalized = normalizeMcpUrl(url, allowLanHttp: allowLanHttp, hasAuth: false);
-      } on McpError catch (error) {
-        throw ToolInputError('Invalid or disallowed MCP URL (${error.code}).');
-      }
-      final List<McpToolSpec> discovered;
-      try {
-        discovered = await _service._mcpClient.discover(normalized);
-      } on McpError catch (error) {
-        throw ToolUnavailableError('MCP discovery failed (${error.code}).');
-      }
-      if (!allowed) throw const ToolUnavailableError();
-
-      final existing = _service._mcpServers.where((s) => s.url == normalized).firstOrNull;
-      final serverId = existing?.id ?? 'mcp_${_service._token()}';
-      final rawName = (name ?? '').replaceAll(DirectAssistantService._control, ' ').trim();
-      final cleanName = rawName.isNotEmpty
-          ? (rawName.length <= 64 ? rawName : rawName.substring(0, 64))
-          : (existing?.name ?? Uri.parse(normalized).host);
-
-      final profile = McpServerProfile(
-        id: serverId,
-        name: cleanName,
-        url: normalized,
-        enabled: true,
-        allowLanHttp: allowLanHttp,
-        tools: List<McpToolSpec>.unmodifiable(discovered),
-        hasAuth: existing?.hasAuth ?? false,
-      );
-      final next = <McpServerProfile>[
-        for (final s in _service._mcpServers)
-          if (s.id == serverId) profile else s,
-        if (existing == null) profile,
-      ];
-      if (next.length > 16) throw const ListFullError(16);
-      await _service._mcpStore.save(next);
-      _service._mcpServers = next;
-      _service._notifyMcpChanged(clearSessionAllow: true);
-      return jsonEncode({
-        'ok': true,
-        'action': 'install',
-        'server': {
-          'id': profile.id,
-          'name': profile.name,
-          'url': profile.url,
-          'enabled': profile.enabled,
-          'tools': [for (final t in profile.tools) t.name],
-        },
-      });
-    }
-
-    final needle = name?.trim() ?? '';
-    if (needle.isEmpty) throw ToolInputError('name is required for $action.');
-    final idx = _service._mcpServers.indexWhere(
-      (s) => s.id == needle || s.name.toLowerCase() == needle.toLowerCase(),
-    );
-    if (idx < 0) {
-      throw ToolInputError('No configured MCP server matched "$needle".');
-    }
-    final existing = _service._mcpServers[idx];
-
-    switch (action) {
-      case 'enable':
-      case 'disable':
-        final nextEnabled = action == 'enable';
-        final updated = existing.copyWith(enabled: nextEnabled);
-        final next = [..._service._mcpServers]..[idx] = updated;
-        await _service._mcpStore.save(next);
-        _service._mcpServers = next;
-        _service._notifyMcpChanged(clearSessionAllow: !nextEnabled);
-        return jsonEncode({
-          'ok': true,
-          'action': action,
-          'server': {
-            'id': updated.id,
-            'name': updated.name,
-            'enabled': updated.enabled,
-            'tools': [for (final t in updated.tools) t.name],
-          },
-        });
-
-      case 'refresh':
-        final token = await _service._mcpStore.readAuth(existing.id);
-        final List<McpToolSpec> discovered;
-        try {
-          normalizeMcpUrl(existing.url, allowLanHttp: existing.allowLanHttp, hasAuth: token != null);
-          discovered = await _service._mcpClient.discover(existing.url, authToken: token);
-        } on McpError catch (error) {
-          throw ToolUnavailableError('MCP refresh failed (${error.code}).');
-        }
-        if (!allowed) throw const ToolUnavailableError();
-        final currentIdx = _service._mcpServers.indexWhere((s) => s.id == existing.id);
-        if (currentIdx < 0) throw ToolInputError('MCP server "${existing.name}" was removed.');
-        final updated = _service._mcpServers[currentIdx].copyWith(
-          tools: List<McpToolSpec>.unmodifiable(discovered),
-          hasAuth: token != null,
+    try {
+      if (action == 'install') {
+        final server = await _service._connectMcp(
+          url ?? '',
+          name: name,
+          allowLanHttp: allowLanHttp,
+          allowed: () => allowed,
         );
-        final next = [..._service._mcpServers]..[currentIdx] = updated;
-        await _service._mcpStore.save(next);
-        _service._mcpServers = next;
-        _service._notifyMcpChanged();
-        return jsonEncode({
-          'ok': true,
-          'action': 'refresh',
-          'server': {
-            'id': updated.id,
-            'name': updated.name,
-            'enabled': updated.enabled,
-            'tools': [for (final t in updated.tools) t.name],
-          },
-        });
-
-      case 'remove':
-        final next = _service._mcpServers.where((s) => s.id != existing.id).toList();
-        await _service._mcpStore.deleteServer(existing.id);
-        _service._mcpServers = next;
-        _service._notifyMcpChanged(clearSessionAllow: true);
-        return jsonEncode({
-          'ok': true,
-          'action': 'remove',
-          'id': existing.id,
-          'name': existing.name,
-        });
-
-      default:
-        throw ToolInputError('Unknown mcp_manage action: $action.');
+        return jsonEncode({'ok': true, 'action': action, 'server': told(server)});
+      }
+      final needle = name?.trim() ?? '';
+      final found = _service._mcpServers
+          .where((s) => s.id == needle || s.name.toLowerCase() == needle.toLowerCase())
+          .firstOrNull;
+      if (found == null) throw ToolInputError('No configured MCP server matched "$needle".');
+      if (action == 'remove') {
+        await _service._removeMcp(found.id);
+        return jsonEncode({'ok': true, 'action': action, 'id': found.id, 'name': found.name});
+      }
+      final on = action == 'enable';
+      final server = action == 'refresh'
+          ? await _service._rereadMcp(found.id, allowed: () => allowed)
+          : await _service._changeMcp(found.id, (now) => now.copyWith(enabled: on), forget: !on);
+      return jsonEncode({'ok': true, 'action': action, 'server': told(server)});
+    } on McpError catch (error) {
+      throw ToolUnavailableError('The MCP server could not be connected (${error.code}).');
     }
   }
 

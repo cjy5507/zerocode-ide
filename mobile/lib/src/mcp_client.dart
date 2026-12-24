@@ -712,37 +712,4 @@ class McpStore {
     if (_badToken.hasMatch(trimmed)) throw const McpError('invalid-url');
     await _vault.write(keyName, trimmed);
   });
-
-  Future<void> deleteServer(String id) => _run(() async {
-    final raw = await _vault.read(key);
-    if (raw != null && raw.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(raw);
-        final list = decoded is Map && decoded['v'] == 1 && decoded['servers'] is List
-            ? decoded['servers'] as List
-            : const <Object?>[];
-        final kept = <McpServerProfile>[];
-        for (final item in list) {
-          final profile = McpServerProfile.fromJson(item);
-          if (profile != null && profile.id != id) kept.add(profile);
-        }
-        if (kept.isEmpty) {
-          await _vault.delete(key);
-        } else {
-          await _vault.write(
-            key,
-            jsonEncode({
-              'v': 1,
-              'servers': [for (final server in kept) server.toJson()],
-            }),
-          );
-        }
-      } on FormatException {
-        await _vault.delete(key);
-      }
-    }
-    if (_serverIdPattern.hasMatch(id)) {
-      await _vault.delete(authKey(id));
-    }
-  });
 }
