@@ -18244,7 +18244,7 @@ function chatListGroups(now = Date.now()) {
       const facts = paneLedger.get(row.term);
       // A worker stands here only while it asks the person something: the
       // 「당신 차례」 rows this group replaces listed it then, and so does this.
-      if (facts && ledgerHoldsTask(facts) && !asks.has(row.term)) continue;
+      if (facts && ledgerHoldsTask(facts) && !asks.has(row.term) && !paneChoices.has(row.term)) continue;
       const state = agentRowState(row);
       const card = asks.get(row.term) ?? null;
       const paused = state === "paused";

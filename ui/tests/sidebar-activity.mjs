@@ -194,18 +194,22 @@ export async function testSidebarActivity({ browser, origin, ok, faults }) {
       const told = async (standing) => {
         for (const handler of window.__LISTENERS__["pane:choices"] ?? []) handler({ payload: standing });
         await window.__PAINTED__();
+        const waiting = chatListGroups().get("waiting").map((row) => row.term);
         return terms.map((term) => ({
-          asking: document.querySelector(`.wt-agent[data-term="${term}"]`)?.classList.contains("is-asking") ?? null,
-          aria: window.__ROW__(term)?.aria ?? "",
+          row: document.querySelector(`.wt-agent[data-term="${term}"]`)?.classList.contains("is-waiting") ?? null,
+          list: waiting.includes(term),
+          tab: hookStateOfTab(tabOfTerm(term)),
+          hook: hookStates.get(term) ?? null,
         }));
       };
-      return { stands: await told(terms), left: await told([]) };
+      return { before: await told([]), stands: await told(terms), left: await told([]) };
     }, [9306, 9203]);
     ok(
-      "a pane that stands on its agent's own choice says it waits for the person, and no longer once the choice is gone",
-      choice.stands.every((one) => one.asking && one.aria.includes("사람의 답을 기다리는 중")) &&
-        choice.left.every((one) => one.asking === false && !one.aria.includes("사람의 답을 기다리는 중")) &&
-        choice.left[1].aria.includes("검토를 기다리는 중"),
+      "a pane that stands on its agent's own choice waits for the person in its row, its tab and the list of conversations, until the choice is gone",
+      choice.stands.every((one, at) =>
+        one.row && one.list && one.tab === "needs-attention" && one.hook === choice.before[at].hook) &&
+        choice.before.every((one) => !one.row && !one.list && one.tab === one.hook) &&
+        JSON.stringify(choice.left) === JSON.stringify(choice.before),
       JSON.stringify(choice),
     );
 

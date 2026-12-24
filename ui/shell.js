@@ -217,13 +217,14 @@ function readCoordinatorSeats() {
 const paneLedger = new Map();
 /* The panes whose screen stands on a choice of the agent's own that no hook tells of — Claude Code's question when a
  * conversation comes back under another login. The whole list every time: pushed as it moves (`pane:choices`), and on
- * the rows the backend keeps for a window that was not listening (`pane_agents`). */
+ * the rows the backend keeps for a window that was not listening (`pane_agents`). Such a pane is shown as one that waits
+ * for the person (`shownPaneState`); its hook's own state stands as it was, since that is what a send asks. */
 const paneChoices = new Set();
 function notePaneChoices(terms) {
   if (terms.length === paneChoices.size && terms.every((term) => paneChoices.has(term))) return;
   paneChoices.clear();
   for (const term of terms) paneChoices.add(term);
-  scheduleAgentPaint(["cards"]);
+  scheduleAgentPaint(["tabs", "cards"]);
 }
 /* And the work the ledger keeps for a checkout after releasing the worker that
  * did it (t-10993): the pane is gone, so no term names it, but the checkout
@@ -3688,8 +3689,12 @@ function autonomousAgentState(state, autonomy, ledger) {
     ? "paused" : state;
 }
 
+function shownPaneState(term, state = hookStates.get(term)) {
+  return paneChoices.has(term) ? "needs-attention" : state;
+}
+
 function autonomousPaneState(term, state) {
-  return autonomousAgentState(state, paneAutonomyValue(term), paneLedger.get(term)?.ledger);
+  return autonomousAgentState(shownPaneState(term, state), paneAutonomyValue(term), paneLedger.get(term)?.ledger);
 }
 
 listen("pane:autonomy", (event) => {
@@ -11337,8 +11342,8 @@ function coordinatorCrew(row, drawn = new Set()) {
  * refused reclaim (t-94842's reason rides in the tip), then work going, then a finished pane the window is about
  * to close, then rest. Each in words — the tone only repeats what the word says. */
 function crewMood(term, entry) {
-  const hook = hookStates.get(term);
-  if (entry.asking || paneChoices.has(term) || hook === "needs-attention") {
+  const hook = shownPaneState(term);
+  if (entry.asking || hook === "needs-attention") {
     return { rank: 0, tone: "you", word: t("agent.crew.asking", "답 기다림") };
   }
   if (entry.release_held || entry.ledger === "release_unknown") {
@@ -11792,10 +11797,8 @@ function agentRowPrimary(row, state) {
 /* What a row that is not at work waits for, as the ledger holds it (t-44016): the answer it asked for, a
  * quota wall that still explains its silence (and how long until the reset), the coordinator's review
  * (and how long it has waited), or the verified work that waits to land. A person's turn is the hook's
- * word (`needs-attention`), or its own screen's (`paneChoices`). A wait nobody holds is never invented: "" says
- * nothing. */
+ * word (`needs-attention`). A wait nobody holds is never invented: "" says nothing. */
 function agentWaitWordOf(row, state) {
-  if (paneChoices.has(row.term)) return t("agent.now.waitPerson", "사람의 답을 기다리는 중");
   const facts = paneLedger.get(row.term);
   if (!facts) return "";
   const now = Date.now();
@@ -11872,11 +11875,10 @@ function agentRowStatusWord(row, state) {
 
 /* Whether a worker's row stands for a question it opened (t-165510): the ledger says it is asking. The crew line under
  * its coordinator said so first of all (`crewMood`); a worker that stands under its coordinator now says it on its own
- * row, in the same word and tone, and is not folded away while it waits. So does any pane that stands on a choice of
- * its agent's own (`paneChoices`). */
+ * row, in the same word and tone, and is not folded away while it waits. */
 function agentRowAsking(row) {
   return !row.sub && !row.work && !row.history && !row.crew && typeof row.term === "number"
-    && (paneLedger.get(row.term)?.asking === true || paneChoices.has(row.term));
+    && paneLedger.get(row.term)?.asking === true;
 }
 
 /* Whether the coordinator has stood behind this seat's work — verified,
@@ -13671,7 +13673,7 @@ function hookStateOfTab(tab) {
   if (tab.kind !== "term") return null;
   let worst = null;
   for (const term of paneLeaves(tab.layout)) {
-    const said = hookStates.get(term);
+    const said = shownPaneState(term);
     if (!said) continue;
     if (worst === null || (HOOK_RANK[said] ?? 0) > (HOOK_RANK[worst] ?? 0)) worst = said;
   }
