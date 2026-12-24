@@ -69,6 +69,9 @@ OPENERS = {
     "open-noopener": """window.__fire = () => {
         window.open("/target?case=open-noopener", "_blank", "noopener");
       };""",
+    "open-later": """window.__fire = () => setTimeout(() => {
+        report("handle", String(!!window.open("/target?case=open-later")));
+      }, 300);""",
     "form-noopener": """window.__fire = () => document.querySelector("#noopener").submit();""",
     "link-download": """window.__fire = () => {
         document.querySelector("#link").href = "/file?case=link-download";
@@ -87,6 +90,10 @@ OPENERS = {
         const w = window.open("");
         report("handle", String(!!w));
         if (w) w.location = "zc-probe-refused://nowhere/";
+      };""",
+    "second-window": """window.__fire = () => {
+        report("handle", String(!!window.open("/target?case=second-window")));
+        report("second", String(!!window.open("/target?case=second-window")));
       };""",
     "no-gesture": """window.__fire = () => {
         report("handle", String(!!window.open("/target?case=no-gesture")));
