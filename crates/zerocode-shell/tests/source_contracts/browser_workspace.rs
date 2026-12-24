@@ -886,6 +886,10 @@ fn an_executors_refusal_before_its_first_send_keeps_control_and_one_after_it_doe
             "(\"read\", 2) | (\"read\", 3) =>",
         ),
         (
+            "(\"read\", 2) | (\"read\", 3) =>",
+            "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) | (\"click\", 6) =>",
+        ),
+        (
             "(\"click\", 3) | (\"click\", 4) | (\"click\", 5) | (\"click\", 6) =>",
             "(\"type\", 4) =>",
         ),
@@ -1422,5 +1426,36 @@ fn a_tab_an_agents_page_opens_is_born_at_the_size_of_the_agents_own() {
     for side in ["width: 1280", "height: 800"] {
         assert!(own.contains(side), "{side}: {own}");
         assert!(popup.contains(side), "{side}: {popup}");
+    }
+}
+
+/// A look that asked its page nothing, for its own words were wrong, or that its
+/// page answered, takes nothing from its agent and is not told of as one the
+/// page left unanswered.
+#[test]
+fn only_a_look_of_unknown_outcome_is_told_of_as_unanswered() {
+    let answer = block_after(RUNTIME, "async fn answer_browser_command(");
+    let told = answer.find(".after_failed_look(").unwrap();
+    let asked = answer[..told].rfind("} else if ").unwrap();
+    assert!(
+        answer[asked..told].contains("dispatched == crate::browser_workspace::Dispatch::Uncertain"),
+        "{}",
+        &answer[asked..told]
+    );
+    let dispatch = block_after(RUNTIME, "async fn dispatch_browser_command(");
+    for (opens, parses) in [
+        ("(\"read\", 2) | (\"read\", 3) =>", "::parse_read(argv)"),
+        ("(\"marks\", _) =>", "::parse_marks(argv)"),
+        ("(\"fields\", _) =>", "::parse_fields(argv)"),
+        ("(\"screenshot\", _) =>", "::parse_screenshot(argv)"),
+    ] {
+        let arm = &dispatch[dispatch.find(opens).unwrap()..];
+        let parsed = &arm[arm.find(parses).unwrap()..];
+        let parsed = &parsed[..parsed.find("};").unwrap()];
+        assert!(
+            parsed.contains("refused_unsent(dispatched,")
+                || parsed.contains("*dispatched = crate::browser_workspace::Dispatch::NotSent;"),
+            "{opens}"
+        );
     }
 }
