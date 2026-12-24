@@ -3702,6 +3702,7 @@ class DirectAssistantService extends ChangeNotifier {
     final raw = await _appInput.takeAppInput();
     final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch);
     if (stale != null) return _refuse(stale);
+    if (raw == null) return _ok(null, {'empty': true});
     final valid = validateAppInputPayload(raw);
     if (valid == null) return _refuse('app-input-unavailable');
     return valid.text != null ? _ok(null, {'text': valid.text}) : _ok(null, {'photo': valid.photo});
@@ -3723,8 +3724,9 @@ class DirectAssistantService extends ChangeNotifier {
     }
     final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch);
     if (stale != null) return _refuse(stale);
-    final text = validateAppInputText(raw);
-    if (text == null) return _refuse('app-input-unavailable');
+    final text = importedText(raw ?? '');
+    if (text.isEmpty) return _ok(null, {'empty': true});
+    if (validateAppInputText(text) == null) return _refuse('app-input-unavailable');
     return _ok(null, {'text': text});
   }
 
@@ -3751,7 +3753,7 @@ class DirectAssistantService extends ChangeNotifier {
     );
     final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, iosOnly: iosOnly);
     if (stale != null) return _refuse(stale);
-    if (opened == null) return _refuse('app-access-unavailable');
+    if (opened == null) return _ok(null, {'opened': false});
     return _ok(null, {'opened': true, 'web': opened == launch.web});
   }
 
@@ -3814,8 +3816,7 @@ class DirectAssistantService extends ChangeNotifier {
     }
     final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, iosOnly: true);
     if (stale != null) return _refuse(stale);
-    if (!opened) return _refuse('app-access-unavailable');
-    return _ok(null, {'opened': true});
+    return _ok(null, {'opened': opened});
   }
 
   /// The places under the answer [body] points at, null when it points at

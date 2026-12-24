@@ -10148,7 +10148,7 @@ export async function testPhonePage(browser, ok) {
         const openedAppText = await sheet.locator('[data-app-status="ok"]').innerText();
         await page.clock.runFor(400);
         await sheet.locator('[data-app-id="netflix"]').click();
-        await answer(endpoint, 503, { error: "unavailable" });
+        await answer(endpoint, 200, { key: "ios-k1", opened: false });
         const unavailText = await sheet.locator('[data-app-status="unavailable"]').innerText();
         await page.clock.runFor(400);
         await sheet.locator('[data-app-id="youtube"]').click();
