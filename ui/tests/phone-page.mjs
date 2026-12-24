@@ -5615,6 +5615,12 @@ export async function testPhonePage(browser, ok) {
         ok("a spoken team request carries the final words to just the chosen team once",
           voice.voiceTurn === true && !voice.discuss && voice.team?.join() === "direct:anthropic" &&
           voice.text === "기차편도 같이 알아봐 줘" && (await messages()).length === 3);
+        await answer(path, 200, { ...agent, key: "team-voice" });
+        await reply("team-voice", "working", [{ role: "user", text: voice.text }], 4, { team: { ...team, turn: 3, phase: "research",
+          jobs: [{ id: members[1].id, name: "Claude", state: "working", task: "기차편을 찾아 주세요." }] } });
+        const order = await page.locator(".work-private .work-log").evaluate((el) =>
+          [...el.querySelectorAll(":scope > .work-team, :scope > .work-message")].map((one) => one.dataset.role ?? "team").join(" "));
+        ok("a second team's work stands under its own question", order === "user team assistant user user team", order);
       } finally { await phone.close(); }
     });
 

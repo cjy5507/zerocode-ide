@@ -4847,10 +4847,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       teamReport.update(teamReport.next);
       teamReport.next = null;
     }
+    // From the last one up: a card put in above would shift the places below it.
+    if (teamReport) parts.splice(teamReport.turn + 1, 0, teamReport.node);
     for (let i = turns.length - 1; i >= 0; i--) {
       if (turns[i].teamNode) parts.splice(i + 1, 0, turns[i].teamNode);
     }
-    if (teamReport) parts.splice(teamReport.turn + 1, 0, teamReport.node);
     if (live || (waiting && !teamReport)) {
       if (!stream) {
         stream = node("article", "work-message work-stream", replyHeading(liveVia),
