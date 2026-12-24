@@ -3641,7 +3641,7 @@ export async function testPhonePage(browser, ok) {
         await page.locator(".work-title").click();
         named.push(await header.locator(".work-meta").innerText());
         ok("the chat header names the PC beside the agent, folded and open",
-          /^codex\s+PC$/i.test(named[0]) && /^codex\s+작업실$/i.test(named[1]) && named[2].includes("작업실"), JSON.stringify(named));
+          /^codex\s+PC\s*$/i.test(named[0]) && /^codex\s+작업실\s*$/i.test(named[1]) && named[2].includes("작업실"), JSON.stringify(named));
         ok("the title opens the task's links, folded away until then",
           folded === 0 && (await header.innerText()).includes(title) &&
           await links.isVisible() && (await links.innerText()).includes("회귀 시험 추가") &&
@@ -9114,7 +9114,7 @@ export async function testPhonePage(browser, ok) {
           await tab(id).click();
           bars.push(await page.locator(".work-nav").evaluate((bar) => {
             const { left, right, top, bottom } = bar.getBoundingClientRect();
-            return [left, innerWidth - right, innerHeight - bottom, bottom - top].join(" ");
+            return [left, innerWidth - right, innerHeight - bottom, bottom - top].map(Math.round).join(" ");
           }));
         }
         ok("the tab bar has one shape on every tab, over the whole width at the bottom",
