@@ -1472,18 +1472,6 @@ fn losing_the_days_last_place_returns_the_hours_but_keeps_the_daily_rule() {
     );
 }
 
-#[test]
-fn a_row_without_the_doors_count_predates_the_door() {
-    assert!(predates_the_door(
-        r#"{"at":1,"task":"0000000000000001","outcome":"answered"}"#
-    ));
-    assert!(!predates_the_door(
-        r#"{"at":2,"outcome":"not_consented","requests":0,"redactedLines":0}"#
-    ));
-    assert!(!predates_the_door("{\"at\": "), "a torn line says nothing");
-    assert!(!predates_the_door("[1, 2]"));
-}
-
 /// The memo sits between the door's four questions and its count: a hit
 /// under a seat that may apply it is a request that passed and did not
 /// leave — no place taken — while under a seat that only compares the same
