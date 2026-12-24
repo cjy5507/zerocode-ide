@@ -521,10 +521,12 @@ where
 /// How long a turn waits for the network to come back before giving up —
 /// the length of a coffee break, a tunnel, a router reboot. Not a retry
 /// budget: nothing is re-sent while waiting, only a TCP probe.
-const NETWORK_WAIT_CEILING: Duration = Duration::from_secs(30 * 60);
+pub const NETWORK_WAIT_CEILING: Duration = Duration::from_secs(30 * 60);
 const DISABLE_NETWORK_WAIT_ENV: &str = "ZO_DISABLE_NETWORK_WAIT";
-const NETWORK_WAIT_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
-const NETWORK_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(15);
+/// The pause before the first probe of a wait; each later one is twice as
+/// long, up to [`NETWORK_WAIT_MAX_BACKOFF`].
+pub const NETWORK_WAIT_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+pub const NETWORK_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(15);
 const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const NETWORK_RESTORED_INFO: &str = "connection restored — continuing (the interrupted answer starts over)";
 
@@ -538,6 +540,12 @@ fn network_wait_warn(host: &str, delay: Duration, waited: Duration, attempt: u32
     )
 }
 
+/// Whether the environment says a lost network ends the request at once.
+#[must_use]
+pub fn network_wait_is_off() -> bool {
+    std::env::var_os(DISABLE_NETWORK_WAIT_ENV).is_some_and(|value| value == "1")
+}
+
 /// Does the network carry a connection toward `host` right now? A completed
 /// or refused TCP connect says yes; DNS failure, no route, or a probe that
 /// times out says no (this machine's stealth firewall drops a closed port's
@@ -545,7 +553,7 @@ fn network_wait_warn(host: &str, delay: Duration, waited: Duration, attempt: u32
 /// live link to a dead port — which is why `port` is the one the request was
 /// going to). An empty host — an error that named none — is answered
 /// optimistically after one backoff, so the re-run itself becomes the probe.
-async fn network_reaches(host: &str, port: u16) -> bool {
+pub async fn network_reaches(host: &str, port: u16) -> bool {
     if host.is_empty() {
         return true;
     }
@@ -574,7 +582,7 @@ async fn await_network_return<F: std::future::Future<Output = bool>>(
     host: &str,
     mut probe: impl FnMut() -> F,
 ) -> bool {
-    if std::env::var_os(DISABLE_NETWORK_WAIT_ENV).is_some_and(|value| value == "1") {
+    if network_wait_is_off() {
         return false;
     }
     let started = std::time::Instant::now();

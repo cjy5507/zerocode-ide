@@ -372,6 +372,7 @@ pub(super) fn build_agent_runtime(
         // manifest the tool executor stamps `currentTool` on.
         .with_manifest_path(std::path::PathBuf::from(&job.manifest.manifest_file))
         .with_run_generation(job.manifest.run_generation)
+        .with_time_budget(job.time_budget)
         .with_structured_schema(harness.schema.clone())
         // W9-3: identity for the one-shot starvation notice on the parent
         // transcript (label wins over the raw name, mirroring the HUD).

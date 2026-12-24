@@ -67,6 +67,10 @@ pub use step_effort::{
     ROUTINE_STEPS_FOR_LIGHTER, STEP_JUDGMENT_EVERY, STEP_ROW_KIND, STEP_RUBRIC_VERSION,
     STRONG_STEPS_FOR_HEAVIER,
 };
+pub use streaming_turn::{
+    network_reaches, network_wait_is_off, NETWORK_WAIT_CEILING, NETWORK_WAIT_INITIAL_BACKOFF,
+    NETWORK_WAIT_MAX_BACKOFF,
+};
 pub use tool::{
     is_fan_out_tool, ConcurrentDispatchFn, ConcurrentResultDispatchFn, ResolvedToolCall,
     StaticToolExecutor, ToolExecutionResult, ToolExecutor,

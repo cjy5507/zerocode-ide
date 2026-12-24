@@ -170,6 +170,10 @@ pub use conversation::{
     AgentNotification, AgentNotificationInbox, AgentNotificationKind,
 };
 pub use conversation::{
+    network_reaches, network_wait_is_off, NETWORK_WAIT_CEILING, NETWORK_WAIT_INITIAL_BACKOFF,
+    NETWORK_WAIT_MAX_BACKOFF,
+};
+pub use conversation::{
     auto_compaction_tail_budget, auto_compaction_threshold_for_model, auto_compaction_threshold_from_env, bash_result_exited_zero, MICROCOMPACT_MIN_OUTPUT_BYTES,
     format_kilo_tokens, COMPACTION_SUMMARY_DEADLINE,
     declare_attendance, declare_classifier_fallback, declared_attendance,
