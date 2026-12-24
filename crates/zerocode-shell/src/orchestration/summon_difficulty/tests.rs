@@ -44,6 +44,27 @@ fn recording_and_acting_ask_the_same_question_but_only_acting_applies() {
         );
     }
 }
+/// What became of a work is written after its question, so the file mostly
+/// ends on a row that has no outcome word: the last question is read past it.
+#[test]
+fn the_last_question_is_read_past_what_became_of_its_work() {
+    for (mode, applies) in [("shadow", false), ("on", true)] {
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::serving("HTTP/1.1 200 OK", answer(), 0);
+        let wire = wire(&home, &endpoint, mode);
+        let path = crate::systemone::ledger_of(&wire, &SUMMON_DIFFICULTY).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let question = json!({"at": 5, "dispatch": "dp-1", "outcome": "answered"});
+        let became = json!({"at": 9, "dispatch": "dp-1", difficulty::outcomes::KEY: {}});
+        std::fs::write(&path, format!("{question}\n{became}\n")).unwrap();
+        let read = judgment_on(&wire);
+        assert_eq!(
+            (read.applies, read.last_outcome.as_deref(), read.last_at_ms),
+            (applies, Some("answered"), Some(5)),
+            "{mode}"
+        );
+    }
+}
 #[test]
 fn deadline_and_schema_failures_supply_no_applied_effort() {
     for (body, hold) in [

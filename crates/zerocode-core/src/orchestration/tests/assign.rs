@@ -312,31 +312,31 @@ fn an_unjudged_summons_runs_the_top_implementer_and_says_who_chose() {
     );
 }
 
+/// A window whose difficulty seat stands as named: whether its answers run,
+/// and how its last recorded question ended.
+struct Judging(bool, Option<&'static str>);
+
+impl Launcher for Judging {
+    fn command_for(&self, agent: &str, prompt: &str, tuning: &[String]) -> Result<String, String> {
+        Catalog(&["claude"]).command_for(agent, prompt, tuning)
+    }
+    fn summon_judgment(&self) -> Option<SummonJudgment> {
+        Some(SummonJudgment {
+            mode: crate::jev::JevMode::Auto.key().to_string(),
+            applies: self.0,
+            last_outcome: self.1.map(str::to_string),
+            last_at_ms: Some(1),
+        })
+    }
+}
+
 /// t-45961: agent-list says whether summonses are being judged and why not
 /// — here the judgment service refused the last request with HTTP 402 —
 /// and what a summons nobody judged runs; a host that cannot say says
 /// nothing.
 #[test]
 fn agent_list_says_why_summonses_go_unjudged() {
-    struct Refusing;
-    impl Launcher for Refusing {
-        fn command_for(
-            &self,
-            agent: &str,
-            prompt: &str,
-            tuning: &[String],
-        ) -> Result<String, String> {
-            Catalog(&["claude"]).command_for(agent, prompt, tuning)
-        }
-        fn summon_judgment(&self) -> Option<SummonJudgment> {
-            Some(SummonJudgment {
-                mode: crate::jev::JevMode::Auto.key().to_string(),
-                last_outcome: Some("http_402".to_string()),
-                last_at_ms: Some(1),
-            })
-        }
-    }
-    let said = answered(&Refusing, "agent-list");
+    let said = answered(&Judging(true, Some("http_402")), "agent-list");
     let seat = &said["summonJudgment"];
     assert_eq!(seat["unjudged"]["why"], "http_402", "{said}");
     assert!(
@@ -350,6 +350,24 @@ fn agent_list_says_why_summonses_go_unjudged() {
         answered(&Catalog(&["claude"]), "agent-list")["summonJudgment"].is_null(),
         "a host that cannot say says nothing"
     );
+}
+
+/// The list is what a coordinator reads first, and one told that nothing is
+/// judged names a model itself: while the seat's answers run, no summons is
+/// called unjudged. An answer that was only recorded is.
+#[test]
+fn agent_list_calls_no_summons_unjudged_while_its_answers_run() {
+    let answer = Some(crate::jev::door::ANSWERED_OUTCOME);
+    for (applies, last, why) in [
+        (true, answer, None),
+        (true, None, None),
+        (false, answer, Some("not_applied")),
+        (false, None, Some("not_asked")),
+    ] {
+        let said = answered(&Judging(applies, last), "agent-list");
+        let told = said["summonJudgment"]["unjudged"]["why"].as_str();
+        assert_eq!(told, why, "{applies} {last:?}: {}", said["summonJudgment"]);
+    }
 }
 
 /// t-45961: the dials say the difficulty as a word every time (it was null

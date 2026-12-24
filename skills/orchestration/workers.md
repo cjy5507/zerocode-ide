@@ -131,7 +131,8 @@ Naming a model out of habit costs more than the dial. What became of the work
 only evidence that keeps the question acting or takes it back, and a summons
 that named its model grades no answer. Read what a summons came to from the
 reply's `model`, `effort` and `dials`, and from `worker-show`; the settings
-card and the Jev tab say whether the question is acting or still recording.
+card, the Jev tab and `summonJudgment` in `agent-list` say whether the question
+is acting or still recording.
 
 Still say the classification out loud, in one line each, where the person
 reads the round's plan — which agent, which slice, and how hard you judge it.

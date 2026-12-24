@@ -246,18 +246,28 @@ pub(super) fn model_facts(
 }
 
 /// The difficulty seat as `agent-list` shows it (t-45961): its mode on this
-/// machine and how its last recorded question ended — the outcome word only
-/// (an HTTP status, a refusal, a wall), never a key.
+/// machine, whether its answers run, and how its last recorded question ended
+/// — the outcome word only (an HTTP status, a refusal, a wall), never a key.
 pub(super) fn judgment() -> zerocode_core::orchestration::SummonJudgment {
-    let wire = Wire::of_this_machine();
-    let last = crate::systemone::ledger_of(&wire, &SUMMON_DIFFICULTY)
+    judgment_on(&Wire::of_this_machine())
+}
+
+/// [`judgment`] on `wire`. The seat's ledger holds what became of the work
+/// beside the questions, and such a row, mostly its last, has no outcome word.
+fn judgment_on(wire: &Wire) -> zerocode_core::orchestration::SummonJudgment {
+    let last = crate::systemone::ledger_of(wire, &SUMMON_DIFFICULTY)
         .map(|path| crate::systemone::read_rows(&path))
-        .and_then(|rows| rows.last().cloned());
+        .and_then(|rows| {
+            rows.into_iter()
+                .rev()
+                .find(|row| row["outcome"].is_string())
+        });
     zerocode_core::orchestration::SummonJudgment {
         mode: SUMMON_DIFFICULTY
             .mode_in(&wire.settings_root())
             .key()
             .to_string(),
+        applies: crate::systemone::applies(wire, &SUMMON_DIFFICULTY),
         last_outcome: last
             .as_ref()
             .and_then(|row| row["outcome"].as_str().map(str::to_string)),

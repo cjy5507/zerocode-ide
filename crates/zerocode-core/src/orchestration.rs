@@ -20780,6 +20780,8 @@ fn seat_unjudged(seat: &str, outcome: Option<&str>) -> serde_json::Value {
 pub struct SummonJudgment {
     /// The seat's mode word (`off`, `shadow`, `on`, `auto`).
     pub mode: String,
+    /// Whether an answer runs now, by that mode and the seat's own record.
+    pub applies: bool,
     /// The last recorded question's outcome word; `None` when none is
     /// recorded.
     pub last_outcome: Option<String>,
@@ -25299,13 +25301,18 @@ fn plan_inner(
                 .collect();
             // Whether summonses are being judged now, and why not (t-45961):
             // the difficulty seat's mode and its last recorded outcome, and
-            // what a summons nobody judged runs instead.
+            // what a summons nobody judged runs instead. A seat whose answers
+            // run, and whose last question was answered or is still to come,
+            // leaves nothing unjudged.
             let judgment = launcher.summon_judgment().map(|seat| {
+                let last = seat.last_outcome.as_deref();
+                let judged = seat.applies
+                    && last.is_none_or(|word| word == crate::jev::door::ANSWERED_OUTCOME);
                 serde_json::json!({
                     "mode": seat.mode,
-                    "lastOutcome": seat.last_outcome,
+                    "lastOutcome": last,
                     "lastAtMs": seat.last_at_ms,
-                    "unjudged": unjudged_reason(seat.last_outcome.as_deref()),
+                    "unjudged": (!judged).then(|| unjudged_reason(last)),
                     "unjudgedRuns": crate::summon_difficulty::UNJUDGED_DIFFICULTY,
                 })
             });
