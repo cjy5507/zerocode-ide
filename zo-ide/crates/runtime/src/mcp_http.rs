@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::mcp_client::McpRemoteTransport;
 use crate::mcp_http_common::{
-    apply_headers_with_auth, build_http_client, read_bounded_body, resolve_headers_helper,
+    apply_headers_with_auth, broken_stream, build_http_client, read_bounded_body, resolve_headers_helper,
     select_jsonrpc_response_frame, InboundBuffer,
 };
 use crate::mcp_stdio::{
@@ -110,12 +110,11 @@ impl McpHttpProcess {
             .body(body)
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+            .map_err(broken_stream)?;
 
         if !response.status().is_success() {
             return Err(io::Error::other(format!(
-                "HTTP POST to {} for {method} failed with status {}",
-                self.url,
+                "HTTP POST for {method} failed with status {}",
                 response.status()
             )));
         }
@@ -201,7 +200,7 @@ impl McpHttpProcess {
             .body(body)
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+            .map_err(broken_stream)?;
 
         if !response.status().is_success() {
             return Err(io::Error::other(format!(
@@ -407,6 +406,52 @@ mod tests {
         assert_eq!(response.result.and_then(|r| r.get("ok").cloned()), Some(serde_json::json!(true)));
 
         server.abort();
+    }
+
+    /// The address of a server can hold a key, and the model reads the error
+    /// of a failed call: neither a refusal nor a lost connection says it.
+    #[tokio::test]
+    async fn a_failed_request_does_not_say_the_servers_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping HTTP test: listener bind not permitted here");
+                return;
+            }
+            Err(error) => panic!("bind: {error}"),
+        };
+        let addr = listener.local_addr().expect("addr").to_string();
+        // One refusal; the listener ends with the task.
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("refuse");
+        });
+        let transport = McpRemoteTransport {
+            url: format!("http://{addr}/rpc?token=key"),
+            headers: BTreeMap::new(),
+            headers_helper: None,
+            auth: crate::mcp_client::McpClientAuth::None,
+        };
+        let process = McpHttpProcess::connect(&transport, None).expect("connect");
+
+        let refused: io::Result<JsonRpcResponse<serde_json::Value>> =
+            process.request(JsonRpcId::Number(1), "tools/call", None::<()>).await;
+        server.await.expect("the server's one answer");
+        let lost: io::Result<JsonRpcResponse<serde_json::Value>> =
+            process.request(JsonRpcId::Number(2), "tools/call", None::<()>).await;
+        let refused = refused.expect_err("status 500").to_string();
+        let lost = lost.expect_err("nobody listens").to_string();
+        assert!(refused.contains("500"), "{refused}");
+        for error in [refused, lost] {
+            assert!(!error.contains(&addr) && !error.contains("key"), "{error}");
+        }
     }
 
     #[tokio::test]

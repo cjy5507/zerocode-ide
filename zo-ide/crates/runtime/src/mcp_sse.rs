@@ -42,8 +42,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 /// 4. Responses arrive either as SSE `message` events or as HTTP response bodies.
 #[derive(Debug)]
 pub struct McpSseProcess {
-    /// Base URL of the SSE server (the original connection URL).
-    base_url: String,
     /// POST endpoint for sending JSON-RPC messages, discovered from the SSE stream.
     message_endpoint: String,
     /// HTTP client used for all requests.
@@ -102,14 +100,13 @@ impl McpSseProcess {
         let mut response = request
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e.without_url()))?;
 
         if !response.status().is_success() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!(
-                    "SSE connection to {} failed with status {}",
-                    transport.url,
+                    "SSE connection failed with status {}",
                     response.status()
                 ),
             ));
@@ -140,7 +137,7 @@ impl McpSseProcess {
             match response
                 .chunk()
                 .await
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.without_url()))?
             {
                 Some(chunk) => {
                     guard_mcp_read_growth(buffer.len(), chunk.len(), "SSE endpoint discovery")?;
@@ -149,17 +146,13 @@ impl McpSseProcess {
                 None => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!(
-                            "SSE stream from {} ended before an endpoint event",
-                            transport.url
-                        ),
+                        "SSE stream ended before an endpoint event",
                     ));
                 }
             }
         };
 
         Ok(Self {
-            base_url: transport.url.clone(),
             message_endpoint,
             client,
             headers: merged_headers,
@@ -194,12 +187,11 @@ impl McpSseProcess {
             .body(body)
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+            .map_err(broken_stream)?;
 
         if !response.status().is_success() {
             return Err(io::Error::other(format!(
-                "SSE POST to {} for {method} failed with status {}",
-                self.message_endpoint,
+                "SSE POST for {method} failed with status {}",
                 response.status()
             )));
         }
@@ -290,8 +282,7 @@ impl McpSseProcess {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         format!(
-                            "SSE stream from {} closed before a {method} response to {expected_id:?}",
-                            self.base_url
+                            "SSE stream closed before a {method} response to {expected_id:?}"
                         ),
                     ));
                 }
@@ -325,7 +316,7 @@ impl McpSseProcess {
             .body(body)
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+            .map_err(broken_stream)?;
 
         if !response.status().is_success() {
             return Err(io::Error::other(format!(
@@ -383,12 +374,6 @@ impl McpSseProcess {
     #[must_use]
     pub fn message_endpoint(&self) -> &str {
         &self.message_endpoint
-    }
-
-    /// Returns the base SSE URL.
-    #[must_use]
-    pub fn base_url(&self) -> &str {
-        &self.base_url
     }
 
     /// Apply this connection's headers plus, for an OAuth-authenticated server,
@@ -533,10 +518,7 @@ fn resolve_endpoint_url(base_url: &str, endpoint: &str) -> io::Result<String> {
         if !base_origin.eq_ignore_ascii_case(endpoint_origin) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!(
-                    "SSE endpoint redirect to different origin is not allowed: \
-                     base={base_origin}, endpoint={endpoint_origin}"
-                ),
+                "SSE endpoint redirect to different origin is not allowed",
             ));
         }
         return Ok(endpoint.to_string());
@@ -987,6 +969,44 @@ mod tests {
             .expect_err("the reply is cut short");
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "POST reply: {error}");
         server.abort();
+    }
+
+    /// The address of a server can hold a key, and the model reads the error
+    /// of a failed call: no failure says it.
+    #[tokio::test]
+    async fn a_failed_connection_does_not_say_the_servers_address() {
+        use tokio::io::AsyncWriteExt;
+
+        // The request is refused; the event stream ends before the answer.
+        for reply in ["500 Internal Server Error", "202 Accepted"] {
+            let Some((addr, server)) = serve_sse_post_reply(move |_get, mut post_stream, _id| async move {
+                post_stream
+                    .write_all(format!("HTTP/1.1 {reply}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await
+                    .expect("write the reply");
+            })
+            .await
+            else {
+                return;
+            };
+            let process = connect_to(addr).await;
+            let error = process
+                .call_tool(JsonRpcId::Number(11), echo_params())
+                .await
+                .expect_err("the call fails");
+            assert!(!error.to_string().contains(&addr.to_string()), "{reply}: {error}");
+
+            // The listener ended with the server's task.
+            server.await.expect("the server's one answer");
+            let transport = McpRemoteTransport {
+                url: format!("http://{addr}/sse?token=key"),
+                headers: BTreeMap::new(),
+                headers_helper: None,
+                auth: crate::mcp_client::McpClientAuth::None,
+            };
+            let error = McpSseProcess::connect(&transport, None).await.expect_err("nobody listens");
+            assert!(!error.to_string().contains(&addr.to_string()), "{error}");
+        }
     }
 
     #[tokio::test]

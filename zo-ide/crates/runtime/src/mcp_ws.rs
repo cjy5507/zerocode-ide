@@ -29,7 +29,6 @@ type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 /// An active WebSocket connection to a remote MCP server.
 #[derive(Debug)]
 pub struct McpWsProcess {
-    url: String,
     stream: WsStream,
     /// Inbound notifications (`tools/list_changed`) captured off the socket while
     /// reading responses, drained by [`Self::poll_inbound`] — the same lazy
@@ -78,7 +77,6 @@ impl McpWsProcess {
         .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error))?;
 
         Ok(Self {
-            url: transport.url.clone(),
             stream,
             inbound_events: Vec::new(),
         })
@@ -198,11 +196,6 @@ impl McpWsProcess {
         self.stream.close(None).await.map_err(io::Error::other)
     }
 
-    #[must_use]
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
     async fn read_jsonrpc_response<TResult: DeserializeOwned>(
         &mut self,
         method: &str,
@@ -231,8 +224,7 @@ impl McpWsProcess {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         format!(
-                            "WebSocket stream for {} closed while waiting for {method} response to {expected_id:?}: {detail}",
-                            self.url
+                            "WebSocket stream closed while waiting for {method} response to {expected_id:?}: {detail}"
                         ),
                     ));
                 }
@@ -266,8 +258,7 @@ impl McpWsProcess {
         Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             format!(
-                "WebSocket stream for {} ended before returning {method} response to {expected_id:?}",
-                self.url
+                "WebSocket stream ended before returning {method} response to {expected_id:?}"
             ),
         ))
     }

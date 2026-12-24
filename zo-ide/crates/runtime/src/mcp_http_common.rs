@@ -234,11 +234,13 @@ pub(crate) fn select_jsonrpc_response_frame<'a>(
     None
 }
 
-/// A response that broke off while it was read. It is a lost connection, not a
-/// bad answer: for `tools/call` that is the difference between telling the
-/// model that the tool may have run and not telling it.
+/// A request that could not be sent, or a response that broke off while it was
+/// read. It is a lost connection, not a bad answer: for `tools/call` that is
+/// the difference between telling the model that the tool may have run and not
+/// telling it. The model reads this error, and the address can hold a key, so
+/// the error does not say it; the manager names the server.
 pub(crate) fn broken_stream(error: reqwest::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, error)
+    io::Error::new(io::ErrorKind::BrokenPipe, error.without_url())
 }
 
 /// Read a response body to a `String`, rejecting one that would exceed the
