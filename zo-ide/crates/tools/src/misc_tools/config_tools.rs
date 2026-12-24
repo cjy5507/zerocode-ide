@@ -330,11 +330,8 @@ pub(crate) fn write_json_object(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    std::fs::write(
-        path,
-        serde_json::to_string_pretty(value).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())
+    let contents = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    runtime::file_ops::replace_file_atomic(path, contents.as_bytes()).map_err(|error| error.to_string())
 }
 
 pub(crate) fn get_nested_value<'a>(
@@ -578,6 +575,24 @@ mod tests {
             format_plan_markdown("do X", Some("   ")).starts_with("# Plan\n"),
             "blank summary falls back to the default title"
         );
+    }
+
+    /// The settings file is replaced whole, never written over: the loader
+    /// takes no lock, and it must not meet half a document. A second name of
+    /// the old file still holds what it held.
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_setting_replaces_the_file_in_one_step() {
+        const BEFORE: &str = r#"{"theme":"nord"}"#;
+        let dir = tempfile::tempdir().expect("a config home");
+        let (settings, second_name) = (dir.path().join("settings.json"), dir.path().join("second-name"));
+        std::fs::write(&settings, BEFORE).expect("the settings");
+        std::fs::hard_link(&settings, &second_name).expect("a second name");
+        let mut document = read_json_object(&settings).expect("read");
+        document.insert("theme".to_string(), Value::String("dracula".to_string()));
+        write_json_object(&settings, &document).expect("write");
+        assert_eq!(read_json_object(&settings).expect("read again"), document);
+        assert_eq!(std::fs::read_to_string(&second_name).expect("the old file"), BEFORE);
     }
 
     #[test]
