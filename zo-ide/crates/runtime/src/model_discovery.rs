@@ -387,9 +387,6 @@ pub struct DiscoveredModel {
     pub provider: String,
     pub id: String,
     pub display_name: String,
-    /// `frontier` | `balanced` | `fast` when the source states a lineup position.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2179,20 +2176,6 @@ pub fn codex_cache_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> 
         {
             continue;
         }
-        let description = model
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let class = if description.contains("frontier") {
-            Some("frontier")
-        } else if description.contains("balanced") {
-            Some("balanced")
-        } else if description.contains("fast") || description.contains("affordable") {
-            Some("fast")
-        } else {
-            None
-        };
         let percent = model
             .get("effective_context_window_percent")
             .and_then(Value::as_u64)
@@ -2242,7 +2225,6 @@ pub fn codex_cache_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> 
                 .filter(|name| !name.is_empty())
                 .unwrap_or(slug)
                 .to_string(),
-            class: class.map(str::to_string),
             context_window,
             max_output_tokens: model.get("max_output_tokens").and_then(Value::as_u64),
             effort_levels,
@@ -2351,7 +2333,6 @@ pub fn anthropic_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
                     || api::display_name_from_id(api::ProviderKind::Anthropic, id),
                     |name| name.strip_prefix(ANTHROPIC_DISPLAY_PREFIX).unwrap_or(name).to_string(),
                 ),
-            class: None,
             context_window: tokens(model, "max_input_tokens"),
             max_output_tokens: tokens(model, "max_tokens"),
             effort_levels: anthropic_effort_levels(model),
@@ -2514,7 +2495,6 @@ pub fn google_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
                 .filter(|name| !name.is_empty())
                 .unwrap_or(&id)
                 .to_string(),
-            class: None,
             context_window: model.get("inputTokenLimit").and_then(Value::as_u64),
             max_output_tokens: model.get("outputTokenLimit").and_then(Value::as_u64),
             effort_levels: Vec::new(),
@@ -2806,7 +2786,6 @@ fn registry_row(id: String, display_name: String, entry: &Value, wire: Value, so
         provider: "google".to_string(),
         id,
         display_name,
-        class: None,
         context_window: entry.get("maxTokens").and_then(Value::as_u64),
         max_output_tokens: entry.get("maxOutputTokens").and_then(Value::as_u64),
         effort_levels,
@@ -3425,10 +3404,6 @@ fn discovered_row(
         (Some(discovered), _) => Some(discovered),
         (None, head) => head,
     };
-    let class = model
-        .class
-        .clone()
-        .or_else(|| head.and_then(api::declared_model_class).map(|class| class_key(class).to_string()));
     let effort_levels = if model.effort_levels.is_empty() {
         prior
             .and_then(api::declared_effort_levels)
@@ -3453,8 +3428,8 @@ fn discovered_row(
     if let Some(max_output) = model.max_output_tokens {
         row.insert("max_output_tokens".to_string(), json!(max_output));
     }
-    if let Some(class) = class {
-        row.insert("class".to_string(), json!(class));
+    if let Some(class) = head.and_then(api::declared_model_class) {
+        row.insert("class".to_string(), json!(class_key(class)));
     }
     if let Some(wire) = &model.wire {
         insert_registry_wire(&mut row, wire);
@@ -4016,13 +3991,12 @@ mod tests {
     fn a_newer_gpt_inherits_the_family_cap_and_its_declared_ceiling() {
         let document = json!({
             "models": [
-                {"slug": "gpt-5.7-sol", "display_name": "GPT-5.7-Sol", "description": "Latest frontier agentic coding model.", "priority": 1, "visibility": "list", "context_window": 400_000, "effective_context_window_percent": 95, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "ultra"}], "additional_speed_tiers": ["fast"]},
+                {"slug": "gpt-5.7-sol", "display_name": "GPT-5.7-Sol", "description": "Fast, go-to model for everyday work.", "priority": 1, "visibility": "list", "context_window": 400_000, "effective_context_window_percent": 95, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "ultra"}], "additional_speed_tiers": ["fast"]},
                 {"slug": "gpt-5.7-hidden", "visibility": "hide", "priority": 9}
             ]
         });
         let rows = codex_cache_rows(&document, "codex-cache");
         assert_eq!(rows.len(), 1, "hidden rows stay hidden");
-        assert_eq!(rows[0].class.as_deref(), Some("frontier"));
         assert_eq!(rows[0].effort_levels, ["low", "ultra"]);
         assert_eq!(rows[0].speed_tiers, vec!["fast".to_string()]);
         assert_eq!(rows[0].context_window, Some(380_000));
@@ -4030,6 +4004,7 @@ mod tests {
         let value = overlay_value(&catalog, UpdatePolicy::Auto);
         let row = &value["models"].as_array().unwrap()[0];
         assert_eq!(row["context_window"], 258_000, "the GPT family cap holds");
+        assert_eq!(row["class"], "frontier", "its family's class, not a word of its description");
         assert!(value["aliases"].as_array().unwrap().iter().any(|row| row["alias"] == "sol" && row["canonical"] == "gpt-5.7-sol"));
         assert!(value["aliases"].as_array().unwrap().iter().any(|row| row["alias"] == "openai-latest" && row["canonical"] == "gpt-5.7-sol"));
         assert_eq!(row["effort_levels"], json!(["low", "ultra"]));
