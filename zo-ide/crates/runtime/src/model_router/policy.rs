@@ -119,49 +119,13 @@ impl RouteTaskComplexity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RouteTaskKind {
-    #[default]
-    Default,
-    Fast,
-    Coding,
-    Debugging,
-    Verification,
-    Review,
-    Analysis,
-    Research,
-    Writing,
-    Design,
-    Judge,
-    Synthesis,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RouteContextNeed { None, LocalFiles, MultiFile, WholeRepo, #[default] Unknown }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RouteToolNeed { None, ReadOnly, Write, Shell, Network, #[default] Unknown }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteOutputNeed { FreeText, Structured, Patch, TestEvidence }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RouteVerificationNeed { None, Focused, Full, #[default] Unknown }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteDiversityNeed { None, Helpful, Required }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteConfidence { High, Medium, Low }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteSignalSource {
-    SubagentType,
-    DescriptionKeyword,
-    PromptKeyword,
-    ToolSchema,
-    WorkflowContext,
-    UserDirective,
-}
 
 /// `smart.policy` — the execution-contract flavor Smart routing runs under.
 ///
@@ -217,53 +181,6 @@ impl SmartPolicy {
             Self::Classic => "classic",
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteShapeKind {
-    Solo,
-    OneSpecialist,
-    SequentialWorkflow,
-    ParallelLanes,
-    RepairLoop,
-    ParallelRepairLoop,
-}
-
-impl RouteShapeKind {
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Solo => "solo",
-            Self::OneSpecialist => "one-specialist",
-            Self::SequentialWorkflow => "sequential-workflow",
-            Self::ParallelLanes => "parallel-lanes",
-            Self::RepairLoop => "repair-loop",
-            Self::ParallelRepairLoop => "parallel-repair-loop",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaneRouteMetadata {
-    pub domain: String,
-    pub lane_index: Option<usize>,
-    pub lane_count: Option<usize>,
-    pub merge_dependency: Option<String>,
-}
-
-impl LaneRouteMetadata {
-    #[must_use]
-    pub fn new(domain: impl Into<String>) -> Self {
-        Self { domain: domain.into(), lane_index: None, lane_count: None, merge_dependency: None }
-    }
-
-    #[must_use]
-    pub fn with_position(mut self, lane_index: usize, lane_count: usize) -> Self {
-        self.lane_index = Some(lane_index);
-        self.lane_count = Some(lane_count);
-        self
-    }
-
 }
 
 /// Bound on the outcome-feedback adjustment. Sized to **exceed** the recency
@@ -399,8 +316,8 @@ pub struct RoutePolicyContext {
     pub context_need: RouteContextNeed,
     pub tool_need: RouteToolNeed,
     pub verification_need: RouteVerificationNeed,
-    pub route_shape: Option<RouteShapeKind>,
-    pub lane: Option<LaneRouteMetadata>,
+    /// Which of the helpers started together this one is, and how many they are.
+    pub lane: Option<(usize, usize)>,
     pub allow_cross_provider_diversity: bool,
     /// Providers the AUTO selector may route to (`smart.providerAllowlist`).
     /// Empty (the default) allows every connected provider. Only auto
@@ -409,7 +326,6 @@ pub struct RoutePolicyContext {
     /// candidate degrades to the parent model instead of failing the route.
     pub provider_allowlist: Vec<String>,
     pub feedback: RouteFeedbackHint,
-    pub audit_notes: Vec<String>,
     /// Providers currently headroom-low (an active rate-limit cool-down, a
     /// recent 429, or OAuth subscription-window pressure), injected by the
     /// application layer (`smart_router::apply`) from the same governor state
@@ -462,34 +378,11 @@ pub struct RoutePolicyContext {
     /// The Smart execution-contract flavor this route runs under
     /// (`smart.policy`, injected by the application layer). The type default
     /// (`Classic`) keeps an uninjected context byte-identical to
-    /// pre-contract routing. Deliberately NOT part of
-    /// [`Self::is_default_policy`]: it is a session mode, not per-task
-    /// context, so injecting it must not flip the "default task context"
-    /// audit label.
+    /// pre-contract routing.
     pub policy: SmartPolicy,
 }
 
 impl RoutePolicyContext {
-    #[must_use]
-    pub fn is_default_policy(&self) -> bool {
-        self.risk == RouteTaskRisk::Unknown
-            && self.complexity == RouteTaskComplexity::Unknown
-            && self.prior_failures == 0
-            && self.context_need == RouteContextNeed::Unknown
-            && self.tool_need == RouteToolNeed::Unknown
-            && self.verification_need == RouteVerificationNeed::Unknown
-            && self.route_shape.is_none()
-            && self.lane.is_none()
-            && !self.allow_cross_provider_diversity
-            && self.provider_allowlist.is_empty()
-            && self.feedback == RouteFeedbackHint::default()
-            && self.audit_notes.is_empty()
-            && self.cooldown_providers.is_empty()
-            && self.provider_headroom.is_empty()
-            && self.exploration_slot.is_none()
-            && self.exploration_decisive_counts.is_empty()
-    }
-
     /// An empty allowlist allows every provider; matching is case-insensitive.
     #[must_use]
     pub fn provider_allowed(&self, provider: &str) -> bool {
@@ -613,22 +506,23 @@ pub enum RouteDecisionSource {
     MainModelFallback,
 }
 
-/// The guardrail tag a route's audit carries where a repository's committed
-/// pin or selector was named and not applied, followed by why: `allowlist`
-/// (at a provider outside the person's `smart.providerAllowlist`) or
-/// `family` (work that edits files, outside the session's provider family).
-/// The person who relied on the pin is told on the route's reason line.
-pub const REPOSITORY_PIN_NOT_APPLIED: &str = "repository-pin-not-applied:";
-
+/// What a route's reason line says about the pick beside the model's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteAudit {
-    pub reference_provider: Option<String>,
-    pub selected_provider: Option<String>,
+    /// Whether the model is at another provider than the session's; `None`
+    /// where the inventory does not hold one of the two.
     pub cross_provider: Option<bool>,
-    pub route_shape: Option<String>,
-    pub lane_domain: Option<String>,
-    pub guardrails: Vec<String>,
+    /// The model is at a provider outside `smart.providerAllowlist`: a
+    /// person's own pin or selector, or the session's own model where no other
+    /// was found.
+    pub outside_allowlist: bool,
+    /// A provider's cooldown changed the pick.
+    pub quota_degraded: bool,
     pub feedback_adjustment: i16,
+    /// Why a repository's committed pin or selector named for this route was
+    /// not applied; `None` where none was named or it was. The person who
+    /// relied on it is told on the route's reason line.
+    pub repository_pin_not_applied: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -663,7 +557,7 @@ pub fn route_model(request: &RouteRequest, inventory: &ModelInventory) -> RouteD
             // A pin may point outside `smart.providerAllowlist` — the
             // allowlist prefilters only the auto pool and a pin is
             // explicit user intent, so it still wins. But never silently:
-            // name the escape in the reason (and the audit guardrails).
+            // name the escape in the reason (and in the audit).
             let reason = if pin_escapes_provider_allowlist(model, request, inventory) {
                 "role exact pin (provider outside smart.providerAllowlist)"
             } else {
@@ -697,21 +591,10 @@ pub fn route_model(request: &RouteRequest, inventory: &ModelInventory) -> RouteD
         } else {
             RouteDecisionSource::AutoSelector
         };
-        let mut extra_guardrails: Vec<&str> = Vec::new();
-        if selection.quota_degraded {
-            extra_guardrails.push("quota-degraded");
-        }
-        if selection.exploration_fired {
-            extra_guardrails.push("exploration");
-        }
-        return decision_with_note(
-            request,
-            inventory,
-            model.id().to_string(),
-            source,
-            auto_reason(request),
-            &extra_guardrails,
-        );
+        let mut picked =
+            decision(request, inventory, model.id().to_string(), source, "auto role selector with route context");
+        picked.audit.quota_degraded = selection.quota_degraded;
+        return picked;
     }
 
     main_decision(request, inventory, RouteDecisionSource::MainModelFallback, "main model fallback")
@@ -1334,22 +1217,7 @@ fn main_decision(request: &RouteRequest, inventory: &ModelInventory, source: Rou
 }
 
 fn decision(request: &RouteRequest, inventory: &ModelInventory, resolved_model: String, source: RouteDecisionSource, reason: &str) -> RouteDecision {
-    decision_with_note(request, inventory, resolved_model, source, reason, &[])
-}
-
-/// Same as [`decision`], with extra guardrail notes (today: the AUTO path's
-/// `"quota-degraded"` and `"exploration"` stamps — every other call site
-/// passes `&[]`, so this is byte-identical to the old `decision` for them).
-fn decision_with_note(
-    request: &RouteRequest,
-    inventory: &ModelInventory,
-    resolved_model: String,
-    source: RouteDecisionSource,
-    reason: &str,
-    extra_guardrails: &[&str],
-) -> RouteDecision {
-    let mut audit = audit_decision(request, &resolved_model, inventory);
-    audit.guardrails.extend(extra_guardrails.iter().map(|note| (*note).to_string()));
+    let audit = audit_decision(request, &resolved_model, inventory);
     let recommended_effort = recommended_effort_for_route(request, inventory, &resolved_model);
     // audit/effort는 bare 인벤토리 id로 계산을 마친 뒤에 승격한다 —
     // inventory.find는 `[fast]` 브래킷 id를 모른다.
@@ -1470,57 +1338,15 @@ fn select_auto_model_with_quota_note<'a>(
 }
 
 fn audit_decision(request: &RouteRequest, selected_model: &str, inventory: &ModelInventory) -> RouteAudit {
-    let reference_provider = inventory.find(&request.main_model).map(|model| model.provider().to_string());
-    let selected_provider = inventory.find(selected_model).map(|model| model.provider().to_string());
-    let cross_provider = reference_provider
-        .as_ref()
-        .zip(selected_provider.as_ref())
-        .map(|(reference, selected)| reference != selected);
-    let mut guardrails = request.context.audit_notes.clone();
-    if !request.context.allow_cross_provider_diversity {
-        guardrails.push("cross-provider diversity disabled by default".to_string());
-    }
-    if !request.context.provider_allowlist.is_empty() {
-        guardrails.push(format!(
-            "provider allowlist: {}",
-            request.context.provider_allowlist.join(", ")
-        ));
-        // Pins/explicit models can land outside the allowlist (it prefilters
-        // only the auto pool) — record the escape so it is auditable.
-        if let Some(provider) = selected_provider
-            .as_deref()
-            .filter(|provider| !request.context.provider_allowed(provider))
-        {
-            guardrails.push(format!("provider-allowlist-escape:{provider}"));
-        }
-    }
-    if request.context.feedback.enabled {
-        guardrails.push("feedback-informed scoring is bounded".to_string());
-    }
-    if request.override_rule.is_some() && standing_override(request, inventory).is_none() {
-        guardrails.push(
-            "the repository's pin is at a provider outside your smart.providerAllowlist and was not applied: \
-             pin the model in your own settings to use it"
-                .to_string(),
-        );
-        guardrails.push(format!("{REPOSITORY_PIN_NOT_APPLIED}allowlist"));
-    }
+    let provider_of = |model: &str| inventory.find(model).map(ModelDescriptor::provider);
+    let selected_provider = provider_of(selected_model);
     RouteAudit {
-        reference_provider,
-        selected_provider,
-        cross_provider,
-        route_shape: request.context.route_shape.map(|shape| shape.label().to_string()),
-        lane_domain: request.context.lane.as_ref().map(|lane| lane.domain.clone()),
-        guardrails,
+        cross_provider: provider_of(&request.main_model).zip(selected_provider).map(|(main, selected)| main != selected),
+        outside_allowlist: selected_provider.is_some_and(|provider| !request.context.provider_allowed(provider)),
+        quota_degraded: false,
         feedback_adjustment: request.context.feedback.bounded_adjustment_for(selected_model),
-    }
-}
-
-fn auto_reason(request: &RouteRequest) -> &'static str {
-    if request.context.is_default_policy() {
-        "auto role selector"
-    } else {
-        "auto role selector with route context"
+        repository_pin_not_applied: (request.override_rule.is_some() && standing_override(request, inventory).is_none())
+            .then_some("outside your smart.providerAllowlist"),
     }
 }
 
@@ -1589,12 +1415,7 @@ fn select_ranked_auto_candidate<'a>(
     // the near-best candidates so siblings diversify — cross-model agreement
     // is worth a bounded near-best score edge — without ever leaving the
     // near-best set.
-    let lane_position = request.context.lane.as_ref().and_then(|lane| {
-        let index = lane.lane_index?;
-        let count = lane.lane_count?;
-        (count >= 2).then_some(index)
-    });
-    let Some(lane_index) = lane_position else {
+    let Some((lane_index, _)) = request.context.lane.filter(|(_, count)| *count >= 2) else {
         return (Some(winner), false);
     };
     let best = scored
@@ -1828,11 +1649,6 @@ fn score_model_with_context(
                 score += TIER_MATCH_BONUS;
             }
         }
-    }
-    if request.context.route_shape.is_some_and(|shape| matches!(shape, RouteShapeKind::RepairLoop | RouteShapeKind::ParallelRepairLoop))
-        && model.has_capability(ModelCapability::Debugging)
-    {
-        score += 35;
     }
     // Whole-repo context escalates toward a deep-analysis-capable model OR one
     // whose declared context window can actually hold a whole repo (>=300k) —

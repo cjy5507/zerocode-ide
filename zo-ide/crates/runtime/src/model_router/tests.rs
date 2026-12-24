@@ -344,24 +344,29 @@ fn builtin_subagent_profiles_have_route_roles() {
 #[test]
 fn phase0_route_model_auto_selector_baseline_by_role() {
     let cases = [
-        (RouteRole::Coding, "gpt-coder", RouteDecisionSource::AutoSelector, "auto role selector"),
+        (
+            RouteRole::Coding,
+            "gpt-coder",
+            RouteDecisionSource::AutoSelector,
+            "auto role selector with route context",
+        ),
         (
             RouteRole::Verifier,
             "claude-sonnet-main",
             RouteDecisionSource::AutoSelector,
-            "auto role selector",
+            "auto role selector with route context",
         ),
         (
             RouteRole::Reviewer,
             "claude-sonnet-main",
             RouteDecisionSource::AutoSelector,
-            "auto role selector",
+            "auto role selector with route context",
         ),
         (
             RouteRole::Research,
             "claude-opus-analysis",
             RouteDecisionSource::AutoSelector,
-            "auto role selector",
+            "auto role selector with route context",
         ),
         (
             RouteRole::Design,
@@ -900,26 +905,18 @@ fn provider_allowlist_constrains_auto_route_and_falls_back_to_main() {
     assert_eq!(route_model(&open, &inventory()).resolved_model, "gpt-coder");
 
     // Allowlisting anthropic keeps the auto route off OpenAI entirely —
-    // matching is case-insensitive, and the audit names the active allowlist.
+    // matching is case-insensitive.
     let mut anthropic_only = neutral_route_context(true);
     anthropic_only.provider_allowlist = vec!["Anthropic".to_string()];
     let anchored = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main")
         .with_context(anthropic_only);
     let decision = route_model(&anchored, &inventory());
     assert_eq!(
-        decision.audit.selected_provider.as_deref(),
-        Some("anthropic"),
+        decision.audit.cross_provider,
+        Some(false),
         "a disallowed provider must never win on score: {decision:?}"
     );
-    assert!(
-        decision
-            .audit
-            .guardrails
-            .iter()
-            .any(|line| line.contains("provider allowlist")),
-        "the active allowlist must be audited: {:?}",
-        decision.audit.guardrails
-    );
+    assert!(!decision.audit.outside_allowlist, "{decision:?}");
 
     // An allowlist matching no connected provider degrades to the main model
     // (the parent is the user's explicit choice, so it stays reachable).
@@ -934,26 +931,13 @@ fn provider_allowlist_constrains_auto_route_and_falls_back_to_main() {
 }
 
 #[test]
-fn phase4_route_context_is_audited_without_overriding_hard_policy() {
+fn an_explicit_model_wins_over_every_signal_of_the_task() {
     let mut request = RouteRequest::new(RouteRole::Coding, "claude-sonnet-main").with_context(RoutePolicyContext {
         risk: RouteTaskRisk::High,
         complexity: RouteTaskComplexity::Large,
-        prior_failures: 0,
-        context_need: RouteContextNeed::Unknown,
-        tool_need: RouteToolNeed::Unknown,
-        verification_need: RouteVerificationNeed::Unknown,
-        route_shape: Some(RouteShapeKind::ParallelLanes),
-        lane: Some(LaneRouteMetadata::new("backend").with_position(0, 2)),
-        allow_cross_provider_diversity: false,
-        provider_allowlist: Vec::new(),
+        lane: Some((0, 2)),
         feedback: RouteFeedbackHint::enabled(999),
-        audit_notes: vec!["unit-test-context".to_string()],
-        cooldown_providers: Vec::new(),
-        provider_headroom: Vec::new(),
-        headroom_penalty_threshold: 0,
-        exploration_slot: None,
-        exploration_decisive_counts: Vec::new(),
-        policy: SmartPolicy::Classic,
+        ..RoutePolicyContext::default()
     });
     request.explicit_model = Some("gpt-coder".to_string());
 
@@ -961,11 +945,7 @@ fn phase4_route_context_is_audited_without_overriding_hard_policy() {
 
     assert_eq!(decision.resolved_model, "gpt-coder");
     assert_eq!(decision.source, RouteDecisionSource::Explicit);
-    assert_eq!(decision.audit.route_shape.as_deref(), Some("parallel-lanes"));
-    assert_eq!(decision.audit.lane_domain.as_deref(), Some("backend"));
     assert_eq!(decision.audit.feedback_adjustment, 120);
-    assert!(decision.audit.guardrails.iter().any(|line| line.contains("bounded")));
-    assert!(decision.audit.guardrails.iter().any(|line| line == "unit-test-context"));
 }
 
 #[test]
@@ -999,12 +979,10 @@ fn phase4_whole_repo_context_escalates_to_deep_tier() {
         context_need,
         tool_need: RouteToolNeed::Unknown,
         verification_need: RouteVerificationNeed::Unknown,
-        route_shape: None,
         lane: None,
         allow_cross_provider_diversity: false,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::disabled(),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
@@ -1063,12 +1041,10 @@ fn phase1_whole_repo_context_bonus_also_fires_on_large_context_window_without_de
         context_need,
         tool_need: RouteToolNeed::Unknown,
         verification_need: RouteVerificationNeed::Unknown,
-        route_shape: None,
         lane: None,
         allow_cross_provider_diversity: false,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::disabled(),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
@@ -1148,12 +1124,10 @@ fn phase4_write_plus_full_verification_prefers_verification_capable() {
         context_need: RouteContextNeed::LocalFiles,
         tool_need,
         verification_need,
-        route_shape: None,
         lane: None,
         allow_cross_provider_diversity: false,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::disabled(),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
@@ -1214,12 +1188,10 @@ fn phase5_live_route_diversity_toggle_flips_selected_verifier() {
         context_need: RouteContextNeed::Unknown,
         tool_need: RouteToolNeed::Unknown,
         verification_need: RouteVerificationNeed::Unknown,
-        route_shape: None,
         lane: None,
         allow_cross_provider_diversity,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::disabled(),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
@@ -1289,12 +1261,10 @@ fn neutral_route_context(allow_cross_provider_diversity: bool) -> RoutePolicyCon
         context_need: RouteContextNeed::Unknown,
         tool_need: RouteToolNeed::Unknown,
         verification_need: RouteVerificationNeed::Unknown,
-        route_shape: Some(RouteShapeKind::Solo),
         lane: None,
         allow_cross_provider_diversity,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::disabled(),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
@@ -1508,12 +1478,10 @@ fn phase6_feedback_hint_is_bounded_and_opt_in() {
         context_need: RouteContextNeed::Unknown,
         tool_need: RouteToolNeed::Unknown,
         verification_need: RouteVerificationNeed::Unknown,
-        route_shape: Some(RouteShapeKind::RepairLoop),
         lane: None,
         allow_cross_provider_diversity: false,
         provider_allowlist: Vec::new(),
         feedback: RouteFeedbackHint::enabled(999),
-        audit_notes: Vec::new(),
         cooldown_providers: Vec::new(),
         provider_headroom: Vec::new(),
         headroom_penalty_threshold: 0,
@@ -2144,7 +2112,7 @@ fn parallel_lanes_spread_across_near_best_models() {
     );
     let lane_request = |index: usize| {
         let mut context = neutral_route_context(true);
-        context.lane = Some(LaneRouteMetadata::new("backend").with_position(index, 4));
+        context.lane = Some((index, 4));
         RouteRequest::new(RouteRole::Coding, "main-model").with_context(context)
     };
 
@@ -2191,15 +2159,7 @@ fn pinned_model_outside_provider_allowlist_is_flagged_not_blocked() {
         "reason must surface the escape: {}",
         decision.reason
     );
-    assert!(
-        decision
-            .audit
-            .guardrails
-            .iter()
-            .any(|line| line.contains("provider-allowlist-escape:openai")),
-        "audit must record the escape: {:?}",
-        decision.audit.guardrails
-    );
+    assert!(decision.audit.outside_allowlist, "audit must record the escape: {:?}", decision.audit);
 
     // An in-list pin stays unflagged.
     let mut context = neutral_route_context(true);
@@ -2234,7 +2194,7 @@ fn a_repositorys_pin_and_selector_route_only_inside_the_persons_allowlist() {
         ))
     };
     let said_not_applied = |decision: &RouteDecision| {
-        decision.audit.guardrails.iter().any(|line| line.contains("the repository's pin") && line.contains("not applied"))
+        decision.audit.repository_pin_not_applied == Some("outside your smart.providerAllowlist")
     };
 
     // Outside the list: as if nothing were named, and the audit says why.
@@ -2242,7 +2202,7 @@ fn a_repositorys_pin_and_selector_route_only_inside_the_persons_allowlist() {
     assert_ne!(unnamed.resolved_model, "gpt-coder", "fixture: the list keeps the route off OpenAI");
     let pinned = routed(&["anthropic"], pin(), true);
     assert_eq!((pinned.resolved_model.as_str(), pinned.source), (unnamed.resolved_model.as_str(), unnamed.source));
-    assert!(said_not_applied(&pinned), "{:?}", pinned.audit.guardrails);
+    assert!(said_not_applied(&pinned), "{:?}", pinned.audit);
     let selected = routed(&["anthropic"], selector(), true);
     assert_ne!(selected.resolved_model, "gpt-coder");
     assert_ne!(selected.source, RouteDecisionSource::ManualSelector);
@@ -2302,9 +2262,9 @@ fn cooldown_provider_loses_a_tie_to_a_healthy_rival_and_stamps_quota_degraded() 
     let baseline = route_model(&RouteRequest::new(RouteRole::Coding, "main-model"), &inventory);
     assert_eq!(baseline.resolved_model, "cooled-coder");
     assert!(
-        !baseline.audit.guardrails.iter().any(|g| g == "quota-degraded"),
+        !baseline.audit.quota_degraded,
         "no cooldown set → no quota-degraded stamp: {:?}",
-        baseline.audit.guardrails
+        baseline.audit
     );
 
     // With `cooled-provider` in cooldown, the soft deprioritization flips the
@@ -2319,9 +2279,9 @@ fn cooldown_provider_loses_a_tie_to_a_healthy_rival_and_stamps_quota_degraded() 
     );
     assert_eq!(degraded.resolved_model, "healthy-coder");
     assert!(
-        degraded.audit.guardrails.iter().any(|g| g == "quota-degraded"),
+        degraded.audit.quota_degraded,
         "cooldown-changed pick must be stamped: {:?}",
-        degraded.audit.guardrails
+        degraded.audit
     );
 }
 
@@ -2731,12 +2691,6 @@ fn exploration_rotates_into_an_undersampled_same_rung_candidate() {
     let decision = route_model(&request, &inventory);
     assert_eq!(decision.resolved_model, "challenger-coder");
     assert_eq!(decision.source, RouteDecisionSource::Exploration);
-    assert!(
-        decision.audit.guardrails.iter().any(|line| line == "exploration"),
-        "audit must record the exploration guardrail — `smart_router::apply::compose_route_reason` \
-         (tools crate) turns this into the human-readable routeReason's `· exploration` suffix: {:?}",
-        decision.audit.guardrails
-    );
 }
 
 #[test]
@@ -2756,7 +2710,6 @@ fn exploration_falls_through_to_the_normal_winner_when_nothing_qualifies() {
     let decision = route_model(&request, &inventory);
     assert_eq!(decision.resolved_model, "incumbent-coder");
     assert_eq!(decision.source, RouteDecisionSource::AutoSelector);
-    assert!(!decision.audit.guardrails.iter().any(|line| line == "exploration"));
 }
 
 #[test]

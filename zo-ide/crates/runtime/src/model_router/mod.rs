@@ -52,12 +52,11 @@ pub use policy::{
     escalate_complexity, exploration_slot_for_route,
     implementation_escalation_allowed, implementation_route_model_allowed, is_reserved_orchestrator_model,
     recommended_effort_for,
-    route_model, route_model_fallback_candidates, EffortCeiling, FreshnessPolicy, LaneRouteMetadata, ModelCapability, ModelStatus,
-    ModelTier, RouteAudit, RouteConfidence, RouteContextNeed,
-    RouteDecision, RouteDecisionSource, RouteDiversityNeed, RouteFeedbackHint,
-    RouteOutputNeed, RoutePolicyContext, RouteRequest, RouteShapeKind,
-    RouteSignalSource, RouteTaskComplexity, RouteTaskKind, RouteTaskRisk, RouteToolNeed,
-    RouteVerificationNeed, SmartPolicy, TiersProvenance, REPOSITORY_PIN_NOT_APPLIED,
+    route_model, route_model_fallback_candidates, EffortCeiling, FreshnessPolicy, ModelCapability, ModelStatus,
+    ModelTier, RouteAudit, RouteContextNeed,
+    RouteDecision, RouteDecisionSource, RouteFeedbackHint,
+    RoutePolicyContext, RouteRequest, RouteTaskComplexity, RouteTaskRisk, RouteToolNeed,
+    RouteVerificationNeed, SmartPolicy, TiersProvenance,
 };
 pub use calibration::{
     ComplexityCalibration, CALIBRATION_FAILURE_SHARE, CALIBRATION_MIN_SAMPLES,

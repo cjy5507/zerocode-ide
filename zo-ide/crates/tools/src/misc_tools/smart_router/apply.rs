@@ -1,7 +1,7 @@
 use runtime::{
     connected_model_inventory, exploration_slot_for_route, route_model,
     route_model_fallback_candidates, summarize_route_outcomes_with_canonicalizer, EffortCeiling,
-    LaneRouteMetadata, ModelInventory, RouteDecision, RouteDecisionSource, RouteFeedbackHint, RouteOutcomeSummary,
+    ModelInventory, RouteDecision, RouteDecisionSource, RouteFeedbackHint, RouteOutcomeSummary,
     RoutePolicyContext, RouteRequest, RouteRole, RouteTaskComplexity, RouteTaskRisk,
     RoutingTarget, SubagentProfileId,
 };
@@ -10,17 +10,9 @@ use serde_json::Value;
 use crate::misc_tools::{AgentInput, SpawnMultiAgentInput};
 
 use super::canonical::canonicalize_route_model_id;
-use super::evidence::{
-    infer_route_shape_evidence, shape_input_with_evidence, RouteEvidenceInput,
-};
 use super::infer::{infer_route_role, role_key};
-use super::metadata::{
-    apply_calibration_to_metadata, classify_task_metadata, TaskMetadataInput,
-    TaskRouteMetadata,
-};
-use super::planner::plan_agent_needs;
+use super::metadata::{classify_task_metadata, TaskMetadataInput, TaskRouteMetadata};
 use super::settings::{read_smart_runtime_settings, SmartRuntimeSettings};
-use super::shape::{select_route_shape, RouteShape};
 
 /// Everything the routing decision reads from disk, loaded ONCE per spawn
 /// call: settings.json, the connected-model inventory (credential probes),
@@ -458,8 +450,8 @@ pub(crate) const ROUTE_EFFORT_SMUGGLE_KEY: &str = "__zo_route_effort";
 /// trust boundary on its own).
 pub(crate) const ROUTE_DECISION_META_SMUGGLE_KEY: &str = "__zo_route_decision_meta";
 
-/// Smuggle key carrying the `name` of the fan-out member a verifier/reviewer
-/// member's need plan judges (Phase 4 verdict channel — source #2:
+/// Smuggle key carrying the `name` of the fan-out member that a member in a
+/// verifier's or reviewer's role judges (Phase 4 verdict channel — source #2:
 /// planner-bound reviewer→worker pairing, see
 /// [`planner_bound_judged_agent_names`]); the spawn loop
 /// (`misc_tools::run_spawn_multi_agent`) resolves that name to the worker's
@@ -584,11 +576,8 @@ pub(crate) fn smart_parent_model_for_agent_with_auto_type(
         &context,
         parent_model,
         routing_subagent_type(input.subagent_type.as_deref(), auto_type),
-        input.name.as_deref(),
         &input.description,
         &input.prompt,
-        input.schema.is_some(),
-        input.workflow_member,
         input.prior_failures,
         None,
     )
@@ -608,11 +597,8 @@ pub(super) fn smart_parent_model_for_agent_under(
         &context,
         parent_model,
         routing_subagent_type(input.subagent_type.as_deref(), None),
-        input.name.as_deref(),
         &input.description,
         &input.prompt,
-        input.schema.is_some(),
-        input.workflow_member,
         input.prior_failures,
         None,
     )
@@ -695,19 +681,12 @@ pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
             subagent_type.as_deref(),
             auto_types.get(index).and_then(Option::as_deref),
         );
-        let name = object
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string);
         if let Some(choice) = smart_model_for_fields(
             &context,
             parent_model,
             route_subagent_type,
-            name.as_deref(),
             &description,
             &prompt,
-            object.contains_key("schema"),
-            true,
             0,
             Some((index, total_agents)),
         ) {
@@ -877,16 +856,12 @@ fn apply_configured_route_override(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn smart_model_for_fields(
     context: &SmartRouteContext,
     parent_model: &str,
     subagent_type: Option<&str>,
-    name: Option<&str>,
     description: &str,
     prompt: &str,
-    has_schema: bool,
-    workflow_member: bool,
     prior_failures: u32,
     fanout_position: Option<(usize, usize)>,
 ) -> Option<SmartRouteChoice> {
@@ -903,36 +878,12 @@ fn smart_model_for_fields(
         prompt,
     );
     let role_subagent_type = if custom_target { None } else { subagent_type };
-    let metadata_input = TaskMetadataInput::new(role_subagent_type, description, prompt)
-        .with_schema(has_schema)
-        .with_workflow_member(workflow_member);
-    let mut metadata = classify_task_metadata(&metadata_input, effective_role);
+    let mut metadata =
+        classify_task_metadata(&TaskMetadataInput::new(role_subagent_type, description, prompt), effective_role);
     // Learned complexity calibration: a (role, complexity) class the outcome
     // log shows keeps failing at its band is floored one band up — before
-    // anything downstream reads the metadata. Confidence is recomputed over
-    // the promoted band inside the helper.
-    let calibration_promoted = apply_calibration_to_metadata(
-        &mut metadata,
-        &context.calibration,
-        role_key(effective_role),
-    );
-    let need_plans = plan_agent_needs(&metadata);
-    let mut evidence = infer_route_shape_evidence(&RouteEvidenceInput {
-        subagent_type,
-        name,
-        description,
-        prompt,
-        workflow_member,
-        fanout_position,
-    });
-    if calibration_promoted {
-        evidence.audit_notes.push(format!(
-            "smart-calibration:promoted-to-{}",
-            metadata.complexity.as_label()
-        ));
-    }
-    let shape_input = shape_input_with_evidence(&metadata, &need_plans, &evidence);
-    let shape_decision = select_route_shape(&shape_input);
+    // anything downstream reads the metadata.
+    metadata.complexity = context.calibration.calibrated_complexity(role_key(effective_role), metadata.complexity);
     // Generic work (Default role — no specialty inferred) can still produce an
     // audit route based on task difficulty, but that route is not applied as a
     // sub-agent model override. Only a truly uninferable task (Unknown
@@ -956,23 +907,24 @@ fn smart_model_for_fields(
     let route_key = format!("subagent:{resolved_subagent_type}");
     let (exploration_slot, exploration_decisive_counts) =
         context.exploration_slot_for(&route_key, effective_role, metadata.risk);
-    let mut request = RouteRequest::for_target(target, fallback_role, parent_model)
-        .with_context(route_policy_context(
-            &metadata,
-            prior_failures,
-            shape_decision.shape,
-            evidence.lane,
-            settings.allow_cross_provider_diversity,
-            settings.provider_allowlist.clone(),
-            feedback,
-            route_audit_notes(&shape_decision, evidence.audit_notes),
-            context.cooldown_providers.clone(),
-            context.provider_headroom.clone(),
-            settings.headroom_penalty_threshold,
-            exploration_slot,
-            exploration_decisive_counts,
-            settings.policy,
-        ));
+    let mut request = RouteRequest::for_target(target, fallback_role, parent_model).with_context(RoutePolicyContext {
+        risk: metadata.risk,
+        complexity: metadata.complexity,
+        prior_failures,
+        context_need: metadata.context_need,
+        tool_need: metadata.tool_need,
+        verification_need: metadata.verification_need,
+        lane: fanout_position,
+        allow_cross_provider_diversity: settings.allow_cross_provider_diversity,
+        provider_allowlist: settings.provider_allowlist.clone(),
+        feedback,
+        cooldown_providers: context.cooldown_providers.clone(),
+        provider_headroom: context.provider_headroom.clone(),
+        headroom_penalty_threshold: settings.headroom_penalty_threshold,
+        exploration_slot,
+        exploration_decisive_counts,
+        policy: settings.policy,
+    });
     // Actual write intent outranks a shell/network co-word for the execution
     // policy, including writing/design specialties that still edit files.
     let implementation_kind = if custom_target { "" } else { resolved_subagent_type.as_str() };
@@ -1000,7 +952,7 @@ fn smart_model_for_fields(
         && fallback_models.is_empty()
         && effort.is_none()
         && !matches!(effective_role, RouteRole::Coding | RouteRole::Debugging)
-        && repository_pin_not_applied(&decision).is_none()
+        && decision.audit.repository_pin_not_applied.is_none()
     {
         return None;
     }
@@ -1067,96 +1019,25 @@ fn compose_route_reason(
         use std::fmt::Write as _;
         let _ = write!(reason, " · escalated after {prior_failures} failures");
     }
-    if decision
-        .audit
-        .guardrails
-        .iter()
-        .any(|line| line.starts_with("provider-allowlist-escape:"))
-    {
+    if decision.audit.outside_allowlist {
         reason.push_str(" · outside allowlist");
     }
-    if decision.audit.guardrails.iter().any(|line| line == "quota-degraded") {
+    if decision.audit.quota_degraded {
         reason.push_str(" · quota-degraded");
     }
-    if decision.audit.guardrails.iter().any(|line| line == "exploration") {
+    if decision.source == RouteDecisionSource::Exploration {
         reason.push_str(" · exploration");
     }
-    if let Some(why) = repository_pin_not_applied(decision) {
+    if let Some(why) = decision.audit.repository_pin_not_applied {
         use std::fmt::Write as _;
         let _ = write!(reason, " · repository pin not applied: {why}");
     }
     reason
 }
 
-/// Why a repository's committed pin or selector named for this route was
-/// not applied, in the words of the reason line — `None` where none was
-/// named or it was applied (`runtime::REPOSITORY_PIN_NOT_APPLIED`). A team
-/// that relied on it is told, rather than finding its helpers moved to
-/// automatic routing in silence (152, review t-107693).
-pub(super) fn repository_pin_not_applied(decision: &RouteDecision) -> Option<&'static str> {
-    decision.audit.guardrails.iter().find_map(|line| {
-        match line.strip_prefix(runtime::REPOSITORY_PIN_NOT_APPLIED)? {
-            "allowlist" => Some("outside your smart.providerAllowlist"),
-            "family" => Some("outside the session's provider family"),
-            _ => None,
-        }
-    })
-}
-
 /// Whether `smart_model_for_fields` should surface the human-readable
 /// `routeReason` at all: a genuine model override, OR a repository's pin that
 /// was not applied.
 fn route_reason_is_worth_reporting(model_override: Option<&String>, decision: &RouteDecision) -> bool {
-    model_override.is_some() || repository_pin_not_applied(decision).is_some()
-}
-
-fn route_audit_notes(
-    shape_decision: &super::shape::RouteShapeDecision,
-    mut evidence_notes: Vec<String>,
-) -> Vec<String> {
-    evidence_notes.push(format!("smart-route-shape:{}", shape_decision.shape.label()));
-    evidence_notes.push(format!("smart-route-shape-confidence:{:?}", shape_decision.confidence));
-    evidence_notes.push(format!("smart-route-shape-outcome:{:?}", shape_decision.outcome));
-    evidence_notes.push(format!("smart-route-shape-reason:{}", shape_decision.reason));
-    evidence_notes
-}
-
-#[allow(clippy::too_many_arguments)]
-fn route_policy_context(
-    metadata: &TaskRouteMetadata,
-    prior_failures: u32,
-    shape: RouteShape,
-    lane: Option<LaneRouteMetadata>,
-    allow_cross_provider_diversity: bool,
-    provider_allowlist: Vec<String>,
-    feedback: RouteFeedbackHint,
-    mut audit_notes: Vec<String>,
-    cooldown_providers: Vec<String>,
-    provider_headroom: Vec<(String, u8)>,
-    headroom_penalty_threshold: u8,
-    exploration_slot: Option<u32>,
-    exploration_decisive_counts: Vec<(String, u32)>,
-    policy: runtime::SmartPolicy,
-) -> RoutePolicyContext {
-    audit_notes.push(format!("smart-route-confidence:{:?}", metadata.confidence));
-    RoutePolicyContext {
-        risk: metadata.risk,
-        complexity: metadata.complexity,
-        prior_failures,
-        context_need: metadata.context_need,
-        tool_need: metadata.tool_need,
-        verification_need: metadata.verification_need,
-        route_shape: Some(shape),
-        lane,
-        allow_cross_provider_diversity,
-        provider_allowlist,
-        feedback,
-        audit_notes,
-        cooldown_providers,
-        provider_headroom,
-        headroom_penalty_threshold,
-        exploration_slot,
-        exploration_decisive_counts,
-        policy,
-    }
+    model_override.is_some() || decision.audit.repository_pin_not_applied.is_some()
 }

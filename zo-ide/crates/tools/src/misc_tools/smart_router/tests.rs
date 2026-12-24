@@ -7,25 +7,17 @@
     use serde_json::json;
     use crate::misc_tools::{AgentInput, SpawnMultiAgentInput};
     use runtime::{
-        RouteConfidence, RouteContextNeed, RouteOutputNeed, RouteRole, RouteShapeKind, RouteSignalSource, RouteTaskComplexity, RouteTaskKind, RouteTaskRisk,
-        RouteToolNeed, RouteVerificationNeed,
+        RouteContextNeed, RouteRole, RouteTaskComplexity, RouteTaskRisk, RouteToolNeed, RouteVerificationNeed,
     };
     use serde_json::Value;
 
-    use super::evidence::{
-        infer_route_shape_evidence, shape_input_with_evidence, RouteEvidenceInput,
-    };
     use super::apply::{
         apply_smart_models_to_spawn_input, routing_subagent_type,
         smart_parent_model_for_agent,
     };
     use super::infer::{infer_route_role, task_has_write_intent};
     use super::metadata::{classify_task_metadata, TaskMetadataInput};
-    use super::planner::plan_agent_needs;
     use super::settings::read_smart_runtime_settings;
-    use super::shape::{
-        select_route_shape, RouteShapeInput, UserOrchestrationRequestOutcome,
-    };
 
     fn env_lock() -> &'static Mutex<()> {
         // Crate-wide lock: this module scopes ZO_CONFIG_HOME / ZO_HOME,
@@ -371,9 +363,9 @@
         let implementer = routed("family-repository-edits", &nothing, &pinned("coding", OTHER), true);
         assert_ne!(implementer.resolved_model, OTHER);
         assert!(
-            implementer.audit.guardrails.iter().any(|line| line.contains("provider family") && line.contains("not applied")),
+            implementer.audit.repository_pin_not_applied.is_some_and(|why| why.contains("provider family")),
             "{:?}",
-            implementer.audit.guardrails
+            implementer.audit
         );
         // Read-only work goes where the repository pinned it, as auto routing may.
         let reader = routed("family-repository-reads", &nothing, &pinned("coding", OTHER), false);
@@ -425,7 +417,7 @@
                 };
                 let mut request = runtime::RouteRequest::new(RouteRole::Coding, MAIN).with_context(context);
                 let decision = super::apply::route_spawn(&mut request, &settings, &inventory, edits_files);
-                super::apply::repository_pin_not_applied(&decision)
+                decision.audit.repository_pin_not_applied
             })
         };
         let listed = json!({ "smart": { "providerAllowlist": ["anthropic"] } });
@@ -520,202 +512,26 @@
         }
     }
 
+    /// Lane words on a non-coding task read as `Large`, in the five languages
+    /// the catalog rule names. A word that is ambiguous alone needs its
+    /// co-word: neither 분할 (a file split) nor 동시 names lanes, the pair does.
     #[test]
-    fn route_shape_evidence_extracts_parallel_lanes_without_selecting_models() {
-        // The requested shape is read from what the parent says this unit IS
-        // (type/name/description); the brief carries the lane STRUCTURE.
-        let evidence = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("parser"),
-            description: "implement parser lane, one of three parallel lanes",
-            prompt: "Split parser/executor/docs into three separate lanes and use parallel worktrees.",
-            workflow_member: true,
-            fanout_position: Some((1, 3)),
-        });
-
-        assert_eq!(evidence.requested_shape, Some(RouteShapeKind::ParallelLanes));
-        assert_eq!(evidence.independent_lanes, 3);
-        let lane = evidence.lane.expect("lane metadata");
-        assert_eq!(lane.domain, "parser");
-        assert_eq!(lane.lane_index, Some(1));
-        assert_eq!(lane.lane_count, Some(3));
-        assert!(evidence
-            .audit_notes
-            .iter()
-            .any(|note| note == "smart-route-independent-lanes:3"));
-    }
-
-    #[test]
-    fn route_shape_evidence_changes_shape_only_when_there_is_real_agent_need() {
-        let metadata = classify_task_metadata(
-            &TaskMetadataInput::new(
-                Some("general-purpose"),
-                "implement workflow route parser",
-                "Split parser/executor/docs into parallel lanes and edit the workflow contract.",
-            )
-            .with_workflow_member(true),
-            RouteRole::Coding,
-        );
-        let needs = plan_agent_needs(&metadata);
-        let evidence = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("parser"),
-            description: "implement parser lane in parallel with executor and docs",
-            prompt: "Split parser/executor/docs into parallel lanes and edit the workflow contract.",
-            workflow_member: true,
-            fanout_position: Some((0, 3)),
-        });
-        let shape = select_route_shape(&shape_input_with_evidence(&metadata, &needs, &evidence));
-        assert_eq!(shape.shape, RouteShapeKind::ParallelLanes);
-        assert_eq!(shape.outcome, UserOrchestrationRequestOutcome::AcceptRequestedShape);
-
-        let trivial_metadata = classify_task_metadata(
-            &TaskMetadataInput::new(
-                Some("general-purpose"),
-                "small label typo",
-                "Split this typo into parallel lanes but only answer the spelling fix.",
-            ),
-            RouteRole::Default,
-        );
-        let trivial_needs = plan_agent_needs(&trivial_metadata);
-        // A bare text "parallel lanes" mention (requested_shape) with NO real
-        // fan-out structure (fanout_position=None → independent_lanes=0) and no
-        // agent-need plan stays Solo: a weak text signal does not over-orchestrate
-        // trivial work. (An actual N-way fan-out, which carries fanout_position,
-        // does route per-lane — see `route_shape_routes_fanout_members_without_needs`.)
-        let trivial_evidence = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("docs"),
-            description: "small label typo",
-            prompt: "Split this typo into parallel lanes but only answer the spelling fix.",
-            workflow_member: false,
-            fanout_position: None,
-        });
-        let trivial_shape = select_route_shape(&shape_input_with_evidence(
-            &trivial_metadata,
-            &trivial_needs,
-            &trivial_evidence,
-        ));
-        assert_eq!(trivial_shape.shape, RouteShapeKind::Solo);
-    }
-
-    /// The requested shape of a task, read the way the router reads it.
-    fn requested_shape_of(text: &str) -> Option<RouteShapeKind> {
-        infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: None,
-            name: None,
-            description: text,
-            prompt: "",
-            workflow_member: false,
-            fanout_position: None,
-        })
-        .requested_shape
-    }
-
-    /// The requested-shape word table, in the five languages the catalog rule
-    /// names. A spawn's shape hangs off this verdict, so a Korean 「병렬로
-    /// 분석해」 that reads as `None` silently costs it the lanes asked for — while
-    /// the very same word already counted as a Large-complexity marker in the
-    /// metadata table.
-    #[test]
-    fn requested_shape_reads_the_word_table_in_five_languages() {
-        let corpus: &[(&str, Option<RouteShapeKind>)] = &[
-            // en — the existing contract, unchanged.
-            ("split this into parallel lanes", Some(RouteShapeKind::ParallelLanes)),
-            ("do it solo, no agents", Some(RouteShapeKind::Solo)),
-            ("run the repair loop until it passes", Some(RouteShapeKind::RepairLoop)),
-            ("sequential workflow please", Some(RouteShapeKind::SequentialWorkflow)),
-            ("one specialist is enough", Some(RouteShapeKind::OneSpecialist)),
-            // ko
-            ("병렬로 분석해", Some(RouteShapeKind::ParallelLanes)),
-            ("혼자 해", Some(RouteShapeKind::Solo)),
-            ("순차적으로 진행해", Some(RouteShapeKind::SequentialWorkflow)),
-            // An ambiguous word carries its co-word as data: neither 분할 (a
-            // file split) nor 동시 alone requests lanes — the pair does.
-            ("파일을 분할해", None),
-            ("동시에 봐줘", None),
-            ("작업을 분할해서 동시에 돌려줘", Some(RouteShapeKind::ParallelLanes)),
-            ("이 파일을 분할해서 병렬로 봐줘", Some(RouteShapeKind::ParallelLanes)),
-            // ja
-            ("並列で分析して", Some(RouteShapeKind::ParallelLanes)),
-            ("ファイルを分割して", None),
-            ("分割して同時に進めて", Some(RouteShapeKind::ParallelLanes)),
-            ("一人でやって", Some(RouteShapeKind::Solo)),
-            ("順次で進めて", Some(RouteShapeKind::SequentialWorkflow)),
-            // zh
-            ("并行分析", Some(RouteShapeKind::ParallelLanes)),
-            ("拆分这个文件", None),
-            ("拆分后同时进行", Some(RouteShapeKind::ParallelLanes)),
-            ("自己做就行", Some(RouteShapeKind::Solo)),
-            ("依次执行", Some(RouteShapeKind::SequentialWorkflow)),
-            // es
-            ("analiza esto en paralelo", Some(RouteShapeKind::ParallelLanes)),
-            ("hazlo secuencial", Some(RouteShapeKind::SequentialWorkflow)),
-            ("un especialista basta", Some(RouteShapeKind::OneSpecialist)),
-        ];
-        let misses = corpus
-            .iter()
-            .filter(|(text, expected)| requested_shape_of(text) != *expected)
-            .map(|(text, expected)| {
-                format!("{text:?}: expected {expected:?}, got {:?}", requested_shape_of(text))
-            })
-            .collect::<Vec<_>>();
-        assert!(misses.is_empty(), "requested-shape misses:\n{}", misses.join("\n"));
-    }
-
-    /// The metadata table keeps its own MEANING (lane words on a non-coding
-    /// task read as `Large`) but reads the WORDS from the same table — so the
-    /// four non-English languages arrive on both sides at once, and neither
-    /// side can drift.
-    #[test]
-    fn the_complexity_table_reads_the_same_lane_words() {
-        for text in ["병렬로 분석해", "並列で分析して", "并行分析", "analiza esto en paralelo"] {
-            let metadata =
-                classify_task_metadata(&TaskMetadataInput::new(None, "", text), RouteRole::Analysis);
-            assert_eq!(
-                metadata.complexity,
-                RouteTaskComplexity::Large,
-                "{text:?} is a lane word on a non-coding task"
-            );
+    fn lane_words_make_a_non_coding_task_large() {
+        let complexity = |text: &str| {
+            classify_task_metadata(&TaskMetadataInput::new(None, "", text), RouteRole::Analysis).complexity
+        };
+        for text in [
+            "split this into parallel lanes",
+            "병렬로 분석해", "작업을 분할해서 동시에 돌려줘",
+            "並列で分析して", "分割して同時に進めて",
+            "并行分析", "拆分后同时进行",
+            "analiza esto en paralelo",
+        ] {
+            assert_eq!(complexity(text), RouteTaskComplexity::Large, "{text:?} names lanes");
         }
-    }
-
-    /// A lane's brief is what that lane EXECUTES, not what its parent was
-    /// asked for — and a brief routinely quotes the person ("the user wrote:
-    /// …"). Reading the quoted sentence as this lane's own request is how one
-    /// lane of a fan-out came to believe IT was asked to fan out. The prompt is
-    /// the only thing the child runs; the labels are the only thing the parent
-    /// claims this child IS.
-    #[test]
-    fn a_quoted_sentence_in_a_lanes_brief_is_not_that_lanes_request() {
-        let quoted = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("parser"),
-            description: "implement the parser",
-            prompt: "The person wrote: 「병렬로 분석해」. Own the parser only; two lanes run beside you.",
-            workflow_member: false,
-            fanout_position: None,
-        });
-        assert_eq!(
-            quoted.requested_shape, None,
-            "the quoted sentence is the parent's context, not this lane's request"
-        );
-        // Lane COUNTING keeps reading the prompt: how many lanes a brief
-        // describes is structure, not a request, and the fan-out router needs
-        // it to route the member per-role.
-        assert_eq!(quoted.independent_lanes, 2);
-
-        // The same words, in what the parent says this unit IS, still request
-        // the shape — nothing about the table changed, only who is speaking.
-        let labelled = infer_route_shape_evidence(&RouteEvidenceInput {
-            subagent_type: Some("general-purpose"),
-            name: Some("parser"),
-            description: "병렬로 분석해",
-            prompt: "Own the parser only.",
-            workflow_member: false,
-            fanout_position: None,
-        });
-        assert_eq!(labelled.requested_shape, Some(RouteShapeKind::ParallelLanes));
+        for text in ["파일을 분할해", "동시에 봐줘", "ファイルを分割して", "拆分这个文件"] {
+            assert_eq!(complexity(text), RouteTaskComplexity::Small, "{text:?} names no lanes");
+        }
     }
 
     /// Labeled complexity-band corpus (the `data/evaluations` analog from the
@@ -1607,17 +1423,11 @@
 
         let input = TaskMetadataInput::new(None, "", prompt);
         let metadata = classify_task_metadata(&input, RouteRole::Coding);
-        assert_eq!(metadata.kind, RouteTaskKind::Coding);
         assert_eq!(metadata.tool_need, RouteToolNeed::Write);
         assert!(matches!(
             metadata.verification_need,
             RouteVerificationNeed::Focused | RouteVerificationNeed::Full
         ));
-        let needs = plan_agent_needs(&metadata);
-        assert!(
-            needs.iter().any(|need| need.candidate_role == RouteRole::Verifier),
-            "verification evidence must be retained: {needs:?}"
-        );
     }
 
     #[test]
@@ -1672,60 +1482,20 @@
 
 
     #[test]
-    fn phase1_metadata_classifier_emits_signals_without_selecting_models() {
-        let fallback_role = infer_route_role(
-            Some("Verification"),
-            "verify security contract",
-            "run tests with structured schema",
-        );
+    fn a_task_is_read_for_its_risk_and_for_what_it_needs() {
         let input = TaskMetadataInput::new(
             Some("Verification"),
             "verify security contract",
             "run tests with structured schema",
-        )
-        .with_schema(true)
-        .with_workflow_member(true);
-        let metadata = classify_task_metadata(&input, fallback_role);
+        );
+        let role = infer_route_role(input.subagent_type, input.description, input.prompt);
+        assert_eq!(role, RouteRole::Verifier);
 
-        assert_eq!(metadata.fallback_role, RouteRole::Verifier);
+        let metadata = classify_task_metadata(&input, role);
         assert_eq!(metadata.risk, RouteTaskRisk::Medium);
         assert_eq!(metadata.context_need, RouteContextNeed::MultiFile);
         assert_eq!(metadata.tool_need, RouteToolNeed::Shell);
-        assert_eq!(metadata.output_need, RouteOutputNeed::Structured);
         assert_eq!(metadata.verification_need, RouteVerificationNeed::Focused);
-        assert_eq!(metadata.confidence, RouteConfidence::High);
-        assert!(metadata
-            .signals
-            .iter()
-            .any(|signal| signal.source == RouteSignalSource::ToolSchema));
-        assert!(metadata
-            .signals
-            .iter()
-            .any(|signal| signal.source == RouteSignalSource::WorkflowContext));
-    }
-
-    #[test]
-    fn phase1_classifier_scores_kind_and_confidence_by_signal_weight() {
-        // Scored, not flat: confidence scales with accumulated signal weight
-        // (old behavior was "any signal → High"), and kind is accumulated from
-        // weighted signals rather than read straight off the role.
-        let weak = classify_task_metadata(
-            &TaskMetadataInput::new(None, "please fix", ""),
-            RouteRole::Coding,
-        );
-        assert_eq!(weak.confidence, RouteConfidence::Low, "one weak signal is not high confidence");
-        assert_eq!(weak.kind, RouteTaskKind::Coding);
-
-        let strong = classify_task_metadata(
-            &TaskMetadataInput::new(Some("code-reviewer"), "review the auth change", "verify and run tests")
-                .with_schema(true),
-            RouteRole::Reviewer,
-        );
-        assert_eq!(strong.confidence, RouteConfidence::High);
-        // Review signals (subagent + keyword) outweigh the lone verify keyword.
-        assert_eq!(strong.kind, RouteTaskKind::Review);
-        // The accumulated weight is actually read (no longer a dead field).
-        assert!(strong.signals.iter().map(|signal| signal.weight).sum::<i32>() >= 100);
     }
 
     #[test]
@@ -1835,141 +1605,6 @@
         );
         assert_eq!(bounded.complexity, RouteTaskComplexity::Medium);
     }
-
-    #[test]
-    fn phase2_need_planner_emits_evidence_plans_but_no_shape_or_model() {
-        let quiet_input = TaskMetadataInput::new(None, "small typo", "rename a label");
-        let quiet_metadata = classify_task_metadata(&quiet_input, RouteRole::Default);
-        assert_eq!(quiet_metadata.complexity, RouteTaskComplexity::Trivial);
-        assert!(
-            plan_agent_needs(&quiet_metadata).is_empty(),
-            "trivial metadata should not create agent work"
-        );
-
-        let risky_input = TaskMetadataInput::new(
-            Some("code-reviewer"),
-            "review sandbox permission handling",
-            "verify auth token safety",
-        );
-        let risky_metadata = classify_task_metadata(&risky_input, RouteRole::Reviewer);
-        let needs = plan_agent_needs(&risky_metadata);
-
-        assert!(needs.iter().any(|need| need.candidate_role == RouteRole::Reviewer));
-        assert!(needs.iter().all(|need| !need.need.is_empty()));
-        assert!(needs.iter().all(|need| !need.evidence_target.is_empty()));
-        assert!(needs.iter().all(|need| !need.stop_condition.is_empty()));
-        assert!(needs.iter().all(|need| !need.fallback.is_empty()));
-    }
-
-    #[test]
-    fn phase2_need_planner_emits_multiple_distinct_role_plans_without_a_fleet() {
-        // A genuine multi-need turn (debugging + high-risk + full verification)
-        // must produce >=2 plans, each with a DISTINCT role and unique evidence
-        // target — never a duplicated reviewer fleet.
-        let input = TaskMetadataInput::new(
-            Some("debugger"),
-            "reproduce the auth permission crash",
-            "full verification of the failing security path is required",
-        );
-        let metadata = classify_task_metadata(&input, RouteRole::Debugging);
-        let needs = plan_agent_needs(&metadata);
-
-        assert!(needs.len() >= 2, "multi-need turn should plan >=2 agents: {needs:?}");
-        // Verification (Full) → Verifier, kind Debugging → Debugging, risk High → Reviewer.
-        assert!(needs.iter().any(|need| need.candidate_role == RouteRole::Verifier));
-        assert!(needs.iter().any(|need| need.candidate_role == RouteRole::Debugging));
-        assert!(needs.iter().any(|need| need.candidate_role == RouteRole::Reviewer));
-
-        let mut roles: Vec<RouteRole> = needs.iter().map(|need| need.candidate_role).collect();
-        roles.sort_by_key(|role| format!("{role:?}"));
-        let unique = roles.len();
-        roles.dedup();
-        assert_eq!(roles.len(), unique, "no duplicate-role fleet: {needs:?}");
-
-        let mut targets: Vec<&str> = needs.iter().map(|need| need.evidence_target.as_str()).collect();
-        targets.sort_unstable();
-        let total = targets.len();
-        targets.dedup();
-        assert_eq!(targets.len(), total, "each plan must have a distinct evidence target: {needs:?}");
-    }
-
-    #[test]
-    fn phase3_route_shape_selector_chooses_shape_without_choosing_model() {
-        let solo_metadata = classify_task_metadata(
-            &TaskMetadataInput::new(None, "small typo", "rename a label"),
-            RouteRole::Default,
-        );
-        let solo_needs = plan_agent_needs(&solo_metadata);
-        let solo = select_route_shape(&RouteShapeInput::new(&solo_metadata, &solo_needs));
-        assert_eq!(solo.shape, RouteShapeKind::Solo);
-        assert_eq!(solo.outcome, UserOrchestrationRequestOutcome::NotRequested);
-
-        let verifier_metadata = classify_task_metadata(
-            &TaskMetadataInput::new(Some("Verification"), "verify patch", "run tests"),
-            RouteRole::Verifier,
-        );
-        let verifier_needs = plan_agent_needs(&verifier_metadata);
-        let one = select_route_shape(&RouteShapeInput::new(&verifier_metadata, &verifier_needs));
-        assert_eq!(one.shape, RouteShapeKind::OneSpecialist);
-
-        let parallel = select_route_shape(
-            &RouteShapeInput::new(&verifier_metadata, &verifier_needs).with_independent_lanes(3),
-        );
-        assert_eq!(parallel.shape, RouteShapeKind::ParallelLanes);
-        assert!(parallel.reason.contains("independent lanes"));
-
-        let forced_parallel_for_solo = select_route_shape(
-            &RouteShapeInput::new(&solo_metadata, &solo_needs)
-                .with_requested_shape(RouteShapeKind::ParallelLanes),
-        );
-        assert_eq!(forced_parallel_for_solo.shape, RouteShapeKind::Solo);
-        assert_eq!(
-            forced_parallel_for_solo.outcome,
-            UserOrchestrationRequestOutcome::RecommendDifferentShape
-        );
-    }
-
-    #[test]
-    fn phase3_route_shape_selector_handles_findings_and_unsafe_requests() {
-        let metadata = classify_task_metadata(
-            &TaskMetadataInput::new(Some("debugger"), "debug failing workflow", "reproduce failure"),
-            RouteRole::Debugging,
-        );
-        let needs = plan_agent_needs(&metadata);
-
-        let repair = select_route_shape(&RouteShapeInput::new(&metadata, &needs).with_findings(true));
-        assert_eq!(repair.shape, RouteShapeKind::RepairLoop);
-
-        let parallel_repair = select_route_shape(
-            &RouteShapeInput::new(&metadata, &needs)
-                .with_findings(true)
-                .with_independent_lanes(2),
-        );
-        assert_eq!(parallel_repair.shape, RouteShapeKind::ParallelRepairLoop);
-
-        let unsafe_request = select_route_shape(
-            &RouteShapeInput::new(&metadata, &needs)
-                .with_requested_shape(RouteShapeKind::ParallelLanes)
-                .with_unsafe_request(true),
-        );
-        assert_eq!(unsafe_request.shape, RouteShapeKind::SequentialWorkflow);
-        assert_eq!(
-            unsafe_request.outcome,
-            UserOrchestrationRequestOutcome::RefuseUnsafeShape
-        );
-
-        let ambiguous_request = select_route_shape(
-            &RouteShapeInput::new(&metadata, &needs)
-                .with_requested_shape(RouteShapeKind::ParallelLanes)
-                .with_ambiguous_ownership(true),
-        );
-        assert_eq!(ambiguous_request.shape, RouteShapeKind::SequentialWorkflow);
-        assert_eq!(
-            ambiguous_request.outcome,
-            UserOrchestrationRequestOutcome::RecommendDifferentShape
-        );
-    }
-
 
     #[test]
     fn smart_router_does_not_route_agents_when_disabled() {
@@ -2409,7 +2044,7 @@
     }
 
     #[test]
-    fn route_shape_solo_routes_trivial_default_work_by_difficulty_not_specialty() {
+    fn trivial_default_work_routes_by_difficulty_not_specialty() {
         let config_home = temp_config_home("solo-single-agent");
         write_settings(
             &config_home,
@@ -2474,7 +2109,7 @@
     }
 
     #[test]
-    fn route_shape_preserves_solo_members_in_spawn_fanout() {
+    fn a_spawn_fanout_keeps_its_trivial_members() {
         let config_home = temp_config_home("spawn-preserve-solo");
         write_settings(
             &config_home,
@@ -2538,7 +2173,7 @@
     }
 
     #[test]
-    fn route_shape_preserves_all_user_models_and_agent_count() {
+    fn a_spawn_fanout_keeps_every_user_model_and_the_agent_count() {
         let config_home = temp_config_home("spawn-preserve-explicit");
         write_settings(
             &config_home,
@@ -2573,22 +2208,6 @@
             assert_eq!(input.concurrency, Some(2));
         });
         let _ = fs::remove_dir_all(config_home);
-    }
-
-    #[test]
-    fn route_shape_routes_fanout_members_without_needs() {
-        // A fan-out member carries its lane count from the fanout position. Even
-        // with NO synthesized agent-need plan, a parallel spawn must route per-role
-        // (ParallelLanes) rather than collapsing to Solo — otherwise every lane
-        // silently inherits the parent model (the "sub-agents follow the parent" bug).
-        let metadata = classify_task_metadata(
-            &TaskMetadataInput::new(Some("general-purpose"), "analyze the module", "perform a deep analysis"),
-            RouteRole::Analysis,
-        );
-        let needs = plan_agent_needs(&metadata);
-        assert!(needs.is_empty(), "precondition: this task synthesizes no agent-need plan");
-        let shape = select_route_shape(&RouteShapeInput::new(&metadata, &needs).with_independent_lanes(4));
-        assert_eq!(shape.shape, RouteShapeKind::ParallelLanes);
     }
 
     #[test]

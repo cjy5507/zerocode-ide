@@ -2,14 +2,12 @@ mod agent_tool;
 mod apply;
 mod canonical;
 mod custom_decisions;
-mod evidence;
 mod infer;
 mod jev_gate;
 #[cfg(test)]
 mod jev_mock;
 mod metadata;
 pub mod jev_summary;
-mod planner;
 mod seat_mode;
 mod settings;
 mod shadow_ledger;
@@ -19,8 +17,6 @@ mod review_replay;
 #[cfg(test)]
 mod skills_impact;
 mod skill_search;
-mod shape;
-mod shape_words;
 mod tool_guard;
 mod step_effort;
 mod turn;

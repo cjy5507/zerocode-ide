@@ -295,12 +295,6 @@ pub(super) fn read_smart_runtime_settings_for(cwd: &Path) -> Option<SmartRuntime
     })
 }
 
-/// What a route's audit says of a repository's pin that was not applied
-/// because it would take the work to another provider family.
-const NOT_APPLIED_OUTSIDE_THE_FAMILY: &str =
-    "the repository's pin is outside this session's provider family and was not applied to work that edits files: \
-     pin the model in your own settings to use it";
-
 /// `request` routed, for a helper that can edit files. A pin or a selector
 /// may take such work outside the session's provider family only as the
 /// person's own selection (`implementation_model_refusal`); where a
@@ -314,9 +308,9 @@ pub(super) fn route_within_the_family(request: &mut RouteRequest, inventory: &ru
     {
         request.override_rule = None;
         request.repository_override = false;
-        request.context.audit_notes.push(NOT_APPLIED_OUTSIDE_THE_FAMILY.to_string());
-        request.context.audit_notes.push(format!("{}family", runtime::REPOSITORY_PIN_NOT_APPLIED));
-        return route_model(request, inventory);
+        let mut again = route_model(request, inventory);
+        again.audit.repository_pin_not_applied = Some("outside the session's provider family");
+        return again;
     }
     decision
 }
@@ -516,7 +510,6 @@ fn route_quota_fallback_model(
         allow_cross_provider_diversity: true,
         provider_allowlist: settings.provider_allowlist.clone(),
         feedback: RouteFeedbackHint::disabled(),
-        audit_notes: vec!["quota-fallback".to_string()],
         policy: settings.policy,
         ..RoutePolicyContext::default()
     });
