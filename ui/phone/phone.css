@@ -67,8 +67,7 @@ body {
   font: var(--type-label-13);
 }
 
-/* The stop rides the sticky bar, on a line of its own, so it is in reach
- * wherever the list is scrolled to. */
+/* The stop stands in the bar, on a line of its own. */
 .phone-cu {
   flex-basis: 100%;
   display: flex;
@@ -148,17 +147,10 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
   font: var(--type-heading-14);
 }
 
-.phone-help,
-.phone-empty,
-.phone-updated {
+.phone-help {
   margin: 0;
   color: var(--ink-mist);
   font: var(--type-label-13);
-}
-
-.phone-updated {
-  font: var(--type-label-12);
-  text-align: center;
 }
 
 .phone-form {
@@ -254,111 +246,6 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
   gap: var(--space-3);
 }
 
-#phone-groups {
-  display: grid;
-  gap: var(--space-4);
-}
-
-.phone-group {
-  display: grid;
-  gap: var(--space-2);
-}
-
-.phone-group-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin: 0;
-  font: var(--type-label-13);
-  font-weight: 600;
-  color: var(--ink-mist);
-}
-
-.phone-count {
-  /* Round for one digit, a pill for two: the label-12 line plus its padding. */
-  min-width: 20px;
-  padding: 0 var(--space-1);
-  border-radius: var(--radius-pill);
-  background: var(--gray-alpha-200);
-  color: var(--ink-chalk);
-  font: var(--type-label-12);
-  text-align: center;
-}
-
-.phone-rows {
-  display: grid;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  background: var(--surface-deck);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-border);
-  overflow: hidden;
-}
-
-.phone-row {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: start;
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-}
-
-.phone-row + .phone-row {
-  box-shadow: inset 0 var(--rule-width) 0 var(--edge-rule);
-}
-
-/* A tapped notice's row takes the focus from the script, not from a key, so
- * the ring answers `:focus`; the list clips what lies outside its rounded
- * edge, so the ring is drawn inside the row. */
-.phone-row:focus {
-  outline: var(--focus-ring);
-  outline-offset: calc(-1 * var(--focus-ring-offset));
-}
-
-.phone-dot {
-  align-self: start;
-  /* Optical vertical center against the first line of `.phone-row-title` (`--type-heading-14`, 20px line-height). */
-  margin-top: calc((20px - var(--status-dot-size)) / 2);
-  width: var(--status-dot-size);
-  height: var(--status-dot-size);
-  border-radius: var(--radius-pill);
-  background: var(--ink-mist);
-}
-
-.phone-row[data-group="attention"] .phone-dot {
-  background: var(--status-dot-you);
-}
-
-.phone-row[data-group="working"] .phone-dot {
-  background: var(--status-dot-run);
-}
-
-.phone-row[data-group="done"] .phone-dot {
-  background: var(--status-dot-done);
-}
-
-.phone-row-text {
-  min-width: 0;
-}
-
-.phone-row-title,
-.phone-row-sub {
-  margin: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.phone-row-title {
-  font: var(--type-heading-14);
-}
-
-.phone-row-sub {
-  color: var(--ink-mist);
-  font: var(--type-label-13);
-}
-
 .phone-answer {
   display: grid;
   gap: var(--space-3);
@@ -437,8 +324,7 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
   font: var(--type-label-12);
 }
 
-.phone-answer-other,
-.phone-order-text {
+.phone-answer-other {
   width: 100%;
   min-height: 44px;
   padding: 0 var(--space-3);
@@ -450,22 +336,13 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
   font: var(--type-label-14);
 }
 
-.phone-answer-other:focus-visible,
-.phone-order-text:focus-visible {
+.phone-answer-other:focus-visible {
   outline: var(--focus-ring);
   outline-offset: 0;
 }
 
-.phone-answer-other:disabled,
-.phone-order-text:read-only {
+.phone-answer-other:disabled {
   opacity: 0.6;
-}
-
-/* Three lines of the label-14 type, padded as a card's line is. */
-.phone-order-text {
-  display: block;
-  padding: var(--space-2) var(--space-3);
-  resize: vertical;
 }
 
 .phone-answer-actions {
@@ -473,92 +350,8 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
   justify-content: flex-end;
 }
 
-.phone-answer-submit,
-.phone-order-send {
+.phone-answer-submit {
   width: 100%;
-}
-
-/* An instruction to one agent, under its row: the row's own button opens it. */
-.phone-order {
-  display: grid;
-  gap: var(--space-3);
-  margin-top: var(--space-3);
-}
-
-.phone-order-toggle {
-  justify-self: start;
-}
-
-.phone-order-form {
-  display: grid;
-  gap: var(--space-3);
-  padding-top: var(--space-3);
-  border-top: var(--rule-width) solid var(--edge-rule);
-}
-
-.phone-order-to {
-  margin: 0;
-  color: var(--ink-chalk);
-  font: var(--type-heading-14);
-  /* A folder or agent name is one long word; it wraps here rather than
-   * pushing the row wider than the phone. */
-  overflow-wrap: break-word;
-}
-
-.phone-order-targets {
-  display: grid;
-  gap: var(--space-2);
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-
-.phone-order-targets legend {
-  margin-bottom: var(--space-2);
-  padding: 0;
-  color: var(--ink-mist);
-  font: var(--type-label-13);
-}
-
-.phone-order-target {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  min-height: 44px;
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-md);
-  background: var(--surface-well);
-  box-shadow: var(--shadow-border);
-  font: var(--type-label-14);
-  cursor: pointer;
-}
-
-.phone-order-target span {
-  min-width: 0;
-  overflow-wrap: break-word;
-}
-
-/* The chosen place: the radio's dot, and a ring in the words' ink. */
-.phone-order-target:has(input:checked) {
-  box-shadow: 0 0 0 var(--rule-width) var(--ink-chalk);
-}
-
-.phone-order-target input {
-  flex: none;
-  width: var(--space-4);
-  height: var(--space-4);
-  margin: 0;
-  accent-color: var(--ink-chalk);
-}
-
-.phone-order-target input:focus-visible {
-  outline: var(--focus-ring);
-  outline-offset: var(--focus-ring-offset);
-}
-
-.phone-order-target input:disabled {
-  cursor: default;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -735,7 +528,7 @@ body.work-mode:has(:is(.work-private, .work-settings)) .phone-machine { display:
 /* PC status belongs to Work. Settings and the PC assistant have their own
  * status lines. Keep the offline signal intact for the send guards. */
 body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-error { display: none; }
-.work-mode .phone-title, .work-mode .phone-updated { display: none; }
+.work-mode .phone-title { display: none; }
 .work-mode .phone-machine {
   justify-content: flex-start;
   max-width: 55%;

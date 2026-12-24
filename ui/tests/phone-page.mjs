@@ -6656,7 +6656,6 @@ export async function testPhonePage(browser, ok) {
         const cleared = await page.evaluate(() => ({
           rows: document.querySelectorAll("#phone-groups .work-card").length,
           machine: document.getElementById("phone-machine").textContent,
-          updated: document.getElementById("phone-updated").textContent,
         }));
         const afterGone = await shown(page);
         const count = (await phone.sent()).length;
@@ -6666,7 +6665,7 @@ export async function testPhonePage(browser, ok) {
         const later = await page.evaluate(() => document.querySelectorAll("#phone-groups .work-card").length);
         const finalCount = (await phone.sent()).length;
         ok("a 401 through the app clears the list and shows no pairing card; nothing is read again — not by the timer, a late reply or the page shown again",
-          cleared.rows === 0 && cleared.machine === "" && cleared.updated === "" && !afterGone["phone-list"] && !afterGone["phone-pair"]
+          cleared.rows === 0 && cleared.machine === "" && !afterGone["phone-list"] && !afterGone["phone-pair"]
             && later === 0 && finalCount === count,
           JSON.stringify({ cleared, afterGone, count, finalCount, later }));
         const touched = await phone.touched();

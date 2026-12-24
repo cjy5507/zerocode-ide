@@ -1520,7 +1520,6 @@ self.phoneWork = function phoneWork(context) {
     callShortcut();
     if (first) {
       document.body.classList.add("work-mode");
-      document.getElementById("phone-list-empty").hidden = true;
       const machine = document.getElementById("phone-machine");
       machine.disabled = false;
       if (!machine.textContent) machine.textContent = t("work.permissions");
