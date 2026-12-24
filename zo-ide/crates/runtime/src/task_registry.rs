@@ -272,16 +272,26 @@ pub struct TaskRegistry {
 }
 
 /// Closes held Bash pipes at session exit even when an explicit background
-/// task still owns a registry clone.
+/// task still owns a registry clone, and ends the commands that moved.
 pub struct HeldBashOutputGuard {
     closed: tokio::sync::watch::Sender<bool>,
-    promoted: Arc<Mutex<crate::bash::promoted::Groups>>,
+    _moved: MovedBashGuard,
 }
 
 impl Drop for HeldBashOutputGuard {
     fn drop(&mut self) {
-        lock_recovered(&self.promoted).close();
         self.closed.send_replace(true);
+    }
+}
+
+/// Ends the Bash commands that moved to the background when their owner ends.
+/// A helper holds this one alone: closing the held pipes as well would break
+/// the pipe of a `server &` it left running.
+pub struct MovedBashGuard(Arc<Mutex<crate::bash::promoted::Groups>>);
+
+impl Drop for MovedBashGuard {
+    fn drop(&mut self) {
+        lock_recovered(&self.0).close();
     }
 }
 
@@ -491,7 +501,13 @@ impl TaskRegistry {
     /// Give the session host an owner for Bash's kept output pipes.
     #[must_use]
     pub fn held_bash_output_guard(&self) -> HeldBashOutputGuard {
-        HeldBashOutputGuard { closed: self.held_output_scope.clone(), promoted: Arc::clone(&self.promoted_groups) }
+        HeldBashOutputGuard { closed: self.held_output_scope.clone(), _moved: self.moved_bash_guard() }
+    }
+
+    /// Give a helper an owner for the commands that move to the background.
+    #[must_use]
+    pub fn moved_bash_guard(&self) -> MovedBashGuard {
+        MovedBashGuard(Arc::clone(&self.promoted_groups))
     }
 
     /// Say how the session's model reaches its background tasks. Set once,

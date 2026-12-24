@@ -3083,12 +3083,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn promoted_bash_ends_its_process_group_on_limit_stop_or_session_close() {
-        for cause in ["limit", "stop", "close"] {
+    fn promoted_bash_ends_its_process_group_on_limit_stop_or_its_owners_end() {
+        for cause in ["limit", "stop", "close", "helper"] {
             let cwd = tempfile::tempdir().unwrap();
             let cmd = "sleep 60 & echo $$ > leader; wait";
             let registry = TaskRegistry::new_in_memory();
             let guard = registry.held_bash_output_guard();
+            let helper = registry.moved_bash_guard();
             let live = registry.live_background_process_count(Some(cause));
             let budget = if cause == "limit" { Duration::from_millis(200) } else { Duration::from_secs(60) };
             let result = super::shell_runtime().unwrap().block_on(super::execute_bash_async(
@@ -3102,6 +3103,10 @@ mod tests {
             match cause {
                 "stop" => { registry.stop(&id).unwrap(); }
                 "close" => drop(guard),
+                "helper" => {
+                    drop(helper);
+                    assert!(!*registry.held_output_scope().borrow(), "a helper's `server &` keeps its pipes");
+                }
                 _ => {}
             }
             wait_for(Duration::from_secs(5), || (live.load() == 0).then_some(()));

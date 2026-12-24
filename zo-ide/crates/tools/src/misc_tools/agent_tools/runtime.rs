@@ -16,6 +16,9 @@ pub(crate) struct SubagentToolExecutor {
     allowed_tools: BTreeSet<String>,
     enforcer: Option<PermissionEnforcer>,
     pub(super) context: ToolContext,
+    /// Dropped with the executor, which is where a helper ends on every road.
+    /// Nobody else owns the commands its registry moved to the background.
+    _moved_bash: runtime::task_registry::MovedBashGuard,
     /// Manifest path to stamp with the live `currentTool` on each call, so the
     /// parent sidebar shows what this agent is doing right now. `None` for
     /// non-persisted executors (tests).
@@ -28,10 +31,12 @@ pub(crate) struct SubagentToolExecutor {
 
 impl SubagentToolExecutor {
     pub(crate) fn new(allowed_tools: BTreeSet<String>) -> Self {
+        let context = ToolContext::new();
         Self {
             allowed_tools,
             enforcer: None,
-            context: ToolContext::new(),
+            _moved_bash: context.tasks.moved_bash_guard(),
+            context,
             manifest_path: None,
             mcp_passthrough: None,
         }
@@ -981,6 +986,34 @@ mod tests {
                 assert!(executor.execute("bash", &json!({"command": command}).to_string()).is_err(), "{role}: {command}");
             }
         }
+    }
+
+    /// A helper's registry has no other owner: a command its time limit moved
+    /// to the background ends with the helper.
+    #[test]
+    fn a_moved_command_ends_with_its_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = job_with_parent_session(None);
+        job.cwd = Some(dir.path().to_path_buf());
+        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let mut executor =
+            build_subagent_tool_executor(&job, BTreeSet::from(["bash".to_string()]), &policy);
+        let output = executor
+            .execute("bash", r#"{"command":"sleep 60","timeout":1000}"#)
+            .expect("the command moves");
+        let output: serde_json::Value = serde_json::from_str(&output).expect("json");
+        let id = output["backgroundTaskId"].as_str().expect("a task id").to_string();
+        let tasks = executor.context.tasks.clone();
+        let status = || tasks.get(&id).expect("the task").status;
+        assert_eq!(status(), runtime::task_registry::TaskStatus::Running);
+
+        drop(executor);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while status() == runtime::task_registry::TaskStatus::Running {
+            assert!(std::time::Instant::now() < until, "the command outlived its helper");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(status(), runtime::task_registry::TaskStatus::Failed);
     }
 
     #[test]
