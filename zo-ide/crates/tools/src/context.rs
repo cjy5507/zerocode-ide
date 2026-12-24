@@ -446,9 +446,9 @@ pub struct ToolContext {
     pub background_agent_default: Arc<Mutex<bool>>,
     /// The running turn's stop, installed by a host whose completion pump
     /// brings a background agent's result back as its own message (t-11460).
-    /// A blocking `Agent` call takes the one in place when it starts, and when
-    /// that turn stops — Esc, Stop — it hands its helper to the background
-    /// road instead of holding a wait whose result the runtime drops.
+    /// A blocking `Agent` or `SpawnMultiAgent` call takes the one in place when
+    /// it starts, and when that turn stops — Esc, Stop — it hands its helpers to
+    /// the background road instead of holding a wait whose result the runtime drops.
     ///
     /// `Arc<Mutex<…>>` so every registry clone (the concurrent-dispatch
     /// closure included) sees the turn's; a sub-agent's fresh

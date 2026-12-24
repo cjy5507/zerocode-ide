@@ -1094,6 +1094,7 @@ pub(crate) fn run_spawn_multi_agent(
     input: &SpawnMultiAgentInput,
     parent_model: Option<&str>,
     hook_config: Option<&RuntimeHookConfig>,
+    turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<String, ToolError> {
     if input.agents.is_empty() {
         return Err(ToolError::InvalidInput(
@@ -1168,6 +1169,7 @@ pub(crate) fn run_spawn_multi_agent(
     // any limit somebody named on a member — never the age of the call. A cut
     // leaves the window elapsed, which is what stops further spawns.
     let mut collect = CollectWindow::new(SPAWN_MULTI_AGENT_WAIT_TIMEOUT);
+    collect.stop = turn_stop.cloned();
     {
         for (idx, agent_val) in input.agents.iter().enumerate() {
             // Never spawn a fresh worker once the collection window has run out:
@@ -1216,7 +1218,7 @@ pub(crate) fn run_spawn_multi_agent(
                 // and, if either still bars a spawn, record an ordered timeout
                 // error for this input instead of spawning — preserving input
                 // order and result cardinality (aggregation keys by `index`).
-                if spawn_barred_after_reclaim(&in_flight, window, collect.deadline) {
+                if !collect.stopped() && spawn_barred_after_reclaim(&in_flight, window, collect.deadline) {
                     errors.push(serde_json::json!({
                         "index": idx,
                         "error": format!(
@@ -1226,6 +1228,10 @@ pub(crate) fn run_spawn_multi_agent(
                     }));
                     continue;
                 }
+            }
+            if collect.stopped() {
+                errors.push(json!({"index": idx, "error": "the turn stopped before this agent was spawned"}));
+                continue;
             }
             let prompt = agent_val
                 .get("prompt")
@@ -1487,6 +1493,13 @@ pub(crate) fn run_spawn_multi_agent(
         // cancelled+salvaged here (not merely observed as `still_running`), so no
         // worktree merge-back/drop can race a live editor and tear a patch.
         drain_or_cancel_remaining_agents(&registry, &mut in_flight, &mut completions, &mut collect);
+        // The drain leaves members running only when the turn stopped. One in a
+        // worktree of this call cannot outlive it: nobody would merge its work back.
+        for (agent_id, _) in &all_guards {
+            if in_flight.contains(agent_id) {
+                reclaim_cancel_and_collect(&registry, agent_id, "the turn that waited for this fan-out stopped", &mut completions);
+            }
+        }
         // Merge each isolated agent's change-set back into the main tree in spawn
         // order (same 3-way apply the workflow engine uses), then drop the guards
         // to tear down every worktree at once — but ONLY for workers that have
@@ -1522,6 +1535,22 @@ pub(crate) fn run_spawn_multi_agent(
             merge_back_fanout_worktrees(provider, &ready, &mut errors);
         }
         drop(all_guards);
+    }
+
+    // The runtime drops the result of a call whose turn stopped, so every
+    // member goes the background road, the ones that already ended too.
+    if collect.stopped() {
+        for agent_id in name_by_id.keys() {
+            agent_tools::hand_agent_to_background(agent_id);
+        }
+        return to_pretty_json(json!({
+            "status": "running",
+            "background": true,
+            "agents": spawned,
+            "errors": errors,
+            "note": "The turn that was waiting for these agents stopped, but they keep running. \
+                     Each one's result reaches you as its own task notification.",
+        }));
     }
 
     // 결과 합치기 — index 순서 유지를 위해 spawn 시 받은 idx 와 매칭.
@@ -1629,17 +1658,6 @@ pub(crate) fn run_spawn_multi_agent(
     to_pretty_json(summary)
 }
 
-fn wait_for_spawned_agent_completions(
-    agent_ids: &[String],
-    wait_timeout: Duration,
-) -> Vec<AgentCompletion> {
-    if agent_ids.is_empty() {
-        Vec::new()
-    } else {
-        agent_tools::wait_for_agent_completions(agent_ids, wait_timeout)
-    }
-}
-
 /// Final drain for the live fan-out scheduler: bring **every** still-in-flight
 /// agent to a terminal/cancelled state before the caller collects or drops any
 /// worktree.
@@ -1659,6 +1677,9 @@ fn wait_for_spawned_agent_completions(
 /// the subsequent per-agent worktree `collect_patch`/`drop` cannot race a writer
 /// and tear a patch. Result cardinality/order is unaffected: aggregation iterates
 /// the spawned set, and each agent now carries a real terminal completion.
+///
+/// When the turn that waits stops, it returns at once and leaves the members it
+/// was waiting for running, in `in_flight`.
 fn drain_or_cancel_remaining_agents(
     registry: &agent_tools::AgentRegistry,
     in_flight: &mut Vec<String>,
@@ -1673,7 +1694,11 @@ fn drain_or_cancel_remaining_agents(
             .deadline
             .saturating_duration_since(std::time::Instant::now())
             .max(Duration::ZERO);
-        let observed = wait_for_spawned_agent_completions(in_flight, remaining);
+        let observed = agent_tools::wait_for_agent_completions_cancellable(
+            in_flight,
+            remaining,
+            window.stop.as_ref().map(runtime::HookAbortSignal::flag),
+        );
         let terminal: std::collections::HashSet<String> = observed
             .iter()
             .filter(|c| agent_tools::agent_output_status_is_terminal(&c.status))
@@ -1687,7 +1712,7 @@ fn drain_or_cancel_remaining_agents(
             );
             in_flight.retain(|id| !terminal.contains(id));
         }
-        if in_flight.is_empty() {
+        if in_flight.is_empty() || window.stopped() {
             return;
         }
         // The deadline elapsed with live stragglers. A straggler that is still
@@ -1734,7 +1759,7 @@ const SPAWN_DEADLINE_EXTENSION_STEP: Duration = Duration::from_secs(10 * 60);
 /// `quiet` is the window the collection was given. Each time `deadline`
 /// passes, the members are looked at: one that is working pushes the clock on
 /// by `step`, and only the ones that are not are cut (t-12076).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct CollectWindow {
     /// When the members are next looked at.
     deadline: std::time::Instant,
@@ -1742,6 +1767,9 @@ struct CollectWindow {
     quiet: Duration,
     /// How far a look that finds a member working pushes the next look.
     step: Duration,
+    /// The stop of the turn that waits, where the host brings a background
+    /// member's result back (`ToolContext::turn_stop`).
+    stop: Option<runtime::HookAbortSignal>,
     /// How many looks found a member working — what a test reads; nothing in
     /// the collection depends on it, because nothing caps it (t-12076).
     #[cfg(test)]
@@ -1760,6 +1788,7 @@ impl CollectWindow {
             deadline: from + quiet,
             quiet,
             step,
+            stop: None,
             #[cfg(test)]
             extended: 0,
         }
@@ -1773,8 +1802,14 @@ impl CollectWindow {
             deadline,
             quiet: SPAWN_MULTI_AGENT_WAIT_TIMEOUT,
             step: SPAWN_DEADLINE_EXTENSION_STEP,
+            stop: None,
             extended: 0,
         }
+    }
+
+    /// Whether the turn that waits for this collection stopped.
+    fn stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(runtime::HookAbortSignal::is_aborted)
     }
 
     /// A look found a member working: the next look is a step from now.
@@ -1909,8 +1944,9 @@ fn spawn_barred_after_reclaim(
 /// Reclaim at least one in-flight slot for the live fan-out scheduler.
 ///
 /// Blocks until *one or more* of the `in_flight` agents reaches a terminal
-/// completion (unlike [`wait_for_spawned_agent_completions`], which drains the
-/// whole set): the finished completions are moved into `completions` and their
+/// completion (unlike [`drain_or_cancel_remaining_agents`], which drains the
+/// whole set), or until the turn that waits stops, which frees nothing: the
+/// finished completions are moved into `completions` and their
 /// ids are removed from `in_flight`, freeing the slot(s) so the caller can start
 /// the next pending agent immediately. This is what turns the old chunk barrier
 /// into a rolling window — a slow sibling no longer blocks the next agent's start
@@ -1951,7 +1987,7 @@ fn reclaim_spawn_slots(
     if in_flight.is_empty() {
         return;
     }
-    loop {
+    while !window.stopped() {
         let slice = SPAWN_SLOT_RECLAIM_POLL.min(
             window
                 .deadline

@@ -1450,9 +1450,9 @@ impl PlainSession {
         !self.headless && self.agent_completion_receiver.is_none()
     }
 
-    /// Hand the turn about to run its stop, so a blocking `Agent` call lets
-    /// its helper go on in the background when the turn stops (t-11460) —
-    /// only where a pump brings that helper's result back; elsewhere the call
+    /// Hand the turn about to run its stop, so a blocking `Agent` or
+    /// `SpawnMultiAgent` call lets its helpers go on in the background when the
+    /// turn stops (t-11460) — only where a pump brings their results back; elsewhere the call
     /// waits as it did. Every turn, because a model or permission switch
     /// rebuilds the runtime with a fresh tool context.
     fn install_turn_stop(&self, stop: &HookAbortSignal) {

@@ -404,6 +404,7 @@ pub(crate) fn dispatch(
                         &inp,
                         parent.as_deref(),
                         Some(ctx.hook_config()),
+                        ctx.turn_stop().as_ref(),
                     )
                 })
             }),
