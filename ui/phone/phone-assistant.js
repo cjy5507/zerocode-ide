@@ -4393,6 +4393,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintInput();
   }
 
+  // What a microphone, a picture or a place is for is told once for each,
+  // for as long as the app stays open.
+  const told = new Set();
   function use(name, run = actions[name][2]) {
     if (liveVoice) {
       stopAudio();
@@ -4406,11 +4409,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       await stopping;
       if (start === generation && ready()) void run(name);
     };
-    if (automated() || name === "listen" && listening) return proceed();
     const live = run === startLive;
-    sheet(t(live ? "assistant.liveVoice" : label), node("p", "work-sub",
-      t(live ? "device.live" : `device.${name === "camera" ? "photo" : name}`)),
-      button("work-primary", t("device.once"), proceed, symbol),
+    const notice = live ? "device.live" : `device.${name === "camera" ? "photo" : name}`;
+    if (automated() || told.has(notice) || name === "listen" && listening) return proceed();
+    sheet(t(live ? "assistant.liveVoice" : label), node("p", "work-sub", t(notice)),
+      button("work-primary", t("device.go"), () => { told.add(notice); return proceed(); }, symbol),
       isPairedIde()
         ? button("work-choice", t("work.cancel"), dismiss)
         : button("work-choice", t("device.settings"), access, "settings"));

@@ -6256,8 +6256,9 @@ export async function testPhonePage(browser, ok) {
         ok("a typed message afterwards is neither read aloud nor followed by listening",
           (await speech()).length === 2 && (await of("listen")).length === 3 && (await actions("send")).length === 2);
         await talk.click();
-        await page.locator(".work-sheet .work-primary").click();
         await count("listen", 4);
+        ok("live voice had a notice of its own after the microphone's, and shows it no second time",
+          await page.locator("dialog.work-sheet").count() === 0);
         await talk.click();
         await answer("listen", 204, null);
         ok("the switch turns live voice off at once and nothing heard is sent",
@@ -6395,12 +6396,21 @@ export async function testPhonePage(browser, ok) {
         return Object.keys(words).filter((key) => text.includes(words[key])).join();
       };
       try {
+        const notice = page.locator(".work-sheet").getByText(await said(page, "device.listen"), { exact: true });
+        const heard = async () => (await phone.sent()).filter((m) => m.path === "listen").length;
         await mic.click();
+        await notice.waitFor();
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await mic.click();
+        const again = await notice.isVisible() && await heard() === 0;
         await page.locator(".work-sheet .work-primary").click();
         await answer("listen", 204, null);
         ok("a silent turn asks to speak again and blames no permission", await shown() === "unheard", await shown());
         await mic.click();
-        await page.locator(".work-sheet .work-primary").click();
+        ok("the notice before the microphone comes back until it is agreed to, then not again while the app is open",
+          again && await heard() === 2 && await page.locator("dialog.work-sheet").count() === 0,
+          JSON.stringify({ again, heard: await heard() }));
         await answer("listen", 503, null);
         ok("a microphone the phone cannot use names its settings", await shown() === "noAudio", await shown());
         await page.locator('.work-message[data-role="assistant"] .work-link').click();
@@ -6478,7 +6488,6 @@ export async function testPhonePage(browser, ok) {
           (await page.locator(".work-private .work-log").innerText()).includes("영업시간"), JSON.stringify(read));
         const code = "```js\nrun();\n```\n\n위 코드를 쓰세요.";
         await page.getByRole("button", { name: await said(page, "assistant.voice"), exact: true }).click();
-        await page.locator(".work-sheet .work-primary").click();
         await answer("listen", 200, { text: "코드 보여 줘" });
         await page.locator(".work-send").click();
         await answer("/api/assistant", 200, { ...oneVoice, key: "b3" });
@@ -6495,7 +6504,6 @@ export async function testPhonePage(browser, ok) {
         ok("an answer that opens with code says so once", JSON.stringify(shown) === JSON.stringify([await said(page, "assistant.codeShown")]),
           JSON.stringify(shown));
         await page.getByRole("button", { name: await said(page, "assistant.voice"), exact: true }).click();
-        await page.locator(".work-sheet .work-primary").click();
         await answer("listen", 200, { text: "하나 더" });
         const review = page.locator(".work-private").getByText(await said(page, "assistant.review"));
         await review.waitFor();
@@ -6708,7 +6716,6 @@ export async function testPhonePage(browser, ok) {
         const place = async (status, words) => {
           await editor.locator(".work-icon").first().click();
           await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.location"), exact: true }).click();
-          await page.locator(".work-sheet .work-primary").click();
           await answer("location", status, words);
         };
         await place(503, null);
@@ -11541,9 +11548,9 @@ export async function testPhonePage(browser, ok) {
         await page.locator(".work-private .work-editor .work-icon").first().click();
         const hasAppConnect = await sheet.locator('[data-app-action="open"]').count();
         await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.location") }).click();
-        const optInHasOnce = await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.once") }).isVisible();
+        const optInHasOnce = await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.go") }).isVisible();
         const optInHasSettings = await sheet.locator(".work-choice").filter({ hasText: await said(page, "device.settings") }).count();
-        await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.once") }).click();
+        await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.go") }).click();
         await answer("location", 200, "37.5, 127.0");
         ok("pairedIde hides App Connect/Gmail, forces manual opt-in without automation toggle, and never auto-sends attachments",
           hasAppConnect === 0 && optInHasOnce && optInHasSettings === 0 &&
@@ -11553,7 +11560,7 @@ export async function testPhonePage(browser, ok) {
         // Contact pick in pairedIde offers the manual dialer and draft prep.
         await page.locator(".work-private .work-editor .work-icon").first().click();
         await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.dial") }).click();
-        await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.once") }).click();
+        await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.go") }).click();
         await answer("contact", 200, { name: "Acme", number: "010-0000-0000" });
         const contactTexts = await sheet.locator("button").allInnerTexts();
         const phoneAppLabel = await said(page, "assistant.phoneApp");
