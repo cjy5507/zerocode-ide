@@ -1830,6 +1830,22 @@ fn rejects_invalid_mcp_server_shapes() {
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
 
+/// A server's own page prints its transport by a longer name than zo's
+/// settings do. An entry copied from there loads; it does not end the start.
+#[test]
+fn an_entry_copied_from_a_servers_page_loads_as_http() {
+    for kind in ["streamable-http", "streamableHttp"] {
+        let entry = JsonValue::parse(&format!(
+            r#"{{"type":"{kind}","url":"https://example.com/mcp"}}"#
+        ))
+        .expect("JSON");
+        match super::parsers::parse_mcp_server_config("copied", &entry, "test") {
+            Ok(McpServerConfig::Http(remote)) => assert_eq!(remote.url, "https://example.com/mcp"),
+            other => panic!("{kind}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn empty_settings_file_loads_defaults() {
     let _overrides_stable = overrides_stable();

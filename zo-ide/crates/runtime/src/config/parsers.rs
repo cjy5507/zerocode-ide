@@ -647,9 +647,11 @@ pub(super) fn parse_mcp_server_config(
         mcp_keys::SSE => Ok(McpServerConfig::Sse(parse_mcp_remote_server_config(
             object, context,
         )?)),
-        mcp_keys::HTTP => Ok(McpServerConfig::Http(parse_mcp_remote_server_config(
-            object, context,
-        )?)),
+        // Server pages print this transport by a longer name: the one in the
+        // MCP specification, or the one Cline's settings use.
+        mcp_keys::HTTP | "streamable-http" | "streamableHttp" => Ok(McpServerConfig::Http(
+            parse_mcp_remote_server_config(object, context)?,
+        )),
         mcp_keys::WS => Ok(McpServerConfig::Ws(McpWebSocketServerConfig {
             url: expect_string(object, mcp_keys::URL, context)?.to_string(),
             headers: optional_string_map(object, mcp_keys::HEADERS, context)?.unwrap_or_default(),
