@@ -281,6 +281,14 @@ impl HandedOn {
         handed_on
     }
 
+    /// The rules, as a policy that says nothing else. The conversation judges a call
+    /// before its tool runs. This is for what the tool then does by itself: the files
+    /// of a search, the steps and the checks of a workflow, the calls of a Python
+    /// cell. Nobody can be asked there, so a question refuses.
+    pub(crate) fn rules(&self) -> runtime::PermissionPolicy {
+        runtime::PermissionPolicy::new(runtime::PermissionMode::DangerFullAccess).with_rules_above(&self.permission_rules)
+    }
+
     /// Whether `tool`, under any of its spellings, is turned off.
     #[must_use]
     pub fn turns_off(&self, tool: &str) -> bool {

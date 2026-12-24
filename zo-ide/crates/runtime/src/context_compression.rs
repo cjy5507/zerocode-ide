@@ -2161,7 +2161,7 @@ mod tests {
             head_limit: Some(3),
             offset: Some(3),
             multiline: None,
-        })
+        }, |_| false)
         .expect("grep should succeed");
         let raw = serde_json::to_string_pretty(&output).expect("serialize");
 

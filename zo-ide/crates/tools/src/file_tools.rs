@@ -287,11 +287,7 @@ pub(crate) fn dispatch(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<WriteFileInput>(input).and_then(|inp| {
                     enforce_write_lease(ctx, &inp.path)?;
-                    run_write_file(
-                        &inp,
-                        enforcer,
-                        ctx,
-                    )
+                    run_write_file(&inp, enforcer, ctx)
                 })
             }),
         ),
@@ -299,11 +295,7 @@ pub(crate) fn dispatch(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<EditFileInput>(input).and_then(|inp| {
                     enforce_write_lease(ctx, &inp.path)?;
-                    run_edit_file(
-                        &inp,
-                        enforcer,
-                        ctx,
-                    )
+                    run_edit_file(&inp, enforcer, ctx)
                 })
             }),
         ),
@@ -322,9 +314,12 @@ pub(crate) fn dispatch(
         ),
         "glob_search" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
+                let rules = ctx.handed_on().rules();
+                let left_out = rules.left_out_of(name, &input.to_string());
                 from_value::<GlobSearchInputValue>(input).and_then(|input| {
                     run_glob_search(
                         &input,
+                        left_out,
                         enforcer,
                         ctx.session_permission_mode(),
                         ctx.workspace_root.as_deref(),
@@ -348,9 +343,12 @@ pub(crate) fn dispatch(
                          to `**/*`)."
                     )));
                 }
+                let rules = ctx.handed_on().rules();
+                let left_out = rules.left_out_of(name, &input.to_string());
                 from_value::<GrepSearchInput>(input).and_then(|input| {
                     run_grep_search(
                         &input,
+                        left_out,
                         enforcer,
                         ctx.session_permission_mode(),
                         ctx.workspace_root.as_deref(),
@@ -1509,6 +1507,7 @@ fn resolve_search_base_path(
 
 pub(crate) fn run_glob_search(
     input: &GlobSearchInputValue,
+    left_out: impl Fn(&Path) -> bool,
     enforcer: Option<&PermissionEnforcer>,
     session_mode: Option<PermissionMode>,
     workspace_root: Option<&Path>,
@@ -1521,11 +1520,12 @@ pub(crate) fn run_glob_search(
         workspace_root,
         cwd,
     )?;
-    to_pretty_json(glob_search(input.pattern_or_default(), path.as_deref())?)
+    to_pretty_json(glob_search(input.pattern_or_default(), path.as_deref(), left_out)?)
 }
 
 pub(crate) fn run_grep_search(
     input: &GrepSearchInput,
+    left_out: impl Fn(&Path) -> bool,
     enforcer: Option<&PermissionEnforcer>,
     session_mode: Option<PermissionMode>,
     workspace_root: Option<&Path>,
@@ -1539,7 +1539,7 @@ pub(crate) fn run_grep_search(
         workspace_root,
         cwd,
     )?;
-    to_pretty_json(grep_search(&input)?)
+    to_pretty_json(grep_search(&input, left_out)?)
 }
 
 #[cfg(test)]
@@ -2831,6 +2831,7 @@ mod boundary_tests {
         let enforcer = workspace_write_enforcer();
         let denied = run_grep_search(
             &input(&sibling),
+            |_| false,
             Some(&enforcer),
             None,
             Some(&workspace),
@@ -2843,6 +2844,7 @@ mod boundary_tests {
 
         let inside = run_grep_search(
             &input(&workspace),
+            |_| false,
             Some(&enforcer),
             None,
             Some(&workspace),
@@ -2854,6 +2856,7 @@ mod boundary_tests {
         let full_access = danger_full_access_enforcer();
         let outside = run_grep_search(
             &input(&sibling),
+            |_| false,
             Some(&full_access),
             None,
             Some(&workspace),
@@ -2864,6 +2867,30 @@ mod boundary_tests {
 
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&sibling);
+    }
+
+    /// The main conversation has judged the search, not each file it comes to. Its tools
+    /// know the rules by what they hand on to a helper.
+    #[test]
+    fn a_search_shows_no_file_the_person_refuses_to_have_read() {
+        let workspace = temp_dir("search-refused-ws");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        std::fs::write(workspace.join("app.txt"), "TOKEN is read here\n").expect("app.txt");
+        std::fs::write(workspace.join("secret.txt"), "TOKEN=s3cret-value\n").expect("secret.txt");
+        let rules = runtime::RuntimePermissionRuleConfig::new(Vec::new(), vec!["Read(secret.txt)".to_string()], Vec::new());
+        let ctx = context(Some(&workspace)).with_handed_on(crate::HandedOn {
+            permission_rules: vec![(workspace.clone(), rules)],
+            ..Default::default()
+        });
+        for (tool, input) in [
+            ("grep_search", serde_json::json!({ "pattern": "TOKEN", "path": &workspace, "output_mode": "content" })),
+            ("glob_search", serde_json::json!({ "pattern": "*.txt", "path": &workspace })),
+        ] {
+            let found = super::dispatch(&ctx, None, tool, &input).expect("a file tool").expect("an answer");
+            assert!(found.contains("app.txt") && found.contains("left out by a permission rule"), "{tool}: {found}");
+            assert!(!found.contains("secret.txt") && !found.contains("s3cret"), "{tool}: {found}");
+        }
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[test]

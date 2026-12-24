@@ -1214,8 +1214,13 @@ fn next_brace_group(pattern: &str) -> Option<(usize, usize, Vec<&str>)> {
     None
 }
 
-/// Expands a glob pattern and returns matching filenames.
-pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOutput> {
+/// Expands a glob pattern and returns matching filenames, but for those a
+/// permission rule keeps `left_out`.
+pub fn glob_search(
+    pattern: &str,
+    path: Option<&str>,
+    left_out: impl Fn(&Path) -> bool,
+) -> io::Result<GlobSearchOutput> {
     let started = Instant::now();
     let base_dir = match path {
         Some(path) if path.chars().any(|character| "*?[{".contains(character)) => {
@@ -1271,6 +1276,9 @@ pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOu
 
     matches.sort();
     matches.dedup();
+    let found = matches.len();
+    matches.retain(|path| !left_out(path));
+    let kept_back = found - matches.len();
     sort_newest_first(&mut matches, modified_time);
 
     let truncated = matches.len() > 100;
@@ -1285,7 +1293,7 @@ pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOu
         num_files: filenames.len(),
         filenames,
         truncated,
-        note: search_note(false, unreadable.len()),
+        note: search_note(false, unreadable.len(), kept_back),
     })
 }
 
@@ -1307,8 +1315,12 @@ fn sort_newest_first(
     paths.sort_by_cached_key(|path| modified(path).map(Reverse));
 }
 
-/// Runs a regex search over workspace files with optional context lines.
-pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
+/// Runs a regex search over workspace files with optional context lines. A file
+/// a permission rule keeps `left_out` is not read.
+pub fn grep_search(
+    input: &GrepSearchInput,
+    left_out: impl Fn(&Path) -> bool,
+) -> io::Result<GrepSearchOutput> {
     let base_path = input
         .path
         .as_deref()
@@ -1333,9 +1345,14 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
     // exact path prefixes).
     let mut content_rows: Vec<(usize, String)> = Vec::new();
     let mut total_matches = 0usize;
+    let mut kept_back = 0usize;
 
     let unreadable = visit_search_files(&base_path, input.glob.as_deref(), |file_path| {
         if !filters.let_through(file_path, &base_path) {
+            return Ok(true);
+        }
+        if left_out(file_path) {
+            kept_back += 1;
             return Ok(true);
         }
 
@@ -1393,7 +1410,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         Ok(output_mode == "content" || !grep_window_reached(filenames.len(), stop_after))
     })?;
 
-    let note = search_note(as_plain_text, unreadable);
+    let note = search_note(as_plain_text, unreadable, kept_back);
     if output_mode == "content" {
         return Ok(windowed_grep_content_output(
             output_mode,
@@ -1422,14 +1439,17 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
 
 /// What the reader of a search has to know beside its hits, or it takes "0
 /// files" for more than it says: the pattern was read as plain text, or part
-/// of the tree could not be read.
-fn search_note(as_plain_text: bool, unreadable: usize) -> Option<String> {
+/// of the tree could not be read, or is not to be.
+fn search_note(as_plain_text: bool, unreadable: usize, kept_back: usize) -> Option<String> {
     let mut notes = Vec::new();
     if as_plain_text {
         notes.push("pattern is not a valid regex, searched as plain text".to_string());
     }
     if unreadable > 0 {
         notes.push(format!("unreadable paths skipped: {unreadable}"));
+    }
+    if kept_back > 0 {
+        notes.push(format!("files left out by a permission rule about reading: {kept_back}"));
     }
     (!notes.is_empty()).then(|| notes.join(" · "))
 }
@@ -1812,9 +1832,17 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        edit_file, glob_search, grep_search, is_symlink_escape, read_file, read_file_in_workspace,
-        sort_newest_first, write_file, GrepSearchInput, DEFAULT_READ_LINE_LIMIT, MAX_WRITE_SIZE,
+        edit_file, is_symlink_escape, read_file, read_file_in_workspace, sort_newest_first, write_file,
+        GlobSearchOutput, GrepSearchInput, GrepSearchOutput, DEFAULT_READ_LINE_LIMIT, MAX_WRITE_SIZE,
     };
+
+    fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOutput> {
+        super::glob_search(pattern, path, |_| false)
+    }
+
+    fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
+        super::grep_search(input, |_| false)
+    }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         let unique = SystemTime::now()
@@ -3098,6 +3126,30 @@ needle b
 
     /// `*.{ts,tsx}` and `!tests` are what `rg --glob` takes. Both selected no
     /// file at all, and the search said there was no match.
+    /// A search says nothing of a file it leaves out but that there is one.
+    #[test]
+    fn a_search_counts_what_it_leaves_out() {
+        let dir = temp_path("left-out");
+        std::fs::create_dir_all(&dir).expect("a folder");
+        std::fs::write(dir.join("app.txt"), "TOKEN is read here\n").expect("app.txt");
+        std::fs::write(dir.join("secret.txt"), "TOKEN=1\n").expect("secret.txt");
+        let left_out = |path: &Path| path.ends_with("secret.txt");
+        let place = dir.to_string_lossy();
+
+        let listed = super::glob_search("*.txt", Some(&place), left_out).expect("a list");
+        assert_eq!((listed.num_files, listed.truncated), (1, false));
+        let note = Some("files left out by a permission rule about reading: 1");
+        assert_eq!(listed.note.as_deref(), note);
+        for mode in ["content", "count", "files_with_matches"] {
+            let input = serde_json::json!({ "pattern": "TOKEN", "path": place, "output_mode": mode });
+            let input: GrepSearchInput = serde_json::from_value(input).expect("a search");
+            let found = super::grep_search(&input, left_out).expect("an answer");
+            assert_eq!((found.num_files, found.note.as_deref()), (1, note), "{mode}");
+            assert!(!format!("{found:?}").contains("secret"), "{mode}: {found:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_search_glob_takes_braces_and_an_exclusion() {
         let dir = folder_of_sources("grep-glob-forms");

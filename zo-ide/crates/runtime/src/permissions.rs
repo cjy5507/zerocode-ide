@@ -634,6 +634,18 @@ impl PermissionPolicy {
         })
     }
 
+    /// Which files a `search` leaves out: each it would be refused to look in by itself,
+    /// and each a person wants to be asked about. A person who was asked about the search
+    /// has said yes to it, so only the former are left out then.
+    pub fn left_out_of<'a>(&'a self, search: &'a str, input: &str) -> impl Fn(&Path) -> bool + 'a {
+        let asked = self.rule_signals(search, input).ask.is_some();
+        move |file| {
+            let alone = serde_json::json!({ "path": file.to_string_lossy() }).to_string();
+            let said = self.rule_signals(search, &alone);
+            said.deny.is_some() || (!asked && said.ask.is_some())
+        }
+    }
+
     /// Whether the rules refuse every call to `tool_name`, whatever its input
     /// and whatever the mode — a tool the person denied outright, which the
     /// model is then not offered (the deferred-tool line, `ToolSearch`, a "did

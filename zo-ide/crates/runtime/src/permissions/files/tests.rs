@@ -158,6 +158,27 @@ fn a_search_is_met_by_the_place_it_looks_in() {
     }
 }
 
+/// A search passes over each file it would be refused to look in by itself. A file the
+/// person wants to be asked about is passed over as well, until they were asked.
+#[test]
+fn a_search_leaves_out_what_may_not_be_read() {
+    let (_kept, folder) = project();
+    let (whole, one) = (json!({ "pattern": "TOKEN" }), json!({ "pattern": "TOKEN", "path": ".env" }));
+    for (rules, search, left_out) in [
+        (&["Read(.env)=deny"][..], &whole, true),
+        (&["Read(.env)=ask"], &whole, true),
+        (&["Read(.env)=ask"], &one, false),
+        (&["Read(.env)=deny", "Grep=allow"], &whole, false),
+        (&["Edit(.env)=deny"], &whole, false),
+        (&[], &whole, false),
+    ] {
+        let policy = under(rules, &folder);
+        let is_left_out = policy.left_out_of("Grep", &search.to_string());
+        assert_eq!(is_left_out(&folder.join("sub/.env")), left_out, "{rules:?} {search}");
+        assert!(!is_left_out(&folder.join("a.rs")), "{rules:?} {search}");
+    }
+}
+
 /// A file the person refuses to have read is changed by no tool. A bare `Read`
 /// takes the reading tools away and says nothing about a change.
 #[test]
