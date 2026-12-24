@@ -13,7 +13,6 @@ use super::instruction;
 use super::pending::{Pending, Reply, approval_option_id};
 use super::review::{MESSAGE_CHARS, clean};
 use super::server::Window;
-use super::voice;
 use crate::bots_attachments as images;
 use crate::cmd::wire;
 use crate::wire_runtime::{WireNews, WireRuntime, WireSession};
@@ -418,18 +417,6 @@ pub(super) enum Request {
         key: String,
         name: String,
     },
-    Call {
-        key: String,
-        number: String,
-        task: String,
-        language: String,
-    },
-    CallStatus {
-        key: String,
-    },
-    HangUp {
-        key: String,
-    },
 }
 
 impl Request {
@@ -489,9 +476,6 @@ impl Request {
             Self::Read { key, .. }
             | Self::Select { key, .. }
             | Self::Send { key, .. }
-            | Self::Call { key, .. }
-            | Self::CallStatus { key }
-            | Self::HangUp { key }
             | Self::Options { key }
             | Self::SetOptions { key, .. }
             | Self::Reset { key }
@@ -502,12 +486,6 @@ impl Request {
             | Self::Rename { key, .. } => key,
         }
     }
-}
-
-struct Call {
-    id: String,
-    provider: String,
-    active: bool,
 }
 
 /// The model and effort a provider's next conversation starts at; `None`
@@ -564,8 +542,6 @@ struct Selection {
     key: String,
     agent: Option<String>,
     chat: Option<Box<dyn Conversation>>,
-    call_provider: Option<String>,
-    call: Option<Call>,
     /// Per provider, for as long as the grant stands.
     tunings: HashMap<String, Tuning>,
     persona: Option<String>,
@@ -574,10 +550,6 @@ struct Selection {
 }
 
 impl Selection {
-    fn in_call(&self) -> bool {
-        self.call.as_ref().is_some_and(|call| call.active)
-    }
-
     /// A new conversation: the next send starts it, and no cursor or key of
     /// the old one reaches it.
     fn restart(&mut self) {
@@ -644,8 +616,6 @@ impl Default for Selection {
             scope,
             agent: None,
             chat: None,
-            call_provider: None,
-            call: None,
             tunings: HashMap::new(),
             persona: None,
             models: None,
@@ -661,24 +631,6 @@ pub(super) struct Slot {
     selected: Mutex<Selection>,
 }
 
-// Forgetting a phone or revoking its assistant also withdraws permission
-// for an active call. Never wait for the gateway under the pairing lock.
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let selected = self
-            .selected
-            .get_mut()
-            .unwrap_or_else(|err| err.into_inner());
-        if let Some(call) = selected.call.take().filter(|c| c.active) {
-            let _ = std::thread::Builder::new()
-                .name("phone-hang-up".into())
-                .spawn(move || {
-                    let _ = voice::invoke(voice::Action::End(&call.id));
-                });
-        }
-    }
-}
-
 impl PartialEq for Slot {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
@@ -692,50 +644,6 @@ impl std::fmt::Debug for Slot {
 }
 
 impl Slot {
-    /// A configured gateway gives this device a single attempt, even if
-    /// the assistant is chosen later. A selection cannot mint another.
-    pub fn mobile(call_provider: Option<String>) -> Self {
-        Self {
-            selected: Mutex::new(Selection {
-                call_provider,
-                ..Selection::default()
-            }),
-            providers: OnceLock::new(),
-        }
-    }
-
-    pub fn call_permission(&self) -> Option<bool> {
-        let selected = self.selected.try_lock().ok()?;
-        selected.agent.as_ref()?;
-        if selected.in_call() {
-            return None;
-        }
-        if selected.call_provider.is_none() {
-            voice::provider()?;
-        }
-        Some(selected.call_provider.is_some())
-    }
-
-    pub fn renew_call(&self) -> bool {
-        let Some(provider) = voice::provider() else {
-            return false;
-        };
-        self.set_call_provider(Some(provider))
-    }
-
-    pub fn set_call_provider(&self, provider: Option<String>) -> bool {
-        let Ok(mut selected) = self.selected.try_lock() else {
-            return false;
-        };
-        if selected.agent.is_none() || selected.in_call() || selected.call_provider.is_some() {
-            return false;
-        }
-        selected.call_provider = provider;
-        // Revocation and regrant each invalidate a pending confirmation.
-        selected.key = uuid::Uuid::new_v4().to_string();
-        true
-    }
-
     pub fn describe(&self, window: &dyn Window) -> Value {
         let providers = self.providers.get_or_init(|| window.assistants());
         // A CLI handshake in progress must not stall the work list or stop.
@@ -745,9 +653,6 @@ impl Slot {
             value["scope"] = json!(selection.scope);
             value["key"] = json!(selection.key);
             value["agent"] = json!(selection.agent);
-            value["voice"] = json!(selection.call_provider);
-            value["inCall"] = json!(selection.in_call());
-            value["hasCall"] = json!(selection.call.is_some());
             for (field, option) in selection.options(window) {
                 value[field.as_str()] = option;
             }
@@ -768,11 +673,7 @@ impl Slot {
         let renaming = matches!(request, Request::Rename { .. });
         if !matches!(
             request,
-            Request::Read { .. }
-                | Request::CallStatus { .. }
-                | Request::HangUp { .. }
-                | Request::Options { .. }
-                | Request::Cancel { .. }
+            Request::Read { .. } | Request::Options { .. } | Request::Cancel { .. }
         ) && window.real_device_in_use()
         {
             return Err("real-device-in-use");
@@ -782,9 +683,6 @@ impl Slot {
         }
         let page = match request {
             Request::Select { agent, .. } => {
-                if selected.in_call() {
-                    return Err("call-active");
-                }
                 if let Some(id) = &agent
                     && !self
                         .providers
@@ -796,7 +694,6 @@ impl Slot {
                 }
                 *selected = Selection {
                     agent,
-                    call_provider: selected.call_provider.take(),
                     tunings: std::mem::take(&mut selected.tunings),
                     persona: selected.persona.take(),
                     ..Selection::default()
@@ -815,9 +712,6 @@ impl Slot {
                 persona: named,
                 ..
             } => {
-                if selected.in_call() {
-                    return Err("call-active");
-                }
                 let agent = selected.agent.clone().ok_or("assistant-unavailable")?;
                 let named = named.as_deref().map(persona).transpose()?;
                 let mut tuning = selected.tuning();
@@ -859,9 +753,6 @@ impl Slot {
                 Value::Null
             }
             Request::Reset { .. } => {
-                if selected.in_call() {
-                    return Err("call-active");
-                }
                 selected.restart();
                 Value::Null
             }
@@ -914,97 +805,12 @@ impl Slot {
                 Some(chat) => chat.read(after).ok_or("assistant-unavailable")?,
                 None => Value::Null,
             },
-            Request::Call {
-                number,
-                task,
-                language,
-                ..
-            } => {
-                if selected.agent.is_none()
-                    || selected.in_call()
-                    || !current()
-                    || !voice::international(&number)
-                    || instruction::text_refusal(&task).is_some()
-                {
-                    return Err(voice::UNAVAILABLE);
-                }
-                // One explicit PC grant is spent even if the gateway's reply
-                // is lost. The caller cannot repeat the operation after a timeout.
-                let provider = selected.call_provider.take().ok_or(voice::UNAVAILABLE)?;
-                selected.call = None;
-                selected.key = uuid::Uuid::new_v4().to_string();
-                let receipt = window
-                    .voice(voice::Action::Dial {
-                        number: &number,
-                        task: &task,
-                        language: &language,
-                        provider: &provider,
-                    })
-                    .ok_or(voice::UNCERTAIN)?;
-                let call_id = receipt["callId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty() && receipt["initiated"] == true)
-                    .ok_or(voice::UNCERTAIN)?;
-                if !current() {
-                    let _ = window.voice(voice::Action::End(call_id));
-                    return Err("assistant-changed");
-                }
-                let page = json!({"inCall":true,"state":"initiated","provider":provider});
-                selected.call = Some(Call {
-                    id: call_id.to_owned(),
-                    provider,
-                    active: true,
-                });
-                page
-            }
-            Request::CallStatus { .. } => {
-                // The person must be able to hang up during a slow transcript
-                // read. Do not hold the session lock across that network trip.
-                let id = selected.call.as_ref().ok_or(voice::UNAVAILABLE)?.id.clone();
-                drop(selected);
-                let receipt = window
-                    .voice(voice::Action::Status(&id))
-                    .ok_or(voice::UNCERTAIN)?;
-                selected = self.selected.try_lock().map_err(|_| "assistant-busy")?;
-                let active = selected
-                    .call
-                    .as_mut()
-                    .filter(|call| call.id == id)
-                    .ok_or("assistant-changed")?;
-                let call = &receipt["call"];
-                if receipt["found"] != true || call["callId"] != id {
-                    return Err(voice::UNCERTAIN);
-                }
-                let state = call["state"].as_str().ok_or(voice::UNCERTAIN)?;
-                if call["endedAt"].is_number() || call["endReason"].is_string() {
-                    active.active = false;
-                }
-                json!({"inCall":active.active,"provider":active.provider,"state":clean(state,32),"notes":receipt["notes"]})
-            }
-            Request::HangUp { .. } => {
-                let call = selected
-                    .call
-                    .as_mut()
-                    .filter(|call| call.active)
-                    .ok_or(voice::UNAVAILABLE)?;
-                let receipt = window
-                    .voice(voice::Action::End(&call.id))
-                    .ok_or(voice::UNCERTAIN)?;
-                if receipt["success"] != true {
-                    return Err(voice::UNCERTAIN);
-                }
-                call.active = false;
-                json!({"inCall":false,"state":"ended","provider":call.provider})
-            }
             Request::Send {
                 text,
                 photo,
                 persona: named,
                 ..
             } => {
-                if selected.in_call() {
-                    return Err("call-active");
-                }
                 if let Some(reason) = instruction::text_refusal(&text) {
                     return Err(reason);
                 }

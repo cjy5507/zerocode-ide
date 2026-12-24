@@ -310,8 +310,8 @@ function remoteLinkMobileAccess(device, actions) {
   const text = document.createElement("span");
   text.className = "settings-label";
   say(text, () => t("settings.remoteLink.mobileAccess", "모바일 전체 권한"));
-  const change = (allowed, hand, access = "mobile") => remoteLinkPress(
-    "phone_link_set_device_access", { id: device.id, access, allowed }, hand);
+  const change = (allowed, hand) => remoteLinkPress(
+    "phone_link_set_device_access", { id: device.id, access: "mobile", allowed }, hand);
   check.addEventListener("click", async (event) => {
     // The native reply owns the check, including cancellation or a failed save.
     event.preventDefault();
@@ -319,23 +319,12 @@ function remoteLinkMobileAccess(device, actions) {
     if (on) return change(false, started);
     if (!await remoteLinkConfirmAccess(device,
       t("settings.remoteLink.mobileTitle", "{{name}}에 모바일 전체 권한을 허용할까요?", { name: device.name }),
-      t("settings.remoteLink.mobileBody", "이 폰에서 대화·코드·도구 결과를 보고 질문 답변, 봇 승인, 작업 지시와 PC 조작 중지, 새 작업, 개인 비서를 쓸 수 있습니다. 비서는 폰에서 허용한 일정·위치·메모 등을 사용할 수 있습니다. 열린 프로젝트와 추가한 폴더에서 폴더를 만들고 PC의 권한으로 에이전트를 실행합니다. 통화 서비스가 설정돼 있으면 폰에서 확인 후 AI 전화도 한 번 시도할 수 있습니다. AI와 통신 요금이 발생할 수 있습니다. 연결을 끄거나 PC 앱을 닫으면 권한이 끝납니다."),
+      t("settings.remoteLink.mobileBody", "이 폰에서 대화·코드·도구 결과를 보고 질문 답변, 봇 승인, 작업 지시와 PC 조작 중지, 새 작업, 개인 비서를 쓸 수 있습니다. 비서는 폰에서 허용한 일정·위치·메모 등을 사용할 수 있습니다. 열린 프로젝트와 추가한 폴더에서 폴더를 만들고 PC의 권한으로 에이전트를 실행합니다. AI 사용료가 발생할 수 있습니다. 연결을 끄거나 PC 앱을 닫으면 권한이 끝납니다."),
       t("settings.remoteLink.mobileAllow", "이번 실행 동안 허용")) || !check.isConnected) return;
     await change(true, flowHand(started));
   });
   label.append(check, text);
   actions.append(label);
-  // A one-use call may be spent after a timeout. Keep the conversation
-  // intact and never redial or renew it on a status refresh.
-  if (on && device.canCall === false) {
-    const again = t("settings.remoteLink.callAgain", "AI 전화 1회 추가");
-    actions.append(integrationActionButton("remote-link-call-again", again, remoteLinkBusy, async () => {
-      const started = handNow();
-      if (!await remoteLinkConfirmAccess(device, again,
-        t("settings.remoteLink.callAgainBody", "이전 발신 결과를 먼저 확인하세요. 이 폰에서 번호와 용건을 확인하면 AI 전화를 한 번 더 시도할 수 있습니다. 통신 요금과 AI 사용료가 발생할 수 있습니다."), again) || !check.isConnected) return;
-      await change(true, flowHand(started), "call");
-    }));
-  }
   if (partial) actions.append(integrationActionButton("remote-link-limit-off",
     t("settings.remoteLink.clearLegacy", "기존 권한 해제"), remoteLinkBusy, () => change(false, handNow())));
 }

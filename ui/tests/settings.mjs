@@ -2751,10 +2751,6 @@ class StatefulBackend {
       case "phone_link_set_device_access": {
         if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
         const row = this.phoneLink.devices.find((phone) => phone.id === args.id);
-        if (args.access === "call" && row?.mobileAccess && row.canCall === false && args.allowed) {
-          row.canCall = true;
-          return clone(this.phoneLink);
-        }
         if (!row || args.access !== "mobile") throw new Error("unknown phone or access");
         for (const field of ["mobileAccess", "canAnswer", "canApproveBots", "canInstruct", "canReview", "canAssist", "canStart"]) {
           row[field] = args.allowed;
@@ -12124,7 +12120,7 @@ await test("Remote link has one explicit session grant per device, revokes at on
         onYes: document.activeElement === document.getElementById("ask-yes"),
       }));
       assert(question.title.includes("Fixture phone") && !question.onYes &&
-        ["코드", "봇 승인", "PC 조작 중지", "새 작업", "개인 비서", "전화", "요금"].every((part) => question.body.includes(part)),
+        ["코드", "봇 승인", "PC 조작 중지", "새 작업", "개인 비서", "AI 사용료"].every((part) => question.body.includes(part)),
       "the question names the device and its authority without defaulting to yes", question);
       if (cancel === "escape") await pageA.keyboard.press("Escape");
       else await pageA.click("#ask-no");
@@ -12608,7 +12604,7 @@ await test("Remote link's TLS road and pairing request read in all five language
 
 await test("Mobile QR shortcut selects the app without starting it, reuses a live code and groups mobile access", async () => {
   const before = backend.phoneLink;
-  const phone = { id: "test-phone", name: "Phone", canReview: false, canAssist: false, canInstruct: false, canCall: false, canStart: false };
+  const phone = { id: "test-phone", name: "Phone", canReview: false, canAssist: false, canInstruct: false, canStart: false };
   const open = async () => {
     await pageA.evaluate(() => setSettingsOpen(false));
     const at = backend.calls.length;
@@ -12646,17 +12642,6 @@ await test("Mobile QR shortcut selects the app without starting it, reuses a liv
     const grant = await backend.waitForCall("A", "phone_link_set_device_access", at);
     assertEqual(grant.args, { id: phone.id, access: "mobile", allowed: true }, "the wrong grant was changed");
     assertEqual(grant.hand, "person", "access requires a real press");
-    const again = device.locator(".remote-link-call-again");
-    const spentAt = backend.calls.length;
-    await again.click();
-    await pageA.click("#ask-no");
-    assert(!backend.calls.slice(spentAt).some((call) => call.command === "phone_link_set_device_access"), "cancel renewed a paid call");
-    await again.click();
-    await pageA.click("#ask-yes");
-    const renewed = await backend.waitForCall("A", "phone_link_set_device_access", spentAt);
-    assertEqual(renewed.args, { id: phone.id, access: "call", allowed: true }, "a spent call should leave the session intact");
-    assertEqual(renewed.hand, "person", "a call cannot renew itself");
-    await again.waitFor({ state: "detached" });
     for (const clear of [false, true]) {
       const before = backend.calls.length;
       await device.locator(clear ? ".remote-link-clear" : ".remote-link-parent").click();

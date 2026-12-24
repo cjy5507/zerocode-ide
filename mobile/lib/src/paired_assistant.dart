@@ -123,7 +123,6 @@ class PairedAssistantRouter {
     'photo-invalid',
     'photo-unsupported',
     'real-device-in-use',
-    'call-active',
     'delivery-unknown',
     'request',
     'action-changed',
