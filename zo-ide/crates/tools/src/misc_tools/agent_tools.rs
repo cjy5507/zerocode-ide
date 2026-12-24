@@ -27,7 +27,7 @@ pub(crate) use self::fork::{is_fork_type, pending_tool_uses};
 use core_types::helper_run::HelperRun;
 use self::agent_runtime::allowed_tools_for_resolved;
 #[cfg(test)]
-use self::agent_runtime::{inherited_lsp, subagent_hook_context};
+use self::agent_runtime::subagent_hook_context;
 use self::completion::{notify_agent_completion, reset_agent_completion};
 use self::custom::{load_custom_agent, CustomAgent};
 pub use self::labels::agent_store_dir;
@@ -115,8 +115,7 @@ use serde::{Deserialize, Serialize};
 use api::resolve_model_alias;
 use super::{epoch_seconds_now, mvp_tool_specs, ToolError};
 use runtime::{
-    lsp_client::LspRegistry, ContentBlock, LaneEvent, LaneEventBlocker, PermissionMode,
-    PermissionPolicy, RuntimeHookConfig,
+    ContentBlock, LaneEvent, LaneEventBlocker, PermissionMode, PermissionPolicy, RuntimeHookConfig,
 };
 
 pub(crate) use self::agent_runtime::SubagentToolExecutor;
@@ -1139,11 +1138,10 @@ pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<Strin
 pub(crate) fn execute_agent_with_parent_model_and_hooks(
     input: AgentInput,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
 ) -> Result<AgentOutput, ToolError> {
     if takes_the_ledger(&input) {
-        return ledger::execute(input, parent_model, parent_lsp, hook_config);
+        return ledger::execute(input, parent_model, hook_config);
     }
     if input.launch.agent.as_deref().is_some_and(|agent| agent != "zo")
         || input.launch.effort.is_some() || input.launch.worktree.is_some() {
@@ -1155,7 +1153,6 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
                 input,
                 panes::spawn_pane_job,
                 parent_model,
-                parent_lsp,
                 hook_config,
             )
         }
@@ -1164,7 +1161,6 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
                 input,
                 spawn_agent_job,
                 parent_model,
-                parent_lsp,
                 hook_config,
             )
         }
@@ -1182,12 +1178,10 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
 pub(crate) fn execute_agent_blocking(
     input: AgentInput,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
     turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<(AgentOutput, Option<AgentCompletion>), ToolError> {
-    let manifest =
-        execute_agent_with_parent_model_and_hooks(input, parent_model, parent_lsp, hook_config)?;
+    let manifest = execute_agent_with_parent_model_and_hooks(input, parent_model, hook_config)?;
     let completion = wait_for_blocking_agent(
         &manifest.agent_id,
         super::SPAWN_MULTI_AGENT_WAIT_TIMEOUT,
@@ -1225,14 +1219,13 @@ pub(crate) fn execute_agent_with_spawn<F>(
 where
     F: FnOnce(AgentJob) -> Result<(), ToolError> + Send,
 {
-    execute_agent_with_spawn_and_parent_model(input, spawn_fn, None, None)
+    execute_agent_with_spawn_and_parent_model(input, spawn_fn, None)
 }
 
 pub(crate) fn execute_agent_with_spawn_and_parent_model<F>(
     input: AgentInput,
     spawn_fn: F,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
 ) -> Result<AgentOutput, ToolError>
 where
     F: FnOnce(AgentJob) -> Result<(), ToolError> + Send,
@@ -1241,7 +1234,6 @@ where
         input,
         spawn_fn,
         parent_model,
-        parent_lsp,
         None,
     )
 }
@@ -1324,7 +1316,6 @@ pub(crate) fn execute_agent_with_spawn_and_parent_model_and_hooks<F>(
     mut input: AgentInput,
     spawn_fn: F,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
 ) -> Result<AgentOutput, ToolError>
 where
@@ -1717,10 +1708,6 @@ where
             custom_agent.as_ref().and_then(|agent| agent.permission_mode),
         ),
         cwd: input.cwd,
-        // Shared into the sub-agent's context only when it runs in the parent
-        // cwd (see [`build_agent_runtime`]); cloned here so it crosses into the
-        // spawned job. An empty registry is harmless downstream.
-        lsp: parent_lsp.cloned(),
         schema: input.schema,
         workflow_member: input.workflow_member,
         one_shot: input.one_shot,
@@ -1882,12 +1869,10 @@ pub(crate) struct Resumed {
     pub(crate) harness: ResumedHarness,
 }
 
-#[allow(clippy::too_many_arguments)] // the resuming host's handles ride beside the registry, as in `resume_agent_with_spawn`
 pub(crate) fn resume_agent_with_message(
     registry: Option<std::sync::Arc<AgentRegistry>>,
     manifest: &AgentOutput,
     message: &str,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<PermissionMode>,
@@ -1905,7 +1890,6 @@ pub(crate) fn resume_agent_with_message(
             registry,
             manifest,
             message,
-            parent_lsp,
             hook_config,
             mcp_passthrough,
             parent_permission_mode,
@@ -1916,7 +1900,6 @@ pub(crate) fn resume_agent_with_message(
             registry,
             manifest,
             message,
-            parent_lsp,
             hook_config,
             mcp_passthrough,
             parent_permission_mode,
@@ -1931,7 +1914,6 @@ fn resume_agent_with_spawn<F>(
     registry: Option<std::sync::Arc<AgentRegistry>>,
     manifest: &AgentOutput,
     message: &str,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<PermissionMode>,
@@ -2077,7 +2059,6 @@ where
         permission_rules,
         permission_mode,
         cwd: snapshot.cwd,
-        lsp: parent_lsp.cloned(),
         schema: snapshot.schema,
         workflow_member: false,
         one_shot: false,
@@ -3260,52 +3241,6 @@ mod subagent_image_tests {
 }
 
 #[cfg(test)]
-mod subagent_lsp_tests {
-    use super::{inherited_lsp, LspRegistry};
-    use runtime::lsp_client::LspServerStatus;
-    use std::collections::BTreeSet;
-    use std::path::Path;
-
-    #[test]
-    fn with_lsp_shares_the_live_parent_registry() {
-        // The wiring is only valuable if the sub-agent sees the SAME live servers
-        // as the parent, so the edit/write enrich path can surface their
-        // diagnostics. Prove it shares the Arc, not a snapshot: a server
-        // registered AFTER the share is visible through the executor's context.
-        let registry = LspRegistry::new();
-        let exec = crate::tests::subagent_executor_outside_cwd_windows(BTreeSet::new()).with_lsp(registry.clone());
-        assert!(exec.context.lsp.is_empty(), "starts empty");
-
-        registry.register("rust", LspServerStatus::Connected, None, vec![]);
-        assert!(
-            !exec.context.lsp.is_empty(),
-            "sub-agent observes a server registered on the shared parent registry"
-        );
-    }
-
-    #[test]
-    fn a_fresh_subagent_has_no_lsp() {
-        // Without `with_lsp` (the isolated / no-parent path) the context LSP is
-        // empty, so the enrich gate (`!ctx.lsp.is_empty()`) is correctly skipped.
-        let exec = crate::tests::subagent_executor_outside_cwd_windows(BTreeSet::new());
-        assert!(exec.context.lsp.is_empty());
-    }
-
-    #[test]
-    fn inherited_lsp_is_shared_only_for_a_non_isolated_agent() {
-        let registry = LspRegistry::new();
-        // Non-isolated (cwd None): inherits the parent registry.
-        assert!(inherited_lsp(None, Some(registry.clone())).is_some());
-        // Isolated (cwd Some): must NOT inherit — the parent's servers are rooted
-        // in the parent tree and LSP URIs resolve against the process cwd, so an
-        // isolated worktree agent would sync/read the wrong tree.
-        assert!(inherited_lsp(Some(Path::new("/wt")), Some(registry)).is_none());
-        // No parent registry: nothing to share, isolated or not.
-        assert!(inherited_lsp(None, None).is_none());
-    }
-}
-
-#[cfg(test)]
 mod subagent_instrument_tests {
     use runtime::ToolExecutor;
     use std::collections::BTreeSet;
@@ -3753,7 +3688,6 @@ mod agent_manifest_tests {
             None,
             None,
             None,
-            None,
             false,
             |_job: AgentJob| -> Result<(), ToolError> { unreachable!("must not spawn") },
         )
@@ -3783,7 +3717,6 @@ mod agent_manifest_tests {
             None,
             &manifest,
             "now check the token refresh path too",
-            None,
             None,
             None,
             None,
@@ -3856,7 +3789,6 @@ mod agent_manifest_tests {
             None,
             &manifest,
             "continue from the preserved context",
-            None,
             None,
             None,
             None,

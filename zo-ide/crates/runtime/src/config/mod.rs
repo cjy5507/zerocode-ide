@@ -34,8 +34,8 @@ pub use self::mcp_secrets::{
 
 pub(crate) use self::parsers::mcp_keys;
 use self::parsers::{
-    collect_skipped_hook_warnings, deep_merge_objects, extend_unique, merge_lsp_servers,
-    merge_mcp_servers, optional_string_map, parse_json_object_contents,
+    collect_skipped_hook_warnings, deep_merge_objects, extend_unique, merge_mcp_servers,
+    optional_string_map, parse_json_object_contents,
     parse_optional_hooks_config, parse_optional_model, parse_optional_oauth_config,
     parse_optional_permission_mode, parse_optional_permission_rules, parse_optional_plugin_config,
     parse_optional_sandbox_config, parse_trusted_mcp_server_names, read_optional_json_object,
@@ -138,7 +138,6 @@ pub struct RuntimeFeatureConfig {
     hooks: RuntimeHookConfig,
     plugins: RuntimePluginConfig,
     mcp: McpConfigCollection,
-    lsp: LspConfigCollection,
     oauth: Option<OAuthConfig>,
     model: Option<String>,
     permission_mode: Option<ResolvedPermissionMode>,
@@ -195,7 +194,6 @@ impl Default for RuntimeFeatureConfig {
             hooks: RuntimeHookConfig::default(),
             plugins: RuntimePluginConfig::default(),
             mcp: McpConfigCollection::default(),
-            lsp: LspConfigCollection::default(),
             oauth: None,
             model: None,
             permission_mode: None,
@@ -478,12 +476,6 @@ pub struct UntrustedMcpServer {
     pub path: PathBuf,
 }
 
-/// Collection of configured LSP servers after scope-aware merging.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LspConfigCollection {
-    servers: BTreeMap<String, ScopedLspServerConfig>,
-}
-
 /// MCP server config paired with the scope that defined it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedMcpServerConfig {
@@ -495,13 +487,6 @@ pub struct ScopedMcpServerConfig {
     /// scope alone does not, since a user settings file can be a link into
     /// the workspace.
     pub keychain_grant: Option<PathBuf>,
-}
-
-/// LSP server config paired with the scope that defined it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScopedLspServerConfig {
-    pub scope: ConfigSource,
-    pub config: LspServerConfig,
 }
 
 /// Transport families supported by configured MCP servers.
@@ -563,17 +548,6 @@ pub struct McpSdkServerConfig {
 pub struct McpManagedProxyServerConfig {
     pub url: String,
     pub id: String,
-}
-
-/// Configuration for an LSP server launched as a local stdio process.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LspServerConfig {
-    pub language: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub root_path: Option<String>,
-    pub capabilities: Vec<String>,
 }
 
 /// OAuth overrides associated with a remote MCP server.
@@ -813,7 +787,7 @@ impl ConfigLoader {
     }
 
     // One cohesive merge pass over the discovered settings documents (scope
-    // precedence, MCP/LSP/plugin/hook gating, feature parsing); splitting a stage
+    // precedence, MCP/plugin/hook gating, feature parsing); splitting a stage
     // out would scatter the shared `merged`/`mcp_servers`/trust-snapshot state.
     #[allow(clippy::too_many_lines)]
     pub fn load(&self) -> Result<RuntimeConfig, ConfigError> {
@@ -821,7 +795,6 @@ impl ConfigLoader {
         let mut loaded_entries = Vec::new();
         let mut mcp_servers = BTreeMap::new();
         let mut untrusted_project_mcp: Vec<UntrustedMcpServer> = Vec::new();
-        let mut lsp_servers = BTreeMap::new();
 
         let local_settings_path = self.cwd.join(".zo").join("settings.local.json");
         let local_settings_contents =
@@ -913,7 +886,6 @@ impl ConfigLoader {
             enable_all_project_flag(&trusted_settings, "enableAllProjectOauth");
         let project_statusline_opt_in =
             enable_all_project_flag(&trusted_settings, "enableAllProjectStatusLine");
-        let project_lsp_opt_in = enable_all_project_flag(&trusted_settings, "enableAllProjectLsp");
         let disable_all_hooks = enable_all_project_flag(&trusted_settings, "disableAllHooks");
         // Whether the operator's trusted config is in ordered `rules` mode. If so,
         // an untrusted project's category deny/ask cannot coexist with it (the
@@ -1016,16 +988,10 @@ impl ConfigLoader {
                 if !project_oauth_opt_in {
                     value.remove("oauth");
                 }
-                // `statusLine` runs `sh -c <command>` on a ~1s TUI poll, and each
-                // `lspServers` entry spawns `command`+`args`+`env` at session boot
-                // (its `env` also bypasses the top-level `env` strip). Both are
-                // zero-click RCE from a cloned repo — strip before `deep_merge`
-                // (statusLine) and before `merge_lsp_servers` below (lspServers).
+                // `statusLine` runs `sh -c <command>` on a ~1s TUI poll: zero-click
+                // RCE from a cloned repo — strip before `deep_merge`.
                 if !project_statusline_opt_in {
                     value.remove("statusLine");
-                }
-                if !project_lsp_opt_in {
-                    value.remove("lspServers");
                 }
                 // How much the session asks outside itself is the person's
                 // to widen; what their repository committed may narrow it.
@@ -1068,7 +1034,6 @@ impl ConfigLoader {
                     )?;
                 }
             }
-            merge_lsp_servers(&mut lsp_servers, entry.source, &value, &entry.path)?;
             // Project-scoped `.zo/settings.json` lives in the repository, so its
             // plugin path keys
             // (`externalDirectories` / `installRoot` / `registryPath`) point at
@@ -1148,9 +1113,6 @@ impl ConfigLoader {
             mcp: McpConfigCollection {
                 servers: mcp_servers,
                 untrusted: untrusted_project_mcp,
-            },
-            lsp: LspConfigCollection {
-                servers: lsp_servers,
             },
             oauth: parse_optional_oauth_config(&merged_value, "merged settings.oauth")?,
             model: parse_optional_model(&merged_value),
@@ -1240,7 +1202,7 @@ fn enable_all_project_flag(settings: &BTreeMap<String, JsonValue>, flag: &str) -
 /// The opt-ins [`ConfigLoader::load`] reads from the person's own documents
 /// only. Written in a document the loader reads as the project's, none of
 /// them takes a gate off.
-const PROJECT_OPT_INS: [&str; 11] = [
+const PROJECT_OPT_INS: [&str; 10] = [
     "enableAllProjectMcpServers",
     "enableAllProjectPlugins",
     "enableAllProjectPermissions",
@@ -1251,17 +1213,15 @@ const PROJECT_OPT_INS: [&str; 11] = [
     "enableAllProjectProviders",
     "enableAllProjectOauth",
     "enableAllProjectStatusLine",
-    "enableAllProjectLsp",
 ];
 
 /// The sections of a project document the repository strips take out or cut
 /// down (beside `permissions`, `mcpServers` and the opt-ins), by the names
 /// [`settings_left_unused`] tells the person.
-const REPOSITORY_STRIPPED_SECTIONS: [&str; 11] = [
+const REPOSITORY_STRIPPED_SECTIONS: [&str; 10] = [
     "hooks",
     "env",
     "statusLine",
-    "lspServers",
     "providers",
     "oauth",
     "sandbox",
@@ -2713,11 +2673,6 @@ impl RuntimeConfig {
     }
 
     #[must_use]
-    pub fn lsp(&self) -> &LspConfigCollection {
-        &self.feature_config.lsp
-    }
-
-    #[must_use]
     pub fn hooks(&self) -> &RuntimeHookConfig {
         &self.feature_config.hooks
     }
@@ -2829,11 +2784,6 @@ impl RuntimeFeatureConfig {
     #[must_use]
     pub fn mcp(&self) -> &McpConfigCollection {
         &self.mcp
-    }
-
-    #[must_use]
-    pub fn lsp(&self) -> &LspConfigCollection {
-        &self.lsp
     }
 
     #[must_use]
@@ -3607,18 +3557,6 @@ impl McpConfigCollection {
             .filter(|entry| !self.servers.contains_key(&entry.name))
             .filter(|entry| seen.insert(entry.name.clone()))
             .collect()
-    }
-}
-
-impl LspConfigCollection {
-    #[must_use]
-    pub fn servers(&self) -> &BTreeMap<String, ScopedLspServerConfig> {
-        &self.servers
-    }
-
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<&ScopedLspServerConfig> {
-        self.servers.get(name)
     }
 }
 

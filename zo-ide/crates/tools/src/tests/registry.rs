@@ -654,39 +654,6 @@ fn normalize_shell_command_collapses_whitespace_before_lowercasing() {
 }
 
 #[test]
-fn builtin_registry_hides_lsp_from_public_surface_without_registered_servers() {
-    let registry = crate::tests::builtin_registry_outside_cwd_windows();
-
-    let definitions = registry.definitions(None);
-    assert!(!definitions
-        .iter()
-        .any(|definition| definition.name == "LSP"));
-
-    let search = registry.search("lsp", 5, None, None);
-    assert!(!search.matches.iter().any(|entry| entry == "LSP"));
-}
-
-#[test]
-fn builtin_registry_exposes_lsp_when_server_is_registered() {
-    let context = crate::tests::tool_context_outside_cwd_windows();
-    context.lsp.register(
-        "rust",
-        runtime::lsp_client::LspServerStatus::Connected,
-        None,
-        vec!["hover".into()],
-    );
-    let registry = crate::tests::builtin_registry_outside_cwd_windows().with_context(context);
-
-    let definitions = registry.definitions(None);
-    assert!(definitions
-        .iter()
-        .any(|definition| definition.name == "LSP"));
-
-    let search = registry.search("lsp", 5, None, None);
-    assert!(search.matches.iter().any(|entry| entry == "LSP"));
-}
-
-#[test]
 fn pending_tools_preserve_multiple_streaming_tool_calls_by_index() {
     let mut events = Vec::new();
     let mut pending_tools = BTreeMap::new();

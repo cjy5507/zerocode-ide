@@ -351,7 +351,6 @@ fn receipt_honours(receipt: &Value, agent: &str, model: Option<&str>, effort: Op
 pub(crate) fn execute(
     input: AgentInput,
     parent: Option<&str>,
-    lsp: Option<&runtime::lsp_client::LspRegistry>,
     hooks: Option<&runtime::RuntimeHookConfig>,
 ) -> Result<AgentOutput, ToolError> {
     if super::is_fork_type(input.subagent_type.as_deref()) {
@@ -365,14 +364,13 @@ pub(crate) fn execute(
     }
     let door = availability::current().map_err(|why| error(format!("ledger launch unavailable: {why}")))?;
     let client = Client { program: door.program, run: None };
-    execute_with_client(input, client, parent, lsp, hooks)
+    execute_with_client(input, client, parent, hooks)
 }
 
 fn execute_with_client(
     mut input: AgentInput,
     client: Client,
     parent: Option<&str>,
-    lsp: Option<&runtime::lsp_client::LspRegistry>,
     hooks: Option<&runtime::RuntimeHookConfig>,
 ) -> Result<AgentOutput, ToolError> {
     input.launch.selected = true;
@@ -400,7 +398,6 @@ fn execute_with_client(
             spawn_with_worktree_policy(&client, &launch, model, job, worktree_explicit)
         },
         parent,
-        lsp,
         hooks,
     )
 }

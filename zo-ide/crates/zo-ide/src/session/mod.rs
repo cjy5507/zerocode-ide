@@ -12,7 +12,6 @@ mod scheduled_workflow;
 #[cfg(test)]
 mod automatic_work_tests;
 pub(crate) mod file_search;
-mod lsp_runtime;
 mod mcp_runtime;
 #[doc(hidden)]
 pub mod process_lifecycle;
@@ -39,7 +38,6 @@ use std::path::PathBuf;
 
 pub(crate) use built_runtime::{BuiltRuntime, RuntimePluginState};
 pub(crate) use agent_completion_pump::{AgentCompletionPump, AgentFollowup};
-pub(crate) use lsp_runtime::{build_runtime_lsp_state, RuntimeLspState};
 pub(crate) use mcp_runtime::{build_runtime_mcp_state, PendingMcpImages, RuntimeMcpState};
 pub(crate) use request_types::{ListMcpResourcesRequest, ReadMcpResourceRequest, ToolSearchRequest};
 pub(crate) use runtime_builder::build_runtime_plugin_state_with_loader;

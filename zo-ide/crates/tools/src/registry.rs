@@ -28,7 +28,7 @@ use crate::dispatch::{
 };
 use crate::error::ToolError;
 use crate::{
-    bash_tools, codegraph_tools, cron_tools, file_tools, mcp_tools, misc_tools, plan_mode_v2, task_tools,
+    bash_tools, codegraph_tools, cron_tools, file_tools, misc_tools, plan_mode_v2, task_tools,
     web_tools, workflow_tools, worktree_tools,
 };
 
@@ -238,12 +238,11 @@ type ToolSpecFactory = fn() -> Vec<ToolSpec>;
 
 /// Builtin tool families advertised on the wire for every request — the core
 /// set that covers ordinary coding work (read/edit/run/search, delegation,
-/// planning, task tracking, web, MCP).
+/// planning, task tracking).
 const CORE_TOOL_SPEC_FACTORIES: &[ToolSpecFactory] = &[
     bash_tools::tool_specs,
     file_tools::tool_specs,
     task_tools::tool_specs,
-    mcp_tools::tool_specs,
     misc_tools::tool_specs,
     plan_mode_v2::tool_specs,
 ];
@@ -1249,7 +1248,6 @@ impl GlobalToolRegistry {
     pub fn toggleable_tools(&self) -> Vec<ToggleableTool> {
         let builtin = mvp_tool_specs()
             .iter()
-            .filter(|spec| spec.name != "LSP" || !self.context.lsp.is_empty())
             .filter(|spec| !is_agent_only_tool(spec.name))
             .map(|spec| ToggleableTool {
                 name: spec.name.to_string(),
@@ -1603,7 +1601,6 @@ impl GlobalToolRegistry {
             .is_some_and(|model| crate::image_tools::supports_model(&model));
         mvp_tool_specs()
             .iter()
-            .filter(|spec| spec.name != "LSP" || !self.context.lsp.is_empty())
             .filter(|spec| spec.name != "imagegen" || imagegen_available)
             .filter(|spec| !is_agent_only_tool(spec.name))
             .filter(|spec| !self.is_tool_disabled(spec.name))
@@ -1934,8 +1931,8 @@ mod tests {
         }
 
         // The lean coding core stays advertised regardless. This is the full
-        // intended wire set (plus LSP when a server is registered) — if it
-        // grows, that is a deliberate prefix-cost decision, not drift.
+        // intended wire set — if it grows, that is a deliberate prefix-cost
+        // decision, not drift.
         // Under the names a model is shown (`core_types::tool_names`);
         // `MultiEdit`, which neither measured CLI offers, is deferred above.
         for tool in CoreTool::ALL.into_iter().filter(|tool| *tool != CoreTool::MultiEdit) {
@@ -1977,8 +1974,7 @@ mod tests {
         ] {
             assert!(wire.contains(core), "{core} must stay on the wire");
         }
-        // r49 closes the default wire at twelve schemas. Dynamic LSP schemas
-        // are registered separately; this builtin registry has none.
+        // r49 closes the default wire at twelve schemas.
         assert!(
             wire.len() <= 12,
             "wire advertisement crept past the lean core ({} tools): {wire:?}",
@@ -2005,7 +2001,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = wire(&registry);
-        for query in ["select:Workflow", "select:REPL,LSP", "worktree", "cron schedule"] {
+        for query in ["select:Workflow", "select:REPL", "worktree", "cron schedule"] {
             let found = registry.search(query, 10, None, None);
             assert!(
                 !found.schemas.is_empty(),
@@ -2244,6 +2240,7 @@ mod tests {
         for name in [
             "Audit",
             "CronRunDue",
+            "LSP",
             "MCPTool",
             "TaskCreate",
             "TaskGet",

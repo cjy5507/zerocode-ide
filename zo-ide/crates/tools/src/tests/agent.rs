@@ -862,7 +862,6 @@ fn agent_hook_config_threads_into_job() {
             Ok(())
         },
         None,
-        None,
         Some(&hook_config),
     )
     .expect("Agent should succeed");
@@ -935,7 +934,6 @@ fn agent_manifest_records_requested_and_resolved_model_separately() {
             Ok(())
         },
         Some("gpt"),
-        None,
         None,
     )
     .expect("Agent should succeed");
@@ -1693,7 +1691,6 @@ fn a_fork_without_a_published_parent_is_refused_and_leaves_no_child_behind() {
         |_job| panic!("a fork without a parent must not spawn"),
         Some("claude-fable-5-1"),
         None,
-        None,
     )
     .expect_err("fork without a source");
     std::env::remove_var("ZO_AGENT_STORE");
@@ -1744,7 +1741,6 @@ fn a_fork_job_resumes_a_copy_of_the_parent_transcript_under_the_parents_prompt_a
             Ok(())
         },
         Some("claude-fable-5-1"),
-        None,
         None,
     )
     .expect("a fork spawns");

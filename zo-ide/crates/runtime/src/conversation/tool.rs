@@ -315,7 +315,6 @@ pub(super) fn is_concurrency_safe(tool_name: &str) -> bool {
             // `ReadMcpResourceTool` can stage out-of-band images through the
             // shared pending-image sink, so it must stay on the ordered path
             // where image drains are attributed to the just-finished tool.
-            | "LSP"
     )
 }
 

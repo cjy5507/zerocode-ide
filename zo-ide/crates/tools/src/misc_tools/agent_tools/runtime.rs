@@ -1,9 +1,8 @@
 use std::collections::BTreeSet;
 
 use runtime::{
-    lsp_client::LspRegistry, permission_enforcer::PermissionEnforcer, ConversationRuntime,
-    PermissionMode, PermissionPolicy, RuntimeFeatureConfig, Session, ToolError as RuntimeToolError,
-    ToolExecutor,
+    permission_enforcer::PermissionEnforcer, ConversationRuntime, PermissionMode, PermissionPolicy,
+    RuntimeFeatureConfig, Session, ToolError as RuntimeToolError, ToolExecutor,
 };
 use serde_json::json;
 
@@ -146,14 +145,6 @@ impl SubagentToolExecutor {
     /// [`ToolContext::with_worktree_confinement`].
     pub(crate) fn with_worktree_confinement(mut self, cwd: std::path::PathBuf) -> Self {
         self.context = self.context.with_worktree_confinement(cwd);
-        self
-    }
-
-    /// Share the parent session's LSP registry into this executor's context, so
-    /// the edit/write diagnostics enrichment surfaces diagnostics to the
-    /// sub-agent. Mirrors [`Self::with_cwd`]; see [`ToolContext::with_lsp`].
-    pub(crate) fn with_lsp(mut self, lsp: LspRegistry) -> Self {
-        self.context = self.context.with_lsp(lsp);
         self
     }
 
@@ -349,13 +340,6 @@ fn build_subagent_tool_executor(
     // executor keeps the process-cwd default (a non-isolated agent).
     if let Some(cwd) = job.cwd.clone() {
         tool_executor = tool_executor.with_worktree_confinement(cwd);
-    }
-    // Share the parent session's LSP servers so the existing edit/write
-    // diagnostics enrichment surfaces diagnostics to e.g. a debugger sub-agent -
-    // but only for a non-isolated agent (see `inherited_lsp` for why isolation
-    // must skip it).
-    if let Some(lsp) = inherited_lsp(job.cwd.as_deref(), job.lsp.clone()) {
-        tool_executor = tool_executor.with_lsp(lsp);
     }
     tool_executor
 }
@@ -561,27 +545,6 @@ fn agent_session(job: &AgentJob) -> Result<Session, String> {
         });
     }
     Ok(Session::new().with_secure_persistence_path(path.clone()))
-}
-
-/// The LSP registry a sub-agent should inherit from its parent: shared only
-/// when the agent runs in the parent cwd (`cwd` is `None`).
-///
-/// A worktree-isolated agent (`cwd` is `Some`) gets `None`: LSP file URIs are
-/// formed against the process cwd (`LspStdioTransport::path_to_uri` /
-/// `uri_to_path` use `std::env::current_dir`), while isolation scopes a sub-agent
-/// only via `ctx.cwd` and never calls `set_current_dir`. So the parent's servers,
-/// rooted in the parent tree, would sync/read the wrong tree for an isolated
-/// agent. Keying on `cwd` (not on the isolation request) is also right for the
-/// workflow worktree fallback, which degrades to `cwd: None` and then genuinely
-/// runs in the parent tree.
-pub(super) fn inherited_lsp(
-    cwd: Option<&std::path::Path>,
-    parent_lsp: Option<LspRegistry>,
-) -> Option<LspRegistry> {
-    if cwd.is_some() {
-        return None;
-    }
-    parent_lsp
 }
 
 /// Tool allowlist for a resolved harness. A file-based custom agent uses its
@@ -920,7 +883,6 @@ mod tests {
             permission_rules: None,
             permission_mode: None,
             cwd: None,
-            lsp: None,
             schema: None,
             workflow_member: false,
             one_shot: false,

@@ -5,7 +5,6 @@
 //! `super`. The wrappers in turn call the concrete `execute_*`
 //! implementation and pretty-print the result.
 
-use runtime::lsp_client::LspRegistry;
 use runtime::permission_enforcer::PermissionEnforcer;
 use serde_json::{json, Value};
 
@@ -34,15 +33,6 @@ use super::{
     StructuredOutputInput, ToolContext, ToolError,
     ToolSearchInput, MAIN_CONVERSATION_TARGET,
 };
-
-/// The parent session's LSP registry to share with a spawned sub-agent, or
-/// `None` when no server is running. Returning `None` for an empty registry
-/// keeps the headless / no-LSP case a clean no-op: no empty-registry `Arc` is
-/// cloned across the spawn boundary, and the sub-agent's enrich gate
-/// (`!ctx.lsp.is_empty()`) stays skipped exactly as today.
-fn parent_lsp(ctx: &ToolContext) -> Option<&LspRegistry> {
-    (!ctx.lsp.is_empty()).then_some(&ctx.lsp)
-}
 
 /// Owning `tool_use` id the runtime dispatcher smuggles into Spawn-family
 /// execution input (`spawn_tool_execution_input` in `runtime::conversation`),
@@ -448,7 +438,6 @@ pub(crate) fn dispatch(
                     run_agent(
                         inp,
                         parent.as_deref(),
-                        parent_lsp(ctx),
                         Some(ctx.hook_config()),
                         ctx.turn_stop().as_ref(),
                     )
@@ -537,7 +526,6 @@ pub(crate) fn dispatch(
                     run_spawn_multi_agent(
                         &inp,
                         parent.as_deref(),
-                        parent_lsp(ctx),
                         Some(ctx.hook_config()),
                     )
                 })
@@ -612,7 +600,6 @@ pub(crate) fn dispatch(
                 ctx.registry_handle(),
                 &inp,
                 caller,
-                parent_lsp(ctx),
                 Some(ctx.hook_config()),
                 ctx.mcp_passthrough(),
                 active_parent_mode(ctx, enforcer),
@@ -1233,7 +1220,6 @@ mod tests {
             },
             parent.as_deref(),
             None,
-            None,
         )
         .expect("helper-routed spawn succeeds");
 
@@ -1327,7 +1313,6 @@ mod tests {
             |_job| Ok(()),
             ctx_unset.spawn_parent_model().as_deref(),
             None,
-            None,
         )
         .expect("unset spawn succeeds");
         assert_eq!(manifest_unset.model.as_deref(), expected_model);
@@ -1359,7 +1344,6 @@ mod tests {
             low_inp,
             |_job| Ok(()),
             ctx_low.spawn_parent_model().as_deref(),
-            None,
             None,
         )
         .expect("low-effort spawn succeeds");
@@ -1516,7 +1500,6 @@ mod tests {
                 Ok(())
             },
             Some("claude-opus-4-8"),
-            None,
             None,
         )
         .expect("custom profile-only spawn succeeds");

@@ -334,7 +334,6 @@ pub(crate) fn build_runtime_with_plugin_state(
         tool_guard_seat,
         skill_suggestion_seat,
         mcp_state,
-        lsp_state,
     } = runtime_plugin_state;
     // A pane child's parent-session MCP tools (t-2513 §2.1): advertised as
     // this session's runtime tools, and answered by the parent over its
@@ -454,7 +453,6 @@ pub(crate) fn build_runtime_with_plugin_state(
         runtime,
         plugin_registry,
         mcp_state,
-        lsp_state,
     );
     if config_load == RuntimeConfigLoad::ReadOnly {
         built.plugins_active = false;

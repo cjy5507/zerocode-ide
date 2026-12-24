@@ -6,7 +6,7 @@
 //! execute_tool / GlobalToolRegistry::execute
 //!     └── execute_tool_with_context
 //!             ├── dispatch_tool_inner           (per-family fan-out)
-//!             ├── maybe_enrich_file_tool_result (auto-format + LSP diagnostics)
+//!             ├── maybe_enrich_file_tool_result (auto-format)
 //!             └── runtime::truncate_tool_output (per-tool size cap)
 //! ```
 //!
@@ -33,7 +33,7 @@ use crate::aliases::canonical_tool_name;
 use crate::context::{disabled_tool_error, ToolContext};
 use crate::error::ToolError;
 use crate::{
-    artifact_tools, bash_tools, codegraph_tools, computer_tools, cron_tools, file_tools, image_tools, mcp_tools, misc_tools,
+    artifact_tools, bash_tools, codegraph_tools, computer_tools, cron_tools, file_tools, image_tools, misc_tools,
     plan_mode_v2, task_tools, web_tools, workflow_tools, worktree_tools,
 };
 
@@ -52,7 +52,6 @@ const BUILTIN_DISPATCHERS: &[BuiltinDispatcher] = &[
     web_tools::dispatch,
     task_tools::dispatch,
     cron_tools::dispatch,
-    mcp_tools::dispatch,
     misc_tools::dispatch,
     dispatch_worktree_family,
     dispatch_plan_mode_v2_family,
@@ -605,7 +604,7 @@ fn patched_file_paths(raw_output: &str) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// Auto-format and collect LSP diagnostics for one file a tool just wrote.
+/// Auto-format one file a tool just wrote.
 fn enrich_written_file(
     ctx: &ToolContext,
     path: &str,
@@ -618,8 +617,7 @@ fn enrich_written_file(
     // bytes out from under `ToolContext::revert_probes`, which strips the exact
     // inserted snippet — leaving the marker stranded in the diff. Probes are
     // reverted at run end, so formatting resumes after the debug window. Only the
-    // debugger sub-agent can stage probes, so the main session is unaffected. LSP
-    // diagnostics below only READ the file, so they still run.
+    // debugger sub-agent can stage probes, so the main session is unaffected.
     let target = Path::new(path);
     if !file_has_staged_probe(ctx) && auto_format::formatter_for_path(target).is_some() {
         let written = std::fs::read(target);
@@ -672,37 +670,9 @@ fn enrich_written_file(
             file_tools::record_file_observation(&ctx.file_reads, path);
         }
     }
-
-    if !ctx.lsp.is_empty() {
-        let diagnostics = std::fs::read_to_string(path).map_or_else(
-            |_| ctx.lsp.get_diagnostics(path),
-            |text| {
-                ctx.lsp
-                    .sync_and_collect_diagnostics(path, &text, Duration::from_millis(500))
-            },
-        );
-        if !diagnostics.is_empty() {
-            let diag_lines: Vec<String> = diagnostics
-                .iter()
-                .take(10)
-                .map(|d| {
-                    format!(
-                        "  {}:{}: [{}] {}",
-                        d.line, d.character, d.severity, d.message
-                    )
-                })
-                .collect();
-            enrichment.notices.push(format!(
-                "--- LSP Diagnostics ({} issue{}) ---\n{}",
-                diagnostics.len(),
-                if diagnostics.len() == 1 { "" } else { "s" },
-                diag_lines.join("\n")
-            ));
-        }
-    }
 }
 
-/// Attach file enrichment (auto-format / LSP feedback) to a tool's `raw_output`
+/// Attach file enrichment (auto-format feedback) to a tool's `raw_output`
 /// without breaking JSON-shaped results.
 ///
 /// `write_file`/`edit_file` return a JSON object whose fields the TUI
@@ -712,7 +682,7 @@ fn enrich_written_file(
 /// string and drew a phantom `? · +0 -0` even though the edit succeeded. When
 /// the output is a JSON object we fold the feedback into a `toolFeedback`
 /// field — the output stays parseable for the renderer while the model still
-/// sees the formatter/diagnostic text. Non-object output (e.g. an error
+/// sees the formatter's text. Non-object output (e.g. an error
 /// already shaped as text) falls back to the readable text trailer.
 fn fold_enrichment_into_output(raw_output: String, enrichment: &FileEnrichment) -> String {
     if enrichment.notices.is_empty() {
@@ -1191,10 +1161,10 @@ mod auto_format_guard_tests {
     #[test]
     fn enrich_skips_autoformat_while_a_probe_is_staged() {
         // A staged probe must suppress in-place formatting so the probe's bytes
-        // survive for revert (rustfmt would reflow a column-0 marker line). With
-        // no LSP configured the enrich step then adds nothing and returns the raw
-        // output, leaving the file untouched — deterministic regardless of whether
-        // a formatter is installed.
+        // survive for revert (rustfmt would reflow a column-0 marker line). The
+        // enrich step then adds nothing and returns the raw output, leaving the
+        // file untouched — deterministic regardless of whether a formatter is
+        // installed.
         let path = unique_temp_path("fmt").with_extension("rs");
         let misformatted = "fn   f( ){let x=1;}\n"; // rustfmt would rewrite this
         std::fs::write(&path, misformatted).expect("write fixture");

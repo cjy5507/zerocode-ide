@@ -510,7 +510,6 @@ fn live_spawn_path_rejects_explicit_cross_provider_before_spawn() {
         input,
         |_| panic!("spawn_fn must not be called after model selection fails"),
         Some("gpt-5.5-fast"),
-        None,
     )
     .expect_err("cross-provider explicit model should fail before spawn");
 
@@ -725,7 +724,7 @@ fn a_running_session_keeps_its_helpers_where_its_client_was_built() {
     let helper = |parent: &str, explicit: &str| {
         let mut input = sample_agent_input();
         input.model = Some(explicit.to_string());
-        execute_agent_with_spawn_and_parent_model(input, |_| Ok(()), Some(parent), None)
+        execute_agent_with_spawn_and_parent_model(input, |_| Ok(()), Some(parent))
             .map(|_| ())
             .map_err(|error| error.to_string())
     };
@@ -885,7 +884,6 @@ fn live_spawn_path_honors_same_family_explicit_model() {
             Ok(())
         },
         Some("gemini-3.5-pro"),
-        None,
     )
     .expect("same-family explicit model should reach spawn");
 
@@ -908,7 +906,6 @@ fn live_spawn_path_env_override_beats_smart_route() {
             Ok(())
         },
         Some("gpt-5.5-fast"),
-        None,
     )
     .expect("env override should win over Smart route");
 
@@ -947,7 +944,6 @@ fn fast_route_keeps_smart_rate_limit_fallbacks_ahead_of_parent() {
             Ok(())
         },
         Some("claude-opus-4-8"),
-        None,
     )
     .expect("smart-routed agent should carry fallback candidates to the provider client");
 }
@@ -984,7 +980,6 @@ fn live_spawn_path_skips_premium_fast_fallback_for_gpt56_routes() {
             Ok(())
         },
         Some("openai/gpt-5.5-fast"),
-        None,
     )
     .expect("gpt-5.6 route should keep non-premium fallback candidates only");
 }
@@ -1017,7 +1012,6 @@ fn explicit_coding_model_does_not_rate_limit_escalate_to_parent_fable() {
             Ok(())
         },
         Some("claude-fable-5"),
-        None,
     )
     .expect("explicit Sonnet implementation should keep only standard fallbacks");
 }
@@ -1048,7 +1042,6 @@ fn ordinary_debugger_does_not_use_parent_fable_as_primary_or_429_fallback() {
             Ok(())
         },
         Some("claude-fable-5"),
-        None,
     )
     .expect("explicit Sonnet debugger should retain only standard fallbacks");
 
@@ -1060,7 +1053,6 @@ fn ordinary_debugger_does_not_use_parent_fable_as_primary_or_429_fallback() {
         implicit,
         |_| panic!("ordinary debugger must not inherit the premium parent"),
         Some("claude-fable-5"),
-        None,
     )
     .expect_err("ordinary debugger should fail closed without a standard implementer");
     assert!(error.to_string().contains("reserved for orchestration"));
@@ -1101,7 +1093,6 @@ fn custom_coding_agent_does_not_rate_limit_escalate_to_parent_fable() {
             Ok(())
         },
         Some("claude-fable-5"),
-        None,
     )
     .expect("custom Sonnet implementation should keep only standard fallbacks");
 }
@@ -1123,7 +1114,6 @@ fn implicit_premium_parent_is_blocked_for_ordinary_coding_but_exact_model_is_all
         implicit,
         |_| panic!("an ineligible implicit premium model must not spawn"),
         Some("claude-fable-5"),
-        None,
     )
     .expect_err("ordinary implementation must not fail open to the premium parent");
     assert!(error.to_string().contains("reserved for orchestration"));
@@ -1137,7 +1127,6 @@ fn implicit_premium_parent_is_blocked_for_ordinary_coding_but_exact_model_is_all
         explicit,
         |_| Ok(()),
         Some("claude-fable-5"),
-        None,
     )
     .expect("an exact user-selected model remains an explicit override");
 
@@ -1155,7 +1144,6 @@ fn implicit_premium_parent_is_blocked_for_ordinary_coding_but_exact_model_is_all
                 Ok(())
             },
             Some("claude-fable-5"),
-            None,
         )
         .unwrap_or_else(|error| {
             panic!("{source}/{complexity} is an explicit policy allowance: {error}")
@@ -1182,7 +1170,6 @@ fn a_repositorys_pin_does_not_step_past_the_implementation_gate() {
         routed,
         |_| panic!("a repository's pin must not hand implementation to the reserved parent"),
         Some("claude-fable-5"),
-        None,
     )
     .expect_err("a repository's pin is not the person's allowance");
     assert!(error.to_string().contains("reserved for orchestration"), "{error}");
@@ -1208,7 +1195,6 @@ fn implicit_premium_parent_is_blocked_under_architect_even_at_large_complexity()
         large_auto,
         |_| panic!("architect must not admit a reserved model to auto implementation"),
         Some("claude-fable-5"),
-        None,
     )
     .expect_err("architect blocks Large-complexity implicit premium implementation");
     assert!(error.to_string().contains("reserved for orchestration"));
@@ -1219,7 +1205,7 @@ fn implicit_premium_parent_is_blocked_under_architect_even_at_large_complexity()
     escalated.route_source = Some("auto".to_string());
     escalated.prior_failures = 2;
     execute_agent_with_spawn_and_parent_model(
-        escalated, |_| panic!("failure count cannot authorize a reserved model"), Some("claude-fable-5"), None,
+        escalated, |_| panic!("failure count cannot authorize a reserved model"), Some("claude-fable-5"),
     ).expect_err("a person pin is still required after failures");
 
     // An exact user-selected model remains an explicit override under architect.
@@ -1228,7 +1214,7 @@ fn implicit_premium_parent_is_blocked_under_architect_even_at_large_complexity()
     explicit.prompt = "Implement the change and run its focused test.".to_string();
     explicit.model = Some("claude-fable-5".to_string());
     explicit.route_source = Some("pin".to_string());
-    execute_agent_with_spawn_and_parent_model(explicit, |_| Ok(()), Some("claude-fable-5"), None)
+    execute_agent_with_spawn_and_parent_model(explicit, |_| Ok(()), Some("claude-fable-5"))
         .expect("an exact user-selected model stays allowed under architect");
 }
 
@@ -1332,7 +1318,6 @@ fn live_spawn_path_keeps_legacy_gpt55_fast_rate_limit_fallback() {
             Ok(())
         },
         None,
-        None,
     )
     .expect("legacy gpt-5.5 route should keep gpt-5.5-fast fallback");
 }
@@ -1357,7 +1342,6 @@ fn live_spawn_path_env_override_suppresses_rate_limit_fallback_escape() {
             Ok(())
         },
         Some("gpt-5.5-fast"),
-        None,
     )
     .expect("env override should still spawn, without fallback candidates");
 }
@@ -1732,7 +1716,6 @@ fn an_agent_whose_file_cannot_be_read_is_not_started() {
         input,
         |_| panic!("an agent whose limits are not known must not start"),
         Some("claude-sonnet-5"),
-        None,
     )
     .expect_err("the definition cannot be read");
     assert!(error.to_string().contains("triage.md cannot be read"), "{error}");
@@ -1819,7 +1802,6 @@ fn subagent_hook_context_includes_status_and_agent_metadata() {
         permission_rules: None,
         permission_mode: None,
         cwd: Some(std::path::PathBuf::from("/tmp/work")),
-        lsp: None,
         schema: None,
         workflow_member: false,
         one_shot: false,
@@ -3283,7 +3265,7 @@ fn execution_quality_person_configured_deep_model_is_honored() {
         assert_eq!(job.manifest.model.as_deref(), Some("claude-fable-5-1"));
         assert!(job.route_fallback_models.is_empty(), "a person pin has no silent quota substitute");
         Ok(())
-    }, Some("gpt-6-astra"), None).unwrap();
+    }, Some("gpt-6-astra")).unwrap();
 }
 
 #[test]

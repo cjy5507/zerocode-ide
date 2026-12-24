@@ -220,7 +220,7 @@ fn fake_ledger_launch_settles_the_existing_completion_channel_and_acks_afterward
         if kind == "timeout" { input.time_budget = Some(Duration::ZERO); }
         let launch = input.launch.clone();
         validate_catalog(&client, &launch, input.model.as_deref()).unwrap();
-        let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| { if kind == "cancelled" { job.cancel_signal.abort(); } spawn(&client, &launch, Some("exact-model".into()), job) }, None, None, None).unwrap();
+        let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| { if kind == "cancelled" { job.cancel_signal.abort(); } spawn(&client, &launch, Some("exact-model".into()), job) }, None, None).unwrap();
         let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
         assert_eq!(results.len(), 1, "{kind}");
         assert_eq!(results[0].status, expected, "{kind}: {results:?}");
@@ -260,7 +260,7 @@ fn a_ledger_task_carries_the_agent_role_not_a_second_session_prompt() {
     input.launch.selected = true;
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-role", &root.path().join("store")));
     let launch = input.launch.clone();
-    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None, None).unwrap();
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None).unwrap();
     let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
     assert_eq!(results.len(), 1);
     let until = Instant::now() + Duration::from_secs(5);
@@ -293,7 +293,7 @@ fn a_launch_hands_its_briefing_over_as_one_file_and_removes_it() {
     input.launch.selected = true;
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-text-file", &root.path().join("store")));
     let launch = input.launch.clone();
-    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None, None).unwrap();
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None).unwrap();
     let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
     assert_eq!(results.len(), 1, "{results:?}");
     let until = Instant::now() + Duration::from_secs(5);
@@ -342,7 +342,7 @@ fn reviewer_placement_on_the_first_worker_start_depends_on_an_explicit_role() {
         }
         let mut input: AgentInput = serde_json::from_value(fields).unwrap();
         input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-review", &root.path().join("store")));
-        let manifest = execute_with_client(input, client, None, None, None).unwrap();
+        let manifest = execute_with_client(input, client, None, None).unwrap();
         let expected_role = role.filter(|role| !role.trim().is_empty()).unwrap_or("code-reviewer");
         assert_eq!(manifest.subagent_type.as_deref(), Some(expected_role));
         let results = super::super::wait_for_agent_completions(
@@ -381,7 +381,7 @@ fn a_different_model_in_the_launch_receipt_stops_that_worker_without_fallback() 
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-fixture", &root.path().join("store")));
     let launch = input.launch.clone();
     let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
-        move |job| spawn(&client, &launch, Some("requested-model".into()), job), None, None, None)
+        move |job| spawn(&client, &launch, Some("requested-model".into()), job), None, None)
         .unwrap_or_else(|failure| panic!("the launch hands back its starting receipt: {failure}"));
     let failure = settled_failure(&manifest);
     assert!(failure.contains("differs from the requested"), "{failure}");
@@ -407,7 +407,7 @@ fn the_final_report_keeps_its_commit_and_external_report_pointer() {
 fn every_native_fork_spelling_is_refused_before_the_ledger_door() {
     for kind in ["fork", "Fork", " FORK "] {
         let input: AgentInput = serde_json::from_value(json!({"description":"fork fixture", "prompt":"continue", "subagent_type":kind})).unwrap();
-        let failure = execute(input, None, None, None).unwrap_err().to_string();
+        let failure = execute(input, None, None).unwrap_err().to_string();
         assert!(failure.contains("cannot inherit a native conversation fork"), "{failure}");
     }
 }
@@ -456,7 +456,7 @@ fn what_the_ledger_chose_for_an_unpinned_choice_is_honoured() {
         input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-fixture", &root.path().join("store")));
         let launch = input.launch.clone();
         let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
-            move |job| spawn(&client, &launch, model.map(str::to_owned), job), None, None, None)
+            move |job| spawn(&client, &launch, model.map(str::to_owned), job), None, None)
             .unwrap_or_else(|failure| panic!("{pinned}: {failure}"));
         let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
         assert_eq!(results[0].status, "completed", "{pinned}: {results:?}");
@@ -477,7 +477,7 @@ fn a_pinned_effort_the_receipt_changed_stops_that_worker() {
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-fixture", &root.path().join("store")));
     let launch = input.launch.clone();
     let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
-        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None, None)
+        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None)
         .unwrap_or_else(|failure| panic!("the launch hands back its starting receipt: {failure}"));
     let failure = settled_failure(&manifest);
     assert!(failure.contains("differs from the requested"), "{failure}");
@@ -499,7 +499,7 @@ fn a_start_refused_while_another_pane_is_cut_is_asked_again() {
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-fixture", &root.path().join("store")));
     let launch = input.launch.clone();
     let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
-        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None, None)
+        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None)
         .unwrap_or_else(|failure| panic!("{failure}"));
     let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(20));
     assert_eq!(results[0].status, "completed", "{results:?}");
@@ -528,7 +528,7 @@ fn an_agent_call_in_this_process_leaves_a_running_manifest_with_its_call() {
     input.tool_call_id = Some("toolu_c69472_inline".into());
     input.parent_session_id = Some("session-c69472".into());
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("session-c69472", &root.path().join("store")));
-    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, |_job| Ok(()), None, None, None)
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, |_job| Ok(()), None, None)
         .unwrap_or_else(|failure| panic!("{failure}"));
     let stored = stored_manifest(&manifest);
     assert_eq!(stored["status"], "running", "{stored}");
@@ -559,7 +559,7 @@ fn an_agent_call_that_opens_a_ledger_worker_leaves_a_running_manifest_with_its_c
     let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| {
         *kept.lock().unwrap() = Some(job.cancel_signal.clone());
         spawn(&client, &launch, Some("exact-model".into()), job)
-    }, None, None, None)
+    }, None, None)
     .unwrap_or_else(|failure| panic!("{failure}"));
     let stored = stored_manifest(&manifest);
     assert_eq!(stored["status"], "running", "{stored}");
@@ -616,7 +616,7 @@ fn an_agent_call_returns_before_a_slow_worker_start_answers() {
         move |job| {
             std::thread::sleep(LOADED_CALL);
             spawn(&client, &launch, Some("exact-model".into()), job)
-        }, None, None, None)
+        }, None, None)
         .unwrap_or_else(|failure| panic!("{failure}"));
     let took = began.elapsed();
     let answered = root.path().join("started").exists();
@@ -654,7 +654,7 @@ fn a_refused_worker_start_comes_back_through_the_completion_channel() {
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-start-fails", &root.path().join("store")));
     let launch = input.launch.clone();
     let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
-        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None, None)
+        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None)
         .unwrap_or_else(|failure| panic!("a refused start still hands back the starting receipt: {failure}"));
     let failure = settled_failure(&manifest);
     assert!(failure.contains("could not open a pane for this agent"), "{failure}");
@@ -683,7 +683,7 @@ fn a_worker_whose_tab_closed_tells_the_main_model_what_to_do_before_delegating_a
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-terminal-exited", &root.path().join("store")));
     let launch = input.launch.clone();
     let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
-        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None, None)
+        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None)
         .unwrap_or_else(|failure| panic!("{failure}"));
     let failure = settled_failure(&manifest);
     let stored = stored_manifest(&manifest);
@@ -786,7 +786,7 @@ fn stop_news_identifies_unanswered_exhaustion_without_exposing_raw_errors() {
 fn running_manifest(root: &std::path::Path) -> AgentOutput {
     let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","subagent_type":"general-purpose"})).unwrap();
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-stalled", &root.join("store")));
-    super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, |_job| Ok(()), None, None, None)
+    super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, |_job| Ok(()), None, None)
         .unwrap_or_else(|failure| panic!("{failure}"))
 }
 
@@ -933,7 +933,7 @@ fn a_worker_that_stopped_and_then_reported_is_told_once_and_still_completes() {
     let launch = input.launch.clone();
     let mut rx = super::super::register_agent_completion_channel();
     let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
-        move |job| { super::super::mark_background_agent(job.manifest.agent_id.clone()); spawn(&client, &launch, Some("exact-model".into()), job) }, None, None, None)
+        move |job| { super::super::mark_background_agent(job.manifest.agent_id.clone()); spawn(&client, &launch, Some("exact-model".into()), job) }, None, None)
         .unwrap_or_else(|failure| panic!("{failure}"));
     let until = Instant::now() + Duration::from_secs(10);
     let mut said = Vec::new();
@@ -972,7 +972,7 @@ fn a_watch_tells_a_last_continuation_that_went_in_only_once_the_worker_rests_aft
     let launch = input.launch.clone();
     let mut rx = super::super::register_agent_completion_channel();
     let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
-        move |job| { super::super::mark_background_agent(job.manifest.agent_id.clone()); spawn(&client, &launch, Some("exact-model".into()), job) }, None, None, None)
+        move |job| { super::super::mark_background_agent(job.manifest.agent_id.clone()); spawn(&client, &launch, Some("exact-model".into()), job) }, None, None)
         .unwrap_or_else(|failure| panic!("{failure}"));
     let mut said = Vec::new();
     for rest in ["none", "1400"] {
@@ -1007,7 +1007,7 @@ fn without_a_ledger_start_neither_the_manifest_nor_the_tool_result_names_one() {
     let root = tempfile::tempdir().unwrap();
     let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","subagent_type":"general-purpose"})).unwrap();
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("session-no-start", &root.path().join("store")));
-    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, |_job| Ok(()), None, None, None)
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, |_job| Ok(()), None, None)
         .unwrap_or_else(|failure| panic!("{failure}"));
     let stored = stored_manifest(&manifest);
     assert!(stored.get("ledgerStart").is_none(), "{stored}");
@@ -1035,7 +1035,7 @@ fn a_stop_while_the_worker_starts_keeps_its_status_and_stops_that_worker() {
     input.registry = Some(std::sync::Arc::clone(&registry));
     let launch = input.launch.clone();
     let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
-        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None, None)
+        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None)
         .unwrap_or_else(|failure| panic!("{failure}"));
     let outcome = super::super::stop_agent_for_session(&registry, &manifest.agent_id, session, "the parent stopped it while it started");
     assert!(matches!(outcome, super::super::AgentStopOutcome::Stopped { .. }), "{outcome:?}");
@@ -1195,7 +1195,7 @@ fn explore_and_implicit_non_git_error_recover_with_shared_checkout() {
     }))
     .unwrap();
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-explore", &root.path().join("store")));
-    let manifest = execute_with_client(input, client, None, None, None).unwrap();
+    let manifest = execute_with_client(input, client, None, None).unwrap();
     let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
     assert_eq!(results[0].status, "completed", "{results:?}");
     let raw = std::fs::read_to_string(root.path().join("raw.jsonl")).unwrap();
@@ -1214,7 +1214,7 @@ fn explore_and_implicit_non_git_error_recover_with_shared_checkout() {
     }))
     .unwrap();
     implicit.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-retry", &root_retry.path().join("store")));
-    let manifest_retry = execute_with_client(implicit, client_retry, None, None, None).unwrap();
+    let manifest_retry = execute_with_client(implicit, client_retry, None, None).unwrap();
     let results_retry = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest_retry.agent_id), Duration::from_secs(10));
     assert_eq!(results_retry[0].status, "completed", "{results_retry:?}");
     let raw_retry = std::fs::read_to_string(root_retry.path().join("raw.jsonl")).unwrap();
@@ -1238,7 +1238,7 @@ fn explore_and_implicit_non_git_error_recover_with_shared_checkout() {
     }))
     .unwrap();
     explicit.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-explicit", &root_explicit.path().join("store")));
-    let manifest_explicit = execute_with_client(explicit, client_explicit, None, None, None).unwrap();
+    let manifest_explicit = execute_with_client(explicit, client_explicit, None, None).unwrap();
     let results_explicit = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest_explicit.agent_id), Duration::from_secs(10));
     assert_eq!(results_explicit[0].status, "failed", "{results_explicit:?}");
 }
@@ -1282,7 +1282,7 @@ fn held_job(root: &std::path::Path) -> (AgentOutput, AgentJob) {
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-held-job", &root.join("store")));
     let held = std::sync::Arc::new(Mutex::new(None));
     let kept = std::sync::Arc::clone(&held);
-    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| { *kept.lock().unwrap() = Some(job); Ok(()) }, None, None, None)
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| { *kept.lock().unwrap() = Some(job); Ok(()) }, None, None)
         .unwrap_or_else(|failure| panic!("{failure}"));
     let job = held.lock().unwrap().take().expect("the launch handed its job over");
     (manifest, job)
@@ -1314,7 +1314,7 @@ fn a_report_that_follows_refused_reads_settles_the_call(kind: &str, read: &str, 
     input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-dark-window", &root.path().join("store")));
     let launch = input.launch.clone();
     let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
-        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None, None)
+        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, None)
         .unwrap_or_else(|failure| panic!("{failure}"));
     let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(30));
     assert_eq!(results.len(), 1, "{read}: {results:?}");

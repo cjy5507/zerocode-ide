@@ -1,6 +1,6 @@
 //! 얇은 세션 — `LiveCli`(5.7k줄) 대신 엔진 경계 위에 새로 쓴 20%.
 //!
-//! 가진 것: 런타임 빌드(MCP·LSP·플러그인 포함), 스트리밍 턴 구동, 턴별 영속,
+//! 가진 것: 런타임 빌드(MCP·플러그인 포함), 스트리밍 턴 구동, 턴별 영속,
 //! `--resume`, 모델/권한/effort 세터, 압축, 한 줄 상태. 없는 것: 164개 슬래시
 //! 핸들러, goal/loop 컨트롤러, undo 스냅샷, 원격 승인, 자동화 게이트 —
 //! zerocode-IDE 가 담당하거나 이 제품에서 뺀 기능들이다.
@@ -3197,7 +3197,6 @@ impl PlainSession {
             runtime.withhold_recall_from(refusing_recall);
         }
         install_headless_task_delivery(&new_runtime, &self.tasks, self.headless, &self.handle.id);
-        self.runtime.shutdown_lsp()?;
         self.runtime.shutdown_mcp()?;
         self.runtime.shutdown_plugins()?;
         if let (Some(old), Some(new)) = (self.runtime.try_runtime(), new_runtime.try_runtime_mut()) {

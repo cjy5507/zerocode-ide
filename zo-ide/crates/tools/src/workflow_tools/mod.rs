@@ -1190,12 +1190,9 @@ impl AgentBackend for LiveBackend {
             self.helper_model.as_ref(),
             &mut input,
         );
-        // Workflow agents don't inherit the parent LSP (out of scope for the
-        // debugger-evidence wiring, and they are frequently worktree-isolated).
         crate::misc_tools::execute_agent_with_parent_model_and_hooks(
             input,
             self.parent_model.as_deref(),
-            None,
             Some(&self.hook_config),
         )
         .map(|output| {

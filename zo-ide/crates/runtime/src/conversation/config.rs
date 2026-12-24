@@ -921,7 +921,7 @@ where
     /// Swap the permission policy in place (live `/permission` or Shift+Tab
     /// cycle). The policy is the only runtime component that depends on the
     /// permission mode, so hosts can switch modes without rebuilding the
-    /// runtime — a full rebuild re-spawns LSP/MCP subsystems synchronously and
+    /// runtime — a full rebuild re-spawns MCP subsystems synchronously and
     /// freezes the TUI event loop for seconds.
     /// Add a rule set to the policy in place — a teammate pane applying the
     /// permission rules its parent's harness carried (t-2513 §2.1), on top

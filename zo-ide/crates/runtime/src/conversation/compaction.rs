@@ -2330,11 +2330,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// place: swap in the compacted session and re-assert the compaction
     /// reminder, as pure in-memory mutation. This replaces the former
     /// `build_runtime` + `replace_runtime` rebuild the CLI used to apply
-    /// `/compact`, which re-spawned LSP/MCP/plugins and tore down the old
+    /// `/compact`, which re-spawned MCP/plugins and tore down the old
     /// runtime synchronously on the drive-loop task — the post-summary "second
     /// freeze". Compaction changes nothing on disk, so rebuilding those
     /// subsystems was pure freeze with no payoff; keeping the live runtime
-    /// preserves its MCP/LSP/tools/usage and is strictly cheaper.
+    /// preserves its MCP/tools/usage and is strictly cheaper.
     ///
     /// Mirrors the compacted-session reminder that `new_with_context_window`
     /// injects on a cold rebuild (`COMPACTION_RESUME_REMINDER`, which surfaces

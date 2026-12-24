@@ -43,7 +43,6 @@ mod image_tools;
 mod file_write_lease;
 mod hunk_attribution;
 mod http_bridge;
-mod mcp_tools;
 mod misc_tools;
 mod model_home;
 mod model_json;

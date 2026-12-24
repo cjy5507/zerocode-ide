@@ -23,7 +23,7 @@ macro_rules! codegraph_description {
     ($specific:literal) => {
         concat!(
             $specific,
-            " The index is tree-sitter based and covers Rust, TypeScript/TSX, JavaScript, Python, and Go. References are exact identifier-name matches, not semantic or scope-accurate resolution, and imports are not resolved across files. This complements an attached LSP; it does not replace LSP type-aware navigation."
+            " The index is tree-sitter based and covers Rust, TypeScript/TSX, JavaScript, Python, and Go. References are exact identifier-name matches, not semantic or scope-accurate resolution, and imports are not resolved across files."
         )
     };
 }
@@ -810,7 +810,6 @@ mod tests {
             assert_eq!(spec.required_permission, PermissionMode::ReadOnly);
             assert!(spec.description.contains("tree-sitter"));
             assert!(spec.description.contains("exact identifier-name matches"));
-            assert!(spec.description.contains("does not replace LSP"));
         }
         let advertised = crate::tests::builtin_registry_outside_cwd_windows()
             .definitions(None)

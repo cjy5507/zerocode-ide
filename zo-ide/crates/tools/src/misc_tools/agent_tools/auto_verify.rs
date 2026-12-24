@@ -513,7 +513,6 @@ where
             *input,
             spawn,
             job.parent_model.as_deref(),
-            job.lsp.as_ref(),
             Some(&job.hook_config),
         )
         .err()

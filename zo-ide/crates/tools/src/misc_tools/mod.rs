@@ -123,7 +123,7 @@ use super::{
     ToolContext, ToolError, ToolSpec,
 };
 use runtime::subagent_panes::{AgeRule, SteerReceipt};
-use runtime::{lsp_client::LspRegistry, McpDegradedReport, RuntimeHookConfig};
+use runtime::{McpDegradedReport, RuntimeHookConfig};
 
 use super::{execute_tool_with_context, from_value, maybe_enforce_permission_check};
 
@@ -905,7 +905,6 @@ fn finish_blocking_agent_call(
 pub(crate) fn run_agent(
     input: AgentInput,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
     turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<String, ToolError> {
@@ -923,7 +922,6 @@ pub(crate) fn run_agent(
         let manifest = agent_tools::execute_agent_with_parent_model_and_hooks(
             input,
             parent_model,
-            parent_lsp,
             hook_config,
         )?;
         return running_background_agent_result(&manifest, None);
@@ -937,7 +935,6 @@ pub(crate) fn run_agent(
     let (manifest, completion) = agent_tools::execute_agent_blocking(
         input,
         parent_model,
-        parent_lsp,
         hook_config,
         turn_stop,
     )?;
@@ -1090,7 +1087,6 @@ fn push_title(ctx: &ToolContext) -> String {
 pub(crate) fn run_spawn_multi_agent(
     input: &SpawnMultiAgentInput,
     parent_model: Option<&str>,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
 ) -> Result<String, ToolError> {
     if input.agents.is_empty() {
@@ -1448,7 +1444,6 @@ pub(crate) fn run_spawn_multi_agent(
             match agent_tools::execute_agent_with_parent_model_and_hooks(
                 agent_input,
                 parent_model,
-                parent_lsp,
                 hook_config,
             ) {
                 Ok(output) => {
@@ -2899,7 +2894,6 @@ pub(crate) fn run_send_message(
     registry: Option<std::sync::Arc<agent_tools::AgentRegistry>>,
     input: &SendMessageInput,
     caller: Option<&crate::context::SubagentIdentity>,
-    parent_lsp: Option<&LspRegistry>,
     hook_config: Option<&RuntimeHookConfig>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<runtime::PermissionMode>,
@@ -2973,7 +2967,6 @@ pub(crate) fn run_send_message(
         registry,
         &manifest,
         &outgoing_message,
-        parent_lsp,
         hook_config,
         mcp_passthrough,
         parent_permission_mode,
@@ -3079,7 +3072,7 @@ pub enum AgentSendOutcome {
 /// Deliver `message` to the agent named/ided `target` on behalf of the USER —
 /// the Alt+A viewer's message box. Same steer/resume semantics as the
 /// model-facing `SendMessage` tool, minus session-context inheritance
-/// (LSP/MCP passthrough/hooks), which a user-initiated send has no handle on;
+/// (MCP passthrough/hooks), which a user-initiated send has no handle on;
 /// the resumed agent's builtin toolset does not depend on it.
 /// `parent_permission_mode` is the host session's active mode — a resume
 /// re-clamps to it, so the fresh-spawn clamp is not escapable via the viewer.
@@ -3170,7 +3163,6 @@ fn send_agent_message_scoped(
         Some(std::sync::Arc::clone(registry)),
         &manifest,
         message,
-        None,
         None,
         None,
         parent_permission_mode,

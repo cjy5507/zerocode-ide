@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use core_types::helper_run::HelperRun;
 use runtime::subagent_panes::{McpRoute, McpTool, ModelSelection, PermissionRules, ResolvedHarness};
-use runtime::{PermissionMode, RouteOutcomeRecord, RuntimeHookConfig, lsp_client::LspRegistry};
+use runtime::{PermissionMode, RouteOutcomeRecord, RuntimeHookConfig};
 
 use super::agent_runtime::{build_agent_runtime, subagent_hook_context};
 use super::completion::{AgentCompletion, notify_agent_completion, provider_error_class_metadata};
@@ -39,14 +39,6 @@ pub(crate) struct AgentJob {
     /// runs in the process cwd. Carried from [`AgentInput::cwd`] into
     /// [`build_agent_runtime`], which loads it onto the executor's context.
     pub cwd: Option<std::path::PathBuf>,
-    /// Parent session's LSP registry (a cheap `Arc`-clone), shared into the
-    /// sub-agent's context by [`build_agent_runtime`] only when `cwd` is `None`
-    /// (the agent runs in the parent tree, so the parent's servers - rooted
-    /// there - give correct diagnostics). A worktree-isolated agent
-    /// (`cwd` `Some`) skips it, since its tree has no matching server. `None` on
-    /// the workflow-engine and test paths. `LspRegistry` is all `Arc`-backed, so
-    /// it crosses the spawn OS-thread boundary safely.
-    pub lsp: Option<LspRegistry>,
     /// Structured-output schema (workflow 8c). When set, `build_agent_runtime`
     /// enables `StructuredOutput` and `run_agent_job` captures that tool call's
     /// input as the structured result. Carried from [`AgentInput::schema`].
@@ -3093,7 +3085,6 @@ mod tests {
             permission_rules: None,
             permission_mode: None,
             cwd: None,
-            lsp: None,
             schema: None,
             workflow_member: false,
             one_shot: false,
@@ -3273,7 +3264,6 @@ mod tests {
             permission_rules: None,
             permission_mode: None,
             cwd: None,
-            lsp: None,
             schema: None,
             workflow_member: false,
             one_shot: false,

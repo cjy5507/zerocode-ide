@@ -9983,11 +9983,11 @@ fn strip_ansi(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// r23 — the four things `docs/analysis/loop-prompt.md` queue C never measured:
-// a real turn's CPU, a session long enough to compact more than once, several
-// children at once, and the first-run LSP probe.  All four are MEASUREMENTS:
-// `#[ignore]`d, they print and assert only the shape that would make the
-// numbers meaningless.  `docs/analysis/perf-r23.md` carries the readings.
+// r23 — the three things `docs/analysis/loop-prompt.md` queue C never measured:
+// a real turn's CPU, a session long enough to compact more than once, and
+// several children at once.  All three are MEASUREMENTS: `#[ignore]`d, they
+// print and assert only the shape that would make the numbers meaningless.
+// `docs/analysis/perf-r23.md` carries the readings.
 // ---------------------------------------------------------------------------
 
 fn measure_env<T: std::str::FromStr>(name: &str, fallback: T) -> T {

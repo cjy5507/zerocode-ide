@@ -1,6 +1,6 @@
 //! `ToolContext` — shared registries threaded through tool dispatch.
 //!
-//! Everything a tool handler needs at runtime (LSP, MCP, task/team/cron
+//! Everything a tool handler needs at runtime (MCP, task/team/cron
 //! registries, the optional user-question channel, the active model) is
 //! bundled in one struct so each `_tools.rs` submodule can take a
 //! single `&ToolContext` parameter instead of an ever-growing list.
@@ -20,7 +20,6 @@ use crate::workspace_checkpoint::{
 };
 
 use runtime::{
-    lsp_client::LspRegistry,
     task_registry::TaskRegistry,
     team_cron_registry::CronRegistry,
 };
@@ -305,7 +304,6 @@ pub struct ToolContext {
     /// The conversation a `fork` inherits, published by the session host
     /// (shared cell: every registry clone sees the latest build's value).
     fork_source: Arc<Mutex<Option<ForkSource>>>,
-    pub lsp: LspRegistry,
     pub crons: CronRegistry,
     pub tasks: TaskRegistry,
     inspection_shell: Arc<Mutex<bool>>,
@@ -571,7 +569,6 @@ pub struct ToolContext {
 impl fmt::Debug for ToolContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ToolContext")
-            .field("lsp", &self.lsp)
             .field("crons", &self.crons)
             .field("tasks", &self.tasks)
             .field("hook_config", &"..")
@@ -757,7 +754,6 @@ impl ToolContext {
     pub fn new() -> Self {
         Self {
             fork_source: Arc::new(Mutex::new(None)),
-            lsp: LspRegistry::new(),
             crons: CronRegistry::new(),
             tasks: default_task_registry(),
             inspection_shell: Arc::default(),
@@ -1532,20 +1528,6 @@ impl ToolContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(canonical.as_str())
-    }
-
-    /// Share an LSP registry into this context (a cheap `Arc`-clone of the
-    /// parent's live servers).
-    ///
-    /// Wired so a non-isolated sub-agent inherits the parent session's LSP
-    /// servers, letting the edit/write diagnostics enrichment
-    /// (`crate::dispatch`) surface diagnostics to e.g. a debugger sub-agent.
-    /// An empty registry is harmless — the enrich path is gated on
-    /// `!lsp.is_empty()`.
-    #[must_use]
-    pub fn with_lsp(mut self, lsp: LspRegistry) -> Self {
-        self.lsp = lsp;
-        self
     }
 }
 

@@ -855,8 +855,8 @@ fn push_added_run(out: &mut String, run: &mut usize, added: AddedLines) {
     };
 }
 
-/// Preserve the enrichment feedback (`toolFeedback`: auto-format + LSP
-/// diagnostics) that `fold_enrichment_into_output` folds into the envelope.
+/// Preserve the enrichment feedback (`toolFeedback`: what the auto-format did)
+/// that `fold_enrichment_into_output` folds into the envelope.
 fn append_tool_feedback(out: &mut String, obj: &serde_json::Map<String, serde_json::Value>) {
     if let Some(feedback) = obj.get("toolFeedback").and_then(|v| v.as_str()) {
         if !feedback.trim().is_empty() {
@@ -2600,7 +2600,7 @@ mod tests {
             ("formatRestoreFailed", serde_json::json!(true)),
             (
                 "toolFeedback",
-                serde_json::json!("--- LSP Diagnostics (1 issue) ---\n  5:5: [error] mismatch"),
+                serde_json::json!("[format-timeout] rustfmt timed out after 5000 ms. File left as sent."),
             ),
             ("userModified", serde_json::json!(true)),
             ("replaceAll", serde_json::json!(true)),
@@ -2624,7 +2624,7 @@ mod tests {
                 "case {key}"
             );
             if key == "toolFeedback" {
-                assert!(out.content.contains("5:5: [error] mismatch"));
+                assert!(out.content.contains("[format-timeout] rustfmt timed out after 5000 ms."));
             }
         }
     }

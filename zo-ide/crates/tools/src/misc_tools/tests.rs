@@ -3204,7 +3204,7 @@ fn subagent_send_message_rejects_every_target_but_main() {
             refresh_harness: false,
             session_id: None,
         };
-        let result = super::run_send_message(None, &input, Some(&caller), None, None, None, None);
+        let result = super::run_send_message(None, &input, Some(&caller), None, None, None);
         if target.trim().eq_ignore_ascii_case("main") {
             // Whitespace/case variants are still the reserved address.
             assert!(result.is_ok(), "`{target}` must resolve to the main edge");
@@ -3228,7 +3228,7 @@ fn main_target_is_reserved_for_the_main_caller_too() {
             refresh_harness: false,
         session_id: None,
     };
-    let error = super::run_send_message(None, &input, None, None, None, None, None)
+    let error = super::run_send_message(None, &input, None, None, None, None)
         .expect_err("`main` must never be resolved as an agent name");
     assert!(error.to_string().contains("reserved address"), "{error}");
 }
@@ -3254,7 +3254,6 @@ fn agent_message_and_completion_keep_their_order_on_one_channel() {
             session_id: None,
         },
         Some(&caller),
-        None,
         None,
         None,
         None,
@@ -3317,7 +3316,6 @@ fn upstream_send_reports_failure_when_no_host_consumes_the_channel() {
         None,
         None,
         None,
-        None,
     )
     .expect("upstream send still returns a result");
     let sent: serde_json::Value = serde_json::from_str(&sent).expect("json result");
@@ -3351,7 +3349,6 @@ fn a_helper_its_spawner_waits_on_is_told_its_message_went_nowhere() {
             session_id: None,
         },
         Some(&caller),
-        None,
         None,
         None,
         None,
