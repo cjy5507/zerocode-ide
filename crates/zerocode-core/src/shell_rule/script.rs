@@ -1232,7 +1232,7 @@ fn end_pipeline(script: &mut Script, pipeline: &mut Pipeline) {
 
 /// `NAME=value`, `NAME+=value` or `NAME[…]=value` before a command: an
 /// assignment, not the command.
-pub(crate) fn is_assignment(word: &Word) -> bool {
+fn is_assignment(word: &Word) -> bool {
     word.text.split_once('=').is_some_and(|(name, _)| {
         let name = name.strip_suffix('+').unwrap_or(name);
         let name = match name.split_once('[') {

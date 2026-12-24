@@ -887,6 +887,26 @@ fn a_kill_is_seen_where_a_shell_runs_it() {
         "FOO+=1 kill 1",
         "echo a |\nkill 1",
         "echo $'a\\'; kill 1; echo '",
+        "((1<<2))\nkill 1",
+        "{ echo 'kill 1'; } | sh",
+        "echo \"kill $X\" | cat | sh",
+        "(sh) <<'E'\nkill 1\nE",
+    ] {
+        assert!(!kill_calls(command).is_empty(), "{command:?}");
+    }
+}
+
+/// So is one behind the options of a shell or of what starts it.
+#[test]
+fn a_kill_is_seen_behind_options() {
+    for command in [
+        "bash -o pipefail -c 'kill 1'",
+        "(sleep 1; bash $NOPE -c 'kill 1')",
+        "env -u A B=1 kill 1",
+        "timeout -k 5 10 kill 1",
+        "sudo -u root sh -c 'kill 1'",
+        "$SUDO kill 1",
+        "find . -exec kill 1 \\;",
     ] {
         assert!(!kill_calls(command).is_empty(), "{command:?}");
     }
