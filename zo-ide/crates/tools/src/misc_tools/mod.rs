@@ -717,6 +717,9 @@ pub(crate) fn run_skill(input: SkillInput, ctx: &ToolContext) -> Result<String, 
     let output = skill_tools::execute_skill(input)?;
     let text = to_pretty_json(&output)?;
     ctx.note_artifact_skill_read(std::path::Path::new(&output.path));
+    if let Some(cwd) = graded_turn(ctx) {
+        note_loaded_skill(&cwd, &output.name);
+    }
     Ok(text)
 }
 
@@ -730,6 +733,13 @@ fn tool_cwd(ctx: &ToolContext) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
+/// The project whose turn is graded on the first skill it loads: this one,
+/// while the call is the turn's own. A helper loads skills for its own work,
+/// which says nothing about what the turn was told to load.
+fn graded_turn(ctx: &ToolContext) -> Option<std::path::PathBuf> {
+    ctx.subagent_identity().is_none().then(|| tool_cwd(ctx))
+}
+
 pub(crate) fn run_skill_search(
     input: &SkillSearchInput,
     ctx: &ToolContext,
@@ -737,6 +747,11 @@ pub(crate) fn run_skill_search(
     let output = skill_tools::execute_skill_search_for_session(input, &tool_cwd(ctx), ctx.session_id().as_deref())?;
     for skill in &output.skills {
         ctx.note_artifact_skill_read(std::path::Path::new(&skill.path));
+    }
+    // A skill handed back whole is loaded, but no answer to the search's own
+    // question: that one is graded by the load that follows.
+    if let (Some(cwd), Some(first)) = (graded_turn(ctx), output.skills.first()) {
+        smart_router::note_turn_load(&cwd, &first.skill);
     }
     to_pretty_json(&output)
 }
@@ -771,6 +786,9 @@ pub(crate) fn run_skill_load(
     let output = skill_tools::execute_skill_load(input, &tool_cwd(ctx))?;
     for skill in &output.skills {
         ctx.note_artifact_skill_read(std::path::Path::new(&skill.path));
+    }
+    if let (Some(cwd), Some(first)) = (graded_turn(ctx), output.skills.first()) {
+        note_loaded_skill(&cwd, &first.skill);
     }
     to_pretty_json(&output)
 }

@@ -54,6 +54,7 @@ pub use tool_guard::{
     ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, COMMAND_GUARD_FILE, TOOL_GUARD_OUTCOME_ANSWERED,
     TOOL_TEXT_GUARD_FILE,
 };
+pub(crate) use skill_search::note_turn_load;
 pub use skill_search::{
     note_loaded_skill, note_search_answer, search as skill_search, search_for_session as skill_search_for_session,
     skill_search_path, Chosen, Searched, SkillLabelRow, SkillRequestName, SkillSearchRow,

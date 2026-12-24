@@ -77,6 +77,10 @@ pub(crate) enum SkillReviewAction {
 #[derive(Debug, Serialize)]
 pub(crate) struct SkillOutput {
     pub(crate) skill: String,
+    /// The catalog's own name of the skill, however the call spelled it. The
+    /// answer does not carry it.
+    #[serde(skip)]
+    pub(crate) name: String,
     pub(crate) path: String,
     pub(crate) args: Option<String>,
     pub(crate) description: Option<String>,
@@ -211,6 +215,7 @@ pub(crate) fn execute_skill_at(input: SkillInput, cwd: &Path) -> Result<SkillOut
     Ok(SkillOutput {
         prompt,
         skill: input.skill,
+        name: found.name,
         path: found.path,
         args: input.args,
         description,
@@ -218,9 +223,10 @@ pub(crate) fn execute_skill_at(input: SkillInput, cwd: &Path) -> Result<SkillOut
     })
 }
 
-/// A skill found by its name: its `SKILL.md`, where it was found and the
-/// trusted source that holds it.
+/// A skill found by its name: that name as the catalog spells it, its
+/// `SKILL.md`, where it was found and the trusted source that holds it.
 struct FoundSkill {
+    name: String,
     path: String,
     origin: String,
     body: String,
@@ -238,6 +244,7 @@ fn find_skill(skill: &str, cwd: &Path) -> Result<FoundSkill, ToolError> {
             if crate::artifact_tools::DESIGN_SKILLS.contains(&name) {
                 if let Some(bundled) = zerocode_core::skill_install::bundled_skill(name) {
                     return Ok(FoundSkill {
+                        name: bundled.name.into(),
                         path: format!("bundled/{}/SKILL.md", bundled.name),
                         origin: "bundled".into(),
                         body: bundled.content.to_string(),
@@ -254,7 +261,7 @@ fn find_skill(skill: &str, cwd: &Path) -> Result<FoundSkill, ToolError> {
             "skill `{skill}` is proposed and must be approved before use"
         )));
     }
-    Ok(FoundSkill { path: resolved.path.display().to_string(), origin: resolved.origin, body })
+    Ok(FoundSkill { name: resolved.name, path: resolved.path.display().to_string(), origin: resolved.origin, body })
 }
 
 /// The range `offset` and `limit` ask, `None` when neither is given.
@@ -362,8 +369,9 @@ const SKILL_ENVELOPE_ROOM: usize = 4_000;
 /// whole.
 ///
 /// The ranking is the seat's (`crate::misc_tools::skill_search`) and the
-/// loading is [`execute_skill`]'s, so a skill reached this way is refused,
-/// read and labelled exactly as one reached by name.
+/// loading is [`execute_skill`]'s, so a skill reached this way is refused
+/// and read exactly as one reached by name. The seat is graded by the skill
+/// the turn loads next, never by one the search hands back itself.
 ///
 /// # Errors
 /// A cap the caller asked for that is not one this search offers.
@@ -392,9 +400,9 @@ pub(crate) fn execute_skill_search_for_session(
     let installed = runtime::discover_all_skills(cwd);
     let searched = super::smart_router::skill_search_for_session(cwd, task, &installed, session);
     // What the turn does next is this seat's only evidence, so the names the
-    // JUDGMENT gave are remembered before any skill is loaded — not the ones
-    // the turn was handed, which under a recording mode are the word match's
-    // and say nothing about the seat.
+    // JUDGMENT gave are remembered — not the ones the turn was handed, which
+    // under a recording mode are the word match's and say nothing about the
+    // seat.
     if let (Some(judged), Some(request)) = (searched.judged_names.as_deref(), searched.judged_request) {
         crate::misc_tools::note_search_answer(cwd, judged, &searched.baseline_names, wanted, request);
     }
@@ -540,7 +548,7 @@ pub(crate) fn execute_skill_load(
 }
 
 /// One skill, read and refused exactly as the `Skill` tool reads and refuses
-/// it, with this seat's `agreed` mark written down.
+/// it.
 fn load_named_skill(name: &str, cwd: &Path) -> Result<LoadedSkill, ToolError> {
     let output = execute_skill_at(
         SkillInput {
@@ -551,7 +559,6 @@ fn load_named_skill(name: &str, cwd: &Path) -> Result<LoadedSkill, ToolError> {
         },
         cwd,
     )?;
-    crate::misc_tools::note_loaded_skill(cwd, name);
     Ok(LoadedSkill {
         skill: output.skill,
         path: output.path,
@@ -711,9 +718,10 @@ pub(crate) fn execute_skill_review(
     }
 }
 
-/// A resolved skill: its `SKILL.md` path plus the origin label of the trusted
-/// source it came from.
+/// A resolved skill: its name in the catalog, its `SKILL.md` path and the
+/// origin label of the trusted source it came from.
 struct ResolvedSkill {
+    name: String,
     path: PathBuf,
     origin: String,
 }
@@ -730,6 +738,7 @@ fn resolve_skill_path(skill: &str, cwd: &Path) -> Result<ResolvedSkill, ToolErro
     let catalog = runtime::SkillCatalog::discover(cwd);
     match catalog.resolve(requested) {
         Some(candidate) => Ok(ResolvedSkill {
+            name: candidate.dir_name.clone(),
             path: candidate.skill_md.clone(),
             origin: candidate.source.origin_label().to_string(),
         }),
