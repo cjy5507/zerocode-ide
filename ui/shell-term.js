@@ -6377,21 +6377,21 @@ function spokenTitleOf(term) {
  * the conversation (`hook:agent`) when the title came first. A branch a person asked for (`/branch try-b`)
  * wears the mark too, and its conversation answers with it: that is its name. */
 const COPY_TITLE = / \(Branch(?: \d+)?\)$/;
-const copiedPanes = new Map(); // term → { id: the conversation asked about, title: what it answered }
+const copiedPanes = new Map(); // term → { id: the conversation asked about, name: what it answered }
 
 async function nameCopiedPane(term) {
   const id = paneSessions.get(term)?.session?.id ?? null;
   if (copiedPanes.get(term)?.id === id) return;
-  const asked = { id, title: null };
+  const asked = { id, name: null };
   copiedPanes.set(term, asked);
   if (id === null) return;
-  asked.title = await invoke("conversation_title", { term }).catch(() => null);
-  if (asked.title && copiedPanes.get(term) === asked) noteTermTitle(term, asked.title);
+  asked.name = await invoke("conversation_title", { term }).catch(() => null);
+  if (asked.name && copiedPanes.get(term) === asked) noteTermTitle(term, asked.name);
 }
 
 function noteTermTitle(term, title) {
   const said = String(title ?? "").trim();
-  if (COPY_TITLE.test(said) && copiedPanes.get(term)?.title !== said) return void nameCopiedPane(term);
+  if (COPY_TITLE.test(said) && copiedPanes.get(term)?.name !== said) return void nameCopiedPane(term);
   if (!said || termTitles.get(term) === said) return;
   termTitles.set(term, said);
   // The strip and the card's session row (1-g68b) both wear this word, and
