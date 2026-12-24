@@ -30,7 +30,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     const limit = binding?.maxTextBytes ?? (direct ? inputLimit ?? Infinity : undefined);
     return issue(words, limit, { allowSlash: direct, multiline: direct });
   };
-  const CALL_REFRESH_MS = 5000; // OpenClaw batches final utterances at this cadence.
   const SHORTCUT_MAX = 100;
   const GMAIL_PREVIEW_BYTES = 8000;
   // Matches DirectAssistantService._send and phone.js CONTROL.
@@ -66,16 +65,12 @@ self.phoneAssistant = function phoneAssistant(context) {
   };
   // A deleted conversation can come back this long.
   const UNDO_MS = 5000;
-  // Manual actions still go through the OS picker and never send a draft.
-  // A local override belongs to this conversation, not the next assistant.
-  let quick = null;
-  let pairedAccess = false;
   let pcOffline = false;
   const isDirectId = (id) => String(id ?? "").startsWith("direct:");
   const isPairedIdeId = (id) => String(id ?? "").startsWith("ide:");
   const isPairedIde = (target = binding) => !!(target?.pairedIde === true && !target?.direct);
   const pcUnavailable = () => isOffline() || pcOffline;
-  const automated = () => isPairedIde() ? false : (binding?.direct ? binding.automation === true : quick ?? pairedAccess);
+  const automated = () => !!binding?.direct && binding.automation === true;
   let photo;
   let attachment;
   let binding;
@@ -126,11 +121,6 @@ self.phoneAssistant = function phoneAssistant(context) {
   let hubBtn;
   let cursor = 0;
   let timer;
-  let callTimer;
-  let call;
-  let callView;
-  let checking = "";
-  let callRead = 0;
   let picking = false;
   let waiting = false;
   let reading = false;
@@ -247,7 +237,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   const named = (value) => typeof value?.name === "string" ? value.name : binding?.name;
   // The phone's own assistant answers with the PC out of reach.
   const ready = () => !!chosen() && !!binding.key && (!!binding.direct || !pcUnavailable());
-  const canTalk = () => visible && ready() && !photo && !binding.inCall && checking !== "call" && !document.hidden;
+  const canTalk = () => visible && ready() && !photo && !document.hidden;
   const say = (key) => {
     if (!note) return;
     const words = key ? t(key) : "";
@@ -402,8 +392,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function pause(leaving = false) {
     clearTimeout(timer);
-    clearTimeout(callTimer);
-    timer = callTimer = null;
+    timer = null;
     if (picking && !leaving) return;
     generation++;
     osPermSeq++;
@@ -414,7 +403,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     pickerSeq++;
     voiceSeq++;
     reading = false;
-    checking = "";
     pending = choosing = false;
     stopAudio(leaving && visible && !!chosen());
   }
@@ -432,7 +420,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     storageNode = null;
     syncSheetStorage = null;
     appSheet = null;
-    root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = callView = optionsPill = turnStatus = expandDraft = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
+    root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = optionsPill = turnStatus = expandDraft = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
     skillDismissed = false;
     pickedSkill = "";
   }
@@ -441,8 +429,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     home?.close();
     pause(true);
     dismissToast?.();
-    call = null;
-    quick = null;
     photo = attachment = null;
     cursor = 0;
     seen = false;
@@ -491,7 +477,6 @@ self.phoneAssistant = function phoneAssistant(context) {
   function sync(board) {
     standalone = !!board.standalone;
     pcOffline = board.pcOffline === true;
-    pairedAccess = board.mobileAccess === true && !board.pcOffline;
     const next = board.assistant;
     const wasName = displayName();
     const wasAlias = alias(chosen());
@@ -509,9 +494,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (visible) {
         render();
         void read();
-        if (binding?.hasCall && !isPairedIde()) void callAction("callStatus");
       }
-    } else if (!pending && !checking && next?.key) {
+    } else if (!pending && next?.key) {
       const moved = next.key !== binding?.key;
       const providersChanged = JSON.stringify(next.providers) !== JSON.stringify(binding?.providers);
       const hadChosen = !!chosen();
@@ -568,7 +552,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       // The phone may note something while nothing is being asked.
       const news = !!binding?.direct && (binding.noted ?? null) !== (noted?.id ?? null);
       if (ready() && (waiting || news || (asking && !binding.direct)) && !reading && !timer) void read();
-      if (ready() && binding.inCall && !checking && !callTimer && !isPairedIde()) void callAction("callStatus");
     }
   }
 
@@ -586,7 +569,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   const accountChoice = () => button("work-choice", t("assistant.accounts"), accounts, "plus");
 
-  const hasUnsentInput = () => !!(text.trim() || photo || pending || waiting || binding?.inCall || stream ||
+  const hasUnsentInput = () => !!(text.trim() || photo || pending || waiting || stream ||
     (card?.draft && context.hasDraftAnswer(card.draft)));
 
   // Each AI on the phone keeps its own chat, so going from one to another
@@ -635,7 +618,6 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function picker(options = null) {
-    if (binding?.inCall || checking === "call") return fail("call.active");
     const snap = {
       key: binding?.key,
       agent: binding?.agent,
@@ -1098,8 +1080,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     accessBanner = node("div", "");
     accessBanner.hidden = true;
     ideHint = null;
-    callView = node("section", "work-call");
-    callView.hidden = true;
     log = node("div", "work-log");
     log.tabIndex = 0;
     log.setAttribute("aria-label", displayName());
@@ -1123,7 +1103,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     requests = node("section", "work-requests");
     requests.setAttribute("aria-live", "polite");
     requests.setAttribute("aria-label", t("answer.pending"));
-    root.append(accessBanner, callView, node("div", "work-log-wrap", log, sticky.down), requests, caption, ...(liveBar ? [liveBar] : []), note);
+    root.append(accessBanner, node("div", "work-log-wrap", log, sticky.down), requests, caption, ...(liveBar ? [liveBar] : []), note);
     if (!chosen()) {
       editor = send = mic = talk = null;
       const available = !!binding?.providers?.length;
@@ -1261,7 +1241,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     root.append(ideHint, attachment, ...(choiceChip ? [choiceChip] : []), ...(hasHome() ? [] : [optionsPill, turnStatus]), skillBar, compose);
     paintPhoto();
-    paintCall();
     paintAccess();
     paintIdeHint();
     draw();
@@ -1288,7 +1267,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (target) void select(target.id);
     }));
     switchBtn.dataset.switchPhone = directPhone.id;
-    switchBtn.disabled = pending || !!binding?.inCall;
+    switchBtn.disabled = pending;
     ideHint.replaceChildren(node("p", "work-sub", t("assistant.ideToolsNote")), switchBtn);
   }
 
@@ -1341,46 +1320,42 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
 
-  // Phone access, switched on the card over the chat or in the sheet; beside
-  // a PC's assistant, its quick actions. `tell` puts a word where it was
-  // pressed, "" when there is none. True once it has changed.
+  // Phone access, switched on the card over the chat or in the sheet. `tell`
+  // puts a word where it was pressed, "" when there is none. True once it has
+  // changed.
   async function switchAccess(on, buttons, tell) {
-    if (!binding || buttons.some((one) => one.disabled)) return false;
+    if (!binding?.direct || buttons.some((one) => one.disabled)) return false;
     const was = automated();
-    let saved = true;
     storageSeq++;
     appSeq++;
     haptic?.();
-    if (binding.direct) {
-      const start = generation, key = binding.key;
-      for (const one of buttons) {
-        one.disabled = true;
-        one.setAttribute("aria-busy", "true");
-      }
-      const { status, value } = await request(endpoint, { action: "setAutomation", key, on });
-      for (const one of buttons) {
-        one.disabled = false;
-        one.removeAttribute("aria-busy");
-      }
-      if (start !== generation || !binding) return false;
-      if (status !== 200 || value?.key !== key || key !== binding.key ||
-          value.automation !== on || !Array.isArray(value.tools)) {
-        tell("device.changeFailed");
-        syncSheetStorage?.(true);
-        void refresh();
-        return false;
-      }
-      // One question at a time: the next one waits for another answer.
-      if (binding.automation == null) memoryAsk ||= "later";
-      applyAutomationState(value, on);
-      saved = value.saved !== false;
-      if (!canShowStorage()) clearStorage(true);
-      else storageSeq++;
-      syncSheetStorage?.();
-      appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
-      paintAccess();
-    } else quick = on;
-    tell(saved ? "" : "device.unsaved");
+    const start = generation, key = binding.key;
+    for (const one of buttons) {
+      one.disabled = true;
+      one.setAttribute("aria-busy", "true");
+    }
+    const { status, value } = await request(endpoint, { action: "setAutomation", key, on });
+    for (const one of buttons) {
+      one.disabled = false;
+      one.removeAttribute("aria-busy");
+    }
+    if (start !== generation || !binding) return false;
+    if (status !== 200 || value?.key !== key || key !== binding.key ||
+        value.automation !== on || !Array.isArray(value.tools)) {
+      tell("device.changeFailed");
+      syncSheetStorage?.(true);
+      void refresh();
+      return false;
+    }
+    // One question at a time: the next one waits for another answer.
+    if (binding.automation == null) memoryAsk ||= "later";
+    applyAutomationState(value, on);
+    if (!canShowStorage()) clearStorage(true);
+    else storageSeq++;
+    syncSheetStorage?.();
+    appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
+    paintAccess();
+    tell(value.saved === false ? "device.unsaved" : "");
     if (was && !on) {
       stopAudio(true);
       if (photo) removePhoto();
@@ -1674,7 +1649,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function deviceMenu() {
     if (!device) return sheet(t("assistant.actions"), empty(t("assistant.appOnly")));
     const pictures = node("div", "work-attach", choice("photo"), choice("camera"));
-    const items = [pictures, ...["pasteImage", "location", "today", "addEvent"].map(choice), ...numbers()];
+    const items = [pictures, ...["pasteImage", "location", "today", "addEvent"].map(choice), choice("contact")];
     if (searchSites().length || canUseTool("web_search") || canUseTool("web_fetch")) {
       const search = button("work-choice", t("web.title"), checkWeb, "search");
       search.dataset.webAction = "open";
@@ -1865,10 +1840,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
 
-  function policy() {
-    if (!binding.direct) return t("device.policy");
-    return t(automated() ? "device.toolsNote" : "device.grantBody");
-  }
+  const policy = () => t(automated() ? "device.toolsNote" : "device.grantBody");
 
   // The phone's own screens for the soul and the memories: the page is told
   // how many memories there are, never what they say.
@@ -4235,7 +4207,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function access() {
-    if (isPairedIde()) return;
+    if (!device || !binding?.direct || !chosen()) return;
     storageSeq++;
     const details = node("div");
     const note = node("p", "work-sub", policy());
@@ -4290,38 +4262,25 @@ self.phoneAssistant = function phoneAssistant(context) {
         checkButton.removeAttribute("aria-busy");
       }
     };
-    const toggle = button("work-choice", t(binding.direct ? "device.automation" : "device.quick"),
+    const toggle = button("work-choice", t("device.automation"),
       once(async () => {
         const tell = (key) => { note.textContent = key ? t(key) : policy(); };
         if (!await switchAccess(!automated(), [toggle], tell)) return;
         toggle.setAttribute("aria-checked", String(automated()));
-        if (binding.direct) details.replaceChildren(toolList(details.firstChild?.open));
+        details.replaceChildren(toolList(details.firstChild?.open));
       }));
     toggle.setAttribute("role", "switch");
     toggle.setAttribute("aria-checked", String(automated()));
-    const rows = [toggle, note];
-    if (device) {
-      if (binding.direct) rows.push(button("work-choice",
-        node("span", "work-body", t("memory.title"), node("span", "work-sub", t("memory.sub"))),
-        personalize, "assistant"));
-      if (hasHome()) rows.push(button("work-choice", t("team.profiles"), home.edit, "people"));
-      const voiceRow = button("work-choice",
-        node("span", "work-body", t("voice.settings"), node("span", "work-sub", t("voice.settingsSub"))),
-        () => openVoiceSettings(), "voice");
-      voiceRow.dataset.voiceSettingsOpen = "true";
-      rows.push(voiceRow);
-    }
-    if (binding.direct) {
-      if (device) rows.push(osPermissionsPanel());
-      rows.push(appBox, screenBox, storageBox);
-      if (Array.isArray(binding.tools)) {
-        details.append(toolList());
-        rows.push(details);
-
-      }
-    }
-    if (!standalone && !binding.direct) rows.push(button("work-choice", t("work.permissions"), permissions, "settings"));
-    sheet(t("device.settings"), ...rows);
+    const voiceRow = button("work-choice",
+      node("span", "work-body", t("voice.settings"), node("span", "work-sub", t("voice.settingsSub"))),
+      () => openVoiceSettings(), "voice");
+    voiceRow.dataset.voiceSettingsOpen = "true";
+    if (Array.isArray(binding.tools)) details.append(toolList());
+    sheet(t("device.settings"), toggle, note,
+      button("work-choice", node("span", "work-body", t("memory.title"), node("span", "work-sub", t("memory.sub"))),
+        personalize, "assistant"),
+      ...hasHome() ? [button("work-choice", t("team.profiles"), home.edit, "people")] : [],
+      voiceRow, osPermissionsPanel(), appBox, screenBox, storageBox, details);
     syncSheetStorage = syncStorage;
     syncStorage();
   }
@@ -4373,8 +4332,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     return value;
   }
 
-  // On a PC, a new conversation is the PC's own reset: the agent and its
-  // voice-call grant stay.
+  // On a PC, a new conversation is the PC's own reset: the agent stays.
   async function newChat() {
     if (pending) return;
     haptic?.("light");
@@ -4791,8 +4749,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           }, row.icon));
         }
       } else if (device) {
-        shortcuts.append(button("work-choice", t(binding.direct ? "assistant.dial" : "call.choose"),
-          () => sheet(t("call.choose"), ...numbers()), "call"), choice("today"));
+        shortcuts.append(choice("contact"), choice("today"));
       }
       if (!standalone && !starters.length) shortcuts.append(button("work-choice", t("assistant.work"), seeWork, "work"));
       log.replaceChildren(hero, shortcuts, ...learningReceipts());
@@ -5145,7 +5102,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   // The model control is unavailable during a turn. Use its space for
   // progress, independent of the transcript's scroll and team disclosure.
   function activityLabel() {
-    if (!waiting || asking || binding?.inCall || !ready() || failure === "assistant.unknown") return "";
+    if (!waiting || asking || !ready() || failure === "assistant.unknown") return "";
     if (pending) return t("assistant.stopping");
     if (compacting) return t("assistant.compacting");
     if (tool) return progress(tool);
@@ -5208,7 +5165,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const recipient = t("assistant.photoTo", { name: address?.targets[0]?.name || chosen().name });
       if (label && label.textContent !== recipient) label.textContent = recipient;
     }
-    const busy = pending || asking || binding?.inCall || checking === "call";
+    const busy = pending || asking;
     if (card) card.node.inert = pending || !ready() || card.key !== binding?.key;
     const delegated = binding?.direct && !asking && !pcUnavailable() && isPairedIdeId(binding.pendingProvider)
       && binding.providers?.find((agent) => agent.id === binding.pendingProvider);
@@ -5281,9 +5238,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       note.hidden = false;
     } else say(failure || (!binding.direct && pcUnavailable() ? "list.offline"
       : liveVoice ? "assistant.liveReady" : listening ? "assistant.listening" : pending && !waiting ? "instruct.sending"
-      : checking === "call" ? "call.starting" : learnedStyle === "" && !text.trim() && !waiting ? "memory.learned" : ""));
+      : learnedStyle === "" && !text.trim() && !waiting ? "memory.learned" : ""));
     const switchBtn = ideHint?.querySelector("[data-switch-phone]");
-    if (switchBtn) switchBtn.disabled = pending || !!binding?.inCall;
+    if (switchBtn) switchBtn.disabled = pending;
   }
 
   function submit() {
@@ -5855,7 +5812,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function dictate() {
-    if (!device || !ready() || waiting || pending || binding.inCall || checking === "call") return;
+    if (!device || !ready() || waiting || pending) return;
     if (listening) {
       await device("finish");
       return;
@@ -6058,40 +6015,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (start === generation && reply.status !== 200) fail("assistant.noCalendar");
   }
 
-  function numbers() {
-    return [
-      choice("contact"),
-      ...(binding.direct || isPairedIde()) ? [] : [button("work-choice", t("call.type"), typeNumber, "edit")],
-    ];
-  }
-
-  function typeNumber() {
-    if (isPairedIde()) return;
-    if (!binding?.voice || binding.inCall) return callUnavailable();
-    // Nothing heard while a number is typed may be sent.
-    if (liveVoice) {
-      stopAudio();
-      paintInput();
-    }
-    const start = generation;
-    const field = entry(t("call.phone"), () => next.click());
-    field.type = "tel";
-    const problem = node("p", "work-sub");
-    problem.setAttribute("role", "status");
-    const next = button("work-primary", t("call.review"), async () => {
-      next.disabled = true;
-      await stopping;
-      if (start !== generation) return;
-      const result = await device("international", { number: field.value });
-      if (start !== generation || !field.closest("dialog[open]")) return;
-      next.disabled = false;
-      if (result.status === 200 && result.value) confirmCall("", result.value);
-      else problem.textContent = t("call.number");
-    });
-    sheet(t("call.type"), field, problem, next);
-    field.focus();
-  }
-
   async function pickContact() {
     if (!device || !ready() || picking) return;
     dismiss();
@@ -6101,7 +6024,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     picking = false;
     if (start !== generation || status === 204) return;
     if (status !== 200) return fail("assistant.noContact");
-    const { name, number, international } = value;
+    const { name, number } = value;
     sheet(name || t("assistant.dial"), node("p", "work-number", number),
       node("p", "work-sub", t("assistant.phoneHint")),
       button("work-primary", t("assistant.phoneApp"), async () => {
@@ -6110,143 +6033,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         const reply = await device("dial", { number });
         if (start === generation && reply.status !== 200) fail("assistant.noDial");
       }, "call"),
-      ...(binding.direct || isPairedIde()) ? [] : [button("work-choice", t("call.delegate"), () => confirmCall(name, international), "voice")],
       button("work-choice", t("assistant.planCall"), () => preview(t("assistant.callDraft")), "assistant"));
-  }
-
-  function callUnavailable() {
-    sheet(t("call.delegate"), empty(t(binding?.inCall ? "call.active" : "call.grant")),
-      button("work-choice", t("work.close"), dismiss));
-  }
-
-  // Selecting a contact never transmits it. The number, service and exact
-  // purpose must all be visible at the press that spends a single PC grant.
-  function confirmCall(name, number) {
-    if (isPairedIde()) return;
-    if (!binding?.voice || binding.inCall) return callUnavailable();
-    if (!number) return typeNumber();
-    const key = binding.key;
-    const field = entry(t("call.purpose"), () => field.blur(), 3);
-    field.value = text;
-    const problem = node("p", "work-sub");
-    const dial = button("work-primary", t("call.confirm"), () => {
-      const task = field.value.trim();
-      if (dial.disabled || !task || issue(task) || !ready()) return;
-      if (key !== binding.key) {
-        dismiss();
-        fail("assistant.changed");
-        return;
-      }
-      dial.disabled = true;
-      dismiss();
-      void callAction("call", { number, task, language: lang });
-    }, "call");
-    const validate = () => {
-      problem.textContent = issue(field.value.trim());
-      dial.disabled = !field.value.trim() || !!problem.textContent;
-    };
-    field.addEventListener("input", validate);
-    validate();
-    const last = turns.at(-1);
-    const draft = !field.value && last?.role === "assistant" ? [
-      button("work-link", t("call.lastReply"), () => {
-        field.value = last.text.replace(/\s+/gu, " ").trim();
-        validate();
-        field.focus();
-      }),
-    ] : [];
-    sheet(t("call.delegate"), node("h3", "", name || ""), node("p", "work-number", number),
-      node("p", "work-sub", t("call.provider", { name: binding.voice })),
-      node("p", "work-sub", t("call.disclosure")), ...draft, field, problem, dial,
-      button("work-choice", t("work.cancel"), dismiss));
-  }
-
-  function callState(state) {
-    if (["initiated", "ringing"].includes(state)) return "call.pending";
-    if (["answered", "active", "speaking", "listening"].includes(state)) return "call.talking";
-    if (["error", "failed", "busy", "no-answer", "timeout"].includes(state)) return "call.unanswered";
-    if (state === "voicemail") return "call.voicemail";
-    return "";
-  }
-
-  function paintCall() {
-    if (!visible || !callView) return;
-    callView.hidden = !call;
-    if (!call) return;
-    const title = call.error ? "call.unknown" : call.inCall ? "call.active" : "call.finished";
-    callView.classList.toggle("work-ongoing", !!call.inCall);
-    const row = node("div", "work-line", node("strong", "", t(title)));
-    const details = node("div", "work-call-log");
-    const previous = callView.querySelector(".work-call-log");
-    const follow = !previous || previous.scrollHeight - previous.scrollTop - previous.clientHeight < 32;
-    const state = callState(call.state);
-    if (state) details.append(node("p", "work-sub", t(state)));
-    const notes = call.notes;
-    if (notes?.report) details.append(node("p", "", notes.report));
-    if (notes?.live?.length) {
-      for (const line of notes.live.join("\n").split("\n")) {
-        const match = /^(Assistant|Callee): (.*)/.exec(line);
-        if (match) details.append(node("p", "", node("strong", "work-sub",
-          t(match[1] === "Assistant" ? "call.robot" : "call.other")), "\n", match[2]));
-        else details.append(node("p", "", line));
-      }
-    } else if (!notes?.report) details.append(node("p", "work-sub", t("call.noReport")));
-    if (binding?.inCall || call.inCall) {
-      row.append(button("work-end", t("call.end"), () => callAction("hangUp"), "stop"));
-    }
-    if (binding?.hasCall) row.append(button("work-link", t("call.check"), () => callAction("callStatus")));
-    else row.append(button("work-icon", t("work.close"), () => { call = null; paintCall(); }, "close", true));
-    const meta = [call.destination, call.provider && t("call.provider", { name: call.provider })]
-      .filter(Boolean).join(" · ");
-    callView.replaceChildren(row, ...(meta ? [node("p", "work-sub", meta)] : []), details);
-    if (call.inCall) details.scrollTop = follow ? details.scrollHeight : previous.scrollTop;
-  }
-
-  async function callAction(action, data = {}) {
-    if (isPairedIde()) return;
-    const ending = action === "hangUp" && binding?.inCall;
-    if ((!ready() && !ending) || (checking && !(ending && checking === "callStatus")) || pending || !visible) return;
-    const start = generation;
-    const seq = ++callRead;
-    clearTimeout(callTimer);
-    callTimer = null;
-    checking = action;
-    if (action === "call") {
-      stopAudio();
-      call = null;
-      paintCall();
-      failure = "";
-      paintInput();
-    }
-    const { status, value } = await request(endpoint, { ...data, action, key: binding.key });
-    if (start !== generation || seq !== callRead) return;
-    checking = "";
-    if (status === 200 && value?.scope === binding.scope) {
-      binding.key = value.key;
-      binding.hasCall = true;
-      binding.inCall = value.page.inCall;
-      if (action === "call") {
-        binding.voice = null;
-        editor.value = text = "";
-      }
-      // Keep the approved destination only on this page. The PC does not
-      // echo a number or contact from gateway messages.
-      call = { ...value.page, notes: value.page.notes ?? call?.notes, destination: data.number || call?.destination };
-      paintInput();
-    } else {
-      // An uncertain initiation is never repeated. Only ask for the PC's
-      // current state, which may already have an active call.
-      call = { ...call, error: true };
-      fail("call.unknown");
-      void refresh();
-    }
-    paintCall();
-    if (binding.inCall || action === "hangUp" && status === 200) {
-      callTimer = setTimeout(() => {
-        callTimer = null;
-        void callAction("callStatus");
-      }, CALL_REFRESH_MS);
-    }
   }
 
   function open(mount) {
@@ -6256,14 +6043,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     mount(root);
     render();
     void read();
-    if (binding?.hasCall && !isPairedIde()) void callAction("callStatus");
   }
 
   function resume() {
     if (visible) {
       paintInput();
       void read();
-      if (binding?.inCall && !isPairedIde()) void callAction("callStatus");
     }
   }
 
@@ -6271,9 +6056,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     open, hide, sync, pause, resume, reset, displayName,
     backToChat: () => home?.close(),
     hasUnsentInput,
-    inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),
-    openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },
+    openAccess: access,
     osPermissionsPanel: device ? osPermissionsPanel : null,
     openConnectionsHub,
     onResume,

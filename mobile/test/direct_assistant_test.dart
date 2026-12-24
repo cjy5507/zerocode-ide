@@ -1079,7 +1079,7 @@ void main() {
         (action, body) => switch (action) {
           DeviceAction.contact => (
             status: 200,
-            value: {'name': 'Example Cafe', 'number': '2025550101', 'international': '+1 202-555-0101'},
+            value: {'name': 'Example Cafe', 'number': '2025550101'},
           ),
           DeviceAction.dial => (status: 200, value: null),
           _ => (status: 503, value: null),

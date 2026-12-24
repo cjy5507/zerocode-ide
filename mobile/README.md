@@ -519,57 +519,6 @@ part of the conversation. The PC Work connection is not required.
 For support, use the failure category and the step that failed. Keep
 credentials, phone numbers, message text and transcripts out of reports.
 
-### Optional delegated calls on the PC link
-
-This section applies to clients using a **PC assistant**. It is not a
-capability of the installed app's phone assistant. The phone can still open
-its own dialer for a number you confirm.
-
-An external phone call uses an existing
-[OpenClaw voice-call gateway](https://docs.openclaw.ai/plugins/voice-call)
-on the PC. The chat assistant can help draft the question. The gateway's
-realtime voice speaks to the recipient. A coding CLI or a mobile voice
-subscription alone supplies no phone line.
-
-1. Use a dedicated private gateway with an outbound Twilio or Telnyx number,
-   a supported [realtime voice provider](https://docs.openclaw.ai/plugins/voice-call/realtime-and-streaming)
-   and a verified carrier webhook. Keep the operator gateway on loopback.
-   Only the carrier webhook and media route need public reachability.
-2. In the gateway's JSON config, specify `gateway.port` and enable
-   `plugins.entries.voice-call`. In that entry's `config`, set
-   `enabled: true`, `provider`, `sessionScope: "per-call"`,
-   `inboundPolicy: "allowlist"`, `realtime.enabled: true` and an explicit
-   `realtime.provider`. Leave streaming and automatic callbacks off.
-   For captions and summaries enable `live.transcript` and `reports.enabled`.
-   Keep other personal data and tools out of the voice session.
-3. Create a dedicated private WebChat session with no external delivery
-   route. The [gateway tool policy](https://docs.openclaw.ai/gateway/tools-invoke-http-api)
-   must permit `voice_call` and, for captions and summaries, `sessions_history`.
-   Set these in the PC app's environment only. Never commit them or put
-   them in the phone app, QR, screenshots or logs.
-
-   | Variable | Value |
-   | --- | --- |
-   | `ZEROCODE_PHONE_VOICE_CONFIG` | Absolute path to the gateway's strict JSON configuration |
-   | `ZEROCODE_PHONE_VOICE_GATEWAY_TOKEN` | The gateway's private operator token |
-   | `ZEROCODE_PHONE_VOICE_SESSION` | The dedicated session key, separate from main and global chats |
-
-4. Enable full mobile access after configuring the gateway. Select a PC
-   assistant. On the phone, pick or enter a number. Review the
-   international number, voice provider, request and possible charges.
-   Confirm once. The opening identifies the AI and asks for permission
-   to continue. The brief requests information only, with a two-minute
-   limit. Stay available to hang up. Carrier, voice and report fees can
-   apply. Check applicable consent and transcription rules before use.
-
-The PC spends the grant before sending the request. A timeout does not
-trigger redial. If the outcome is unclear, check the gateway or carrier
-before authorizing another attempt. A spent grant can be renewed on the
-PC with **One more AI call** without closing the conversation.
-The phone can show only the current
-call's returned notes. A late report can be retrieved with **Check
-status**. Closing the app alone does not confirm a hang-up.
-
 ## How it fits together
 
 ```mermaid

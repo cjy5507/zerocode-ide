@@ -25,7 +25,6 @@ dependencies:
   flutter_native_contact_picker: ^0.0.12
   url_launcher: ^6.3.3
   device_calendar_plus: ^0.8.1
-  phone_numbers_parser: ^9.2.6
   image_picker: ^1.2.4
   geocoding: ^5.0.1
   geolocator: ^14.1.2

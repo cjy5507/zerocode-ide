@@ -554,9 +554,6 @@ export async function testPhonePage(browser, ok) {
           key: "lnk-1",
           scope: "lnk-s1",
           agent: "direct:claude",
-          voice: null,
-          inCall: false,
-          hasCall: false,
           name: "",
           nameMax: 32,
           maxTextBytes: 120,
@@ -747,9 +744,6 @@ export async function testPhonePage(browser, ok) {
           key: "adr-1",
           scope: "adr-s1",
           agent: "direct:claude",
-          voice: null,
-          inCall: false,
-          hasCall: false,
           name: "",
           nameMax: 32,
           maxTextBytes: 120,
@@ -920,9 +914,6 @@ export async function testPhonePage(browser, ok) {
           key: "adr-2",
           scope: "adr-s2",
           agent: "direct:claude",
-          voice: null,
-          inCall: false,
-          hasCall: false,
           name: "",
           nameMax: 32,
           maxTextBytes: 120,
@@ -1004,9 +995,6 @@ export async function testPhonePage(browser, ok) {
             key: "web-2",
             scope: "web-s2",
             agent: "claude",
-            voice: false,
-            inCall: false,
-            hasCall: false,
           };
           const wiki = "https://en.wikipedia.org/wiki/Foo_(bar_(baz))?q=1#top";
           await paired(phone, { ...instructList(NOW, [running(12)], { canAnswer: true }), workVersion: 2, assistant: ide });
@@ -1043,9 +1031,6 @@ export async function testPhonePage(browser, ok) {
           key: "ch-1",
           scope: "ch-s1",
           agent: "direct:claude",
-          voice: null,
-          inCall: false,
-          hasCall: false,
           name: "",
           nameMax: 32,
           maxTextBytes: 120,
@@ -1202,9 +1187,6 @@ export async function testPhonePage(browser, ok) {
             key: "ide-1",
             scope: "ide-s1",
             agent: null,
-            voice: false,
-            inCall: false,
-            hasCall: false,
           };
           await idePhone.answer("/api/status", 200, { name: "desk" });
           await idePhone.answer("/api/panes", 200, {
@@ -1253,9 +1235,6 @@ export async function testPhonePage(browser, ok) {
             key: "web-1",
             scope: "web-s1",
             agent: "claude",
-            voice: false,
-            inCall: false,
-            hasCall: false,
           };
           await paired(phone, { ...instructList(NOW, [running(12)], { canAnswer: true }), workVersion: 2, assistant: ide });
           await page.locator('.work-nav button[data-tab="assistant"]').click();
@@ -4002,16 +3981,15 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
-    await scene(ok, "paired assistant: verified speech, one contact, one delegation and a provider switch", async () => {
+    await scene(ok, "paired assistant: verified speech, one contact and a provider switch", async () => {
       const phone = await appPhone(browser, { bundle, colorScheme: "dark" });
       const { page, answer, sent } = phone;
       const endpoint = "/api/assistant";
-      const providers = [{id:"first",name:"First"},{id:"second",name:"Second"}];
-      const assistant = { providers, key:"k1", scope:"chat-1", agent:"first", voice:"test" };
+      const providers = [{id:"ide:first",name:"First"},{id:"ide:second",name:"Second"}];
+      const assistant = { pairedIde:true, providers, key:"k1", scope:"chat-1", agent:"ide:first" };
       const board = (info) => ({...listOf(NOW,false,[]),workVersion:2,assistant:info});
       const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
       const read = (next, events) => ({ next, events, status:"idle", skipped:false, live:"" });
-      const pick = { name:"Example", number:"2025550101", international:"+12025550101" };
       try {
         await answer("/api/status", 200, { name:"PC" });
         await answer("/api/panes", 200, board(assistant));
@@ -4039,35 +4017,21 @@ export async function testPhonePage(browser, ok) {
         await page.locator(".work-private .work-editor .work-icon").first().click();
         await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.dial"), exact: true }).click();
         await page.locator(".work-sheet .work-primary").click();
-        await answer("contact",200,pick);
-        await page.locator(".work-sheet .work-choice").first().click();
-        ok("selecting a phone number never dials or contacts the service",
-          (await actions("call")).length === 0 && !(await sent()).some((m) => m.path === "dial"));
-        await page.locator(".work-sheet .work-link").click();
-        ok("a caller can explicitly put the chosen assistant's last answer into an editable brief",
-          await page.locator(".work-sheet textarea").inputValue() === "시간을 알려 주세요.");
-        await page.locator(".work-sheet textarea").fill("빈 자리 문의");
+        await answer("contact",200,{ name:"Example", number:"2025550101" });
+        ok("selecting a phone number neither dials nor tells the assistant",
+          await page.locator(".work-sheet .work-number").innerText() === "2025550101" &&
+            !(await sent()).some((m) => m.path === "dial" || JSON.stringify(m.body ?? "").includes("5550101")));
         await page.locator(".work-sheet .work-primary").click();
-        const calls=await actions("call");
-        ok("only the explicit confirmation sends one inquiry to the selected number",
-          calls.length===1 && calls[0].body.number===pick.international && calls[0].body.task==="빈 자리 문의");
-        await answer(endpoint,200,{...next,key:"k3",page:{inCall:true,state:"initiated"}});
-        await page.locator(".work-call .work-link").click();
-        await answer(endpoint,200,{...next,key:"k3",page:{inCall:true,state:"active",notes:{live:["Callee: welcome"]}}});
-        const callLog = await page.locator(".work-call").innerText();
-        ok("the call displays incoming speech and its speaker in the phone language",
-          callLog.includes("상대방") && callLog.includes("welcome") && !callLog.includes("Callee:"), callLog);
-        await page.locator(".work-end").click();
-        ok("hang up acts on this call without accepting a call id from the phone",
-          (await actions("hangUp")).length===1 && (await actions("call")).length===1);
-        await answer(endpoint,200,{...next,key:"k3",page:{inCall:false,state:"ended"}});
+        ok("only the button for the phone app hands the number to the dialer",
+          (await sent()).filter((m) => m.path === "dial").map((m) => m.body.number).join() === "2025550101");
+        await answer("dial",200,null);
         await page.locator(".work-picker").click();
         await page.locator(".work-sheet .work-choice").nth(1).click();
         await page.locator(".work-sheet .work-primary").click();
-        await answer(endpoint,200,{agent:"second",scope:"chat-2",key:"k4"});
+        await answer(endpoint,200,{...assistant,agent:"ide:second",scope:"chat-2",key:"k4"});
         const shown = await page.locator(".work-private").innerText();
         ok("another assistant gets neither the first one's text nor its contact",
-          shown.includes("Second") && !/카페|시간을 알려|555|Callee/.test(shown) && !phone.faults.length,
+          shown.includes("Second") && !/카페|시간을 알려|555/.test(shown) && !phone.faults.length,
           JSON.stringify({shown,errors:phone.faults}));
       } finally { await phone.close(); }
     });
@@ -5814,13 +5778,13 @@ export async function testPhonePage(browser, ok) {
       const { page, answer, sent } = phone;
       const endpoint = "/api/assistant";
       const providers = [{ id: "claude", name: "Claude Code" }, { id: "direct:openrouter", name: "OpenRouter" }];
-      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", voice: null };
+      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude" };
       // The phone's binding carries its table of tools, each with its words.
       const tools = [{ group: "comms", tools: [
         { wire: "contact_pick", group: "comms", tier: 2, label: "tool.name.contact_pick", progress: "tool.contact", on: true, available: true },
         { wire: "phone_dial", group: "comms", tier: 3, label: "tool.name.phone_dial", progress: "tool.dial", on: true, available: true },
       ] }];
-      const mine = { direct: true, providers, key: "d1", scope: "phone-chat", agent: "direct:openrouter", voice: null, inCall: false, hasCall: false, tools };
+      const mine = { direct: true, providers, key: "d1", scope: "phone-chat", agent: "direct:openrouter", tools };
       // A dial's card as the phone's table sends it (assistant_tools_test pins the shape).
       const dialCard = { tool: "phone_dial", label: "tool.name.phone_dial", ask: "tool.ask", icon: "call", tier: 3 };
       const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
@@ -5891,7 +5855,7 @@ export async function testPhonePage(browser, ok) {
       const { page, answer, sent } = phone;
       const endpoint = "/api/assistant";
       const mine = { direct: true, providers: [{ id: "direct:gemini", name: "Gemini" }], key: "g1", scope: "phone-chat",
-        agent: "direct:gemini", voice: null, inCall: false, hasCall: false };
+        agent: "direct:gemini" };
       const of = async (path) => (await sent()).filter((m) => m.path === path);
       const actions = async (name) => (await of(endpoint)).filter((m) => m.body.action === name);
       const talk = page.locator(".work-live-voice");
@@ -5928,7 +5892,7 @@ export async function testPhonePage(browser, ok) {
       const { page, answer, sent } = phone;
       const endpoint = "/api/assistant";
       const mine = { direct: true, providers: [{ id: "direct:anthropic", name: "Claude" }], key: "h1", scope: "phone-chat",
-        agent: "direct:anthropic", voice: null, inCall: false, hasCall: false };
+        agent: "direct:anthropic" };
       const writing = (live) => ({ ...mine, page: { next: 1, events: [{ role: "user", text: "일정 알려 줘" }],
         status: "working", skipped: false, live } });
       const holds = async () => (await sent()).filter((m) => m.path === endpoint && m.body.action === "read").map((m) => m.body.waitMs ?? 0);
@@ -5961,7 +5925,7 @@ export async function testPhonePage(browser, ok) {
       const options = { model: "claude-opus-5-5", models: ["claude-opus-5-5", "claude-sonnet-5-5"], effort: "auto",
         efforts: ["low", "medium", "high", "xhigh"] };
       const mine = { direct: true, providers: [{ id: "direct:anthropic", name: "Claude" }], key: "c1", scope: "phone-chat",
-        agent: "direct:anthropic", voice: null, inCall: false, hasCall: false, ...options };
+        agent: "direct:anthropic", ...options };
       const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
       const pill = page.locator(".work-private .work-options");
       const prose = page.locator(".work-private .work-stream .work-prose");
@@ -6063,12 +6027,11 @@ export async function testPhonePage(browser, ok) {
     await scene(ok, "phone features stay with a single assistant and require an explicit send", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
       const { page, answer, sent } = phone;
-      const assistant = { key: "one", scope: "private", agent: "first", providers: [
-        { id: "first", name: "First" }, { id: "second", name: "Second" },
+      const assistant = { direct: true, automation: true, key: "one", scope: "private", agent: "direct:first", providers: [
+        { id: "direct:first", name: "First" }, { id: "direct:second", name: "Second" },
       ] };
       const board = (info) => ({ ...listOf(NOW, false, []), workVersion: 2, assistant: info });
       const editor = page.locator(".work-private .work-editor");
-      const gear = page.getByRole("button", { name: await said(page, "device.settings"), exact: true });
       const open = () => editor.locator(".work-icon").first().click();
       const option = (label) => page.locator(".work-sheet .work-choice").filter({ hasText: label }).first();
       const image = "/9j/AAAA";
@@ -6078,18 +6041,11 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, board(assistant));
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer("/api/assistant", 200, { ...assistant, page: null });
-        await gear.click();
-        const switches = page.locator('.work-sheet [role="switch"]');
-        ok("one switch replaces seven tips and starts off for an older PC", await switches.count() === 1 &&
-          await switches.getAttribute("aria-checked") === "false");
-        await switches.click();
-        await page.locator(".work-sheet .work-icon").click();
         await open();
         await option("사진 선택").click();
         await answer("photo", 200, image);
         const preview = page.locator(".work-attachment img");
-        ok("the chosen photo waits for review before sending", await preview.count() === 1 &&
-          !(await sentMessages()).length && await editor.locator(".work-send").isDisabled());
+        ok("the chosen photo waits for review before sending", await preview.count() === 1 && !(await sentMessages()).length);
         const pickers = async () => (await sent()).filter((m) => m.method === "DEVICE" && ["photo", "camera"].includes(m.path)).length;
         await open();
         await option("사진 촬영").click();
@@ -6114,11 +6070,9 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/assistant", 409, { error: "photo-unsupported" });
         ok("an incompatible agent leaves the picture visible and offers removal", await preview.count() === 1 &&
           (await page.locator(".work-private").innerText()).includes("사진을 받을 수 없습니다"));
-        await answer("/api/panes", 200, board({ ...assistant, agent: "second", key: "two", scope: "different" }));
-        await gear.click();
-        ok("an assistant switch clears photo, draft and all feature choices", await preview.count() === 0 &&
-          await editor.locator(".work-entry").inputValue() === "" && await page.locator('.work-sheet [aria-checked=true]').count() === 0 &&
-          !phone.faults.length, phone.faults.join("\n"));
+        await answer("/api/panes", 200, board({ ...assistant, agent: "direct:second", key: "two", scope: "different" }));
+        ok("an assistant switch clears photo and draft", await preview.count() === 0 &&
+          await editor.locator(".work-entry").inputValue() === "" && !phone.faults.length, phone.faults.join("\n"));
       } finally { await phone.close(); }
     });
 
@@ -6229,7 +6183,7 @@ export async function testPhonePage(browser, ok) {
         await editor.locator(".work-icon").first().click();
         const menu = await page.locator(".work-sheet .work-choice").allTextContents();
         ok("the composer opens phone features from a plus, and that menu holds phone features only",
-          plus === "M5 12h14M12 5v14" && menu.length === 9 && menu.includes("주가 차트") && menu.includes("복사한 이미지 붙여넣기") && !menu.some((item) => item.includes("진행 중인 작업")), JSON.stringify(menu));
+          plus === "M5 12h14M12 5v14" && menu.length === 8 && menu.includes("주가 차트") && menu.includes("복사한 이미지 붙여넣기") && !menu.some((item) => item.includes("진행 중인 작업")), JSON.stringify(menu));
         await page.locator(".work-sheet .work-icon").click();
         await editor.locator(".work-icon").nth(1).click();
         await page.locator(".work-sheet .work-primary").click();
@@ -6325,13 +6279,15 @@ export async function testPhonePage(browser, ok) {
     });
 
     // The assistant on a phone that runs one phone action at a time.
-    const oneVoice = { key: "b1", scope: "chat-b", agent: "first", voice: "test", providers: [{ id: "first", name: "First" }] };
-    const oneAction = async (first = null) => {
+    const oneVoice = { direct: true, automation: false, key: "b1", scope: "chat-b", agent: "direct:first",
+      providers: [{ id: "direct:first", name: "First" }] };
+    const allowed = { ...oneVoice, automation: true };
+    const oneAction = async (first = null, assistant = oneVoice) => {
       const phone = await appPhone(browser, { bundle, busy: true });
       await phone.answer("/api/status", 200, { name: "PC" });
-      await phone.answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: oneVoice });
+      await phone.answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
       await phone.page.locator('.work-nav button[data-tab="assistant"]').click();
-      await phone.answer("/api/assistant", 200, { ...oneVoice, page: first });
+      await phone.answer("/api/assistant", 200, { ...assistant, page: first });
       const refused = () => phone.page.evaluate(() => window.__refused);
       // The actions that hold the phone; a haptic tap or a word on where the person is holds nothing.
       const devices = async () => (await phone.sent()).filter((m) => m.method === "DEVICE" && !["haptic", "place"].includes(m.path)).map((m) => m.path);
@@ -6343,36 +6299,11 @@ export async function testPhonePage(browser, ok) {
       return { ...phone, refused, devices, letGo };
     };
 
-    await scene(ok, "typing a number ends live voice, and the number is checked once the microphone has let go", async () => {
-      const phone = await oneAction();
-      const { page, answer, refused, devices, letGo } = phone;
-      const talk = page.locator(".work-live-voice");
-      try {
-        await talk.click();
-        await page.locator(".work-sheet .work-primary").click();
-        await page.locator(".work-private .work-editor .work-icon").first().click();
-        await page.locator(".work-sheet").getByRole("button", { name: await said(page, "call.type"), exact: true }).click();
-        ok("choosing to type a number turns live voice off", await talk.getAttribute("aria-pressed") === "false");
-        await page.locator(".work-sheet input").fill("2025550101");
-        await page.locator(".work-sheet .work-primary").click();
-        await letGo("listen");
-        await answer("international", 200, "+1 202-555-0101");
-        const paths = await devices();
-        ok("the typed number is checked after the stop, not refused as busy",
-          !(await refused()).length && await page.locator(".work-sheet .work-number").textContent() === "+1 202-555-0101" &&
-          JSON.stringify(paths) === '["listen","cancel","international"]' && !phone.faults.length,
-          JSON.stringify({ paths, refused: await refused(), faults: phone.faults }));
-      } finally { await phone.close(); }
-    });
-
     await scene(ok, "a phone feature allowed for the conversation waits for live voice to let go of the microphone", async () => {
-      const phone = await oneAction();
+      const phone = await oneAction(null, allowed);
       const { page, answer, refused, devices, letGo } = phone;
       const talk = page.locator(".work-live-voice");
       try {
-        await page.getByRole("button", { name: await said(page, "device.settings"), exact: true }).click();
-        await page.getByRole("switch").click();
-        await page.locator(".work-sheet .work-icon").click();
         await talk.click();
         await page.locator(".work-private .work-editor .work-icon").first().click();
         await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.today"), exact: true }).click();
@@ -6387,19 +6318,16 @@ export async function testPhonePage(browser, ok) {
     });
 
     await scene(ok, "a phone feature allowed for the conversation waits for live voice to let go of the voice", async () => {
-      const phone = await oneAction();
+      const phone = await oneAction(null, allowed);
       const { page, answer, refused, devices, letGo } = phone;
       const talk = page.locator(".work-live-voice");
       const reply = { next: 2, status: "idle", skipped: false, live: "", events: [
         { role: "user", text: "날씨 알려 줘" }, { role: "assistant", text: "오늘은 맑고 따뜻합니다." }] };
       try {
-        await page.getByRole("button", { name: await said(page, "device.settings"), exact: true }).click();
-        await page.getByRole("switch").click();
-        await page.locator(".work-sheet .work-icon").click();
         await talk.click();
         await answer("listen", 200, { text: "날씨 알려 줘" });
-        await answer("/api/assistant", 200, { ...oneVoice, key: "b2" });
-        await answer("/api/assistant", 200, { ...oneVoice, key: "b2", page: reply });
+        await answer("/api/assistant", 200, { ...allowed, key: "b2" });
+        await answer("/api/assistant", 200, { ...allowed, key: "b2", page: reply });
         await page.locator(".work-private .work-editor .work-icon").first().click();
         await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.location"), exact: true }).click();
         await letGo("speak");
@@ -6827,35 +6755,6 @@ export async function testPhonePage(browser, ok) {
         !misfits.length, JSON.stringify(misfits));
     });
 
-    await scene(ok, "an unsaved number stays local until confirmation, even if the grant changes", async () => {
-      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
-      const { page, answer, sent } = phone;
-      const endpoint = "/api/assistant";
-      const assistant = { key: "once", scope: "private", agent: "test", voice: "test",
-        providers: [{ id: "test", name: "Assistant" }] };
-      const board = (info) => ({ ...listOf(NOW, false, []), workVersion: 2, assistant: info });
-      try {
-        await answer("/api/status", 200, { name: "PC" });
-        await answer("/api/panes", 200, board(assistant));
-        await page.locator('.work-nav button[data-tab="assistant"]').click();
-        await answer(endpoint, 200, { ...assistant, page: null });
-        await page.locator(".work-choices button").first().click();
-        await page.locator(".work-sheet .work-choice").last().click();
-        await page.locator(".work-sheet input").fill("2025550101");
-        await page.locator(".work-sheet .work-primary").click();
-        await answer("international", 200, "+12025550101");
-        await page.locator(".work-sheet textarea").fill("문의");
-        ok("the person sees the final number before the PC does", await page.locator(".work-number").innerText() === "+12025550101" &&
-          !(await sent()).some((m) => m.method !== "DEVICE" && JSON.stringify(m).includes("5550101")));
-        await page.clock.runFor(5000);
-        await answer("/api/panes", 200, board({ ...assistant, key: "after", voice: null }));
-        await page.locator(".work-sheet .work-primary").click();
-        ok("no outdated confirmation can call or reveal the number",
-          !(await sent()).some((m) => m.body?.action === "call" || m.path === "dial") &&
-          !(await page.locator("body").innerText()).includes("5550101") && !phone.faults.length);
-      } finally { await phone.close(); }
-    });
-
     await scene(ok, "the installed layout survives a PC upgrade without claiming unavailable features", async () => {
       const phone = await appPhone(browser, { string: await appString(), colorScheme: "dark" });
       const { page, sent, answer } = phone;
@@ -7140,7 +7039,7 @@ export async function testPhonePage(browser, ok) {
         mobileRow("device", "memory_save", 2, false), mobileRow("device", "device_context", 1)] },
     ];
     const mobile = { direct: true, providers: [{ id: "direct:openrouter", name: "OpenRouter" }], key: "m1", scope: "s1",
-      agent: "direct:openrouter", voice: null, inCall: false, hasCall: false, name: "", nameMax: 32, maxTextBytes: 16384,
+      agent: "direct:openrouter", name: "", nameMax: 32, maxTextBytes: 16384,
       tools: mobileTools(), memories: 3 };
     const quiet = (next = 0, events = []) => ({ next, events, status: "idle", skipped: false, live: "" });
     const shootMobile = async (page, name) => {
@@ -8349,8 +8248,8 @@ export async function testPhonePage(browser, ok) {
       const endpoint = "/api/assistant";
       const providers = [{ id: "claude", name: "Claude Code" }, { id: "direct:openrouter", name: "OpenRouter" }];
       // As the app hands a PC binding on: the name is the phone's.
-      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", voice: null, inCall: false, name: "", nameMax: 32 };
-      const pcActions = new Set(["read", "select", "reset", "cancel", "send", "call", "callStatus", "hangUp"]);
+      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", name: "", nameMax: 32 };
+      const pcActions = new Set(["read", "select", "reset", "cancel", "send"]);
       const note = page.locator(".work-private p.work-sub[role='status']");
       const input = page.locator(".work-private .work-editor .work-entry");
       const sendButton = page.locator(".work-private .work-send");
@@ -8447,8 +8346,8 @@ export async function testPhonePage(browser, ok) {
     await scene(ok, "v1.1.219 Mobile, every provider: a PC binding that names models and efforts gets the same options pill, read with no request until a tap", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, answer, sent } = phone;
-      const pc = { providers: [{ id: "claude", name: "Claude Code" }], key: "pc1", scope: "pc-chat", agent: "claude", voice: null,
-        inCall: false, name: "", nameMax: 32, models: ["opus"], model: "opus", efforts: ["high"], effort: "high" };
+      const pc = { providers: [{ id: "claude", name: "Claude Code" }], key: "pc1", scope: "pc-chat", agent: "claude",
+        name: "", nameMax: 32, models: ["opus"], model: "opus", efforts: ["high"], effort: "high" };
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
@@ -8470,7 +8369,7 @@ export async function testPhonePage(browser, ok) {
       const { page, answer, sent } = phone;
       const endpoint = "/api/assistant";
       const providers = [{ id: "claude", name: "Claude Code" }, { id: "codex", name: "Codex" }];
-      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", voice: null, inCall: false, name: "자비스", nameMax: 32,
+      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", name: "자비스", nameMax: 32,
         maxTextBytes: 1000, models: ["opus", "sonnet"], model: null, efforts: ["low", "medium", "high", "xhigh", "max"], effort: "auto" };
       const reply = (key, scope, extra = {}) => ({ key, scope, agent: "claude", maxTextBytes: 1000, models: pc.models, model: null,
         efforts: pc.efforts, effort: "auto", name: null, page: null, ...extra });
@@ -8554,8 +8453,8 @@ export async function testPhonePage(browser, ok) {
         { group: "schedule", tools: [mobileRow("schedule", "calendar_list_today", 1, true, true, "tool.today")] },
         { group: "device", tools: [mobileRow("device", "location_approx", 1, true, true, "tool.location")] },
       ];
-      const emptyDirect = { direct: true, providers: [], key: "d0", scope: "s0", agent: null, voice: null,
-        inCall: false, hasCall: false, name: "", nameMax: 32, maxTextBytes: 16384, automation: null, tools: allOff };
+      const emptyDirect = { direct: true, providers: [], key: "d0", scope: "s0", agent: null,
+        name: "", nameMax: 32, maxTextBytes: 16384, automation: null, tools: allOff };
       const signedDirect = { ...emptyDirect, key: "d1", scope: "s1",
         providers: [{ id: "direct:openrouter", name: "OpenRouter" }], agent: "direct:openrouter", memories: 1 };
       try {
@@ -8706,9 +8605,6 @@ export async function testPhonePage(browser, ok) {
         key: "ds1",
         scope: "ds-scope-1",
         agent: "direct:openrouter",
-        voice: null,
-        inCall: false,
-        hasCall: false,
         name: "",
         nameMax: 32,
         maxTextBytes: 16384,
@@ -9040,9 +8936,6 @@ export async function testPhonePage(browser, ok) {
           key: "pc-s1",
           scope: "pc-storage-scope",
           agent: "claude",
-          voice: null,
-          inCall: false,
-          hasCall: false,
           name: "",
           nameMax: 32,
           maxTextBytes: 1000,
@@ -9195,7 +9088,7 @@ export async function testPhonePage(browser, ok) {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
       const { page, answer, sent } = phone;
       const preLogin = { direct: true, providers: [], key: "d1", scope: "s-pre", agent: null,
-        automation: null, tools: [], voice: null, inCall: false, hasCall: false };
+        automation: null, tools: [] };
       const tab = (id) => page.locator(`.work-nav button[data-tab="${id}"]`);
       const row = (key) => page.locator(`.work-setting[data-setting="${key}"]`);
       try {
@@ -9743,7 +9636,7 @@ export async function testPhonePage(browser, ok) {
       const phone = await appPhone(browser, { bundle });
       const { page, answer, sent } = phone;
       const preLogin = { direct: true, providers: [], key: "d1", scope: "s-pre", agent: null,
-        automation: null, tools: [], voice: null, inCall: false, hasCall: false };
+        automation: null, tools: [] };
       const cdp = await enableTouch(phone);
       try {
         await answer("/api/status", 200, { appProtocol: 1, standalone: true });
@@ -10173,9 +10066,6 @@ export async function testPhonePage(browser, ok) {
         key: "ios-k1",
         scope: "ios-scope-1",
         agent: "direct:claude",
-        voice: null,
-        inCall: false,
-        hasCall: false,
         name: "",
         nameMax: 32,
         maxTextBytes: 120,
@@ -10598,9 +10488,6 @@ export async function testPhonePage(browser, ok) {
         key: "and-k1",
         scope: "and-scope-1",
         agent: "direct:claude",
-        voice: null,
-        inCall: false,
-        hasCall: false,
         name: "",
         nameMax: 32,
         maxTextBytes: 16384,
@@ -11060,9 +10947,6 @@ export async function testPhonePage(browser, ok) {
         key: "oa-1",
         scope: "oa-chat-1",
         agent: "direct:openai",
-        voice: null,
-        inCall: false,
-        hasCall: false,
         modelListState: "idle",
         model: customSaved,
         models: [],
@@ -11184,9 +11068,6 @@ export async function testPhonePage(browser, ok) {
         key: "st-1",
         scope: "st-scope-1",
         agent: "direct:openai",
-        voice: null,
-        inCall: false,
-        hasCall: false,
         modelListState: "idle",
         model: "ft:base-1",
         models: ["ft:base-1"],
@@ -11288,9 +11169,6 @@ export async function testPhonePage(browser, ok) {
           key: "st-3",
           scope: "st-scope-2",
           agent: "direct:anthropic",
-          voice: null,
-          inCall: false,
-          hasCall: false,
           model: "claude-sonnet-5-5",
           models: ["claude-sonnet-5-5"],
           effort: "auto",
@@ -11317,8 +11195,6 @@ export async function testPhonePage(browser, ok) {
           key: "pc-r1",
           scope: "pc-scope-1",
           agent: "claude",
-          voice: null,
-          inCall: false,
           name: "",
           nameMax: 32,
           modelListState: "unavailable",
@@ -11361,9 +11237,6 @@ export async function testPhonePage(browser, ok) {
           key: "da-1",
           scope: "da-scope-1",
           agent: "direct:anthropic",
-          voice: null,
-          inCall: false,
-          hasCall: false,
           model: "claude-opus-5-5",
           models: ["claude-opus-5-5", "claude-sonnet-5-5"],
           effort: "auto",
@@ -11419,9 +11292,6 @@ export async function testPhonePage(browser, ok) {
           key: `loc-${cfg.locale}`,
           scope: `scope-${cfg.locale}`,
           agent: "direct:openai",
-          voice: null,
-          inCall: false,
-          hasCall: false,
           modelListState: "idle",
           model: longSaved,
           models: [],
@@ -11500,9 +11370,6 @@ export async function testPhonePage(browser, ok) {
         key: "dm-0",
         scope: "dm-none",
         agent: null,
-        voice: null,
-        inCall: false,
-        hasCall: false,
       };
       const phoneSession = {
         direct: true,
@@ -11514,9 +11381,6 @@ export async function testPhonePage(browser, ok) {
         name: "자비스",
         nameMax: 32,
         automation: true,
-        voice: null,
-        inCall: false,
-        hasCall: false,
       };
       const ideSession = {
         direct: false,
@@ -11525,9 +11389,6 @@ export async function testPhonePage(browser, ok) {
         key: "dm-ide-1",
         scope: "dm-ide-scope",
         agent: "ide:claude",
-        voice: "OpenClaw",
-        inCall: false,
-        hasCall: false,
         automation: true,
         appPlatform: "ios",
         appAccess: "ios",
@@ -11646,36 +11507,30 @@ export async function testPhonePage(browser, ok) {
         ok("by key, the switch leaves the keyboard on the choice of an AI, though the IDE's header holds other controls",
           await page.locator(".work-private .work-picker").evaluate((el) => document.activeElement === el));
 
-        // Verify device menu in pairedIde has no App Connect/Gmail and no call.type delegate, and manual actions require opt-in without auto-send.
+        // Verify device menu in pairedIde has no App Connect/Gmail, and manual actions require opt-in without auto-send.
         await page.locator(".work-private .work-editor .work-icon").first().click();
-        const menuTexts = await sheet.locator(".work-choice").allInnerTexts();
         const hasAppConnect = await sheet.locator('[data-app-action="open"]').count();
-        const callTypeLabel = await said(page, "call.type");
-        const hasCallType = menuTexts.some((txt) => txt.includes(callTypeLabel));
         await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.location") }).click();
         const optInHasOnce = await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.once") }).isVisible();
         const optInHasSettings = await sheet.locator(".work-choice").filter({ hasText: await said(page, "device.settings") }).count();
         await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.once") }).click();
         await answer("location", 200, "37.5, 127.0");
-        ok("pairedIde hides App Connect/Gmail and call delegation, forces manual opt-in without automation toggle, and never auto-sends attachments",
-          hasAppConnect === 0 && !hasCallType && optInHasOnce && optInHasSettings === 0 &&
+        ok("pairedIde hides App Connect/Gmail, forces manual opt-in without automation toggle, and never auto-sends attachments",
+          hasAppConnect === 0 && optInHasOnce && optInHasSettings === 0 &&
           (await editor.inputValue()).includes("37.5") && (await actions("send")).length === 0,
-          JSON.stringify({ menuTexts, hasAppConnect, hasCallType, optInHasOnce, optInHasSettings, draft: await editor.inputValue() }));
+          JSON.stringify({ hasAppConnect, optInHasOnce, optInHasSettings, draft: await editor.inputValue() }));
 
-        // Contact pick in pairedIde offers manual dialer and draft prep only, never call.delegate.
+        // Contact pick in pairedIde offers the manual dialer and draft prep.
         await page.locator(".work-private .work-editor .work-icon").first().click();
         await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.dial") }).click();
         await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.once") }).click();
-        await answer("contact", 200, { name: "Acme", number: "010-0000-0000", international: "+821000000000" });
+        await answer("contact", 200, { name: "Acme", number: "010-0000-0000" });
         const contactTexts = await sheet.locator("button").allInnerTexts();
         const phoneAppLabel = await said(page, "assistant.phoneApp");
-        const delegateLabel = await said(page, "call.delegate");
         await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
-        ok("pairedIde contact sheet omits AI call delegation while keeping manual dialer",
-          contactTexts.some((txt) => txt.includes(phoneAppLabel)) &&
-          !contactTexts.some((txt) => txt.includes(delegateLabel)) &&
-          (await actions("call")).length === 0 && !phone.faults.length,
+        ok("pairedIde contact sheet keeps the manual dialer",
+          contactTexts.some((txt) => txt.includes(phoneAppLabel)) && !phone.faults.length,
           JSON.stringify({ contactTexts, faults: phone.faults }));
       } finally { await phone.close(); }
     });
@@ -11695,9 +11550,6 @@ export async function testPhonePage(browser, ok) {
           key: "s224-1",
           scope: "s224-scope",
           agent: "ide:claude",
-          voice: null,
-          inCall: false,
-          hasCall: false,
         };
         const board = {
           ...instructList(NOW, [running(12)], { canAnswer: true, canInstruct: true }),
@@ -11751,9 +11603,6 @@ export async function testPhonePage(browser, ok) {
           key: "rev-1",
           scope: "rev-scope",
           agent: "ide:claude",
-          voice: null,
-          inCall: false,
-          hasCall: false,
         };
         const mkBoard = (assistant, extra = {}) => ({
           ...instructList(NOW, [running(12)], { canAnswer: true, canInstruct: true }),
@@ -11835,12 +11684,12 @@ export async function testPhonePage(browser, ok) {
       const { page, answer, sent } = phone;
       const preLogin = {
         direct: true, providers: [], key: "osp-0", scope: "osp-s0", agent: null,
-        automation: null, tools: [], voice: null, inCall: false, hasCall: false,
+        automation: null, tools: [],
       };
       const signedDirect = {
         direct: true, providers: [{ id: "direct:openrouter", name: "OpenRouter" }],
         key: "osp-1", scope: "osp-s1", agent: "direct:openrouter",
-        automation: false, tools: [], voice: null, inCall: false, hasCall: false,
+        automation: false, tools: [],
         name: "", nameMax: 32, maxTextBytes: 16384,
       };
       const sheet = page.locator("dialog.work-sheet[open]");
@@ -12064,9 +11913,6 @@ export async function testPhonePage(browser, ok) {
         key: "hub-k1",
         scope: "hub-s1",
         agent: "direct:claude",
-        voice: null,
-        inCall: false,
-        hasCall: false,
         automation: true,
         tools: [
           {
@@ -12088,9 +11934,6 @@ export async function testPhonePage(browser, ok) {
         key: "hub-ide-1",
         scope: "hub-ide-s1",
         agent: "ide:claude",
-        voice: null,
-        inCall: false,
-        hasCall: false,
       };
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
       const { page, answer, sent } = phone;
@@ -12419,9 +12262,6 @@ export async function testPhonePage(browser, ok) {
         key: "clarify-k1",
         scope: "clarify-s1",
         agent: "direct:claude",
-        voice: null,
-        inCall: false,
-        hasCall: false,
         automation: true,
         skills: [
           { slug: "morning", name: "아침 브리핑", trigger: "일정과 뉴스 요약" },
@@ -12606,9 +12446,6 @@ export async function testPhonePage(browser, ok) {
         key: "lv-k1",
         scope: "lv-s1",
         agent: "direct:claude",
-        voice: "test",
-        inCall: false,
-        hasCall: false,
         automation: true,
       };
       const phone = await appPhone(browser, { bundle, busy: true, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
@@ -12788,9 +12625,6 @@ export async function testPhonePage(browser, ok) {
         key: "vs-k1",
         scope: "vs-s1",
         agent: "direct:claude",
-        voice: "test",
-        inCall: false,
-        hasCall: false,
         automation: true,
         tools: [],
         memories: 0,
@@ -13068,9 +12902,6 @@ export async function testPhonePage(browser, ok) {
         key: "cu-k1",
         scope: "cu-s1",
         agent: "direct:claude",
-        voice: null,
-        inCall: false,
-        hasCall: false,
         automation: true,
         tools: [],
         memories: 0,
@@ -13162,7 +12993,7 @@ export async function testPhonePage(browser, ok) {
 
     await scene(ok, "what a person kept in the hub doesn't go by one press, or for a new one", async () => {
       const assistant = { direct: true, providers: [{ id: "direct:claude", name: "Claude" }], key: "kept", scope: "kept",
-        agent: "direct:claude", voice: null, inCall: false, hasCall: false, automation: true, tools: [], memories: 0,
+        agent: "direct:claude", automation: true, tools: [], memories: 0,
         name: "", nameMax: 32, maxTextBytes: 16384 };
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
       const { page, answer, sent } = phone;
@@ -13236,7 +13067,7 @@ export async function testPhonePage(browser, ok) {
 
     await scene(ok, "a skill offers no use where the PC's AI would refuse it", async () => {
       const assistant = { providers: [{ id: "codex", name: "Codex" }], key: "pc", scope: "pc", agent: "codex",
-        voice: null, inCall: false, hasCall: false, name: "", nameMax: 32 };
+        name: "", nameMax: 32 };
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
       const { page, answer } = phone;
       const sheet = page.locator("dialog.work-sheet[open]");
@@ -13321,9 +13152,6 @@ export async function testPhonePage(browser, ok) {
         key: "studio-k1",
         scope: "studio-s1",
         agent: "direct:claude",
-        voice: null,
-        inCall: false,
-        hasCall: false,
         automation: true,
         tools: [],
         skills: [{ slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" }],

@@ -925,9 +925,6 @@ class PairedAssistantRouter {
     'nameMax': 0,
     'maxTextBytes': active.maxTextBytes,
     ...active.options.toJson(),
-    'voice': null,
-    'inCall': false,
-    'hasCall': false,
   };
 
   String _mintVisibleKey() => '$ideProviderPrefix${randomToken(16, _random)}';

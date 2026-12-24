@@ -1181,7 +1181,6 @@ self.phoneWork = function phoneWork(context) {
         : [permission("work.history", canRead()), permission("instruct.open", board.canInstruct),
           permission("task.new", board.canStart), permission("work.answer", board.canAnswer),
           ...(directApp ? [] : [permission("work.assistant", board.assistant && !board.assistant.direct)])]),
-      ...(device && board.assistant && !board.assistant.direct ? [permission("call.delegate", board.assistant.voice)] : []),
       ...board.mobileAccess ? [] : [node("p", "work-sub", accessHint("work.pcGrant"))], node("p", "work-sub", t("cu.help")),
       node("p", "work-sub", t("list.updated", { time: clock(board.now) })));
   }
@@ -1224,12 +1223,6 @@ self.phoneWork = function phoneWork(context) {
     }
   }
 
-  function callShortcut() {
-    const current = root.querySelector(".work-return");
-    if (mode === "assistant" || !assistant.inCall()) current?.remove();
-    else if (!current) root.prepend(button("work-return", t("call.active"), () => go("assistant"), "call"));
-  }
-
   function go(next, pane, anchor) {
     if (!board) return;
     if (next === "settings" && !device) return;
@@ -1265,7 +1258,6 @@ self.phoneWork = function phoneWork(context) {
     } else {
       showList();
     }
-    callShortcut();
     keyboard();
   }
 
@@ -1534,7 +1526,6 @@ self.phoneWork = function phoneWork(context) {
     if (openRequests && (isOffline() || openRequests.dataset.version !== requestVersion())) dismiss();
     if (source && !panes().some((p) => sourceOf(p) === source)) source = "";
     assistant.sync(answer);
-    callShortcut();
     if (first) {
       document.body.classList.add("work-mode");
       const machine = document.getElementById("phone-machine");
@@ -1649,10 +1640,6 @@ self.phoneWork = function phoneWork(context) {
       const sub = hasAgent ? t("settings.assistantAccessSub")
         : directProviders.length ? t("settings.assistantAccessPick") : t("settings.assistantAccessSignIn");
       return { state: t(on ? "work.on" : "work.off"), tone: on ? "ready" : "neutral", sub };
-    }
-    if (hasAgent) {
-      const on = assistant.isAutomated();
-      return { state: t(on ? "work.on" : "work.off"), tone: on ? "ready" : "neutral", sub: t("settings.assistantAccessSub") };
     }
     if (hasIdeProviders) {
       if (directProviders.length) {

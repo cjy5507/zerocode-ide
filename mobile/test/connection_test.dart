@@ -1055,10 +1055,9 @@ void main() {
       expect(net.dials.skip(3), [relay], reason: 'a stop waits on no route back from its rest');
 
       net.routes[direct] = directPc.port;
-      final hangUp = await phone.request('POST', '/api/assistant', token: token, body: {'action': 'hangUp'});
-      expect(hangUp.status, 200);
+      expect((await phone.request('POST', '/api/assistant', token: token, body: {'action': 'send'})).status, 200);
       expect((await phone.request('POST', '/api/panes/answer', token: token)).status, 200);
-      expect(net.dials.skip(4), [relay, relay], reason: 'a hang-up and an answer go the same way as a stop');
+      expect(net.dials.skip(4), [relay, relay], reason: 'a question and an answer go the same way as a stop');
       expect((await phone.request('GET', '/api/panes', token: token)).status, 200);
       expect(phone.route, 'direct');
       expect(net.dials.skip(6), [direct], reason: 'a read tries direct again in its turn');

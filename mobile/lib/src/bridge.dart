@@ -27,7 +27,6 @@ enum DeviceAction {
   cancel,
   speak,
   contact,
-  international,
   dial,
   today,
   addEvent,

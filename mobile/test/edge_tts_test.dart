@@ -362,16 +362,18 @@ void main() {
       // 5. Cancellation during neural synthesis or native playback immediately calls stopAudio and unlocks _busy!
       failSynthesis = false;
       pendingPlayAudio = Completer<bool>();
+      // A dial with no number picked is refused by that name, and by none while the phone is busy.
+      Future<Object?> next() async => (await device.run(DeviceAction.dial, {})).value;
       final inFlightPlay = device.run(DeviceAction.speak, {'text': '긴 응답 재생 중'});
       await settle();
-      expect((await device.run(DeviceAction.international, {'number': '+12025550101'})).status, 409);
+      expect(await next(), isNull);
 
       final cancelReply = await device.run(DeviceAction.cancel, {});
       expect(cancelReply.status, 200);
       expect(nativeCalls.any((c) => c.$1 == 'stopAudio'), isTrue);
       expect((await inFlightPlay).status, 204);
       // Immediately unlocked — next action does NOT hit 409!
-      expect((await device.run(DeviceAction.international, {'number': '+12025550101'})).status, 200);
+      expect(await next(), 'number');
 
       // Also verify mid-synthesis cancel skips playAudio and unlocks _busy immediately.
       nativeCalls.clear();
@@ -379,7 +381,7 @@ void main() {
       final inFlightSynth = device.run(DeviceAction.speak, {'text': '합성 대기 중'});
       await settle();
       expect((await device.run(DeviceAction.cancel, {})).status, 200);
-      expect((await device.run(DeviceAction.international, {'number': '+12025550101'})).status, 200);
+      expect(await next(), 'number');
       expect(nativeCalls.where((c) => c.$1 == 'playAudio'), isEmpty);
       holdSynthesis.complete();
       expect((await inFlightSynth).status, 204);

@@ -983,7 +983,7 @@ class AppController extends ChangeNotifier {
     }
     // A lost connection does not undo the initial 401 decision. Recheck
     // before new work, but keep emergency stop available on the pinned link.
-    if (_recheck && method == 'POST' && !isStop(call, body)) return (status: 0, value: null);
+    if (_recheck && method == 'POST' && call != stopRequest) return (status: 0, value: null);
     // The PC keeps a pairing it just allowed in memory until its first
     // authorized status, and refuses any other request of it with the 401 a
     // removed phone gets. A read sent before a status of this pairing was

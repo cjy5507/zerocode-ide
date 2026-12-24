@@ -476,7 +476,7 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
 }
 
 .work-mode :where(p, h2, h3, pre, ul, ol, blockquote) { margin: 0; }
-.work-mode :is(.work-prose, .work-message, .work-code-block, .work-diff code, .work-call-log, .work-ask p, input, textarea) {
+.work-mode :is(.work-prose, .work-message, .work-code-block, .work-diff code, .work-ask p, input, textarea) {
   -webkit-user-select: text;
   user-select: text;
   -webkit-touch-callout: default;
@@ -1513,18 +1513,6 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   border-radius: var(--radius);
   margin-block: var(--space-2);
 }
-.work-call-log {
-  max-height: 24vh;
-  overflow: auto;
-  white-space: pre-wrap;
-  font: var(--type-label-14);
-}
-.work-call-log p { margin-bottom: var(--space-2); }
-.work-ongoing { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.work-ongoing .work-call-log { max-height: none; flex: 1; font: var(--work-text); }
-.work-ongoing ~ :is(.work-log-wrap, .work-attachment, .work-editor, .work-voice-barge, .work-voice-live-bar) { display: none; }
-.work-end { color: var(--signal-halt-ink); }
-.work-return { flex: none; font: var(--type-heading-14); background: var(--work-track); color: var(--ink-chalk); }
 /* Only the dots move. The bubble reserves a single line in the log. */
 .work-tool-pill { color: var(--ink-mist); font: var(--type-copy-13); }
 .work-progress {

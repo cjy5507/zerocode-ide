@@ -2535,9 +2535,6 @@ class DirectAssistantService extends ChangeNotifier {
     'providers': providers,
     ..._access(),
     'alert': ?alert,
-    'voice': null,
-    'inCall': false,
-    'hasCall': false,
   };
 
   Reply _ok(Object? page, [Map<String, Object?> extra = const {}]) =>
