@@ -927,10 +927,13 @@ impl OpenAiCompatClient {
     ) -> (String, Value) {
         let config = request_config_for_base_url(self.config(), &self.base_url);
         let (request_url, mut body) = match wire {
-            Wire::Chat => (
-                chat_completions_endpoint(&self.base_url),
-                build_chat_completion_request_with_answer(request, config, answer),
-            ),
+            Wire::Chat => {
+                let mut body = build_chat_completion_request_with_answer(request, config, answer);
+                if is_official_google_base_url(&self.base_url) {
+                    sign_google_tool_calls(&mut body, &request.messages);
+                }
+                (chat_completions_endpoint(&self.base_url), body)
+            }
             Wire::Responses => (
                 responses_wire::responses_endpoint(&self.base_url),
                 responses_wire::api_responses_body(request, config, &self.base_url, request.stream),
@@ -1534,7 +1537,10 @@ impl StreamState {
                     ),
                     stop_sequence: None,
                     stop_details: None,
-                    thought_signature: None,
+                    thought_signature: self
+                        .tool_calls
+                        .first_key_value()
+                        .and_then(|(_, call)| call.thought_signature.clone()),
                     reasoning_replay: None,
                 },
                 usage: self.usage.unwrap_or(Usage {
@@ -1559,6 +1565,7 @@ struct ToolCallState {
     id: Option<String>,
     name: Option<String>,
     arguments: String,
+    thought_signature: Option<String>,
     emitted_len: usize,
     started: bool,
     stopped: bool,
@@ -1575,6 +1582,9 @@ impl ToolCallState {
         }
         if let Some(arguments) = tool_call.function.arguments {
             self.arguments.push_str(&arguments);
+        }
+        if let Some(signature) = google_thought_signature(tool_call.extra_content.as_ref()) {
+            self.thought_signature = Some(signature);
         }
     }
 
@@ -1661,6 +1671,9 @@ struct ChatMessage {
 struct ResponseToolCall {
     id: String,
     function: ResponseToolFunction,
+    /// See [`google_thought_signature`].
+    #[serde(default)]
+    extra_content: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1751,6 +1764,9 @@ struct DeltaToolCall {
     id: Option<String>,
     #[serde(default)]
     function: DeltaFunction,
+    /// See [`google_thought_signature`].
+    #[serde(default)]
+    extra_content: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1829,6 +1845,61 @@ fn is_official_openai_base_url(base_url: &str) -> bool {
     let trimmed = base_url.trim_end_matches('/');
     trimmed == DEFAULT_OPENAI_BASE_URL
         || trimmed == format!("{DEFAULT_OPENAI_BASE_URL}/chat/completions")
+}
+
+fn is_official_google_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim_end_matches('/');
+    trimmed.strip_suffix("/chat/completions").unwrap_or(trimmed) == DEFAULT_GOOGLE_BASE_URL
+}
+
+/// The value Google documents for a tool call its API did not write. It is a
+/// last resort there, so a call with a signature of its own never gets it.
+const SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// The signature Google puts beside a tool call in this format:
+/// `extra_content.google.thought_signature`.
+fn google_thought_signature(extra_content: Option<&Value>) -> Option<String> {
+    extra_content?
+        .pointer("/google/thought_signature")?
+        .as_str()
+        .filter(|signature| !signature.is_empty())
+        .map(str::to_string)
+}
+
+/// Put each assistant message's thought signature back on its first tool call,
+/// the one of a parallel group that carries it. Google documents a 400 for a
+/// step of the current turn whose first call comes back without one, so a call
+/// another model made gets [`SKIP_THOUGHT_SIGNATURE`]. Older turns are written
+/// the same way: the bytes of a sent message do not change later.
+///
+/// A session of an older zo can hold the signatures of a parallel group as one
+/// JSON list. That is no signature Google wrote, so it counts as none.
+fn sign_google_tool_calls(body: &mut Value, messages: &[InputMessage]) {
+    // An assistant message has `tool_calls` in the body exactly when it holds a
+    // tool use here, and the order is the same (`translate_message`).
+    let signatures = messages
+        .iter()
+        .filter(|message| {
+            message.role == "assistant"
+                && message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, InputContentBlock::ToolUse { .. }))
+        })
+        .map(|message| {
+            let stored = message.thought_signature.as_deref();
+            stored.filter(|signature| !signature.starts_with('['))
+        });
+    let first_calls = body["messages"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.pointer_mut("/tool_calls/0"));
+    for (call, signature) in first_calls.zip(signatures) {
+        call["extra_content"] = json!({
+            "google": { "thought_signature": signature.unwrap_or(SKIP_THOUGHT_SIGNATURE) }
+        });
+    }
 }
 
 /// The `reasoning_effort` a gateway-served, non-OpenAI model gets when the
@@ -2459,6 +2530,11 @@ fn normalize_response(
     if let Some(text) = choice.message.content.filter(|value| !value.is_empty()) {
         content.push(OutputContentBlock::Text { text });
     }
+    let thought_signature = choice
+        .message
+        .tool_calls
+        .first()
+        .and_then(|call| google_thought_signature(call.extra_content.as_ref()));
     for tool_call in choice.message.tool_calls {
         content.push(OutputContentBlock::ToolUse {
             id: tool_call.id,
@@ -2480,7 +2556,7 @@ fn normalize_response(
         stop_details: None,
         usage: response.usage.as_ref().map(OpenAiUsage::counted).unwrap_or_default(),
         request_id: None,
-        thought_signature: None,
+        thought_signature,
         reasoning_replay: None,
         context_management: None,
     })

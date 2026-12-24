@@ -3488,3 +3488,119 @@ fn a_tool_reaches_chat_completions_with_every_portable_keyword_as_written() {
         crate::tool_schema::every_portable_keyword()
     );
 }
+
+/// A step of `calls`, as the runtime hands an assistant message to this wire.
+fn calling(calls: &[&str], signature: Option<&str>) -> InputMessage {
+    InputMessage {
+        role: "assistant".to_string(),
+        content: calls
+            .iter()
+            .map(|id| InputContentBlock::ToolUse {
+                id: (*id).to_string(),
+                name: "read_file".to_string(),
+                input: json!({}),
+                cache_control: None,
+            })
+            .collect(),
+        thought_signature: signature.map(str::to_string),
+        reasoning_replay: None,
+    }
+}
+
+/// On Google's own address each step's first tool call carries the step's
+/// signature, or the documented stand-in for a call another model made. No
+/// other address is sent the field.
+#[test]
+fn a_tool_step_goes_back_to_google_with_its_signature() {
+    let mut request = effort_request("gemini-3.8-flash", None);
+    request.messages = vec![
+        InputMessage::user_text("look"),
+        calling(&["a1", "a2"], Some("SIG_A")),
+        InputMessage::user_tool_result("a1", "one", false),
+        InputMessage::user_tool_result("a2", "two", false),
+        calling(&["b1"], None),
+        InputMessage::user_tool_result("b1", "three", false),
+        // What a zo up to 1.1.226 stored for a parallel group.
+        calling(&["c1", "c2"], Some(r#"["SIG_C",null]"#)),
+        InputMessage::user_tool_result("c1", "four", false),
+        InputMessage::user_tool_result("c2", "five", false),
+    ];
+    let sent = |base_url: &str| {
+        let (_, body) = OpenAiCompatClient::new("fixture", OpenAiCompatConfig::google())
+            .with_base_url(base_url)
+            .request_body(&request, None, super::Wire::Chat, None);
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter_map(|message| message["tool_calls"].as_array())
+            .flatten()
+            .map(|call| {
+                (
+                    call["id"].as_str().unwrap_or_default().to_string(),
+                    call.pointer("/extra_content/google/thought_signature")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let step = |id: &str, signature: Option<&str>| (id.to_string(), signature.map(str::to_string));
+
+    assert_eq!(
+        sent(super::DEFAULT_GOOGLE_BASE_URL),
+        [
+            step("a1", Some("SIG_A")),
+            step("a2", None),
+            step("b1", Some("skip_thought_signature_validator")),
+            step("c1", Some("skip_thought_signature_validator")),
+            step("c2", None),
+        ]
+    );
+    assert_eq!(
+        sent("https://gateway.example.com/v1"),
+        ["a1", "a2", "b1", "c1", "c2"].map(|id| step(id, None))
+    );
+}
+
+/// The signature beside a step's first tool call is kept, whether the answer
+/// came at once or as a stream.
+#[test]
+fn the_signature_beside_a_tool_call_is_read() {
+    use super::{ChatCompletionResponse, normalize_response};
+
+    let signed = json!({ "google": { "thought_signature": "SIG_A" } });
+    let response: ChatCompletionResponse = serde_json::from_value(json!({
+        "id": "r1",
+        "model": "gemini-3.8-flash",
+        "choices": [{
+            "message": { "role": "assistant", "content": null, "tool_calls": [
+                { "id": "a1", "extra_content": signed, "function": { "name": "read_file", "arguments": "{}" } },
+                { "id": "a2", "function": { "name": "read_file", "arguments": "{}" } },
+            ]},
+            "finish_reason": "tool_calls",
+        }],
+    }))
+    .expect("valid response");
+    let at_once = normalize_response("gemini-3.8-flash", response).expect("normalizes");
+    assert_eq!(at_once.thought_signature.as_deref(), Some("SIG_A"));
+
+    let mut state = StreamState::new("gemini-3.8-flash".to_string());
+    for call in [
+        json!({ "index": 0, "id": "a1", "extra_content": signed, "function": { "name": "read_file", "arguments": "{}" } }),
+        json!({ "index": 1, "id": "a2", "extra_content": null, "function": { "name": "read_file", "arguments": "{}" } }),
+    ] {
+        let chunk: ChatCompletionChunk =
+            serde_json::from_value(json!({ "id": "c1", "choices": [{ "delta": { "tool_calls": [call] } }] }))
+                .expect("valid chunk");
+        state.ingest_chunk(chunk).expect("chunk ingests");
+    }
+    let closing = state.finish().expect("finishes");
+    assert!(
+        closing.iter().any(|event| matches!(
+            event,
+            StreamEvent::MessageDelta(delta) if delta.delta.thought_signature.as_deref() == Some("SIG_A")
+        )),
+        "{closing:?}"
+    );
+}
