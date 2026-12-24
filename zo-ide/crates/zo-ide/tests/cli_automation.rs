@@ -257,6 +257,21 @@ async fn a_pipe_with_no_prompt_beside_it_is_one_prompt() {
     assert!(service.request_bodies().await[1].contains("a question"));
 }
 
+/// One piped line that opens with a path is for the model: a whole path, a
+/// one-word folder that is there, and `//` for a line that starts with a slash.
+#[cfg(unix)]
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_piped_line_that_opens_with_a_path_goes_to_the_model() {
+    let f = Fixture::new(); let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+    for line in ["/var/log/app.log why", "/tmp tidy it", "//model as text"] {
+        success(&f.run(OPTIONS, format!("{line}\n"), Some(&service)).await);
+    }
+    let bodies = service.request_bodies().await;
+    assert_eq!(bodies.len(), 3, "{bodies:#?}");
+    assert!(bodies[0].contains("/var/log/app.log why") && bodies[1].contains("/tmp tidy it") && bodies[2].contains("/model as text"), "{bodies:#?}");
+    assert!(!bodies[2].contains("//model"), "{}", bodies[2]);
+}
+
 /// `git diff | zo -p 'review this'`: what is asked, then what was piped, as one
 /// prompt — beside a prompt file too. A pipe that brings nothing adds nothing.
 /// One line in another encoding does not keep the rest from the model; a prompt

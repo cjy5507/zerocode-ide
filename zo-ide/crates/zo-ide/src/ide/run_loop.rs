@@ -798,7 +798,7 @@ async fn run_frontend(
                         allow_continue(continue_reading);
                         note(&mut renderer, "headless loop ignores stdin after its first prompt");
                         None
-                    } else if let Some(command) = trimmed.strip_prefix('/').filter(|_| !literal_prompt) {
+                    } else if let Some(command) = trimmed.strip_prefix('/').filter(|_| !literal_prompt && !is_path(trimmed)) {
                         match handle_slash(&mut session, command, &mut renderer, reporter.as_ref()) {
                             SlashOutcome::Continue => {
                                 allow_continue(continue_reading);
@@ -1113,7 +1113,7 @@ fn handle_slash<W: Write>(
         }
         Some(Slash::Help) => {
             // System 블록은 이제 첫 줄만 남는다(멀티라인 System 은 codex 에
-            // 없다). 일곱 줄짜리 keep-list 는 통지가 아니라 카드라 원문
+            // 없다). 여러 줄짜리 keep-list 는 통지가 아니라 카드라 원문
             // 블록으로 흘린다.
             notice(renderer, &KEEP_LIST_HELP);
             SlashOutcome::Continue
@@ -1320,6 +1320,13 @@ fn unlisted_command<W: Write>(
     }
 }
 
+/// `/Users/dev/app.log 왜 이래` — 슬래시로 시작해도 명령이 아니라 모델에게 갈 글이다.
+fn is_path(line: &str) -> bool {
+    use crate::tui::slash::{classify, Line};
+
+    classify(line, |path| std::path::Path::new(path).exists()) == Line::Path
+}
+
 /// 이 화면이 들지 않는 슬래시 — zo 의 명령이면 어디서 되는지, 아니면 없다고 답한다.
 fn unknown_command<W: Write>(renderer: &mut Renderer<W>, name: &str) -> SlashOutcome {
     let answer = if Slash::from_word(name).is_some() {
@@ -1506,7 +1513,7 @@ fn handle_turn_submission_with_hooks<W: Write, H: TurnLoopHooks>(
     } else if Slash::Exit.is_bare_line(trimmed) {
         drop(continue_reading);
         true
-    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") && !is_path(trimmed) {
         allow_continue(continue_reading);
         note(renderer, "턴이 끝난 뒤 실행하세요 (지금 입력은 무시)");
         false
@@ -3161,18 +3168,20 @@ mod tests {
         }
 
         let mut steered = Vec::new();
-        assert!(!super::handle_turn_submission(
-            "//exit".to_string(),
-            None,
-            &mut pending,
-            &mut pending_id,
-            &mut renderer,
-            |text| {
-                steered.push(text);
-                true
-            },
-        ));
-        assert_eq!(steered, vec!["//exit".to_string()]);
+        for text in ["//exit", "/var/log/app.log why"] {
+            assert!(!super::handle_turn_submission(
+                text.to_string(),
+                None,
+                &mut pending,
+                &mut pending_id,
+                &mut renderer,
+                |text| {
+                    steered.push(text);
+                    true
+                },
+            ));
+        }
+        assert_eq!(steered, ["//exit", "/var/log/app.log why"]);
     }
 
     #[tokio::test]

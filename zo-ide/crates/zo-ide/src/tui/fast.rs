@@ -17,11 +17,6 @@ pub const FOOTER_TOKEN: &str = "fast";
 pub const PRIORITY_REQUEST_VALUE: &str = "priority";
 pub const DEFAULT_REQUEST_VALUE: &str = "default";
 
-/// The exact Codex notice used when a slash command is not in the current
-/// model's dynamic service-tier command set.
-pub const UNSUPPORTED_COMMAND_MESSAGE: &str =
-    "Unrecognized command '/fast'. Type \"/\" for a list of supported commands.";
-
 /// Return the provider-owned base/fast pair for `model`.
 #[must_use]
 pub fn variant_pair(model: &str) -> Option<(String, String)> {

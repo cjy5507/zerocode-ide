@@ -27,6 +27,17 @@ pub const START_TIPS: [(&str, &str); 4] = [
     (super::keymap::KEY_SHORTCUTS, "shortcuts"),
 ];
 
+/// How the answer to a slash command nobody has begins.
+pub const UNRECOGNIZED_COMMAND: &str = "Unrecognized command";
+/// Codex's answer to a slash command nobody has.
+#[must_use]
+pub fn unrecognized_command(name: &str) -> String {
+    format!("{UNRECOGNIZED_COMMAND} '/{name}'. Type \"/\" for a list of supported commands.")
+}
+/// `/fast` on a model that serves no priority tier: the command is listed in
+/// `/help` whatever the model is, so it is not called unrecognized.
+pub const NO_FAST_MODE: &str = "this model has no fast mode";
+
 /// The words under an `AskUserQuestion` question, one per key — Claude Code
 /// 2.1.345's (t-174220 명세 H9). [`super::question::tips`] lays them out.
 pub const QUESTION_NAVIGATE: &str = "↑/↓ to navigate";

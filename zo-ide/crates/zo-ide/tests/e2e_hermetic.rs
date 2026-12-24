@@ -3846,7 +3846,7 @@ async fn e2e_rewind_command_works_in_the_shipped_tui() {
     let mut screen = Screen::new(40);
     screen.feed(&run.snapshot_output());
     assert!(
-        !screen.transcript().iter().any(|row| row.contains("is not in zo")),
+        !screen.transcript().iter().any(|row| row.contains(strings::UNRECOGNIZED_COMMAND)),
         "/rewind must not fall through to the unknown-command note: {:#?}",
         screen.transcript()
     );
@@ -14502,8 +14502,8 @@ async fn e2e_theme_draws_the_conversation_again_in_the_theme_chosen() {
     );
 }
 
-/// `/theme dracula` in a real terminal (T3): the line is zo's own — no
-/// "is not in zo" — the footer is written again in the theme's colours
+/// `/theme dracula` in a real terminal (T3): the line is zo's own — not
+/// answered as unrecognized — the footer is written again in the theme's colours
 /// though its words did not change, and the choice is one new member of the
 /// run's own `settings.json` (the layout's temporary home; the person's is
 /// never read or written).
@@ -14542,12 +14542,12 @@ async fn e2e_theme_command_draws_dracula_and_saves_to_settings() {
     let at = run.output_len();
     run.send(b"/theme dracula\r").expect("send /theme dracula");
     run.wait_until(at, TEST_TIMEOUT, |bytes| {
-        find_bytes(bytes, FOOTER_CWD).is_some() || find_bytes(bytes, b"is not in zo").is_some()
+        find_bytes(bytes, FOOTER_CWD).is_some() || find_bytes(bytes, strings::UNRECOGNIZED_COMMAND.as_bytes()).is_some()
     });
     let output = run.finish();
     let after = &output[at..];
     assert!(
-        find_bytes(after, b"is not in zo").is_none(),
+        find_bytes(after, strings::UNRECOGNIZED_COMMAND.as_bytes()).is_none(),
         "/theme is zo's own command: {:?}",
         String::from_utf8_lossy(after)
     );
@@ -14619,7 +14619,7 @@ async fn e2e_theme_dracula_keeps_its_contrast_on_a_terminal_background_said_to_b
     run.wait_until(at, TEST_TIMEOUT, |bytes| {
         find_bytes(bytes, FITTED_CWD).is_some()
             || find_bytes(bytes, RAW_CWD).is_some()
-            || find_bytes(bytes, b"is not in zo").is_some()
+            || find_bytes(bytes, strings::UNRECOGNIZED_COMMAND.as_bytes()).is_some()
     });
     let output = run.finish();
     let after = &output[at..];

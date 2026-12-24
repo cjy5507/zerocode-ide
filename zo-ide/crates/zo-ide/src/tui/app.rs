@@ -6046,7 +6046,9 @@ impl Ui {
         if trimmed.is_empty() {
             return;
         }
-        if Slash::Exit.is_bare_line(&trimmed) {
+        // As between turns, words after `/exit` change nothing.
+        let word = trimmed.strip_prefix('/').and_then(|rest| rest.split(char::is_whitespace).next());
+        if word.and_then(Slash::from_word) == Some(Slash::Exit) {
             *exit_after = true;
             self.exit = Some(ExitReason::UserExit);
             return;
@@ -6138,7 +6140,7 @@ impl Ui {
                 if let Some(enabled) = self.toggle_fast_display() {
                     self.deferred.push(Deferred::Fast(enabled));
                 } else {
-                    self.note(SystemLevel::Info, fast::UNSUPPORTED_COMMAND_MESSAGE);
+                    self.note(SystemLevel::Info, super::strings::NO_FAST_MODE);
                 }
             }
             Some(Slash::Thinking) => self.toggle_thinking(),
@@ -6218,11 +6220,11 @@ impl Ui {
                     }
                     self.pending_input.push_queued(Submission { text: expansion.text, image_paths: Vec::new() });
                 }
-                None => self.note(SystemLevel::Info, &not_in_zo(name)),
+                None => self.note(SystemLevel::Info, &super::strings::unrecognized_command(name)),
             },
             // `/exit` 는 여기 오지 않는다 — 제출 자리에서 먼저 걸러 턴을 끝까지
             // 돌리고 나간다.
-            Some(Slash::Exit) => self.note(SystemLevel::Info, &not_in_zo(name)),
+            Some(Slash::Exit) => {}
         }
     }
 
@@ -8417,7 +8419,7 @@ impl App {
                     }
                     self.asked = Some(Work::Turn(Submission { text: expansion.text, image_paths: Vec::new() }));
                 }
-                None => self.ui.note(SystemLevel::Info, &not_in_zo(name)),
+                None => self.ui.note(SystemLevel::Info, &super::strings::unrecognized_command(name)),
             },
         }
     }
@@ -8592,7 +8594,7 @@ impl App {
         let current = self.session().model.clone();
         let Some(target) = fast::target(&current, enabled) else {
             self.ui
-                .note(SystemLevel::Info, fast::UNSUPPORTED_COMMAND_MESSAGE);
+                .note(SystemLevel::Info, super::strings::NO_FAST_MODE);
             return;
         };
         if !self.switch_model(&target) {
@@ -10998,10 +11000,6 @@ fn named_theme_visible_here() -> bool {
         super::palette::TerminalPalette::color_level,
     );
     super::theme::named_theme_visible(level)
-}
-
-fn not_in_zo(name: &str) -> String {
-    format!("/{name} is not in zo — use zerocode IDE for it (? for shortcuts)")
 }
 
 #[cfg(test)]
@@ -14912,6 +14910,28 @@ mod tests {
         ui.copy_last_answer_with(|_| true, false, |_| {});
         let said = history(&ui).join("\n");
         assert!(said.contains("copied the last answer (1 line)"), "{said}");
+    }
+
+    /// A mistyped command is answered with Codex's words and not sent to the
+    /// window; `/fast`, which `/help` lists, says what the model lacks; and
+    /// `/exit now` leaves during a turn as it does between turns.
+    #[test]
+    fn a_command_typed_during_a_turn_gets_a_true_answer() {
+        let mut ui = test_ui();
+        let mut exit_after = false;
+        send_turn_line(&mut ui, "/hepl me", &mut exit_after);
+        let said = history(&ui).join("\n");
+        assert!(said.contains("Unrecognized command '/hepl'. Type \"/\" for a list"), "{said}");
+
+        ui.model = "claude-sonnet-4-6".to_string();
+        send_turn_line(&mut ui, "/fast", &mut exit_after);
+        let said = history(&ui).join("\n");
+        assert!(said.contains(crate::tui::strings::NO_FAST_MODE), "{said}");
+        assert!(!exit_after);
+
+        send_turn_line(&mut ui, "/exit now", &mut exit_after);
+        assert!(exit_after);
+        assert_eq!(ui.exit, Some(super::ExitReason::UserExit));
     }
 
     #[test]
@@ -25283,7 +25303,7 @@ mod theme_tests {
         // The road a line takes while a turn runs; an idle line calls the
         // same `open_theme_picker`.
         ui.turn_slash("theme");
-        assert!(!said(&ui).contains("is not in zo"), "{}", said(&ui));
+        assert!(!said(&ui).contains(crate::tui::strings::UNRECOGNIZED_COMMAND), "{}", said(&ui));
         let picker = ui.overlay().expect("/theme opens the picker");
         let slugs = theme::names();
         assert_eq!(picker.rows.len(), slugs.len());

@@ -1026,15 +1026,11 @@ fn the_r8_permissions_picker_matches_codex_preset_copy() {
 }
 
 #[test]
-fn r8_unsupported_fast_follows_codex_unrecognized_command_path() {
+fn r8_an_unrecognized_command_is_answered_in_codex_words() {
     assert!(slash::matches_for_model("/fast", false).is_empty());
-    assert_eq!(
-        fast::UNSUPPORTED_COMMAND_MESSAGE,
-        "Unrecognized command '/fast'. Type \"/\" for a list of supported commands."
-    );
     assert!(contains(
         &r8_unsupported_capture(),
-        fast::UNSUPPORTED_COMMAND_MESSAGE.as_bytes()
+        strings::unrecognized_command("fast").as_bytes()
     ));
 }
 
