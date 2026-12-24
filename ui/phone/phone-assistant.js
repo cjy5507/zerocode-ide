@@ -111,6 +111,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   // Whether the conversation's first read came back: until then the page
   // does not know that nothing was said in it.
   let seen = false;
+  // The generation whose last read this view has drawn.
+  let caughtUp = -1;
   let activityList = null;
   let activitySteps = [];
   let usedTools = new Set();
@@ -5471,9 +5473,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     const start = generation;
     const key = binding.key;
     reading = true;
-    // The phone's own assistant holds a read for the next piece a moment.
+    // The phone's own assistant holds a read until there is news, once this
+    // view has drawn all there was: just opened, or after a reply it dropped,
+    // it asks for what there is.
+    const held = binding.direct && caughtUp === start;
+    caughtUp = -1;
     const { status, value } = await request(endpoint,
-      { action: "read", key, after: cursor, ...(binding.direct ? { waitMs: pace.directWaitMs } : {}) });
+      { action: "read", key, after: cursor, ...(held ? { waitMs: pace.directWaitMs } : {}) });
     if (start !== generation) return;
     reading = false;
     if (binding?.key !== key || pending) return;
@@ -5487,6 +5493,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       return;
     }
     if (status === 200 && value?.page) {
+      caughtUp = generation;
       if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
       const wasLearned = learnedStyle, wasNoted = noted?.id, wasUnanswered = unanswered;
@@ -5581,7 +5588,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (first) draw();
       paintInput();
     }
-    const again = binding?.direct ? pace.directPollMs : reply ? Math.min(pace.pcPollMs, pace.voicePollMs) : pace.pcPollMs;
+    const again = binding?.direct ? pace.directPollMs : pace.pcPollMs;
     // A paired PC can resolve a request independently while this page is open.
     if (visible && (waiting || (asking && !binding?.direct))) {
       timer = setTimeout(() => { timer = null; void read(); }, asking ? pace.retryMs : again);

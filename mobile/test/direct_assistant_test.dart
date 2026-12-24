@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart';
+import 'package:zeroide_mobile/src/assistant_skills.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/claude_billing.dart';
@@ -1162,7 +1163,44 @@ void main() {
     expect((provider.asked.last.body['messages'] as List).last['content'], contains('Not dialed'));
   });
 
-  test('a read with nothing new waits at most its 120 ms, and a cancel cuts the stream', () async {
+  test('a read is held until there is news: a refused tool gone from the screen, the next words', () async {
+    final kept = FakeVault();
+    provider.replies
+      ..add([chat({'content': 'Looking. '}), hold, ...chatCall('gone', 'skill_delete', {'slug': 'not-there'})])
+      ..add([hold, ...chatText('There is none.')]);
+    final direct = DirectAssistantService(
+      store: OAuthCredentialStore(FakeVault()),
+      client: provider.client(),
+      skills: AssistantSkillStore(kept),
+    );
+    await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret));
+    expect(direct.select(DirectProvider.openRouter.id).status, 200);
+    direct.device = FakeDevice((_, _) => (status: 200, value: null)).call;
+    await post(direct, {'action': 'setAutomation', 'on': true});
+    await post(direct, {'action': 'send', 'text': 'delete that skill'});
+    await readUntil(direct, (page) => page['live'] == 'Looking. ');
+    // The tool looks the skill up before it can ask, and has not found it yet.
+    kept.holdRead = Completer<void>();
+    provider.release();
+    expect((await readUntil(direct, (page) => page['tool'] != null))['tool'], 'skill_delete');
+
+    Future<Map<String, dynamic>> heard(void Function() happens) async {
+      final watch = Stopwatch()..start();
+      final read = post(direct, {'action': 'read', 'after': 0, 'waitMs': DirectAssistantService.maxWaitMs});
+      happens();
+      final page = (await read)['page'] as Map<String, dynamic>;
+      // Loose, so a loaded machine passes; still well before the longest hold.
+      expect(watch.elapsedMilliseconds, lessThan(DirectAssistantService.maxWaitMs - 500));
+      return page;
+    }
+
+    expect((await heard(() => kept.holdRead!.complete())).containsKey('tool'), isFalse);
+    await provider.waitFor(2);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(jsonEncode(await heard(provider.release)), contains('There is none.'));
+  });
+
+  test('a read with nothing new waits as long as it asked to, and a cancel cuts the stream', () async {
     provider.replies.add([
       chat({'content': 'First part. '}),
       hold,

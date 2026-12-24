@@ -12,10 +12,10 @@ self.phoneWork = function phoneWork(context) {
   const PACE = Object.freeze({
     pcPollMs: 250,
     retryMs: 1200,
-    // The phone's own assistant holds each read a moment for the next piece.
+    // The phone's own assistant holds each read until there is news, this
+    // long at most.
     directPollMs: 16,
-    directWaitMs: 120,
-    voicePollMs: 250,
+    directWaitMs: 2000,
     // Time per scene in the phone home's opt-in conversation replay.
     replayMs: 3200,
     minCharsPerFrame: 3,

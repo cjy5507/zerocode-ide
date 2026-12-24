@@ -5680,8 +5680,7 @@ export async function testPhonePage(browser, ok) {
         await answer(endpoint, 200, { direct: true, key: "d2", scope: "phone-chat", agent: "direct:openrouter" });
         await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(1, [{ role: "user", text: "카페에 전화해 줘" }], "working", { tool: "contact_pick" }) });
         const reads = await actions("read");
-        ok("a read on the phone's assistant waits for the next piece and carries the new key",
-          reads.at(-1).body.waitMs === 120 && reads.at(-1).body.key === "d2", JSON.stringify(reads.at(-1)));
+        ok("a read on the phone's assistant carries the new key", reads.at(-1).body.key === "d2", JSON.stringify(reads.at(-1)));
         ok("while the phone works the fixed indicator names the actual tool",
           (await page.locator(".work-turn-status").innerText()).trim() === "연락처를 고르는 중…");
         ok("the phone tool at work shows as a pill in the reply's place",
@@ -5751,8 +5750,39 @@ export async function testPhonePage(browser, ok) {
         const reads = (await actions("read")).length;
         await page.clock.runFor(16);
         ok("the next piece is asked for at once, the phone holding the read",
-          (await actions("read")).length === reads + 1 && (await actions("read")).at(-1).body.waitMs === 120);
+          (await actions("read")).length === reads + 1 && (await actions("read")).at(-1).body.waitMs === 2000);
         ok("the standalone page raised no errors", !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "the phone holds a read until there is news, once the page has drawn all there was", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const mine = { direct: true, providers: [{ id: "direct:anthropic", name: "Claude" }], key: "h1", scope: "phone-chat",
+        agent: "direct:anthropic", voice: null, inCall: false, hasCall: false };
+      const writing = (live) => ({ ...mine, page: { next: 1, events: [{ role: "user", text: "일정 알려 줘" }],
+        status: "working", skipped: false, live } });
+      const holds = async () => (await sent()).filter((m) => m.path === endpoint && m.body.action === "read").map((m) => m.body.waitMs ?? 0);
+      const open = (tab) => page.evaluate((name) => window.zeroideShow(name), tab);
+      try {
+        await answer("/api/status", 200, { appProtocol: 1, standalone: true });
+        await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant: mine });
+        ok("a conversation just opened asks for what there is", JSON.stringify(await holds()) === "[0]", JSON.stringify(await holds()));
+        await answer(endpoint, 200, writing("월요일에는"));
+        await page.clock.runFor(16);
+        ok("what follows is held until there is news", JSON.stringify(await holds()) === "[0,2000]", JSON.stringify(await holds()));
+        await open("settings");
+        await open("assistant");
+        ok("opened again it does not wait for the held read, nor hold the next",
+          JSON.stringify(await holds()) === "[0,2000,0]", JSON.stringify(await holds()));
+        await answer(endpoint, 200, writing("월요일에는"));
+        await answer(endpoint, 200, writing("월요일에는 설계 검토가 있고"));
+        await page.clock.runFor(1000);
+        ok("the late reply of the read it left is dropped, and what is there now is drawn",
+          (await page.locator(".work-private .work-stream").innerText()).includes("설계 검토가 있고") &&
+          JSON.stringify(await holds()) === "[0,2000,0,2000]", JSON.stringify(await holds()));
+        ok("the page raised no errors", !phone.faults.length, phone.faults.join("\n"));
       } finally { await phone.close(); }
     });
 

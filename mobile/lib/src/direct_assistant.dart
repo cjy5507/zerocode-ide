@@ -1333,8 +1333,9 @@ class DirectAssistantService extends ChangeNotifier {
   /// from its tools and answers.
   static const maxSteps = 16;
 
-  /// The longest a read may wait for the next piece of a reply.
-  static const maxWaitMs = 120;
+  /// The longest a read may wait for news. Whatever changes while a reply is
+  /// under way must [_bump], or the page shows it only this much later.
+  static const maxWaitMs = 2000;
   static const cancelled = 'User cancelled action';
 
   final OAuthCredentialStore _store;
@@ -5162,6 +5163,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (refusal != null || spec == null) {
         _queue.removeAt(0);
         _results.add(ToolResult(call, refusal ?? '', error: true));
+        _bump();
         continue;
       }
       if (card != null) {
