@@ -670,6 +670,9 @@ pub struct Row {
     /// stands, and this says where the model would bring it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort_clamped: Option<Clamp>,
+    /// What else the lineup offers here, for a challenger's turn to try. A
+    /// model of the person's own connections is none: nothing says what it
+    /// can do (one may only read pictures), and it runs where they write it.
     pub candidates: Vec<Candidate>,
     /// What runs here once the person's row is cleared — the agent's own
     /// default ([`Source::Agent`]), else the lineup's pair; `None` when there
@@ -874,6 +877,7 @@ fn build(
         } = picked;
         let candidates = lineup.map_or_else(Vec::new, |held| {
             offered(held, difficulty)
+                .filter(|candidate| !candidate.connection)
                 .filter(|candidate| {
                     model
                         .as_deref()
@@ -1821,6 +1825,26 @@ mod tests {
         );
         assert_eq!(all.standing("model-a"), Standing::Listed);
         assert_eq!(all.standing("model-none"), Standing::Missing);
+    }
+
+    /// A challenger's turn gives a candidate real work, so a connection's
+    /// model is none, and still runs where the person wrote it.
+    #[test]
+    fn a_connections_model_is_no_candidate_and_runs_where_it_is_written() {
+        let catalog = json!({
+            "models": [
+                {"provider": "claude", "id": "model-a", "band": "rest", "rungs": ["easy"]},
+                {"provider": "claude", "id": "model-b", "band": "rest", "rungs": []},
+            ],
+            "customProviders": [{"name": "custom-a", "models": ["custom-a/model-x"], "usable": true}],
+        });
+        let all = Lineup::from_catalog_all(&catalog).unwrap();
+        let read = rows(&Value::Null, "zo", Some(&all), None, NOW).unwrap();
+        assert_eq!(offered(&read, "model-b"), [LOW]);
+        assert!(offered(&read, "custom-a/model-x").is_empty(), "{read:?}");
+        let written = settings(json!({"zo": {LOW: {"model": "custom-a/model-x"}}}));
+        let read = rows(&written, "zo", Some(&all), None, NOW).unwrap();
+        assert_eq!(row(&read, LOW).model.as_deref(), Some("custom-a/model-x"));
     }
 
     /// A row may leave either field to the lineup (the settings screen's
