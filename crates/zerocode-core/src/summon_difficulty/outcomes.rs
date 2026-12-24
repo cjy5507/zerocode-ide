@@ -66,17 +66,20 @@ pub fn observe(
     });
     let review = run.review_of(task);
     let landed = review.verified && review.merged;
+    // An audit, a review or a design has nothing to merge, so the
+    // coordinator's verification of its report ends it, with a receipt or
+    // with its words alone.
+    let accepted = review.verified
+        && review.nothing_to_land
+        && !review.merged
+        && dispatch.succeeded == Some(true);
     let first_attempt_success =
         if rework_rounds > 0 || retry_count > 0 || dispatch.succeeded == Some(false) {
             Some(false)
         } else if landed && dispatch.ended_ms.is_some() {
             Some(done_with_receipts)
-        } else if review.verified && review.nothing_to_land && done_with_receipts {
-            // An audit, a review or a design has nothing to merge, so the
-            // coordinator's verification of its report ends it.
-            Some(true)
         } else {
-            None
+            accepted.then_some(true)
         };
     let tokens = known_tokens(generation);
     Some(Outcome {
@@ -92,7 +95,13 @@ pub fn observe(
         tokens,
         tokens_reason: tokens.is_none().then_some(generation.usd_reason).flatten(),
         task_tokens: known_tokens(&total.generation),
-        task_wall_ms: total.completion_wall_ms,
+        task_wall_ms: total.completion_wall_ms.or_else(|| {
+            let ended = review.verified_ms.filter(|_| accepted)?;
+            let began = attempts.iter().map(|one| one.started_ms).min()?;
+            ended
+                .checked_sub(began)
+                .filter(|elapsed| began >= 0 && *elapsed >= 0)
+        }),
     })
 }
 

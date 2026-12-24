@@ -65,6 +65,21 @@ fn the_last_question_is_read_past_what_became_of_its_work() {
         );
     }
 }
+
+/// All of Jev switched off leaves the seat's own word at `on`: the list says
+/// that the seat is off.
+#[test]
+fn a_switched_off_jev_shows_the_seat_off() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("settings.json");
+    let root = zerocode_core::jev::fixtures::selected(json!({"smart": {
+        SUMMON_DIFFICULTY.setting: "on", "jev": {"workspaces": ["*"], "enabled": false}
+    }}));
+    std::fs::write(&settings, root.to_string()).unwrap();
+    let read = judgment_on(&Wire::at("http://127.0.0.1:9", "test-key", Some(settings)));
+    assert_eq!((read.mode.as_str(), read.applies), ("off", false));
+}
+
 #[test]
 fn deadline_and_schema_failures_supply_no_applied_effort() {
     for (body, hold) in [

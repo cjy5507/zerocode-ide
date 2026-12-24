@@ -4,6 +4,7 @@
 //! runs once that one answer is back.
 
 use super::*;
+use crate::jev::JevMode;
 use crate::summon_assign::{AssignAsk, Receipts};
 use crate::summon_difficulty::lineup::{self, Lineup, Seen, row_at};
 use crate::summon_difficulty::{LADDER, PROFILES_SETTING, UNJUDGED_DIFFICULTY};
@@ -314,7 +315,7 @@ fn an_unjudged_summons_runs_the_top_implementer_and_says_who_chose() {
 
 /// A window whose difficulty seat stands as named: whether its answers run,
 /// and how its last recorded question ended.
-struct Judging(bool, Option<&'static str>);
+struct Judging(JevMode, bool, Option<&'static str>);
 
 impl Launcher for Judging {
     fn command_for(&self, agent: &str, prompt: &str, tuning: &[String]) -> Result<String, String> {
@@ -322,9 +323,9 @@ impl Launcher for Judging {
     }
     fn summon_judgment(&self) -> Option<SummonJudgment> {
         Some(SummonJudgment {
-            mode: crate::jev::JevMode::Auto.key().to_string(),
-            applies: self.0,
-            last_outcome: self.1.map(str::to_string),
+            mode: self.0.key().to_string(),
+            applies: self.1,
+            last_outcome: self.2.map(str::to_string),
             last_at_ms: Some(1),
         })
     }
@@ -336,7 +337,10 @@ impl Launcher for Judging {
 /// nothing.
 #[test]
 fn agent_list_says_why_summonses_go_unjudged() {
-    let said = answered(&Judging(true, Some("http_402")), "agent-list");
+    let said = answered(
+        &Judging(JevMode::Auto, true, Some("http_402")),
+        "agent-list",
+    );
     let seat = &said["summonJudgment"];
     assert_eq!(seat["unjudged"]["why"], "http_402", "{said}");
     assert!(
@@ -354,19 +358,23 @@ fn agent_list_says_why_summonses_go_unjudged() {
 
 /// The list is what a coordinator reads first, and one told that nothing is
 /// judged names a model itself: while the seat's answers run, no summons is
-/// called unjudged. An answer that was only recorded is.
+/// called unjudged. An answer that was only recorded is, and a seat that is
+/// off now was not asked, however its last question ended.
 #[test]
 fn agent_list_calls_no_summons_unjudged_while_its_answers_run() {
     let answer = Some(crate::jev::door::ANSWERED_OUTCOME);
-    for (applies, last, why) in [
-        (true, answer, None),
-        (true, None, None),
-        (false, answer, Some("not_applied")),
-        (false, None, Some("not_asked")),
+    for (mode, applies, last, why) in [
+        (JevMode::Auto, true, answer, None),
+        (JevMode::Auto, true, None, None),
+        (JevMode::On, true, Some("off"), None),
+        (JevMode::Auto, false, answer, Some("not_applied")),
+        (JevMode::Auto, false, None, Some("not_asked")),
+        (JevMode::Off, false, answer, Some("not_asked")),
     ] {
-        let said = answered(&Judging(applies, last), "agent-list");
-        let told = said["summonJudgment"]["unjudged"]["why"].as_str();
-        assert_eq!(told, why, "{applies} {last:?}: {}", said["summonJudgment"]);
+        let said = answered(&Judging(mode, applies, last), "agent-list");
+        let seat = &said["summonJudgment"];
+        assert_eq!(seat["applies"], applies, "{seat}");
+        assert_eq!(seat["unjudged"]["why"].as_str(), why, "{seat}");
     }
 }
 
@@ -621,6 +629,10 @@ fn a_dropped_connection_refuses_no_model_and_a_plan_does() {
         ("prompt is too long: 214290 tokens", false),
         ("api returned 500 Internal Server Error", false),
         ("render block receiver dropped — turn cancelled", false),
+        (
+            "The key supplied at launch belongs to an older model connection. Restart zo with the saved connection's key.",
+            false,
+        ),
     ] {
         let (mut bench, _) = failed_on("claude", "model-b", error);
         let reply = reply_at(&mut bench, &unsure(), OPEN, 9_200);

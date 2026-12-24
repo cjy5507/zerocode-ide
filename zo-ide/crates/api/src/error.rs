@@ -930,7 +930,7 @@ impl Display for ApiError {
                 )
             }
             Self::ConnectionChanged => write!(f, "The model connection changed. Retry the turn to use the saved connection."),
-            Self::ConnectionRestartRequired => write!(f, "The key supplied at launch belongs to an older model connection. Restart zo with credentials for the saved connection."),
+            Self::ConnectionRestartRequired => write!(f, "The key supplied at launch belongs to an older model connection. Restart zo with the saved connection's key."),
             Self::OwnProviderGone { provider, model, unreadable } => {
                 write!(f, "`{model}` was served by `{provider}`, a provider of your own, and `providers` in settings ")?;
                 match unreadable {

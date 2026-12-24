@@ -111,16 +111,17 @@ model from the agent's list today, where an easier row runs a cheaper model
 when there is one. In the place of a row of the list another model of that
 list may run: the agent's own default, the one the model question picks, or a
 newer one on trial (one summons in four, at `low` and `mid`).
-`dials.modelFrom` says which; `modelFrom: cli-default` is an agent whose list
-the window cannot read. An omitted effort is the CLI's default, unless the
-person's row or the model question sets one.
+`dials.modelFrom` says which; with `modelFrom: cli-default` none was named, and
+`dials.cliDefault` says why. A model of the person's own connections runs only
+where they wrote it, or where you name it. An omitted effort is the CLI's
+default, unless the person's row or the model question sets one.
 
 On a row of the list, a model its provider refuses now gives way to the next
 harder row's, never to one the person wrote; where none is left it still runs.
 The reply names the refused ones in `refusedModels`, whichever model runs, and
-so does the agent's row of `agent-list`: a model you name yourself runs even
-when it is refused, so look there first. Only zo and Codex say why a turn
-failed, so no other agent's model is ever there.
+so does the agent's row of `agent-list`, by the name each was launched under: a
+model you name yourself runs even when it is refused, so look there first. Only
+zo and Codex say why a turn failed, so no other agent's model is ever there.
 
 A dial you name always wins, and a model named alone leaves the effort to its
 CLI's default. Name one only when the person did — a ban counts: pin a model
@@ -128,12 +129,13 @@ the person allows — or when a quota handover names it
 (`--on-quota-wall <agent:model:effort>` carries exactly what it says).
 
 Naming a model out of habit costs more than the dial. What became of the work
-— whether its first attempt landed, what it cost in tokens and time — is the
+— whether its first attempt passed, what it cost in tokens and time — is the
 only evidence that keeps the question acting or takes it back, and a summons
 that named its model grades no answer. Read what a summons came to from the
 reply's `model`, `effort` and `dials`, and from `worker-show`; the settings
-card, the Jev tab and `summonJudgment` in `agent-list` say whether the question
-is acting or still recording.
+card, the Jev tab and `summonJudgment.applies` in `agent-list` say whether the
+question is acting or still recording. `summonJudgment.unjudged` is how its last
+question ended: the next summons asks again.
 
 Still say the classification out loud, in one line each, where the person
 reads the round's plan — which agent, which slice, and how hard you judge it.

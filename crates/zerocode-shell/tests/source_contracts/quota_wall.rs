@@ -1222,6 +1222,9 @@ fn the_zo_transient_turn_errors_are_words_zo_still_writes() {
             "zo and the ledger no longer share `{word}`"
         );
     }
+    // A pane that holds an older key is no refusal: a new worker holds the
+    // new one, so zo's sentence for it carries none of the ledger's words.
+    assert!(errors.contains("Restart zo with the saved connection's key."));
 }
 
 /// t-69010: 「다시 띄우기」 is a person's press like the wall's two — one

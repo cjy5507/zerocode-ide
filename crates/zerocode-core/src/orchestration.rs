@@ -25314,19 +25314,25 @@ fn plan_inner(
                 })
                 .collect();
             // Whether summonses are being judged now, and why not (t-45961):
-            // the difficulty seat's mode and its last recorded outcome, and
-            // what a summons nobody judged runs instead. A seat whose answers
-            // run, and whose last question was answered or is still to come,
-            // leaves nothing unjudged.
+            // the difficulty seat's mode, whether its answers run, how its
+            // last question ended, and what a summons nobody judged runs
+            // instead. A seat whose answers run, and whose last question was
+            // answered or is still to come, leaves nothing unjudged; an
+            // answer below its act line is told by that summons's own dials.
             let judgment = launcher.summon_judgment().map(|seat| {
+                use crate::jev::{JevMode, door};
                 let last = seat.last_outcome.as_deref();
-                let judged = seat.applies
-                    && last.is_none_or(|word| word == crate::jev::door::ANSWERED_OUTCOME);
+                // Whether the seat is off is its mode's to say: the last
+                // question says only what it met then.
+                let off = seat.mode == JevMode::Off.key();
+                let met = last.filter(|word| !off && *word != door::Refused::Off.token());
+                let judged = seat.applies && met.is_none_or(|word| word == door::ANSWERED_OUTCOME);
                 serde_json::json!({
                     "mode": seat.mode,
+                    "applies": seat.applies,
                     "lastOutcome": last,
                     "lastAtMs": seat.last_at_ms,
-                    "unjudged": (!judged).then(|| unjudged_reason(last)),
+                    "unjudged": (!judged).then(|| unjudged_reason(met)),
                     "unjudgedRuns": crate::summon_difficulty::UNJUDGED_DIFFICULTY,
                 })
             });

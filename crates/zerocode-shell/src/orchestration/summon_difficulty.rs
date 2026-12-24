@@ -7,7 +7,8 @@ use crate::agent_teams::Host;
 use crate::systemone::Wire;
 use serde_json::{Value, json};
 use std::path::Path;
-use zerocode_core::jev::SUMMON_DIFFICULTY;
+use zerocode_core::jev::door::JevSettings;
+use zerocode_core::jev::{JevMode, SUMMON_DIFFICULTY};
 #[cfg(test)]
 use zerocode_core::orchestration::PreparedWorkerStart;
 use zerocode_core::summon_difficulty::{self as difficulty, Look};
@@ -262,11 +263,15 @@ fn judgment_on(wire: &Wire) -> zerocode_core::orchestration::SummonJudgment {
                 .rev()
                 .find(|row| row["outcome"].is_string())
         });
+    // With all of Jev switched off the seat is off, whatever its own word.
+    let root = wire.settings_root();
+    let mode = if JevSettings::from_root(&root).enabled {
+        SUMMON_DIFFICULTY.mode_in(&root)
+    } else {
+        JevMode::Off
+    };
     zerocode_core::orchestration::SummonJudgment {
-        mode: SUMMON_DIFFICULTY
-            .mode_in(&wire.settings_root())
-            .key()
-            .to_string(),
+        mode: mode.key().to_string(),
         applies: crate::systemone::applies(wire, &SUMMON_DIFFICULTY),
         last_outcome: last
             .as_ref()
