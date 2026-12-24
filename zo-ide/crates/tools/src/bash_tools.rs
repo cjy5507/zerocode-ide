@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::{
     from_value, maybe_enforce_permission_check, to_pretty_json, workspace_guard_enabled,
-    workspace_scope_guard, workspace_test_branch_preflight, ToolContext, ToolError, ToolSpec,
+    workspace_scope_guard, ToolContext, ToolError, ToolSpec,
 };
 use runtime::{
     permission_enforcer::PermissionEnforcer, resolve_sandbox_status, BashCommandInput,
@@ -386,9 +386,6 @@ pub(crate) fn run_bash_output(
     if input.cwd.is_none() {
         input.cwd = cwd.map(Path::to_path_buf);
     }
-    if let Some(output) = workspace_test_branch_preflight(&input.command) {
-        return Ok(output);
-    }
     // Shared-working-tree scope guard (track 4-1): when opt-in via
     // `ZO_WORKSPACE_GUARD`, block broad mutating commands (`cargo fmt`,
     // `git add -A`, `git reset --hard`, …) on the shared process tree so one
@@ -676,9 +673,6 @@ fn execute_powershell(
         ));
     }
     let _ = &input.description;
-    if let Some(output) = workspace_test_branch_preflight(&input.command) {
-        return Ok(output);
-    }
     let shell = detect_powershell_shell()?;
     execute_shell_command(
         shell,

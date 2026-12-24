@@ -9,7 +9,6 @@
 //!   ├── aliases.rs          ── canonical_tool_name + TOOL_NAME_ALIASES
 //!   ├── registry.rs         ── ToolSpec + GlobalToolRegistry + mvp_tool_specs
 //!   ├── dispatch.rs         ── execute_tool + dispatch_tool_inner + helpers
-//!   ├── preflight.rs        ── workspace test branch divergence guard
 //!   └── error.rs            ── ToolError
 //! ```
 //!
@@ -47,7 +46,6 @@ mod misc_tools;
 mod model_home;
 mod model_json;
 mod plan_mode_v2;
-mod preflight;
 mod registry;
 mod repl_kernel;
 mod schema_scalars;
@@ -217,8 +215,8 @@ pub fn subagent_toolset_class(subagent_type: &str) -> &'static str {
 // Crate-internal helpers — `*_tools.rs` siblings reach these through
 // `crate::xxx` so the re-export here is what keeps the existing call sites
 // working without a per-file path rewrite. `permission_mode_from_plugin`
-// and `normalize_shell_command` are only touched from `#[cfg(test)]`, so
-// silence the unused-import warning that fires on a non-test build.
+// is only touched from `#[cfg(test)]`, so silence the unused-import warning
+// that fires on a non-test build.
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use aliases::permission_mode_from_plugin;
 pub(crate) use dispatch::{
@@ -228,9 +226,6 @@ pub(crate) use dispatch::{
 pub(crate) use file_write_lease::{
     acquire as acquire_write_lease, release_all_for_owner as release_write_leases, LeaseOutcome,
 };
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use preflight::normalize_shell_command;
-pub(crate) use preflight::workspace_test_branch_preflight;
 pub(crate) use registry::SearchableToolSpec;
 pub(crate) use workspace_scope_guard::{workspace_guard_enabled, workspace_scope_guard};
 

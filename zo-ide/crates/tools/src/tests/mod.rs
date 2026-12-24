@@ -4,7 +4,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -19,7 +18,7 @@ use super::misc_tools::{
 };
 use super::{
     GlobalToolRegistry, ToolContext, ToolError, execute_tool, mvp_tool_specs,
-    normalize_shell_command, permission_mode_from_plugin,
+    permission_mode_from_plugin,
 };
 use api::OutputContentBlock;
 use runtime::{
@@ -309,7 +308,7 @@ impl<'held> NotingPs<'held> {
         // The listing is taken once, now, with the real `ps` and the guard's
         // own arguments: the guard then reads it without waiting on `ps`,
         // whose 800 ms wall a loaded machine overran (t-84911 flake).
-        let listing = Command::new(&real)
+        let listing = std::process::Command::new(&real)
             .args(["-ww", "-eo", "pid=,ppid=,pgid=,command="])
             .env("LC_ALL", "C")
             .output()
@@ -328,7 +327,7 @@ impl<'held> NotingPs<'held> {
         // guard gives `ps` 800 ms: the guard's run was that first run, and
         // overran it. The first run happens here, outside the wall, and what
         // it noted is cleared.
-        let warmed = Command::new(dir.join("ps"))
+        let warmed = std::process::Command::new(dir.join("ps"))
             .stdout(std::process::Stdio::null())
             .status()
             .expect("the noting ps runs once");
@@ -576,35 +575,6 @@ fn run_tool_in_cwd_outside_windows(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     execute_tool(&ToolContext::new().with_cwd(cwd.to_path_buf()), name, input)
-}
-
-fn run_git(cwd: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .status()
-        .unwrap_or_else(|error| panic!("git {} failed: {error}", args.join(" ")));
-    assert!(
-        status.success(),
-        "git {} exited with {status}",
-        args.join(" ")
-    );
-}
-
-fn init_git_repo(path: &Path) {
-    std::fs::create_dir_all(path).expect("create repo");
-    run_git(path, &["init", "--quiet", "-b", "main"]);
-    run_git(path, &["config", "user.email", "tests@example.com"]);
-    run_git(path, &["config", "user.name", "Tools Tests"]);
-    std::fs::write(path.join("README.md"), "initial\n").expect("write readme");
-    run_git(path, &["add", "README.md"]);
-    run_git(path, &["commit", "-m", "initial commit", "--quiet"]);
-}
-
-fn commit_file(path: &Path, file: &str, contents: &str, message: &str) {
-    std::fs::write(path.join(file), contents).expect("write file");
-    run_git(path, &["add", file]);
-    run_git(path, &["commit", "-m", message, "--quiet"]);
 }
 
 fn permission_policy_for_mode(mode: PermissionMode) -> PermissionPolicy {

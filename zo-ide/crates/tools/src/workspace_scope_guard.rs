@@ -9,8 +9,7 @@
 //! `rustfmt --config skip_children=true <files>`) that avoids unrelated files.
 //!
 //! This guard detects those whole-tree forms and returns a synthetic
-//! [`BashCommandOutput`] that blocks the command up front (mirroring
-//! [`crate::preflight::workspace_test_branch_preflight`]), naming the scoped
+//! [`BashCommandOutput`] that blocks the command up front, naming the scoped
 //! command to use instead. Detection is a pure function of the command string
 //! ([`first_workspace_scope_violation`]) so it is fully unit-testable.
 //!
@@ -95,9 +94,8 @@ pub(crate) fn workspace_scope_guard(command: &str) -> Option<BashCommandOutput> 
     first_workspace_scope_violation(command).map(|violation| blocked_output(&violation))
 }
 
-/// Build the synthetic blocking output. Mirrors the preflight block contract:
-/// empty stdout, the guidance on stderr, and a `preflight_blocked:` return-code
-/// interpretation so any block-aware surface treats it uniformly.
+/// Build the synthetic blocking output: empty stdout, the guidance on stderr,
+/// and a `preflight_blocked:` return-code interpretation.
 fn blocked_output(violation: &WorkspaceScopeViolation) -> BashCommandOutput {
     let stderr = format!(
         "workspace-scope guard blocked `{}` in the shared working tree: {}. {}. \

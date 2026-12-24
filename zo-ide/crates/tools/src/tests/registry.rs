@@ -646,14 +646,6 @@ fn a_session_reaches_what_it_advertises_and_the_deferred_tools_behind_its_door()
 }
 
 #[test]
-fn normalize_shell_command_collapses_whitespace_before_lowercasing() {
-    assert_eq!(
-        normalize_shell_command("  cargo   test   --workspace \n --all-targets "),
-        "cargo test --workspace --all-targets"
-    );
-}
-
-#[test]
 fn pending_tools_preserve_multiple_streaming_tool_calls_by_index() {
     let mut events = Vec::new();
     let mut pending_tools = BTreeMap::new();

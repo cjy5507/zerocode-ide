@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaneEventName {
@@ -33,8 +32,6 @@ pub enum LaneEventName {
     Superseded,
     #[serde(rename = "lane.closed")]
     Closed,
-    #[serde(rename = "branch.stale_against_main")]
-    BranchStaleAgainstMain,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,8 +83,6 @@ pub struct LaneEvent {
     pub failure_class: Option<LaneFailureClass>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
 }
 
 impl LaneEvent {
@@ -103,7 +98,6 @@ impl LaneEvent {
             emitted_at: emitted_at.into(),
             failure_class: None,
             detail: None,
-            data: None,
         }
     }
 
@@ -153,12 +147,6 @@ impl LaneEvent {
         self.detail = detail;
         self
     }
-
-    #[must_use]
-    pub fn with_data(mut self, data: Value) -> Self {
-        self.data = Some(data);
-        self
-    }
 }
 
 #[cfg(test)]
@@ -185,10 +173,6 @@ mod tests {
             (LaneEventName::Merged, "lane.merged"),
             (LaneEventName::Superseded, "lane.superseded"),
             (LaneEventName::Closed, "lane.closed"),
-            (
-                LaneEventName::BranchStaleAgainstMain,
-                "branch.stale_against_main",
-            ),
         ];
 
         for (event, expected) in cases {

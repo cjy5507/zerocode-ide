@@ -1272,10 +1272,6 @@ fn lane_event_schema_serializes_to_canonical_names() {
         (LaneEventName::MergeReady, "lane.merge.ready"),
         (LaneEventName::Finished, "lane.finished"),
         (LaneEventName::Failed, "lane.failed"),
-        (
-            LaneEventName::BranchStaleAgainstMain,
-            "branch.stale_against_main",
-        ),
     ];
 
     for (event, expected) in cases {
