@@ -45,8 +45,7 @@
 //! A bench stage is a fresh process resuming a session, and headless rebuilds
 //! the runtime every turn. An in-memory ledger would therefore be empty at
 //! exactly the moment it is worth reading — the start of stage N+1. It
-//! write-throughs to `<session>.verified-state.json` and reloads on rebind,
-//! the same shape as [`crate::file_read_registry::FileReadRegistry`].
+//! write-throughs to `<session>.verified-state.json` and reloads on rebind.
 //!
 //! Write-through happens per recorded event, so a session killed mid-turn
 //! resumes knowing the greens that turn had already earned. The cost is one

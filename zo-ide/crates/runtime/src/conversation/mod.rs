@@ -770,11 +770,8 @@ pub struct ConversationRuntime<C, T> {
     ///
     /// Owned by the runtime rather than the tool context because both
     /// recording seams (`record_turn_completed`) already sit here. Bound to a session sidecar
-    /// by [`Self::reset_verified_state_session`], which the hosts call from the
-    /// same places they bind the file-read registry — including inside
-    /// `build_runtime`, since headless rebuilds a runtime every turn and an
-    /// unbound ledger would be empty at exactly the stage boundary it exists
-    /// to cross.
+    /// by [`Self::reset_verified_state_session`]; unbound, it lives only as
+    /// long as this runtime.
     verified_state: crate::verified_state::VerifiedStateLedger,
     /// The attempt this runtime is currently spending requests on — the key
     /// four ledgers join on (`crate::model_router::attempt`). Minted at every
@@ -1574,22 +1571,19 @@ impl<C, T> ConversationRuntime<C, T> {
     /// Bind the verified-state ledger to a session sidecar
     /// (`<session>.verified-state.json`) and restore whatever it recorded.
     ///
-    /// The mirror of `ToolContext::reset_file_reads_session`, and it must be
-    /// called from the same places for the same reason: a multi-stage bench run
-    /// is a chain of PROCESSES resuming one session, and headless rebuilds the
-    /// runtime on every turn. An unbound ledger is therefore empty precisely at
-    /// the stage boundary the observation exists to cross. `None` unbinds
-    /// (in-memory only — sub-agent runtimes), which is also the default, so a
-    /// host that never binds it degrades to byte-neutral rather than to a wrong
-    /// observation.
+    /// A multi-stage bench run is a chain of PROCESSES resuming one session,
+    /// and headless rebuilds the runtime on every turn. An unbound ledger is
+    /// therefore empty precisely at the stage boundary the observation exists
+    /// to cross. `None` unbinds (in-memory only — sub-agent runtimes), which is
+    /// also the default, so a host that never binds it degrades to byte-neutral
+    /// rather than to a wrong observation.
     ///
     /// Rebinding is also how a conversation RESET drops the history: `/clear`
     /// swaps in a fresh session and rebinds here, so the new conversation reads
     /// its own (empty) sidecar. There is deliberately no "wipe" entry point —
     /// at `/clear` time the ledger is still bound to the PREVIOUS session's
     /// sidecar, so a write-through wipe would destroy the history of the
-    /// session `/clear` exists to keep resumable (the same trap already
-    /// documented at the read-registry swap in `live_cli_commands`).
+    /// session `/clear` exists to keep resumable.
     pub fn reset_verified_state_session(&mut self, sidecar: Option<std::path::PathBuf>) {
         self.verified_state.rebind_sidecar(sidecar);
     }
