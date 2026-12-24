@@ -11899,14 +11899,14 @@ export async function testPhonePage(browser, ok) {
           mcpSelected === "true",
           JSON.stringify({ beforeHubOpen, afterHubOpen, hubTabIds, mcpSelected }));
 
-        // 2e. MCP tab: mcpList -> mcpSave error (mcp-lan-consent) -> mcpSave success -> mcpToggle -> mcpRefresh -> mcpDelete.
+        // 2e. MCP tab: mcpList -> mcpSave error (lan-consent) -> mcpSave success -> mcpToggle -> mcpRefresh -> mcpDelete.
         await answer(endpoint, 200, { servers: [] });
         const emptyMcpText = (await sheet.locator("[data-mcp-empty]").innerText()).trim();
         await sheet.locator('[data-mcp-action="openAdd"]').click();
         await sheet.locator('[data-mcp-field="name"]').fill("LAN Test");
         await sheet.locator('[data-mcp-field="url"]').fill("http://192.0.2.10:8080/mcp");
         await sheet.locator('[data-mcp-action="save"]').click();
-        await answer(endpoint, 400, { error: "mcp-lan-consent" });
+        await answer(endpoint, 400, { error: "lan-consent" });
         const lanConsentErr = (await sheet.locator("[data-mcp-error]").innerText()).trim();
 
         await sheet.locator('[data-mcp-field="name"]').fill("Example MCP");
@@ -11942,7 +11942,7 @@ export async function testPhonePage(browser, ok) {
         await deleteInHub(page, '[data-mcp-action="delete"][data-mcp-id="mcp-1"]');
         await answer(endpoint, 200, { servers: [] });
         const afterDeleteCount = await sheet.locator("[data-mcp-server]").count();
-        ok("MCP tab handles empty state, mcp-lan-consent, save, toggle, refresh, delete, and 320px fit cleanly",
+        ok("MCP tab handles empty state, lan-consent, save, toggle, refresh, delete, and 320px fit cleanly",
           emptyMcpText === await said(page, "hub.mcpEmpty") &&
           lanConsentErr === await said(page, "hub.mcpErrLanConsent") &&
           countPill === "도구 2개" &&
@@ -12877,9 +12877,20 @@ export async function testPhonePage(browser, ok) {
         await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer("/api/assistant", 200, { ...assistant, page: quiet() });
         await page.locator("[data-open-hub]").click();
+        const unread = [];
+        for (const [tab, path, empty] of [["mcp", "/api/assistant", "hub.mcpEmpty"], ["skills", "/api/assistant/skills", "hub.skillsEmpty"],
+          ["miniapps", apps, "hub.miniappsEmpty"]]) {
+          await sheet.locator(`[data-hub-tab="${tab}"]`).click();
+          await answer(path, 500, null);
+          unread.push({ said: await sheet.locator('[data-error="true"]').innerText(), empty: (await sheet.innerText()).includes(await said(page, empty)) });
+        }
+        await sheet.locator('[data-hub-tab="mcp"]').click();
         await answer("/api/assistant", 200, { servers: [] });
         await sheet.locator('[data-hub-tab="miniapps"]').click();
         await answer(apps, 200, { apps: [kept] });
+        ok("a list the phone couldn't read says so, never that it's empty, and another look asks again",
+          unread.every((one) => one.said && !one.empty) && await sheet.locator('[data-miniapp-card="quick-counter"]').count() === 1,
+          JSON.stringify(unread));
 
         const press = sheet.locator('[data-miniapp-delete="quick-counter"]');
         await press.click();
@@ -13133,6 +13144,7 @@ export async function testPhonePage(browser, ok) {
             { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
             { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
           ],
+          catalog: catalogSkills,
         });
 
         const skillsSmall = await smallControls(page);

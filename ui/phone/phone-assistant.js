@@ -2074,15 +2074,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     { slug: "linear", label: "Linear", url: "https://mcp.linear.app/mcp", keyless: false },
   ]);
 
-  const STARTER_SKILLS_FALLBACK = Object.freeze([
-    { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "현재 위치 기준 근처 영업 중인 장소 추천" },
-    { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림·주요 뉴스 요약" },
-    { slug: "market", name: "주식·시장 빠른 체크", trigger: "주요 지수·종목 뉴스와 차트 확인" },
-    { slug: "brief", name: "뉴스·웹 3줄 요약", trigger: "웹 문서나 최신 뉴스 핵심 3줄 요약" },
-    { slug: "plan", name: "말로 일정·루틴 정리", trigger: "말한 계획을 일정과 루틴으로 등록" },
-    { slug: "miniapp", name: "미니앱 바로 만들기", trigger: "오프라인 단일 파일 미니앱 코딩 및 저장" },
-  ]);
-
   const MINIAPP_STARTER_HTML = [
     "<!doctype html>",
     '<html lang="ko"><head><meta charset="utf-8">',
@@ -2222,16 +2213,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     const saveError = (value, words) => value?.error === "full" ? t("hub.full", { most: value.most }) : t(words);
 
     const mcpErrorMessage = (value) => {
-      const code = value?.error;
-      if (code === "invalid-url" || code === "mcp-invalid-url") return t("hub.mcpErrInvalidUrl");
-      if (code === "lan-consent" || code === "mcp-lan-consent") return t("hub.mcpErrLanConsent");
-      if (code === "auth-https" || code === "mcp-auth-https") return t("hub.mcpErrAuthHttps");
+      if (value?.error === "invalid-url") return t("hub.mcpErrInvalidUrl");
+      if (value?.error === "lan-consent") return t("hub.mcpErrLanConsent");
+      if (value?.error === "auth-https") return t("hub.mcpErrAuthHttps");
       return saveError(value, "hub.mcpErrConnect");
     };
 
-    const emailErrorMessage = (code) => {
-      if (code === "invalid" || code === "imap-invalid") return t("hub.emailErrInvalid");
-      if (code === "auth-failed" || code === "imap-auth-failed") return t("hub.emailErrAuth");
+    const emailErrorMessage = (value) => {
+      if (value?.error === "invalid") return t("hub.emailErrInvalid");
+      if (value?.error === "auth-failed") return t("hub.emailErrAuth");
       return t("hub.emailErrConnect");
     };
 
@@ -2247,6 +2237,8 @@ self.phoneAssistant = function phoneAssistant(context) {
         const tabBtn = button("work-hub-tab", t(labelKey), () => {
           if (activeTab === id) return;
           activeTab = id;
+          // A list that was not read is asked for again.
+          mcpError = skillsError = miniappsError = emailError = "";
           renderHub();
         });
         tabBtn.setAttribute("role", "tab");
@@ -2257,304 +2249,117 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     async function loadMcp() {
-      if (mcpLoading) return;
       mcpLoading = true;
       mcpError = "";
       renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "mcpList", key: hubKey() });
-      } catch {
-        res = { status: 0, value: null };
-      }
+      const res = await request(endpoint, { action: "mcpList", key: hubKey() });
       if (!sameHub(seq)) return;
       mcpLoading = false;
-      if (res.status === 200 && Array.isArray(res.value?.servers)) {
-        mcpLoaded = true;
+      mcpLoaded = res.status === 200;
+      if (mcpLoaded) mcpServers = res.value.servers;
+      else mcpError = mcpErrorMessage(res.value);
+      renderPanel();
+    }
+
+    // Each of these answers with the servers as they are after it.
+    async function changeMcp(change, done) {
+      if (mcpBusy) return;
+      mcpBusy = true;
+      mcpError = "";
+      renderPanel();
+      const res = await request(endpoint, { ...change, key: hubKey() });
+      if (!sameHub(seq)) return;
+      mcpBusy = false;
+      if (res.status === 200) {
         mcpServers = res.value.servers;
+        done?.();
       } else {
-        mcpLoaded = true;
         mcpError = mcpErrorMessage(res.value);
       }
       renderPanel();
     }
 
-    async function saveMcp() {
-      if (mcpBusy) return;
+    function saveMcp() {
       const url = mcpUrl.trim();
-      const name = mcpName.trim();
       const token = mcpAuth.trim();
       if (!url) {
         mcpError = t("hub.mcpErrInvalidUrl");
         renderPanel();
         return;
       }
-      mcpBusy = true;
-      mcpError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, {
-          action: "mcpSave",
-          key: hubKey(),
-          name,
-          url,
-          allowLanHttp: mcpAllowLan,
-          ...(token ? { authToken: token } : {}),
-        });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      mcpBusy = false;
-      if (res.status === 200 && res.value) {
-        mcpLoaded = true;
-        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
-        else if (res.value.server) mcpServers = [...mcpServers.filter((s) => s.id !== res.value.server.id), res.value.server];
-        mcpName = "";
-        mcpUrl = "";
-        mcpAuth = "";
-        mcpAllowLan = false;
-        mcpFormOpen = false;
-        mcpError = "";
-      } else {
-        mcpError = mcpErrorMessage(res.value);
-      }
-      renderPanel();
-    }
-
-    async function toggleMcp(srv) {
-      if (mcpBusy || !srv?.id) return;
-      const nextEnabled = srv.enabled === false;
-      mcpBusy = true;
-      mcpError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "mcpToggle", key: hubKey(), id: srv.id, enabled: nextEnabled });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      mcpBusy = false;
-      if (res.status === 200 && res.value) {
-        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
-        else mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, ...(res.value.server || {}), enabled: nextEnabled } : one);
-      } else {
-        mcpError = mcpErrorMessage(res.value);
-      }
-      renderPanel();
-    }
-
-    async function refreshMcp(srv) {
-      if (mcpBusy || !srv?.id) return;
-      mcpBusy = true;
-      mcpError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "mcpRefresh", key: hubKey(), id: srv.id });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      mcpBusy = false;
-      if (res.status === 200 && res.value) {
-        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
-        else if (res.value.server) mcpServers = mcpServers.map((one) => one.id === srv.id ? res.value.server : one);
-        else if (Array.isArray(res.value.tools)) mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, tools: res.value.tools } : one);
-      } else {
-        mcpError = mcpErrorMessage(res.value);
-      }
-      renderPanel();
-    }
-
-    async function deleteMcp(srv) {
-      if (mcpBusy || !srv?.id) return;
-      mcpBusy = true;
-      mcpError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "mcpDelete", key: hubKey(), id: srv.id });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      mcpBusy = false;
-      if (res.status === 200) {
-        if (Array.isArray(res.value?.servers)) mcpServers = res.value.servers;
-        else mcpServers = mcpServers.filter((one) => one.id !== srv.id);
-      } else {
-        mcpError = mcpErrorMessage(res.value);
-      }
-      renderPanel();
+      void changeMcp({ action: "mcpSave", name: mcpName.trim(), url, allowLanHttp: mcpAllowLan,
+        ...(token ? { authToken: token } : {}) }, () => {
+        mcpName = mcpUrl = mcpAuth = "";
+        mcpAllowLan = mcpFormOpen = false;
+      });
     }
 
     async function loadImapStatus() {
-      if (emailLoading) return;
       emailLoading = true;
       emailError = "";
       renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "imapStatus", key: hubKey() });
-      } catch {
-        res = { status: 0, value: null };
-      }
+      const res = await request(endpoint, { action: "imapStatus", key: hubKey() });
       if (!sameHub(seq)) return;
       emailLoading = false;
       emailLoaded = true;
-      if (res.status === 200 && res.value) {
-        const connected = !!(res.value.connected ?? res.value.email);
-        imapState = connected
-          ? {
-              connected: true,
-              email: typeof res.value.email === "string" ? res.value.email : "",
-              host: typeof res.value.host === "string" ? res.value.host : "",
-              port: typeof res.value.port === "number" ? res.value.port : 993,
-            }
-          : { connected: false, email: "", host: "", port: 993 };
-      } else {
-        emailError = emailErrorMessage(res.value?.error);
-      }
+      if (res.status === 200) imapState = res.value;
+      else emailError = emailErrorMessage(res.value);
       renderPanel();
     }
 
-    async function connectImap() {
+    async function askMail(ask, done) {
       if (emailBusy) return;
+      emailBusy = true;
+      emailError = "";
+      renderPanel();
+      const res = await request(endpoint, { ...ask, key: hubKey() });
+      if (!sameHub(seq)) return;
+      emailBusy = false;
+      if (res.status === 200) done(res.value);
+      else emailError = emailErrorMessage(res.value);
+      renderPanel();
+    }
+
+    function connectImap() {
       const presetObj = EMAIL_PRESETS.find((p) => p.id === emailPreset) || EMAIL_PRESETS[0];
       const rawAddr = emailAddress.trim();
-      const addr = (!rawAddr || rawAddr.includes("@") || !presetObj.domain) ? rawAddr : `${rawAddr}@${presetObj.domain}`;
-      const pass = (emailPreset === "gmail" || emailPreset === "icloud")
+      const email = (!rawAddr || rawAddr.includes("@") || !presetObj.domain) ? rawAddr : `${rawAddr}@${presetObj.domain}`;
+      const password = (emailPreset === "gmail" || emailPreset === "icloud")
         ? emailPassword.replace(/\s+/g, "").trim()
         : emailPassword;
       const host = emailPreset === "custom" ? emailHost.trim() : presetObj.host;
       const port = emailPreset === "custom" ? (parseInt(emailPort, 10) || 993) : presetObj.port;
-      if (!addr || !pass || !host) {
+      if (!email || !password || !host) {
         emailError = t("hub.emailErrInvalid");
         renderPanel();
         return;
       }
-      emailBusy = true;
-      emailError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, {
-          action: "imapConnect",
-          key: hubKey(),
-          preset: emailPreset,
-          email: addr,
-          password: pass,
-          host,
-          port,
-        });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      emailBusy = false;
-      if (res.status === 200) {
-        const connectedEmail = typeof res.value?.email === "string" && res.value.email ? res.value.email : addr;
-        const connectedHost = typeof res.value?.host === "string" && res.value.host ? res.value.host : host;
-        const connectedPort = typeof res.value?.port === "number" ? res.value.port : port;
-        imapState = { connected: true, email: connectedEmail, host: connectedHost, port: connectedPort };
+      void askMail({ action: "imapConnect", preset: emailPreset, email, password, host, port }, (state) => {
+        imapState = state;
         emailPassword = "";
         emailView = "status";
-        emailError = "";
-      } else {
-        emailError = emailErrorMessage(res.value?.error);
-      }
-      renderPanel();
+      });
     }
 
-    async function disconnectImap() {
-      if (emailBusy) return;
-      emailBusy = true;
-      emailError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "imapDisconnect", key: hubKey() });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      emailBusy = false;
-      if (res.status === 200) {
-        imapState = { connected: false, email: "", host: "", port: 993 };
+    function disconnectImap() {
+      void askMail({ action: "imapDisconnect" }, (state) => {
+        imapState = state;
         emailView = "status";
-        emailInbox = null;
-        emailPreview = null;
-        emailError = "";
-      } else {
-        emailError = emailErrorMessage(res.value?.error);
-      }
-      renderPanel();
+        emailInbox = emailPreview = null;
+      });
     }
 
-    async function loadImapInbox() {
-      if (emailBusy) return;
-      emailBusy = true;
-      emailError = "";
+    function loadImapInbox() {
       emailView = "inbox";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "imapInbox", key: hubKey() });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      emailBusy = false;
-      if (res.status === 200 && Array.isArray(res.value?.messages)) {
-        emailInbox = res.value.messages
-          .filter((m) => m && typeof m === "object")
-          .map((m) => {
-            const msgId = typeof m.uid === "string" && m.uid ? m.uid : (typeof m.id === "string" ? m.id : "");
-            return {
-              id: msgId,
-              uid: msgId,
-              from: typeof m.from === "string" ? m.from : "",
-              subject: typeof m.subject === "string" ? m.subject : "",
-              date: typeof m.date === "string" ? m.date : "",
-            };
-          })
-          .filter((m) => m.id);
-      } else {
-        emailInbox = [];
-        emailError = emailErrorMessage(res.value?.error);
-      }
-      renderPanel();
+      void askMail({ action: "imapInbox" }, ({ messages }) => { emailInbox = messages; });
     }
 
-    async function readImapMessage(msg) {
-      const msgUid = msg?.uid || msg?.id;
-      if (emailBusy || !msgUid) return;
-      emailBusy = true;
-      emailError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "imapRead", key: hubKey(), uid: msgUid, id: msgUid });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      emailBusy = false;
-      if (res.status === 200 && typeof res.value?.text === "string") {
-        const bounded = truncateUtf8(res.value.text.replace(/\r\n?/g, "\n"), GMAIL_PREVIEW_BYTES);
-        emailPreview = {
-          text: bounded.text,
-          truncated: bounded.truncated || res.value.truncated === true,
-          meta: msg,
-        };
+    function readImapMessage(meta) {
+      void askMail({ action: "imapRead", uid: meta.uid }, (mail) => {
+        const { text, truncated } = truncateUtf8(mail.text.replace(/\r\n?/g, "\n"), GMAIL_PREVIEW_BYTES);
+        emailPreview = { text, truncated: truncated || mail.truncated, meta };
         emailView = "read";
-      } else {
-        emailError = emailErrorMessage(res.value?.error);
-      }
-      renderPanel();
+      });
     }
 
     function appendQuickDeviceActions(targetNodes) {
@@ -2582,12 +2387,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           appsBusy = true;
           appsStatus = null;
           renderPanel();
-          let res;
-          try {
-            res = await request(endpoint, { action: "pasteAppText", key: hubKey() });
-          } catch {
-            res = { status: 0, value: null };
-          }
+          const res = await request(endpoint, { action: "pasteAppText", key: hubKey() });
           if (!sameHub(seq)) return;
           appsBusy = false;
           if (res.status === 200 && typeof res.value?.text === "string" && res.value.text.trim()) {
@@ -2623,7 +2423,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     function renderMcpTab() {
-      if (!mcpLoaded && !mcpLoading) void loadMcp();
+      if (!mcpLoaded && !mcpLoading && !mcpError) void loadMcp();
       const nodes = [];
       if (binding?.screenTargets?.[binding.screenTarget] && canUseTool("phone_screen_read")) {
         const statusPill = node("span", "work-tier work-hub-status-connected", t("settings.connected"));
@@ -2643,7 +2443,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         err.dataset.mcpError = "true";
         nodes.push(err);
       }
-      if (mcpLoaded && !mcpServers.length && !mcpLoading) {
+      if (mcpLoaded && !mcpServers.length) {
         const emptyNote = node("p", "work-sub", t("hub.mcpEmpty"));
         emptyNote.dataset.mcpEmpty = "true";
         nodes.push(emptyNote);
@@ -2657,17 +2457,17 @@ self.phoneAssistant = function phoneAssistant(context) {
         const head = node("div", "work-hub-card-head", node("strong", "", srv.name || srv.url || ""), countPill);
         const urlEl = node("p", "work-sub work-hub-url", srv.url || "");
         const toggleBtn = button("work-choice", t(enabled ? "work.on" : "work.off"),
-          () => void toggleMcp(srv));
+          () => void changeMcp({ action: "mcpToggle", id: srv.id, enabled: !enabled }));
         toggleBtn.setAttribute("role", "switch");
         toggleBtn.setAttribute("aria-checked", String(enabled));
         toggleBtn.dataset.mcpAction = "toggle";
         toggleBtn.dataset.mcpId = String(srv.id || "");
         toggleBtn.disabled = mcpBusy;
-        const refreshBtn = button("work-choice", t("hub.mcpRefresh"), () => void refreshMcp(srv));
+        const refreshBtn = button("work-choice", t("hub.mcpRefresh"), () => void changeMcp({ action: "mcpRefresh", id: srv.id }));
         refreshBtn.dataset.mcpAction = "refresh";
         refreshBtn.dataset.mcpId = String(srv.id || "");
         refreshBtn.disabled = mcpBusy;
-        const deleteBtn = deleteButton(() => void deleteMcp(srv));
+        const deleteBtn = deleteButton(() => void changeMcp({ action: "mcpDelete", id: srv.id }));
         deleteBtn.dataset.mcpAction = "delete";
         deleteBtn.dataset.mcpId = String(srv.id || "");
         deleteBtn.disabled = mcpBusy;
@@ -2706,7 +2506,7 @@ self.phoneAssistant = function phoneAssistant(context) {
             mcpFormOpen = true;
             if (preset.keyless) {
               mcpAuth = "";
-              void saveMcp();
+              saveMcp();
             } else {
               mcpFocusAuth = true;
               renderPanel();
@@ -2765,7 +2565,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         lanSwitch.dataset.mcpField = "allowLanHttp";
         lanSwitch.disabled = mcpBusy;
 
-        const saveBtn = button("work-primary", t("hub.mcpSave"), once(() => void saveMcp()), "ok");
+        const saveBtn = button("work-primary", t("hub.mcpSave"), once(saveMcp), "ok");
         saveBtn.dataset.mcpAction = "save";
         saveBtn.disabled = mcpBusy;
 
@@ -2782,76 +2582,44 @@ self.phoneAssistant = function phoneAssistant(context) {
       }
     }
 
+    // Every answer about the skills carries the installed ones and the starters.
+    function takeSkills({ installed, catalog }) {
+      skillsInstalled = installed;
+      skillsCatalog = catalog;
+      syncBindingSkills(installed);
+    }
+
     async function loadSkills() {
-      if (skillsLoading) return;
       skillsLoading = true;
       skillsError = "";
       renderPanel();
-      let res;
-      try {
-        res = await request(skillsEndpoint, undefined, "GET");
-      } catch {
-        res = { status: 0, value: null };
-      }
+      const res = await request(skillsEndpoint, undefined, "GET");
       if (!sameHub(seq)) return;
       skillsLoading = false;
-      skillsLoaded = true;
-      if (res.status === 200 && res.value && typeof res.value === "object") {
-        skillsInstalled = Array.isArray(res.value.installed)
-          ? res.value.installed
-          : (Array.isArray(res.value.skills) ? res.value.skills : []);
-        skillsCatalog = Array.isArray(res.value.catalog)
-          ? res.value.catalog
-          : [...STARTER_SKILLS_FALLBACK];
-        syncBindingSkills(skillsInstalled);
-      } else {
-        skillsInstalled = Array.isArray(binding?.skills) ? [...binding.skills] : [];
-        skillsCatalog = [...STARTER_SKILLS_FALLBACK];
-      }
+      skillsLoaded = res.status === 200;
+      if (skillsLoaded) takeSkills(res.value);
+      else skillsError = t("apps.error");
       renderPanel();
     }
 
-    function applySkillsPayload(val, fallbackAdded = null, removedSlug = "") {
-      if (Array.isArray(val?.installed)) {
-        skillsInstalled = val.installed;
-      } else if (Array.isArray(val?.skills)) {
-        skillsInstalled = val.skills;
-      } else if (removedSlug) {
-        skillsInstalled = skillsInstalled.filter((s) => s?.slug !== removedSlug);
-      } else {
-        const item = (val?.skill && typeof val.skill === "object") ? val.skill : fallbackAdded;
-        if (item?.slug) {
-          skillsInstalled = [...skillsInstalled.filter((s) => s?.slug !== item.slug), item];
-        }
-      }
-      if (Array.isArray(val?.catalog)) skillsCatalog = val.catalog;
-      syncBindingSkills(skillsInstalled);
-    }
-
-    async function installStarterSkill(slug) {
-      if (skillsBusy || !slug) return;
+    async function changeSkills(path, change, done) {
+      if (skillsBusy) return;
       skillsBusy = true;
       skillsError = "";
       renderPanel();
-      let res;
-      try {
-        res = await request(skillsEndpoint, { starterSlug: slug });
-      } catch {
-        res = { status: 0, value: null };
-      }
+      const res = await request(path, change);
       if (!sameHub(seq)) return;
       skillsBusy = false;
       if (res.status === 200) {
-        const catItem = skillsCatalog.find((c) => c?.slug === slug) || { slug, name: slug, trigger: "" };
-        applySkillsPayload(res.value, catItem);
+        takeSkills(res.value);
+        done?.();
       } else {
         skillsError = saveError(res.value, "hub.skillErrSave");
       }
       renderPanel();
     }
 
-    async function saveCustomSkill() {
-      if (skillsBusy) return;
+    function saveCustomSkill() {
       const slug = skillSlug.trim().toLowerCase();
       const name = skillName.trim();
       const trigger = skillTrigger.trim();
@@ -2861,49 +2629,10 @@ self.phoneAssistant = function phoneAssistant(context) {
         renderPanel();
         return;
       }
-      skillsBusy = true;
-      skillsError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(skillsEndpoint, { slug, name, trigger, steps });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      skillsBusy = false;
-      if (res.status === 200) {
-        applySkillsPayload(res.value, { slug, name, trigger, steps });
-        skillSlug = "";
-        skillName = "";
-        skillTrigger = "";
-        skillSteps = "";
+      void changeSkills(skillsEndpoint, { slug, name, trigger, steps }, () => {
+        skillSlug = skillName = skillTrigger = skillSteps = "";
         skillCreateOpen = false;
-      } else {
-        skillsError = saveError(res.value, "hub.skillErrSave");
-      }
-      renderPanel();
-    }
-
-    async function deleteSkill(slug) {
-      if (skillsBusy || !slug) return;
-      skillsBusy = true;
-      skillsError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(skillsDeleteEndpoint, { slug });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      skillsBusy = false;
-      if (res.status === 200) {
-        applySkillsPayload(res.value, null, slug);
-      } else {
-        skillsError = t("hub.skillErrSave");
-      }
-      renderPanel();
+      });
     }
 
     function useSkillInComposer(slug) {
@@ -2926,7 +2655,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     function renderSkillsTab() {
-      if (!skillsLoaded && !skillsLoading) void loadSkills();
+      if (!skillsLoaded && !skillsLoading && !skillsError) void loadSkills();
       const nodes = [];
       if (skillsLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
       if (skillsError) {
@@ -2949,7 +2678,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const installedBox = node("div", "work-hub-list");
       installedBox.dataset.skillsInstalled = "true";
 
-      if (!skillsInstalled.length && !skillsLoading) {
+      if (skillsLoaded && !skillsInstalled.length) {
         installedBox.append(node("p", "work-sub", t("hub.skillsEmpty")));
       } else {
         for (const sk of skillsInstalled) {
@@ -2962,7 +2691,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           useBtn.dataset.skillUse = slug;
           useBtn.dataset.skillAction = "use";
           useBtn.disabled = skillsBusy;
-          const delBtn = deleteButton(() => void deleteSkill(slug));
+          const delBtn = deleteButton(() => void changeSkills(skillsDeleteEndpoint, { slug }));
           delBtn.dataset.skillDelete = slug;
           delBtn.dataset.skillAction = "delete";
           delBtn.disabled = skillsBusy;
@@ -2993,7 +2722,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         const cardChildren = [head, ...(descText ? [node("p", "work-sub", descText)] : [])];
         if (!isInstalled) {
           const installBtn = button("work-choice", t("hub.skillInstall"),
-            () => void installStarterSkill(slug));
+            () => void changeSkills(skillsEndpoint, { starterSlug: slug }));
           installBtn.dataset.skillInstall = slug;
           installBtn.dataset.skillAction = "install";
           installBtn.disabled = skillsBusy;
@@ -3034,7 +2763,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       stepsField.disabled = skillsBusy;
       stepsField.addEventListener("input", () => { skillSteps = stepsField.value; });
 
-      const saveSkillBtn = button("work-primary", t("hub.skillSave"), once(() => void saveCustomSkill()), "ok");
+      const saveSkillBtn = button("work-primary", t("hub.skillSave"), once(saveCustomSkill), "ok");
       saveSkillBtn.dataset.skillAction = "save";
       saveSkillBtn.disabled = skillsBusy;
 
@@ -3051,23 +2780,31 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     async function loadMiniapps() {
-      if (miniappsLoading) return;
       miniappsLoading = true;
       miniappsError = "";
       renderPanel();
-      let res;
-      try {
-        res = await request(miniappsEndpoint, undefined, "GET");
-      } catch {
-        res = { status: 0, value: null };
-      }
+      const res = await request(miniappsEndpoint, undefined, "GET");
       if (!sameHub(seq)) return;
       miniappsLoading = false;
-      miniappsLoaded = true;
-      if (res.status === 200 && Array.isArray(res.value?.apps)) {
+      miniappsLoaded = res.status === 200;
+      if (miniappsLoaded) miniApps = res.value.apps;
+      else miniappsError = t("apps.error");
+      renderPanel();
+    }
+
+    async function changeMiniapps(path, change, done) {
+      if (miniappsBusy) return;
+      miniappsBusy = true;
+      miniappsError = "";
+      renderPanel();
+      const res = await request(path, change);
+      if (!sameHub(seq)) return;
+      miniappsBusy = false;
+      if (res.status === 200) {
         miniApps = res.value.apps;
+        done?.();
       } else {
-        miniApps = [];
+        miniappsError = saveError(res.value, "hub.miniappErrSave");
       }
       renderPanel();
     }
@@ -3112,8 +2849,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       }
     }
 
-    async function saveAndRunMiniapp() {
-      if (miniappsBusy) return;
+    function saveAndRunMiniapp() {
       const slug = miniappSlug.trim().toLowerCase();
       const name = miniappName.trim();
       const description = miniappDesc.trim() || name;
@@ -3128,52 +2864,14 @@ self.phoneAssistant = function phoneAssistant(context) {
         renderPanel();
         return;
       }
-      miniappsBusy = true;
-      miniappsError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(miniappsEndpoint, { slug, name, description, html });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      miniappsBusy = false;
-      if (res.status !== 200 || !Array.isArray(res.value?.apps)) {
-        miniappsError = saveError(res.value, "hub.miniappErrSave");
-        renderPanel();
-        return;
-      }
-      miniApps = res.value.apps;
-      miniappEditorOpen = false;
-      renderPanel();
-      await runMiniapp(miniApps.find(app => app.slug === slug));
-    }
-
-    async function deleteMiniapp(slug) {
-      if (miniappsBusy || !slug) return;
-      miniappsBusy = true;
-      miniappsError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(miniappsDeleteEndpoint, { slug });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      miniappsBusy = false;
-      if (res.status === 200) {
-        if (Array.isArray(res.value?.apps)) miniApps = res.value.apps;
-        else miniApps = miniApps.filter((a) => a?.slug !== slug);
-      } else {
-        miniappsError = t("hub.miniappErrSave");
-      }
-      renderPanel();
+      void changeMiniapps(miniappsEndpoint, { slug, name, description, html }, () => {
+        miniappEditorOpen = false;
+        void runMiniapp(miniApps.find((app) => app.slug === slug));
+      });
     }
 
     function renderMiniappsTab() {
-      if (!miniappsLoaded && !miniappsLoading) void loadMiniapps();
+      if (!miniappsLoaded && !miniappsLoading && !miniappsError) void loadMiniapps();
       const nodes = [];
 
       if (miniappsError) {
@@ -3192,7 +2890,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
       const listBox = node("div", "work-hub-list");
       listBox.dataset.miniappsList = "true";
-      if (!miniApps.length && !miniappsLoading) {
+      if (miniappsLoaded && !miniApps.length) {
         listBox.append(node("p", "work-sub", t("hub.miniappsEmpty")));
       } else {
         for (const app of miniApps) {
@@ -3209,7 +2907,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           const editBtn = button("work-choice", t("hub.miniappEdit"), () => editMiniapp(app));
           editBtn.dataset.miniappEdit = slug;
           editBtn.disabled = miniappsBusy;
-          const delBtn = deleteButton(() => void deleteMiniapp(slug));
+          const delBtn = deleteButton(() => void changeMiniapps(miniappsDeleteEndpoint, { slug }));
           delBtn.dataset.miniappDelete = slug;
           delBtn.disabled = miniappsBusy;
           const card = node("section", "work-hub-card",
@@ -3270,7 +2968,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         codeAreaToFocus = codeField;
 
         const saveRunBtn = button("work-primary", t("hub.miniappSaveRun"),
-          once(event => { if (event.isTrusted) void saveAndRunMiniapp(); }), "ok");
+          once(event => { if (event.isTrusted) saveAndRunMiniapp(); }), "ok");
         saveRunBtn.dataset.miniappAction = "saveRun";
         saveRunBtn.disabled = miniappsBusy;
 
@@ -3392,7 +3090,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           const errNode = makeEmailAlert();
           if (errNode) formChildren.push(errNode);
 
-          const connectBtn = button("work-primary", t("hub.emailConnect"), once(() => void connectImap()), "ok");
+          const connectBtn = button("work-primary", t("hub.emailConnect"), once(connectImap), "ok");
           connectBtn.dataset.emailAction = "connect";
           connectBtn.disabled = emailBusy;
           formChildren.push(connectBtn);
@@ -3411,24 +3109,24 @@ self.phoneAssistant = function phoneAssistant(context) {
           backBtn.dataset.emailAction = "backStatus";
           nodes.push(backBtn);
 
-          if (Array.isArray(emailInbox) && emailInbox.length) {
+          if (emailInbox?.length) {
             const list = node("div", "work-app-inbox");
             list.dataset.emailInbox = "list";
             for (const msg of emailInbox) {
               const subject = msg.subject.trim() || t("apps.gmailNoSubject");
               const meta = [msg.from.trim(), msg.date.trim()].filter(Boolean).join(" · ");
               const row = button("work-choice work-app-mail", node("span", "", subject),
-                () => void readImapMessage(msg));
+                () => readImapMessage(msg));
               if (meta) row.append(node("span", "work-sub", meta));
-              row.dataset.emailMsgId = msg.id;
+              row.dataset.emailMsgId = msg.uid;
               row.disabled = emailBusy;
               list.append(row);
             }
             nodes.push(list);
-          } else if (!emailBusy) {
+          } else if (emailInbox && !emailBusy) {
             nodes.push(node("p", "work-sub", t("hub.emailEmpty")));
           }
-          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), () => void disconnectImap(), "close");
+          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), disconnectImap, "close");
           disconnectBtn.dataset.emailAction = "disconnect";
           disconnectBtn.disabled = emailBusy;
           nodes.push(disconnectBtn);
@@ -3468,10 +3166,10 @@ self.phoneAssistant = function phoneAssistant(context) {
             ...(hostLine ? [node("p", "work-sub", hostLine)] : []),
             node("p", "work-sub", t("hub.emailConnectedNote")));
           statusCard.dataset.emailConnected = "true";
-          const inboxBtn = button("work-primary", t("hub.emailInbox"), () => void loadImapInbox(), "next");
+          const inboxBtn = button("work-primary", t("hub.emailInbox"), loadImapInbox, "next");
           inboxBtn.dataset.emailAction = "inbox";
           inboxBtn.disabled = emailBusy;
-          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), () => void disconnectImap(), "close");
+          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), disconnectImap, "close");
           disconnectBtn.dataset.emailAction = "disconnect";
           disconnectBtn.disabled = emailBusy;
           nodes.push(statusCard, inboxBtn, disconnectBtn);
