@@ -343,7 +343,7 @@ pub(crate) fn test_env_ready() {
 #[cfg(test)]
 mod advertisement_tests {
     use super::filter_tool_specs;
-    use crate::runtime_support::{install_cli_runtime_overrides, CliRuntimeOverrides};
+    use crate::runtime_support::install_disallowed_tools;
 
     /// A tool the session turned off must not be ADVERTISED, not merely refused.
     ///
@@ -360,7 +360,7 @@ mod advertisement_tests {
     /// `the_delegation_rubric_is_on_by_default_and_off_without_the_spawn_family`.
     #[test]
     fn a_disallowed_tool_leaves_the_advertised_set() {
-        // The override is process-global, and so is the advertised set every other test of this
+        // The deny set is process-global, and so is the advertised set every other test of this
         // binary reads through `filter_tool_specs`: hold the one lock the crate keeps for
         // process-global state, or a reader on another thread sees the denied set for the length
         // of this test. Seen once (t-41720, gate 2 of 2026-10-06):
@@ -369,9 +369,8 @@ mod advertisement_tests {
         let _env = crate::test_env_lock();
         let registry = tools::GlobalToolRegistry::builtin();
 
-        // The override is process-global (it is a launch flag), so restore it.
-        let restore = CliRuntimeOverrides::default();
-        install_cli_runtime_overrides(restore.clone());
+        // The deny set is process-global (it is a launch flag), so restore it.
+        install_disallowed_tools(None);
         let before: Vec<String> = filter_tool_specs(&registry, None)
             .into_iter()
             .map(|definition| definition.name)
@@ -384,15 +383,12 @@ mod advertisement_tests {
             "with nothing denied an ordinary tool is advertised: {before:?}"
         );
 
-        install_cli_runtime_overrides(CliRuntimeOverrides {
-            disallowed_tools: Some(["TodoWrite".to_string()].into_iter().collect()),
-            ..CliRuntimeOverrides::default()
-        });
+        install_disallowed_tools(Some(["TodoWrite".to_string()].into_iter().collect()));
         let after: Vec<String> = filter_tool_specs(&registry, None)
             .into_iter()
             .map(|definition| definition.name)
             .collect();
-        install_cli_runtime_overrides(restore);
+        install_disallowed_tools(None);
 
         assert!(
             !after.iter().any(|name| name == "TodoWrite"),
@@ -410,7 +406,7 @@ mod advertisement_tests {
     /// the advertisement the way a denied tool does (t-120813).
     #[test]
     fn a_withheld_tool_joins_the_launch_deny_set_and_leaves_the_advertised_set() {
-        // The override is process-global: the crate's one lock for that.
+        // The deny set is process-global: the crate's one lock for that.
         let _env = crate::test_env_lock();
         let registry = tools::GlobalToolRegistry::builtin();
         let advertised = || -> Vec<String> {
@@ -419,19 +415,15 @@ mod advertisement_tests {
                 .map(|definition| definition.name)
                 .collect()
         };
-        let restore = CliRuntimeOverrides::default();
-        install_cli_runtime_overrides(restore.clone());
+        install_disallowed_tools(None);
         let before = advertised();
         assert!(before.iter().any(|name| name == "AskUserQuestion"), "the person's question tool is on the wire: {before:?}");
 
-        install_cli_runtime_overrides(CliRuntimeOverrides {
-            disallowed_tools: Some(["TodoWrite".to_string()].into_iter().collect()),
-            ..CliRuntimeOverrides::default()
-        });
+        install_disallowed_tools(Some(["TodoWrite".to_string()].into_iter().collect()));
         crate::runtime_support::withhold_tools(&["AskUserQuestion"]);
         let denied = crate::runtime_support::disallowed_tool_names().unwrap_or_default();
         let after = advertised();
-        install_cli_runtime_overrides(restore);
+        install_disallowed_tools(None);
 
         assert!(denied.contains("TodoWrite"), "what the launch turned off stays off: {denied:?}");
         assert!(denied.contains("AskUserQuestion"), "the withheld tool joins it: {denied:?}");

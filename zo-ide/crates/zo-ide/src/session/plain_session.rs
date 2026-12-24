@@ -36,8 +36,7 @@ use crate::autonomy::scheduler::now_unix_ms;
 use crate::autonomy::Autonomy;
 use crate::goal::{GoalCommandResult, GoalPhase, GoalTurn, GoalTurnReport};
 use crate::runtime_support::{
-    build_runtime_from_settings,
-    install_cli_runtime_overrides, CliRuntimeOverrides, RuntimeConfigLoad,
+    build_runtime_from_settings, install_disallowed_tools, RuntimeConfigLoad,
 };
 use crate::session_registry::{
     create_managed_session_handle_at, ephemeral_session_handle_in, resolve_session_reference,
@@ -1030,10 +1029,7 @@ impl PlainSession {
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect();
-            install_cli_runtime_overrides(CliRuntimeOverrides {
-                disallowed_tools: Some(disallowed),
-                ..CliRuntimeOverrides::default()
-            });
+            install_disallowed_tools(Some(disallowed));
         }
 
         // The settings, read once for this open, and the person's own
@@ -3710,9 +3706,9 @@ fn advisor_notice(on: bool, last: Option<&str>, prompt_on: bool) -> Option<&'sta
 /// Publish the conversation a `fork` sub-agent inherits (t-2875): this
 /// session's transcript — appended before every tool of a batch runs, so it
 /// is current at the boundary a fork is taken on — and the system prompt as
-/// the runtime holds it (CLI overrides and a `/model` retarget included,
-/// which the stored sidecar does not carry). After every build and rebuild,
-/// like the registry, since a rebuilt runtime is a fresh context.
+/// the runtime holds it (a `/model` retarget included, which the stored
+/// sidecar does not carry). After every build and rebuild, like the
+/// registry, since a rebuilt runtime is a fresh context.
 fn install_fork_source(runtime: &BuiltRuntime, allowed_tools: Option<&AllowedToolSet>) {
     let Some(inner) = runtime.runtime.as_ref() else {
         return;

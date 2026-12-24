@@ -211,9 +211,8 @@ pub struct HelperModel {
 pub struct ForkSource {
     /// The session's persisted transcript.
     pub transcript: PathBuf,
-    /// The system prompt as the runtime holds it — CLI overrides and model
-    /// retargets included, which the stored sidecar beside the transcript
-    /// does not carry.
+    /// The system prompt as the runtime holds it — model retargets included,
+    /// which the stored sidecar beside the transcript does not carry.
     pub system_prompt: Vec<String>,
     /// The tool definitions the session's requests carry — what an
     /// `Advisor` call hands the advisor model with the conversation, so it

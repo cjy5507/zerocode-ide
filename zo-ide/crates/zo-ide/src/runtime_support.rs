@@ -20,19 +20,10 @@ use crate::{
     session::build_runtime_plugin_state_with_loader,
 };
 
-/// Process-lifetime flags installed before the CLI runtime is built. Interactive
-/// runtime rebuilds read the same snapshot, so startup restrictions cannot
-/// disappear after a model, permission, or context change.
-#[derive(Clone, Default)]
-pub(crate) struct CliRuntimeOverrides {
-    pub(crate) disallowed_tools: Option<DisallowedToolSet>,
-    pub(crate) max_turns: Option<usize>,
-    pub(crate) max_tool_calls: Option<usize>,
-    pub(crate) system_prompt: Option<String>,
-    pub(crate) append_system_prompt: Option<String>,
-}
-
-static CLI_RUNTIME_OVERRIDES: OnceLock<Mutex<CliRuntimeOverrides>> = OnceLock::new();
+/// The tools the launch turned off, installed before the CLI runtime is built.
+/// Interactive runtime rebuilds read the same set, so startup restrictions
+/// cannot disappear after a model, permission, or context change.
+static DISALLOWED_TOOLS: Mutex<Option<DisallowedToolSet>> = Mutex::new(None);
 
 const PROFILE_BOOT_ENV: &str = "ZO_PROFILE_BOOT";
 
@@ -143,19 +134,10 @@ fn dispatch_concurrent_tool_result(
     }
 }
 
-pub(crate) fn install_cli_runtime_overrides(overrides: CliRuntimeOverrides) {
-    *CLI_RUNTIME_OVERRIDES
-        .get_or_init(|| Mutex::new(CliRuntimeOverrides::default()))
+pub(crate) fn install_disallowed_tools(names: Option<DisallowedToolSet>) {
+    *DISALLOWED_TOOLS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = overrides;
-}
-
-fn cli_runtime_overrides() -> CliRuntimeOverrides {
-    CLI_RUNTIME_OVERRIDES
-        .get_or_init(|| Mutex::new(CliRuntimeOverrides::default()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = names;
 }
 
 /// The session-wide deny set from the launch flags (`--no-spawn`,
@@ -167,7 +149,10 @@ fn cli_runtime_overrides() -> CliRuntimeOverrides {
 /// advertised tool list must not change between two requests of one
 /// conversation or the cached prefix behind it is re-billed.
 pub(crate) fn disallowed_tool_names() -> Option<DisallowedToolSet> {
-    cli_runtime_overrides().disallowed_tools
+    DISALLOWED_TOOLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Add `names` to this process's deny set — the road `--no-spawn` takes — so
@@ -175,12 +160,11 @@ pub(crate) fn disallowed_tool_names() -> Option<DisallowedToolSet> {
 /// its prompt ([`disallowed_tool_names`] feeds all three). Added to what the
 /// launch already turned off, never in its place.
 pub(crate) fn withhold_tools(names: &[&str]) {
-    let mut overrides = cli_runtime_overrides();
-    overrides
-        .disallowed_tools
+    DISALLOWED_TOOLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_or_insert_with(DisallowedToolSet::new)
         .extend(names.iter().map(|name| (*name).to_string()));
-    install_cli_runtime_overrides(overrides);
 }
 
 /// Whether [`load_and_publish_runtime_config`] loads settings with session
@@ -363,15 +347,7 @@ pub(crate) fn build_runtime_with_plugin_state(
         crate::remote_mcp::RemoteMcp::from_route(&route, &runtime::subagent_panes::Limits::load())
             .map(std::sync::Arc::new)
     });
-    let overrides = cli_runtime_overrides();
-    let mut system_prompt = overrides
-        .system_prompt
-        .clone()
-        .map_or(system_prompt, |replacement| vec![replacement]);
-    if let Some(addition) = overrides.append_system_prompt.clone() {
-        system_prompt.push(addition);
-    }
-    let disallowed_tools = overrides.disallowed_tools.clone();
+    let disallowed_tools = disallowed_tool_names();
     tool_registry.context().set_active_model(&model);
     tool_registry.context().set_session_id(session_id);
     // Record the session permission mode on the shared context so the file-tool
@@ -440,12 +416,6 @@ pub(crate) fn build_runtime_with_plugin_state(
     log_boot_stage("  runtime-only", runtime_started);
     log_boot_stage("runtime-client", client_started);
     runtime.set_context_model(&selected_model);
-    if let Some(max_turns) = overrides.max_turns {
-        runtime.set_max_iterations(max_turns);
-    }
-    if let Some(max_tool_calls) = overrides.max_tool_calls {
-        runtime.set_max_tool_calls(max_tool_calls);
-    }
     // Turn-level events (turn_completed with token counts, tool execution
     // audits) flow to the same global OTLP exporter as the HTTP events.
     if let Some(tracer) = api::otlp::session_tracer_from_env(session_id) {
