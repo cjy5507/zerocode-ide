@@ -16,6 +16,12 @@ mod slash_e2e;
 mod conversation_controls;
 #[path = "e2e/questions.rs"]
 mod questions_e2e;
+// Tests start in the order of their names, and a few here wait for the real
+// clock: one for zo's thirty-second look at its terminal, one for the next full
+// minute, one 45 seconds. They carry an `a_` name, so they wait while the
+// others run; started last, the whole program waited for them.
+#[path = "e2e/pane_resize_and_wide_table.rs"]
+mod a_pane_resize_and_wide_table;
 
 use std::fs;
 use std::path::PathBuf;
@@ -12480,13 +12486,14 @@ fn cron_expression_for_local_minute(secs: u64) -> String {
 
 /// H₁: a cron aimed at the next minute fires within five seconds of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_cron_aimed_at_the_next_minute_fires_within_five_seconds() {
+async fn a_long_wait_e2e_cron_aimed_at_the_next_minute_fires_within_five_seconds() {
     const MARKER: &str = "CRON_TURN_MARKER_T2901";
     let now = unix_secs();
     // The boot card and the registering turn must land before the minute the
-    // cron names; near the boundary aim one minute further.
+    // cron names; near the boundary aim one minute further. This test starts
+    // beside eleven others, each with its own zo.
     let mut boundary = now - now % 60 + 60;
-    if now % 60 >= 45 {
+    if now % 60 >= 35 {
         boundary += 60;
     }
     let schedule = cron_expression_for_local_minute(boundary);
@@ -12607,7 +12614,7 @@ async fn e2e_a_piped_plain_run_refuses_a_schedule_while_its_pipe_is_open() {
 
 /// H₂: a 45-second `ScheduleWakeup` fires once, inside a 90-second window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_schedule_wakeup_fires_once_inside_ninety_seconds() {
+async fn a_long_wait_e2e_schedule_wakeup_fires_once_inside_ninety_seconds() {
     const MARKER: &str = "WAKEUP_TURN_MARKER_T2901";
     let service = ScriptedAnthropicService::tool_calls(
         &[(
