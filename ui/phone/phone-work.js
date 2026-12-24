@@ -1709,7 +1709,7 @@ self.phoneWork = function phoneWork(context) {
     if (board.pcOffline === true || isOffline()) {
       return {
         key: "pc-permissions",
-        label: t("work.permissions"),
+        label: t("settings.pc"),
         state: t("settings.offline"),
         tone: "halt",
         sub: [pcName, t("settings.pcOfflineSub")].filter(Boolean).join(" · "),
@@ -1719,7 +1719,7 @@ self.phoneWork = function phoneWork(context) {
     if (!context.supportsWork(board)) {
       return {
         key: "pc-permissions",
-        label: t("work.permissions"),
+        label: t("settings.pc"),
         state: t("settings.updateNeeded"),
         tone: "warn",
         sub: [pcName, t("work.updatePcWork")].filter(Boolean).join(" · "),
@@ -1731,7 +1731,7 @@ self.phoneWork = function phoneWork(context) {
       : (canRead() || board.canInstruct || board.canStart || board.canAnswer ? t("work.on") : t("work.statusOnly"));
     return {
       key: "pc-permissions",
-      label: t("work.permissions"),
+      label: t("settings.pc"),
       state: t("settings.connected"),
       tone: "ready",
       sub: [pcName, grant].filter(Boolean).join(" · "),
@@ -1751,12 +1751,6 @@ self.phoneWork = function phoneWork(context) {
     row.dataset.setting = key;
     row.append(icon("next"));
     return row;
-  }
-
-  function settingSection(titleKey, ...rows) {
-    return node("section", "work-settings-section",
-      node("h3", "work-group", t(titleKey)),
-      node("div", "work-settings-group", ...rows));
   }
 
   function paintSettingsNote() {
@@ -1838,11 +1832,7 @@ self.phoneWork = function phoneWork(context) {
       sub: pcInfo.sub,
       run: pcInfo.run,
     });
-    body.replaceChildren(
-      settingSection("settings.sectionAi", accountsRow),
-      settingSection("settings.sectionAssistant", personality, accessRow, hubRow),
-      settingSection("settings.sectionPc", pcRow),
-    );
+    body.replaceChildren(node("div", "work-settings-group", accountsRow, personality, accessRow, hubRow, pcRow));
     body.scrollTop = y;
     if (focused) body.querySelector(`.work-setting[data-setting="${focused}"]`)?.focus({ preventScroll: true });
   }

@@ -7373,11 +7373,13 @@ export async function testPhonePage(browser, ok) {
           tiers.length === 9 && (await sheet.locator("[data-tool='phone_dial'] .work-tier").innerText()) === "확인" &&
           (await sheet.locator("[data-tool='web_search'] .work-tier").innerText()) === "읽기", JSON.stringify({ sections, tiers }));
         await shootMobile(page, "grouped-sheet");
-        await sheet.locator(".work-choice").filter({ hasText: await said(page, "memory.title") }).click();
-        await answer("personalization", 200, null);
-        const profile = (await sent()).find((m) => m.path === "personalization");
-        ok("memory management opens a native screen with no text or automatic deletion",
-          profile.method === "DEVICE" && profile.body === null);
+        const doubled = [];
+        for (const word of ["memory.title", "team.profiles"]) {
+          doubled.push(await sheet.locator(".work-choice").filter({ hasText: await said(page, word) }).count());
+        }
+        ok("the sheet of phone access repeats neither the personal page of Settings nor the looks of the menu",
+          doubled.join() === "0,0", doubled.join());
+        await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
 
         // The PC's stop note is one line that can be put away.
@@ -9028,12 +9030,20 @@ export async function testPhonePage(browser, ok) {
           pc: (await stateOf("pc-permissions")).trim(),
           pcText: await row("pc-permissions").innerText(),
         };
-        ok("Settings shows AI accounts, independent assistant phone access (on while PC mobileAccess is off) and PC work connection in separate sections",
+        ok("Settings shows AI accounts, independent assistant phone access (on while PC mobileAccess is off) and the PC, each in its own row",
           initial.accounts === await said(page, "settings.connected") &&
           initial.access === await said(page, "work.on") &&
           initial.pc === await said(page, "settings.connected") &&
           initial.pcText.includes("desk") && initial.pcText.includes(await said(page, "work.off")),
           JSON.stringify(initial));
+
+        const list = await page.evaluate(() => ({
+          headings: document.querySelectorAll(".work-settings :is(h1, h2, h3)").length,
+          rows: [...document.querySelectorAll(".work-setting-label")].map((one) => one.textContent),
+        }));
+        ok("its five rows stand under one heading, and no two say the same",
+          list.headings === 1 && list.rows.length === 5 && new Set(list.rows).size === 5 &&
+          list.rows.at(-1) === await said(page, "settings.pc"), JSON.stringify(list));
 
         await row("personalization").click();
         await answer("personalization", 200, null);
@@ -9072,14 +9082,14 @@ export async function testPhonePage(browser, ok) {
         ok("and leaves the keyboard on its row, though the list was drawn anew meanwhile",
           await row("assistant-access").evaluate((el) => document.activeElement === el));
 
-        // PC work connection row opens existing permissions() sheet without posting to PC.
+        // The PC row opens existing permissions() sheet without posting to PC.
         const beforePerms = (await sent()).length;
         await row("pc-permissions").click();
         const permsTitle = (await page.locator("dialog.work-sheet h2").innerText()).trim();
         await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
         const permsNetwork = (await sent()).slice(beforePerms).filter((m) => m.method !== "DEVICE");
-        ok("PC work connection row opens the existing permissions sheet with no PC network call",
+        ok("the PC row opens the existing permissions sheet with no PC network call",
           permsTitle === await said(page, "work.permissions") && permsNetwork.length === 0,
           JSON.stringify({ permsTitle, permsNetwork }));
 

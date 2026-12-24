@@ -862,8 +862,6 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
   scrollbar-width: thin;
   padding-block: var(--space-2) var(--space-4);
 }
-.work-settings-section + .work-settings-section { margin-top: var(--space-3); }
-.work-settings-section > .work-group { margin-top: var(--space-1); }
 .work-settings-group {
   border: var(--work-keyline);
   border-radius: var(--radius);

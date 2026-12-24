@@ -4202,9 +4202,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     voiceRow.dataset.voiceSettingsOpen = "true";
     if (Array.isArray(binding.tools)) details.append(toolList());
     sheet(t("device.settings"), toggle, note,
-      button("work-choice", node("span", "work-body", t("memory.title"), node("span", "work-sub", t("memory.sub"))),
-        personalize, "assistant"),
-      ...hasHome() ? [button("work-choice", t("team.profiles"), home.edit, "people")] : [],
       voiceRow, osPermissionsPanel(), appBox, screenBox, storageBox, details);
     syncSheetStorage = syncStorage;
     syncStorage();
