@@ -11,7 +11,7 @@ use base64::Engine as _;
 use cef::*;
 use serde_json::{Value, json};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ffi::CString,
     path::{Path, PathBuf},
@@ -635,12 +635,23 @@ impl BrowserPane {
     /// let it go again. What Playwright asks of every page it drives; Chromium
     /// counts such a tab as one being captured
     /// (`EmulationHandler::SetFocusEmulationEnabled`).
+    ///
+    /// Chromium holds back what a page would play until somebody has looked at
+    /// it, and an awake page counts as looked at: until a person does, its
+    /// sound is off.
     pub(crate) fn stay_awake(&self, awake: bool) -> Result<(), String> {
-        self.devtools_json(
-            "Emulation.setFocusEmulationEnabled",
-            json!({ "enabled": awake }),
-            |_| (),
-        )
+        on_ui(&self.app, &self.label, move |pane| {
+            if !pane.seen.get()
+                && let Some(host) = pane.browser.host()
+            {
+                host.set_audio_muted(1);
+            }
+            pane.devtools(
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": awake }),
+                Pending::Eval(Box::new(|_| {})),
+            )
+        })
     }
 
     pub(crate) fn navigate_known(
@@ -1243,6 +1254,8 @@ struct NativePane {
     /// The view the window stands over the pane while the person watches it
     /// (t-66513); it goes with the pane.
     shield: shield::Shield,
+    /// Whether anybody has looked at it yet ([`BrowserPane::stay_awake`]).
+    seen: Cell<bool>,
 }
 
 /// A Chromium pane's native moves for one placement (t-66513), in the order
@@ -1437,7 +1450,14 @@ impl NativePane {
     }
 
     fn set_hidden(&self, hidden: bool) -> Result<(), String> {
-        set_browser_hidden(&self.browser, hidden)
+        set_browser_hidden(&self.browser, hidden)?;
+        if !hidden
+            && !self.seen.replace(true)
+            && let Some(host) = self.browser.host()
+        {
+            host.set_audio_muted(0);
+        }
+        Ok(())
     }
 
     fn native_view(&self) -> Result<*mut objc2::runtime::AnyObject, String> {
@@ -2046,6 +2066,7 @@ fn native_pane(
         pending,
         navigations,
         shield: shield::Shield::default(),
+        seen: Cell::new(false),
     })
 }
 
