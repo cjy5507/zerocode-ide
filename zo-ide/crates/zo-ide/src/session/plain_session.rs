@@ -2012,7 +2012,7 @@ impl PlainSession {
         if let Some(from) = boundary {
             let mut preview = snapshot.fork(None);
             if preview.rewind_turns(1) > 0 {
-                runtime.tool_executor().tool_registry().context().retire_workspace_checkpoint_messages(from)?;
+                runtime.tool_executor().tool_registry().context().retire_workspace_checkpoint_messages(from);
             }
         }
         let removed = runtime.rewind_turns(1);

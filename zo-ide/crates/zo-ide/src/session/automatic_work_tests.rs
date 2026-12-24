@@ -326,7 +326,10 @@ fn unknown_scheduled_outcome_blocks_future_automation_after_reload() {
     assert!(executor.block_on(provider.captured_requests()).is_empty());
 }
 
-fn session_with_recorded_edit(world: &World) -> (PlainSession, PathBuf) {
+/// A session whose first prompt changed one file, recorded the way a turn
+/// records it: the edit tool writes inside an open checkpoint, which is then
+/// bound to the turn's messages, `0..message_end`.
+fn session_with_recorded_edit(world: &World, message_end: u32) -> (PlainSession, PathBuf) {
     use core_types::ContentBlock;
     use core_types::session::ConversationMessage;
     let mut session = world.open(PermissionMode::DangerFullAccess);
@@ -335,20 +338,11 @@ fn session_with_recorded_edit(world: &World) -> (PlainSession, PathBuf) {
     {
         let rt = session.runtime.try_runtime_mut().unwrap();
         rt.session_mut().push_message(ConversationMessage::user_text("change the file")).unwrap();
-        let context = rt.tool_executor().tool_registry().context();
-        let checkpoint_dir = world.cwd.join("recovery-checkpoints");
-        fs::create_dir_all(&checkpoint_dir).unwrap();
-        let checkpoint = tools::WorkspaceCheckpoint {
-            turn_index: 1, message_index: Some(0), message_end_index: Some(2),
-            files: vec![tools::WorkspaceCheckpointFile {
-                path: file.clone(),
-                before: tools::WorkspaceFileSnapshot { content: Some(b"before".to_vec()), skipped: None },
-                after: tools::WorkspaceFileSnapshot { content: Some(b"after".to_vec()), skipped: None },
-            }], ..Default::default()
-        };
-        fs::write(checkpoint_dir.join("checkpoint-00000000000000000001.json"), serde_json::to_vec(&checkpoint).unwrap()).unwrap();
-        fs::write(&file, "after").unwrap();
-        context.reset_workspace_checkpoint_session(Some(checkpoint_dir)).unwrap();
+        let registry = rt.tool_executor().tool_registry();
+        registry.context().begin_workspace_checkpoint(1);
+        registry.execute("edit_file", &json!({"path":file, "old_string":"before", "new_string":"after"})).unwrap();
+        registry.context().bind_workspace_checkpoint_message(0, message_end);
+        registry.context().finish_workspace_checkpoint().unwrap().expect("the edit is recorded");
         rt.session_mut().push_message(ConversationMessage::assistant(vec![ContentBlock::Text { text: "changed".into() }])).unwrap();
     }
     session.persist().unwrap();
@@ -362,7 +356,7 @@ fn conversation_recovery_uses_live_revision_and_guarded_files() {
     use zerocode_core::conversation_control::{Action, RestoreScope};
     let _lock = crate::test_env_lock();
     let world = World::new("http://127.0.0.1:1");
-    let (mut session, file) = session_with_recorded_edit(&world);
+    let (mut session, file) = session_with_recorded_edit(&world, 2);
     let id = session.handle.id.clone();
     let preview = session.conversation_action(&id, &Action::Preview { message_index: 0 }).unwrap().response;
     assert_eq!(preview["files_available"], true);
@@ -398,7 +392,7 @@ fn conversation_recovery_keeps_the_unselected_scope_and_retires_old_anchors() {
     let _lock = crate::test_env_lock();
     for scope in [RestoreScope::Conversation, RestoreScope::Files] {
         let world = World::new("http://127.0.0.1:1");
-        let (mut session, file) = session_with_recorded_edit(&world);
+        let (mut session, file) = session_with_recorded_edit(&world, 2);
         let id = session.handle.id.clone();
         let preview = session.conversation_action(&id, &Action::Preview { message_index: 0 }).unwrap().response;
         let action = Action::Restore { message_index: 0, revision: preview["revision"].as_str().unwrap().into(), scope };
@@ -409,8 +403,6 @@ fn conversation_recovery_keeps_the_unselected_scope_and_retires_old_anchors() {
         assert_eq!(saved.messages.iter().any(ConversationMessage::is_user_prompt), scope == RestoreScope::Files);
         assert!(session.conversation_action(&id, &action).is_err(), "the old preview cannot be replayed");
         if scope == RestoreScope::Conversation {
-            let retired: tools::WorkspaceCheckpoint = serde_json::from_slice(&fs::read(world.cwd.join("recovery-checkpoints/checkpoint-00000000000000000001.json")).unwrap()).unwrap();
-            assert_eq!(retired.message_index, None, "retired anchors stay retired after a restart");
             let rt = session.runtime.try_runtime_mut().unwrap();
             rt.session_mut().push_message(ConversationMessage::user_text("a new prompt at the reused index")).unwrap();
             assert!(rt.tool_executor().tool_registry().context().workspace_checkpoints().iter().all(|checkpoint| checkpoint.message_index.is_none()));
@@ -448,16 +440,10 @@ fn conversation_recovery_does_not_split_a_steered_file_checkpoint() {
     use zerocode_core::conversation_control::{Action, RestoreScope};
     let _lock = crate::test_env_lock();
     let world = World::new("http://127.0.0.1:1");
-    let (mut session, file) = session_with_recorded_edit(&world);
+    let (mut session, file) = session_with_recorded_edit(&world, 3);
     let id = session.handle.id.clone();
-    let folder = world.cwd.join("recovery-checkpoints");
-    let path = folder.join("checkpoint-00000000000000000001.json");
-    let mut checkpoint: tools::WorkspaceCheckpoint = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    checkpoint.message_end_index = Some(3);
-    fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
-    let rt = session.runtime.try_runtime_mut().unwrap();
-    rt.session_mut().push_message(ConversationMessage::user_text("a steer inside the same model turn")).unwrap();
-    rt.tool_executor().tool_registry().context().reset_workspace_checkpoint_session(Some(folder)).unwrap();
+    session.runtime.try_runtime_mut().unwrap().session_mut()
+        .push_message(ConversationMessage::user_text("a steer inside the same model turn")).unwrap();
     let preview = session.conversation_action(&id, &Action::Preview { message_index: 2 }).unwrap().response;
     assert_eq!(preview["conversation_available"], true);
     assert_eq!(preview["files_available"], false);
@@ -468,8 +454,8 @@ fn conversation_recovery_does_not_split_a_steered_file_checkpoint() {
     assert_eq!(outcome.response["kind"], "restored");
     assert_eq!(session.runtime.session().messages.len(), 2);
     assert_eq!(fs::read_to_string(file).unwrap(), "after");
-    let retired: tools::WorkspaceCheckpoint = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!((retired.message_index, retired.message_end_index), (None, None));
+    let retired = session.runtime.tool_executor().tool_registry().context().workspace_checkpoints();
+    assert_eq!((retired[0].message_index, retired[0].message_end_index), (None, None));
 }
 
 #[test]
@@ -479,7 +465,7 @@ fn conversation_legacy_rewind_retires_the_same_message_anchors() {
     use zerocode_core::conversation_control::Action;
     let _lock = crate::test_env_lock();
     let world = World::new("http://127.0.0.1:1");
-    let (mut session, file) = session_with_recorded_edit(&world);
+    let (mut session, file) = session_with_recorded_edit(&world, 2);
     assert!(matches!(session.rewind_last_turn().unwrap(), RewindTurn::Removed(2)));
     session.runtime.try_runtime_mut().unwrap().session_mut()
         .push_message(ConversationMessage::user_text("new request at the old index")).unwrap();

@@ -827,14 +827,11 @@ impl ToolContext {
     }
 
     /// Retire prompt anchors before their message indices can be reused.
-    ///
-    /// # Errors
-    /// Returns a persistence error if a retired anchor could not be saved.
-    pub fn retire_workspace_checkpoint_messages(&self, from: u32) -> std::io::Result<()> {
+    pub fn retire_workspace_checkpoint_messages(&self, from: u32) {
         self.workspace_checkpoints
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retire_messages(from)
+            .retire_messages(from);
     }
 
     /// Mark the active checkpoint incomplete because a shell command may write.
@@ -887,8 +884,7 @@ impl ToolContext {
     /// Rebind the read-before-edit registry to a session's sidecar
     /// (`<session>.file-reads.json`) and restore whatever it recorded —
     /// [`runtime::FileReadRegistry::rebind_sidecar`]. Every session
-    /// create/swap/resume must pass through here (mirror of
-    /// [`Self::reset_workspace_checkpoint_session`]): a resumed conversation
+    /// create/swap/resume must pass through here: a resumed conversation
     /// keeps the freshness baseline it actually observed, while a swap can
     /// never leak the previous conversation's read history into the new
     /// guard. `None` unbinds (in-memory only — subagent contexts).
@@ -897,22 +893,6 @@ impl ToolContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .rebind_sidecar(sidecar);
-    }
-
-    pub fn reset_workspace_checkpoint_session(
-        &self,
-        durable_dir: Option<std::path::PathBuf>,
-    ) -> std::io::Result<()> {
-        self.workspace_checkpoints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reset_session(durable_dir)?;
-        *self
-            .workspace_hunk_attribution
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            crate::HunkAttributionLedger::default();
-        Ok(())
     }
 
     pub fn copy_workspace_checkpoint_state_from(&self, source: &Self) {

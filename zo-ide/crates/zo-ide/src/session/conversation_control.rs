@@ -55,7 +55,7 @@ fn target(session: &Session, absolute: u32) -> Result<Target, String> {
 }
 
 /// A checkpoint's monotonic index is not a message index. Only an explicit
-/// persisted anchor may connect them; old unanchored files are never guessed.
+/// anchor may connect them; the place of an unanchored one is never guessed.
 fn checkpoint_for(checkpoints: &[tools::WorkspaceCheckpoint], message: u32) -> Result<Option<usize>, String> {
     // One checkpoint spans a model turn. A steer inside that turn cannot
     // restore only the writes after its message without guessing a snapshot.
@@ -157,12 +157,7 @@ impl PlainSession {
                     }
                 }
                 if chat {
-                    if let Err(error) = context.retire_workspace_checkpoint_messages(action.message_index()) {
-                        return Ok(Outcome {
-                            response: json!({"kind":"conversation_save_failed","files":restored,"error":error.to_string()}),
-                            replay: false, fork: None,
-                        });
-                    }
+                    context.retire_workspace_checkpoint_messages(action.message_index());
                 }
                 let runtime = self.runtime.try_runtime_mut().ok_or("runtime is not available")?;
                 if chat && runtime.rewind_turns(selected.steps) == 0 {

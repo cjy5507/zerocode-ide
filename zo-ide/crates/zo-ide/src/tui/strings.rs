@@ -126,7 +126,7 @@ pub const REWIND_NOTHING: &str = "Nothing to rewind — the conversation has no 
 pub const REWIND_BLOCKED: &str = "Nothing was rewound — the last record is a summary or system notice, which a rewind does not remove";
 pub const REWIND_NOT_SAVED: &str = "Nothing was rewound — the saved transcript changed on disk, so the conversation was left as it was";
 pub const REWIND_FILES_ONLY: &str = "Files only — the conversation was not rewound; /rewind turn drops the last turn";
-pub const REWIND_LIST_NOTE: &str = "Checkpoints are saved with the session. They cover recorded file-tool edits, not untracked shell or helper changes.";
+pub const REWIND_LIST_NOTE: &str = "Checkpoints last only while this session is open. They cover recorded file-tool edits, not untracked shell or helper changes.";
 pub const REWIND_BUSY: &str = "'/rewind' is disabled while a task is in progress.";
 
 /// The reminder the model reads after `/rewind N` changed files: the
