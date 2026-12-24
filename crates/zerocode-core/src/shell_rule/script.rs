@@ -99,6 +99,8 @@ pub(crate) struct Word {
     /// here: a `$'…'` escape past `\n`, `\t` and the quotes (`$'\x2d'` runs
     /// as `-`), or a `$"…"` the locale may translate.
     pub(crate) unread: bool,
+    /// It begins with a `$` or a backtick, in double quotes or not.
+    pub(crate) filled_first: bool,
     /// Where it stands, in characters of the text its reader read — the
     /// command itself for a word of the command's own.
     pub(crate) at: std::ops::Range<usize>,
@@ -115,10 +117,17 @@ impl Word {
         (!self.expands()).then_some(self.text.as_str())
     }
 
-    /// Its letters, `~/x` for a `$HOME/x`.
+    /// Its letters, `~/x` for a `$HOME/x` and `./x` for a `$DIR/x`: a path in a
+    /// folder only the running shell knows is not one from the root.
     pub(crate) fn letters(&self) -> String {
-        let in_home = self.text.starts_with('/') && self.params.iter().any(|name| name == "HOME");
-        format!("{}{}", if in_home { "~" } else { "" }, self.text)
+        let folder = if !(self.text.starts_with('/') && self.filled_first && self.expands()) {
+            ""
+        } else if self.params.first().is_some_and(|name| name == "HOME") {
+            "~"
+        } else {
+            "."
+        };
+        format!("{folder}{}", self.text)
     }
 }
 
@@ -683,6 +692,8 @@ impl Reader<'_> {
                 }
             }
         }
+        let first = usize::from(self.chars[start..].first() == Some(&'"'));
+        word.filled_first = matches!(self.chars.get(start + first), Some('$' | '`'));
         word.at = start..self.at;
         word
     }
@@ -1216,8 +1227,8 @@ impl Reader<'_> {
             // `> file` behind a group is the group's.
             group.from.append(&mut taken.from);
             group.into.append(&mut taken.into);
-        } else if !taken.into.is_empty() {
-            // Alone it empties the file.
+        } else if !(taken.into.is_empty() && taken.from.is_empty()) {
+            // Alone `> file` empties it, and `$(< file)` is what it holds.
             pipeline.push(taken);
         }
     }

@@ -32,8 +32,8 @@ pub use classify::classify_command;
 pub use parse::split_command_segments;
 use parse::{extract_first_command, extract_sudo_inner, strip_command_wrappers};
 pub use read_list::{
-    GIT_CONSTRAINED, GIT_DIFF_HELPERS_OFF, GIT_DIFF_VERBS, branch_query, git_read_options,
-    remote_query,
+    GIT_CONSTRAINED, GIT_DIFF_HELPERS_OFF, GIT_DIFF_VERBS, Handed, branch_query, git_read_options,
+    handed, remote_query,
 };
 
 /// Result of validating a bash command before execution.

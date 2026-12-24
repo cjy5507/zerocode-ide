@@ -59,7 +59,7 @@ pub(super) fn programs_run<'a>(tool_name: &str, arguments: &Value, folders: Opti
     let tool = tool_key(tool_name);
     let commands = if tool == POWERSHELL_TOOL { of_powershell(line) } else { commands_read(line) };
     let line: Rc<str> = line.into();
-    let mut files = folders.map(files::Files::from);
+    let mut files = folders.map(|folders| files::Files::of(&line, folders));
     let mut acts = Vec::new();
     for CommandRead { typed, plain, reads, mut runs, from, into, more } in commands {
         let typed: Rc<str> = typed.into();
@@ -91,7 +91,17 @@ fn of_powershell(line: &str) -> Vec<CommandRead> {
         return Vec::new();
     }
     let plain = !line.contains(|c: char| ";&|<>`$(){}\r\n".contains(c));
-    vec![CommandRead { typed: line.to_string(), plain, runs: powershell::programs(line), ..CommandRead::default() }]
+    let runs = powershell::programs(line);
+    // `> file`, `2>> file`, `>file`.
+    let written = |run: &Vec<String>| {
+        let target = |at: usize| {
+            let file = run[at].trim_start_matches(|c: char| c.is_ascii_digit() || c == '*').strip_prefix('>')?.trim_start_matches('>');
+            if file.is_empty() { run.get(at + 1).cloned() } else { Some(file.to_string()) }
+        };
+        (0..run.len()).filter_map(target).collect::<Vec<_>>()
+    };
+    let into = runs.iter().flat_map(written).collect();
+    vec![CommandRead { typed: line.to_string(), plain, runs, into, ..CommandRead::default() }]
 }
 
 /// The name of the program that `word`, the first of a run, starts.
