@@ -32,6 +32,7 @@ pub(crate) struct SubagentToolExecutor {
 impl SubagentToolExecutor {
     pub(crate) fn new(allowed_tools: BTreeSet<String>) -> Self {
         let context = ToolContext::new();
+        context.tasks.set_reach(runtime::task_registry::TaskReach::Files);
         Self {
             allowed_tools,
             enforcer: None,
@@ -986,6 +987,39 @@ mod tests {
                 assert!(executor.execute("bash", &json!({"command": command}).to_string()).is_err(), "{role}: {command}");
             }
         }
+    }
+
+    /// A helper gets no word when a command ends, and its role has no task
+    /// tool: it is told the files the output goes to, and it can read them.
+    #[test]
+    fn a_background_command_of_a_helper_names_files_it_can_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = job_with_parent_session(None);
+        job.cwd = Some(dir.path().to_path_buf());
+        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let tools = allowed_tools_for_subagent("general-purpose");
+        let mut executor = build_subagent_tool_executor(&job, tools, &policy);
+        let mut told = |input: &str, stream: &str| {
+            let output = executor.execute("bash", input).expect("the command goes on");
+            let output: serde_json::Value = serde_json::from_str(&output).expect("json");
+            let text = output[stream].as_str().expect("text");
+            let line = text.lines().last().expect("the line about the task").to_string();
+            assert!(!line.contains("TaskOutput") && !line.contains("TaskStop"), "{line}");
+            let file = line.split('`').nth(1).expect("a file is named").to_string();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !std::fs::read_to_string(&file).expect("the file").contains("early") {
+                assert!(std::time::Instant::now() < until, "the output never came");
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            let read = executor.execute("read_file", &json!({ "path": file }).to_string());
+            assert!(read.expect("the helper reads the file").contains("early"));
+            line
+        };
+
+        let line = told(r#"{"command":"echo early; sleep 60","timeout":1000}"#, "stderr");
+        assert!(line.contains("ends when you do"), "{line}");
+        let line = told(r#"{"command":"echo early","run_in_background":true}"#, "stdout");
+        assert!(line.starts_with("Started background task "), "{line}");
     }
 
     /// A helper's registry has no other owner: a command its time limit moved

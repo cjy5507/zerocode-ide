@@ -563,9 +563,9 @@ pub fn timeout_stderr(effective_timeout_ms: u64) -> String {
 /// detaches with both streams on `Stdio::null()` and hands back a bare OS pid,
 /// so promising a kept output there would name a route that does not exist
 /// (`None`). A kept output is read with `TaskOutput` in a session that reaches
-/// it, and comes back when the task exits in one that does not
-/// ([`TaskReach`]). Tool-dispatched Bash and `PowerShell` calls both provide a
-/// registry and may truthfully advertise it.
+/// it, comes back when the task exits in one that does not, and is in files a
+/// helper reads ([`TaskReach`]). Tool-dispatched Bash and `PowerShell` calls
+/// both provide a registry and may truthfully advertise it.
 #[must_use]
 pub fn timeout_stderr_with_background_advice(
     effective_timeout_ms: u64,
@@ -585,6 +585,7 @@ fn kept_in_background(background: Option<TaskReach>) -> &'static str {
     match background {
         Some(TaskReach::TaskTools) => "it then keeps running and its output stays readable with TaskOutput(task_id).",
         Some(TaskReach::Completion) => "it then keeps running and its output comes back to you when it exits.",
+        Some(TaskReach::Files) => "it then keeps running and its output goes to files you can read.",
         None => "it then keeps running, but its output is not captured.",
     }
 }
@@ -744,15 +745,17 @@ fn spawn_background_task_watcher(
 
 impl TaskRegistry {
     /// Spawn a background shell with file-backed output owned by its task.
-    /// Register the task and live count after a successful spawn.
+    /// Register the task and live count after a successful spawn. Returns the
+    /// task's id and what the model is told of it.
     pub fn spawn_background_process(
         &self,
         mut command: Command,
         prompt: &str,
         description: &str,
         session_id: Option<&str>,
-    ) -> io::Result<(String, u32)> {
+    ) -> io::Result<(String, String)> {
         let capture = crate::background_log::Capture::redirect(&mut command)?;
+        let files = capture.pointer();
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
@@ -763,7 +766,8 @@ impl TaskRegistry {
         let pid = child.id();
         let task_id = self.register_bash_process(prompt, description, session_id, pid, capture);
         spawn_background_task_watcher(self.clone(), task_id.clone(), child);
-        Ok((task_id, pid))
+        let started = crate::background_log::started_line(&task_id, pid, self.reach(), &files);
+        Ok((task_id, started))
     }
 
     fn register_bash_process(
@@ -976,7 +980,7 @@ pub fn execute_bash_with_tasks(
         // Registry-integrated path: the background run becomes a real task so
         // `TaskOutput` and `TaskStop` work on it.
         if let Some(registry) = tasks {
-            let (task_id, pid) = registry
+            let (task_id, started) = registry
                 .spawn_background_process(
                     command,
                     &input.command,
@@ -986,7 +990,7 @@ pub fn execute_bash_with_tasks(
                 .map_err(|error| classify_enospc(error, &cwd))?;
 
             return Ok(BashCommandOutput {
-                stdout: crate::background_log::started_line(&task_id, pid, registry.reach()),
+                stdout: started,
                 stderr: String::new(),
                 raw_output_path: None,
                 interrupted: false,
@@ -1213,14 +1217,10 @@ async fn execute_bash_async(
                     let stderr = stderr_cap.render(raw_output_path.as_deref());
                     child.stdout = Some(stdout_reader);
                     child.stderr = Some(stderr_reader);
-                    let (task_id, reach) = promoted::start(
+                    let (task_id, advice) = promoted::start(
                         registry, owner_session, &input.command, child, pid,
                         [stdout_cap.prefix_for_task(&stdout), stderr_cap.prefix_for_task(&stderr)],
                     )?;
-                    let advice = match reach {
-                        TaskReach::TaskTools => "Read with TaskOutput(task_id), wait for completion, or stop with TaskStop.",
-                        TaskReach::Completion => "Its output comes back to you when it exits.",
-                    };
                     let separator = if stderr.is_empty() || stderr.ends_with('\n') { "" } else { "\n" };
                     let moved = if by_person {
                         format!("The person moved this command to the background. Continuing as background task {task_id}.")
@@ -2965,7 +2965,7 @@ mod tests {
 
         // Every variant keeps the shared verdict and names the one lever the
         // caller actually has.
-        for background in [Some(TaskReach::TaskTools), Some(TaskReach::Completion), None] {
+        for background in [Some(TaskReach::TaskTools), Some(TaskReach::Completion), Some(TaskReach::Files), None] {
             let advised = super::timeout_stderr_with_background_advice(1_000, background);
             assert!(advised.starts_with(&shared), "{advised}");
             assert!(

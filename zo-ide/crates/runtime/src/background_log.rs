@@ -27,7 +27,7 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::bash::{prepare_raw_spill_dir, RAW_SPILL_LIMIT_BYTES};
@@ -74,6 +74,15 @@ impl Capture {
         Ok((Self { stdout, stderr }, stdout_writer, stderr_writer))
     }
 
+    /// Where a helper inside zo follows the task ([`TaskReach::Files`]).
+    pub(crate) fn pointer(&self) -> String {
+        format!(
+            "Nothing tells you when it exits: its output is in `{}` and its stderr in `{}`.",
+            self.stdout.path.display(),
+            self.stderr.path.display(),
+        )
+    }
+
     pub(crate) fn read(&mut self, finished: bool) -> (String, bool) {
         let mut text = String::new();
         let mut truncated = false;
@@ -92,6 +101,7 @@ impl Capture {
 #[derive(Debug)]
 struct Stream {
     file: File,
+    path: PathBuf,
     offset: u64,
     /// The child's own file position, shared through this handle: [`Self::cut`]
     /// moves it back to the head of the file.
@@ -113,9 +123,10 @@ impl Stream {
         // Reopen for an independent cursor and keep the path for spill cleanup
         // and for the person managing the server after zo exits.
         let file = spool.reopen()?;
-        let (writer, _) = spool.keep().map_err(|error| error.error)?;
+        let (writer, path) = spool.keep().map_err(|error| error.error)?;
         let stream = Self {
             file,
+            path,
             offset: 0,
             #[cfg(windows)]
             writer: writer.try_clone()?,
@@ -247,16 +258,18 @@ pub fn completion_summary(task_id: &str, log: &str) -> String {
 pub fn notification_header(task_id: &str, reach: TaskReach) -> String {
     match reach {
         TaskReach::TaskTools => format!("{NOTIFICATION_PREFIX}{task_id}; use TaskOutput to read its retained output]"),
-        TaskReach::Completion => format!("{NOTIFICATION_PREFIX}{task_id}; its retained output follows]"),
+        TaskReach::Completion | TaskReach::Files => {
+            format!("{NOTIFICATION_PREFIX}{task_id}; its retained output follows]")
+        }
     }
 }
 
 /// What a command started in the background answers: its task and pid, and
 /// how the session's model reaches it — the task tools, or, in a session
-/// given neither, the completion that brings its output back. Nothing else is
-/// promised there: a `kill` of the pid can meet the shell's kill guard.
-#[must_use]
-pub fn started_line(task_id: &str, pid: u32, reach: TaskReach) -> String {
+/// given neither, the completion that brings its output back, or `files`, the
+/// [`Capture::pointer`] of the task. Nothing else is promised there: a `kill`
+/// of the pid can meet the shell's kill guard.
+pub(crate) fn started_line(task_id: &str, pid: u32, reach: TaskReach, files: &str) -> String {
     match reach {
         TaskReach::TaskTools => format!(
             "Started background task {task_id} (pid {pid}). Poll output with TaskOutput(task_id), stop with TaskStop."
@@ -264,6 +277,17 @@ pub fn started_line(task_id: &str, pid: u32, reach: TaskReach) -> String {
         TaskReach::Completion => format!(
             "Started background task {task_id} (pid {pid}). Its output comes back to you when it exits."
         ),
+        TaskReach::Files => format!("Started background task {task_id} (pid {pid}). {files}"),
+    }
+}
+
+/// What a command that moved to the background answers after its task id, by
+/// the same roads as [`started_line`].
+pub(crate) fn moved_advice(pid: u32, reach: TaskReach, files: &str) -> String {
+    match reach {
+        TaskReach::TaskTools => "Read with TaskOutput(task_id), wait for completion, or stop with TaskStop.".to_string(),
+        TaskReach::Completion => "Its output comes back to you when it exits.".to_string(),
+        TaskReach::Files => format!("It is pid {pid} and ends when you do. {files}"),
     }
 }
 
@@ -431,16 +455,20 @@ mod tests {
     #[test]
     fn the_start_and_the_notice_name_only_the_road_the_session_reaches() {
         assert_eq!(
-            started_line("task-1", 4242, TaskReach::TaskTools),
+            started_line("task-1", 4242, TaskReach::TaskTools, "FILES"),
             "Started background task task-1 (pid 4242). Poll output with TaskOutput(task_id), stop with TaskStop."
         );
-        let started = started_line("task-1", 4242, TaskReach::Completion);
+        let started = started_line("task-1", 4242, TaskReach::Completion, "FILES");
         assert!(started.starts_with("Started background task task-1 (pid 4242). "), "{started}");
         assert_eq!(started, "Started background task task-1 (pid 4242). Its output comes back to you when it exits.");
         let notice = notification_header("task-1", TaskReach::Completion);
         assert!(is_notification_header(&notice), "{notice}");
         assert!(is_notification_header(&notification_header("task-1", TaskReach::TaskTools)));
-        for text in [started, notice] {
+        let to_files = started_line("task-1", 4242, TaskReach::Files, "FILES");
+        assert_eq!(to_files, "Started background task task-1 (pid 4242). FILES");
+        let moved = moved_advice(4242, TaskReach::Files, "FILES");
+        assert_eq!(moved, "It is pid 4242 and ends when you do. FILES");
+        for text in [started, notice, to_files, moved] {
             assert!(!text.contains("TaskOutput") && !text.contains("TaskStop"), "{text}");
         }
     }

@@ -356,9 +356,11 @@ pub(crate) fn run_bash_output(
     // task notification either way.
     // In a turn a person attends, a poll whose sleeps add up to a wait is
     // one too — the loops that held a person's words for hours (t-11354).
+    // A helper inside zo hears of no completion, so its wait stays a wait.
     let auto_backgrounded = (crate::bash_redirect::is_agent_wait(&input.command)
         || (detach_polls && crate::bash_redirect::is_polling_wait(&input.command)))
-        && input.run_in_background != Some(true);
+        && input.run_in_background != Some(true)
+        && tasks.is_none_or(|tasks| tasks.reach() != runtime::task_registry::TaskReach::Files);
     if auto_backgrounded {
         input.run_in_background = Some(true);
     }
@@ -771,13 +773,12 @@ fn register_background_command(
     session_id: Option<&str>,
     sandbox_status: SandboxStatus,
 ) -> std::io::Result<BashCommandOutput> {
-    let (task_id, pid) = registry.spawn_background_process(
+    let (task_id, started) = registry.spawn_background_process(
         process,
         command,
         "background PowerShell",
         session_id,
     )?;
-    let started = runtime::background_log::started_line(&task_id, pid, registry.reach());
     Ok(backgrounded_command_output(task_id, Some(started), sandbox_status))
 }
 
@@ -795,7 +796,7 @@ fn fail_closed_if_sandbox_unavailable(sandbox_status: &SandboxStatus) -> std::io
 
 /// Output shape for a command spawned via `run_in_background`. Registry-backed
 /// calls return a task id whose output is kept, and `started` says how the
-/// session reaches it (`runtime::background_log::started_line`); legacy callers
+/// session reaches it (`TaskRegistry::spawn_background_process`); legacy callers
 /// without a registry retain the detached PID-only behavior (`None`).
 fn backgrounded_command_output(
     task_id: String,

@@ -9,8 +9,8 @@ use api::sync_bridge::lock_recovered;
 use tokio::process::Child;
 use tokio::time::timeout;
 
-use super::{TaskReach, TaskRegistry, BACKGROUND_WATCH_SLICE};
-use crate::background_log::{exit_line, Capture, BACKGROUND_BASH};
+use super::{TaskRegistry, BACKGROUND_WATCH_SLICE};
+use crate::background_log::{exit_line, moved_advice, Capture, BACKGROUND_BASH};
 use crate::task_registry::TaskStatus;
 
 #[derive(Default)]
@@ -103,6 +103,7 @@ impl Drop for Running {
     }
 }
 
+/// Give the running command to a task: its id, and how the model reaches it.
 pub(super) fn start(
     registry: TaskRegistry,
     session: Option<&str>,
@@ -110,7 +111,7 @@ pub(super) fn start(
     child: Child,
     pid: u32,
     prefixes: [&[u8]; 2],
-) -> io::Result<(String, TaskReach)> {
+) -> io::Result<(String, String)> {
     let mut running = Running { child, pid, groups: Arc::clone(&registry.promoted_groups) };
     if !lock_recovered(&running.groups).add(pid) {
         kill_tree(pid);
@@ -121,9 +122,9 @@ pub(super) fn start(
     stderr_file.write_all(prefixes[1])?;
     let mut stdout = running.child.stdout.take().ok_or_else(|| io::Error::other("missing stdout"))?;
     let mut stderr = running.child.stderr.take().ok_or_else(|| io::Error::other("missing stderr"))?;
+    let advice = moved_advice(pid, registry.reach(), &capture.pointer());
     let id = registry.register_bash_process(command, BACKGROUND_BASH, session, pid, capture);
     let task_id = id.clone();
-    let reach = registry.reach();
     tokio::spawn(async move {
         let drain = async {
             let mut out = tokio::fs::File::from_std(stdout_file);
@@ -183,5 +184,5 @@ pub(super) fn start(
         let _ = registry.set_status(&task_id, finished);
         registry.confirm_background_exit(&task_id);
     });
-    Ok((id, reach))
+    Ok((id, advice))
 }

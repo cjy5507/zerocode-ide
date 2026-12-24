@@ -259,10 +259,8 @@ pub struct TaskRegistry {
     /// from persisted tasks: after restart no old nonterminal record represents
     /// a process owned by this runtime.
     live_background_processes: Arc<LiveBackgroundProcesses>,
-    /// Set by the session when its model reaches a background task by its
-    /// completion only ([`TaskReach::Completion`]); clear — the default — while
-    /// the task tools reach it.
-    completion_only: Arc<AtomicBool>,
+    /// How the model this registry serves reaches a background task.
+    reach: Arc<Mutex<TaskReach>>,
     pub(crate) promoted_groups: Arc<Mutex<crate::bash::promoted::Groups>>,
     // The Bash drainer holds only receivers; it never keeps a session alive.
     held_output_scope: tokio::sync::watch::Sender<bool>,
@@ -295,7 +293,8 @@ impl Drop for MovedBashGuard {
     }
 }
 
-/// How the model of the session a registry serves reaches a background task.
+/// How the model of the session or helper a registry serves reaches a
+/// background task.
 /// The start line, the timeout advice and the completion notice name this road
 /// and no other (`crate::background_log`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -306,6 +305,9 @@ pub enum TaskReach {
     /// The session was given neither: the output comes back when the task
     /// exits.
     Completion,
+    /// A helper inside zo: no completion reaches it either, so it reads the
+    /// files the output goes to.
+    Files,
 }
 
 impl std::fmt::Debug for TaskRegistry {
@@ -470,7 +472,7 @@ impl TaskRegistry {
             persist_disabled: Arc::default(),
             completion_callback: Arc::new(Mutex::new(None)),
             live_background_processes: Arc::default(),
-            completion_only: Arc::default(),
+            reach: Arc::default(),
             held_output_scope: tokio::sync::watch::Sender::default(),
             foreground_runs: tokio::sync::watch::Sender::default(),
             promoted_groups: Arc::default(),
@@ -510,20 +512,16 @@ impl TaskRegistry {
         MovedBashGuard(Arc::clone(&self.promoted_groups))
     }
 
-    /// Say how the session's model reaches its background tasks. Set once,
-    /// when the session opens, and shared by every clone of this registry.
+    /// Say how the model reaches its background tasks. Set once, when the
+    /// session or the helper starts, and shared by every clone of this registry.
     pub fn set_reach(&self, reach: TaskReach) {
-        self.completion_only.store(reach == TaskReach::Completion, Ordering::Relaxed);
+        *lock_recovered(&self.reach) = reach;
     }
 
-    /// How the session's model reaches its background tasks.
+    /// How the model reaches its background tasks.
     #[must_use]
     pub fn reach(&self) -> TaskReach {
-        if self.completion_only.load(Ordering::Relaxed) {
-            TaskReach::Completion
-        } else {
-            TaskReach::TaskTools
-        }
+        *lock_recovered(&self.reach)
     }
 
     /// Install the terminal-status completion callback (last set wins; `None`
