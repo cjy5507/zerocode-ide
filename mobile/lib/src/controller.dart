@@ -200,6 +200,9 @@ typedef ComputerChoice = ({String id, String name, bool selected});
 extension ComputerLabel on ComputerChoice {
   String get shortId => id.substring(0, 6).toUpperCase();
   bool needsId(List<ComputerChoice> all) => all.any((pc) => pc.id != id && pc.name == name);
+
+  /// Its name, which tells two of one name apart.
+  String label(List<ComputerChoice> all) => name.isNotEmpty && needsId(all) ? '$shortId · $name' : name;
 }
 
 /// The app's one state: no PC, scanning, pairing, paired, or held by the PC
@@ -803,11 +806,12 @@ class AppController extends ChangeNotifier {
     if (reply.status != 200) return reply;
     final opening = _listed != bridgeId;
     _listed = bridgeId;
+    final all = computers;
     return (
       status: 200,
       value: {
         ...reply.value! as Map<String, dynamic>,
-        if (_paired case final pc?) 'pcName': ?_store.find(pc.id)?.name,
+        'pcName': ?all.where((pc) => pc.selected).firstOrNull?.label(all),
         if (opening && _store.atAssistant) 'startInAssistant': true,
       },
     );

@@ -341,7 +341,7 @@ void main() {
         expect(deselected.containsKey(key), isFalse, reason: 'unselected account hides $key');
       }
 
-      // Android exposes 'android' and 'unconfigured' when mail is unconfigured or null.
+      // Android exposes 'android', and no Gmail where mail is unconfigured or null.
       final unconfiguredSdk = _SyntheticGoogleSdk();
       final unconfiguredMail = makeMail(FakeVault(), unconfiguredSdk, configured: false, platform: TargetPlatform.android);
       final android = await _makeService(
@@ -353,13 +353,13 @@ void main() {
       addTearDown(android.dispose);
       expect(android.describe().containsKey('appAccess'), isFalse);
       expect(android.describe()['appPlatform'], 'android');
-      expect(android.describe()['gmail'], 'unconfigured');
+      expect(android.describe().containsKey('gmail'), isFalse);
       expect(unconfiguredSdk.calls, isEmpty);
 
       final noMail = await _makeService(provider, platform: TargetPlatform.android, mail: null, grantAccess: false);
       addTearDown(noMail.dispose);
       expect(noMail.describe()['appPlatform'], 'android');
-      expect(noMail.describe()['gmail'], 'unconfigured');
+      expect(noMail.describe().containsKey('gmail'), isFalse);
 
       // Desktop platforms never advertise appAccess, appPlatform, or gmail.
       for (final desktop in [TargetPlatform.macOS, TargetPlatform.windows, TargetPlatform.linux]) {

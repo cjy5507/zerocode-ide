@@ -2240,7 +2240,7 @@ class DirectAssistantService extends ChangeNotifier {
         ],
       if (appAccess != null && searchBrowser != null) 'searchApps': searchableApps,
       if (appAccess != null && runScreenTask != null) 'screenActions': true,
-      if (appPlatform != null) 'gmail': _gmailState(),
+      if (appPlatform != null) 'gmail': ?_gmailState(),
       if (!_localResults && _hasPhoneCuDriver) 'screenTargets': _screenTargets,
       'screenTarget': ?_screenTarget,
     };
@@ -3185,9 +3185,10 @@ class DirectAssistantService extends ChangeNotifier {
     }
   }
 
-  String _gmailState() {
+  /// None in a build that cannot connect Gmail.
+  String? _gmailState() {
     final mail = _mail;
-    if (mail == null || !_mailConfigured) return 'unconfigured';
+    if (mail == null || !_mailConfigured) return null;
     return mail.previewConnected ? 'connected' : 'off';
   }
 

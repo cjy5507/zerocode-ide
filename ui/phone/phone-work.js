@@ -1173,6 +1173,11 @@ self.phoneWork = function phoneWork(context) {
   // The app keeps the saved computers: which one this is, another, or none.
   const computers = () => void device("computers");
 
+  const pcName = () => {
+    const name = document.getElementById("phone-machine").textContent.trim();
+    return name === t("work.permissions") ? "" : name;
+  };
+
   function permissions() {
     const manage = device ? [button("work-choice", t("settings.computers"), () => { dismiss(); computers(); }, "work")] : [];
     if (away()) return sheet(t("work.permissions"), node("p", "work-sub", away()), ...manage);
@@ -1696,8 +1701,6 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function pcConnectionInfo() {
-    const rawMachine = document.getElementById("phone-machine")?.textContent?.trim() || "";
-    const pcName = rawMachine && rawMachine !== t("work.permissions") ? rawMachine : "";
     if (board.standalone) {
       return {
         key: "connect-pc",
@@ -1714,7 +1717,7 @@ self.phoneWork = function phoneWork(context) {
         label: t("settings.pc"),
         state: t("settings.offline"),
         tone: "halt",
-        sub: [pcName, t("settings.pcOfflineSub")].filter(Boolean).join(" · "),
+        sub: [pcName(), t("settings.pcOfflineSub")].filter(Boolean).join(" · "),
         run: permissions,
       };
     }
@@ -1724,7 +1727,7 @@ self.phoneWork = function phoneWork(context) {
         label: t("settings.pc"),
         state: t("settings.updateNeeded"),
         tone: "warn",
-        sub: [pcName, t("work.updatePcWork")].filter(Boolean).join(" · "),
+        sub: [pcName(), t("work.updatePcWork")].filter(Boolean).join(" · "),
         run: permissions,
       };
     }
@@ -1736,7 +1739,7 @@ self.phoneWork = function phoneWork(context) {
       label: t("settings.pc"),
       state: t("settings.connected"),
       tone: "ready",
-      sub: [pcName, grant].filter(Boolean).join(" · "),
+      sub: [pcName(), grant].filter(Boolean).join(" · "),
       run: permissions,
     };
   }
@@ -2196,15 +2199,15 @@ self.phoneWork = function phoneWork(context) {
       : context.answered.has(pane.id) ? "answer.sent" : "work.onPc";
     const writing = pane.group === "working" && hasReply(detail.live);
     const mark = JSON.stringify([pane.group, writing, pane.waiting, draft?.questionId, notice, draft?.error,
-      draft?.submitting, label(pane), detail.model || pane.review?.model, links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct]);
+      draft?.submitting, label(pane), detail.model || pane.review?.model, links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct, pcName()]);
     if (stamp !== mark) {
       stamp = mark;
-      detail.caption.textContent = agentName(pane);
+      detail.caption.replaceChildren(agentName(pane), node("small", "", pcName()));
       detail.title.textContent = label(pane);
       detail.heading.setAttribute("aria-label", [t("work.title"), label(pane)].join(" · "));
       const status = stateMark(pane);
       if (writing) status.textContent = t("assistant.writing");
-      detail.meta.replaceChildren(agentMark(pane.agent), status, node("span", "", details(pane, sourceOf(pane), pane.name)));
+      detail.meta.replaceChildren(agentMark(pane.agent), status, node("span", "", details(pane, pcName(), sourceOf(pane), pane.name)));
       if (detail.group && detail.group !== pane.group) drawLog();
       detail.group = pane.group;
       detail.links.replaceChildren(...links.map((p) =>

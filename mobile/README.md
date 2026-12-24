@@ -17,7 +17,7 @@ instead. Switching tabs keeps the draft and reading position and stops
 live voice capture. Swipe back before letting go to stay where you are.
 Tap outside an unedited sheet to close it. Reduce Motion keeps the gestures
 and skips the sliding animation. Beside a PC, **Work** shows which PC is
-connected at the top.
+connected at the top, and an open task names it under its agent.
 
 ## Pair and review work
 
@@ -595,10 +595,11 @@ pairing.
 
 A route that shows a certificate other than the paired PC's, or one outside
 its dates, ends the request before anything is sent, and the app tries no
-other route. The page gets status 0, as for no answer. The app shows "Not
-verified" and says what to check: the phone's date and time, the PC's
-network, and a new QR code from that PC. The pairing stays until the person
-forgets it. A pairing request that meets such a certificate says the same.
+other route. The page gets status 0, as for no answer. The app says what to
+check: the phone's date and time, the PC's network, and a new QR code from
+that PC. Its list of PCs marks this one "Not verified". The pairing stays
+until the person forgets it. A pairing request that meets such a certificate
+says the same.
 
 The app reads two fields from an authorized `GET /api/status`:
 
@@ -611,8 +612,7 @@ The app reads two fields from an authorized `GET /api/status`:
 The page asks for the status when it opens. After a lost connection the
 app checks the status on the next successful list read or early 401.
 Overlapping requests share one check. While it waits, an already verified
-pairing can still request PC stop or hang-up. Blocked requests are never
-replayed.
+pairing can still request PC stop. Blocked requests are never replayed.
 
 ### Approval again on the PC
 
@@ -703,8 +703,7 @@ Limits of the tailnet route:
   status. A saved address stays until a status names another one.
 - Some mobile networks use `100.64.0.0/10` themselves. With Tailscale off,
   another host there could answer at the PC's address. It cannot show the
-  pinned certificate, so the app sends nothing and shows "Not verified" for
-  that request.
+  pinned certificate, so the app sends nothing and says what to check.
 
 ## Requirements
 

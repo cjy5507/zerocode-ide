@@ -3632,8 +3632,16 @@ export async function testPhonePage(browser, ok) {
         ok("long task text stays out of the single-line chat header",
           !(await header.innerText()).includes(title) && (await header.boundingBox()).height <= 48 &&
           (await header.locator(".work-title").getAttribute("aria-label")).includes(title));
+        // Which PC the words go to: the bar that names it over the list is not here.
+        const named = [await header.locator(".work-name").innerText()];
+        await page.clock.runFor(15_000);
+        await answer("/api/panes", 200, { ...instructList(NOW, [pane, child]), workVersion: 2, canReview: true, pcName: "작업실" });
+        named.push(await header.locator(".work-name").innerText());
         const folded = await links.evaluate((el) => el.getClientRects().length);
         await page.locator(".work-title").click();
+        named.push(await header.locator(".work-meta").innerText());
+        ok("the chat header names the PC beside the agent, folded and open",
+          /^codex\s+PC$/i.test(named[0]) && /^codex\s+작업실$/i.test(named[1]) && named[2].includes("작업실"), JSON.stringify(named));
         ok("the title opens the task's links, folded away until then",
           folded === 0 && (await header.innerText()).includes(title) &&
           await links.isVisible() && (await links.innerText()).includes("회귀 시험 추가") &&
@@ -5945,7 +5953,7 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
-    await scene(ok, "live voice on the phone's own assistant reads a streamed reply as it arrives, and the app's drawer moves the page", async () => {
+    await scene(ok, "live voice on the phone's own assistant reads a streamed reply as it arrives", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
       const { page, answer, sent } = phone;
       const endpoint = "/api/assistant";
@@ -10533,7 +10541,7 @@ export async function testPhonePage(browser, ok) {
         await answer(endpoint, 200, {
           ...iosOn,
           key: "ios-k2",
-          gmail: "unconfigured",
+          gmail: undefined,
           page: {
             next: 1,
             events: [{ role: "user", text: "기존 메모: 안건 1\n안건 2\t확인!" }],
@@ -10553,18 +10561,19 @@ export async function testPhonePage(browser, ok) {
         await page.locator(".work-private .work-editor .work-icon").first().click();
         await sheet.locator('[data-app-action="open"]').click();
         await page.clock.runFor(400);
-        // Sync unconfigured gmail via /api/panes poll
+        // The list says the same.
         await page.clock.runFor(15_000);
         await answer("/api/panes", 200, {
           ...instructList(NOW, [running(12)], { canAnswer: true }),
           workVersion: 2,
           mobileAccess: false,
-          assistant: { ...iosOn, key: "ios-k2", gmail: "unconfigured" },
+          assistant: { ...iosOn, key: "ios-k2", gmail: undefined },
         });
         const connectText = await sheet.innerText();
         ok("existing model shortcut_run card stays intact, and a build that cannot connect Gmail does not mention it",
           askText.includes(await said(page, "tool.name.shortcut_run")) &&
           connectText.includes(await said(page, "apps.sectionOpen")) && !connectText.includes("Gmail") &&
+          await page.evaluate(() => Object.values(self.PHONE_I18N.CATALOG).every((words) => !words["apps.accessOffBody"].includes("Gmail"))) &&
           !phone.faults.length, JSON.stringify({ askText, connectText, faults: phone.faults }));
       } finally { await phone.close(); }
     });
