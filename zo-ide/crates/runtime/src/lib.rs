@@ -218,7 +218,7 @@ pub use file_ops::process_alive_from_probe;
 pub use file_read_registry::{FileFreshness, FileReadRegistry};
 pub use verified_state::{VerifiedStateEvent, VerifiedStateLedger};
 pub use hooks::{
-    HookAbortOrigin, HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter,
+    HookAbortOrigin, HookAbortSignal, HookEvent,
     HookRunResult, HookRunner,
 };
 pub use mcp::{mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp};

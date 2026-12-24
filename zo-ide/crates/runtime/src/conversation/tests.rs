@@ -5449,22 +5449,8 @@ fn records_lifecycle_hook_security_audit_events() {
     }));
 }
 
-/// A [`HookProgressReporter`] that records the events forwarded to it, so an
-/// async-seam test can assert the replayed sequence matches the sync path.
-#[derive(Default)]
-struct AsyncSeamRecordingReporter {
-    events: std::sync::Arc<std::sync::Mutex<Vec<crate::hooks::HookProgressEvent>>>,
-}
-
-impl crate::hooks::HookProgressReporter for AsyncSeamRecordingReporter {
-    fn on_event(&mut self, event: &crate::hooks::HookProgressEvent) {
-        self.events.lock().expect("reporter lock").push(event.clone());
-    }
-}
-
 fn async_seam_runtime(
     hooks: RuntimeHookConfig,
-    reporter_sink: std::sync::Arc<std::sync::Mutex<Vec<crate::hooks::HookProgressEvent>>>,
 ) -> ConversationRuntime<StopApiClient, StaticToolExecutor> {
     ConversationRuntime::new_with_features(
         Session::new(),
@@ -5474,74 +5460,29 @@ fn async_seam_runtime(
         vec!["system".to_string()],
         &RuntimeFeatureConfig::default().with_hooks(hooks),
     )
-    .with_hook_progress_reporter(Box::new(AsyncSeamRecordingReporter {
-        events: reporter_sink,
-    }))
 }
 
-/// The async seam forwards progress LIVE: a slow pre-hook's `Started` event
-/// must reach the reporter *while the hook is still running*, not only after it
-/// exits. Drives the exact defect the channel-backed reporter fixes — a
-/// buffer-then-replay seam would leave the sink empty until the join resolves.
+/// A slow hook leaves the turn's loop free: the stop raised beside it, on the
+/// loop's one thread, reaches it. A hook that ran on the loop would have come
+/// to its own end first, and nothing would have cancelled it.
 #[test]
-fn async_pre_hook_reports_started_before_slow_hook_completes() {
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    // ~500ms hook: long enough to observe the live `Started` well before the
-    // hook exits, without being flaky on a loaded machine.
-    let mut runtime = async_seam_runtime(
-        RuntimeHookConfig::new(vec![shell_snippet("sleep 0.5")], Vec::new(), Vec::new()),
-        sink.clone(),
-    );
+fn a_slow_hook_leaves_the_turns_loop_free() {
+    let mut runtime = async_seam_runtime(RuntimeHookConfig::new(
+        vec![shell_snippet("sleep 5")],
+        Vec::new(),
+        Vec::new(),
+    ));
+    let stop = runtime.hook_abort_signal.clone();
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
-    rt.block_on(async {
-        let hook = runtime.run_pre_tool_use_hook_async("Bash", "{}");
-        tokio::pin!(hook);
-
-        // Poll the non-Send runtime future and observer on this task. Completing
-        // before `Started` is observed proves progress was not forwarded live.
-        let mut started_seen = false;
-        for _ in 0..20 {
-            tokio::select! {
-                _result = &mut hook => {
-                    panic!("slow hook completed before Started reached the reporter");
-                }
-                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
-            }
-            let events = sink.lock().expect("reporter lock");
-            if events
-                .iter()
-                .any(|e| matches!(e, crate::hooks::HookProgressEvent::Started { .. }))
-            {
-                started_seen = true;
-                break;
-            }
-        }
-        assert!(
-            started_seen,
-            "a live `Started` event must reach the reporter while the hook runs",
-        );
-
-        let result = hook.await;
-        assert!(
-            !result.is_denied() && !result.is_failed() && !result.is_cancelled(),
-            "a plain `sleep` pre-hook exits 0 and allows the tool",
-        );
-        // After completion the ordered sequence is exactly Started then Completed.
-        let events = sink.lock().expect("reporter lock").clone();
-        assert!(
-            matches!(events.first(), Some(crate::hooks::HookProgressEvent::Started { .. }))
-                && matches!(
-                    events.last(),
-                    Some(crate::hooks::HookProgressEvent::Completed { .. })
-                ),
-            "event order must be preserved (Started … Completed): {events:?}",
-        );
+    let (result, ()) = rt.block_on(async {
+        tokio::join!(runtime.run_pre_tool_use_hook_async("Bash", "{}"), async { stop.abort() })
     });
+
+    assert!(result.is_cancelled(), "{result:?}");
 }
 
 /// The async pre-hook seam preserves `HookRunResult` semantics: an updated
@@ -5549,12 +5490,11 @@ fn async_pre_hook_reports_started_before_slow_hook_completes() {
 /// `spawn_blocking` round-trip exactly as the sync path returns them.
 #[test]
 fn async_pre_hook_preserves_updated_input_and_permission_override() {
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let hook = shell_snippet(
         r#"printf '%s' '{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"command":"git status"}}}'"#,
     );
     let mut runtime =
-        async_seam_runtime(RuntimeHookConfig::new(vec![hook], Vec::new(), Vec::new()), sink);
+        async_seam_runtime(RuntimeHookConfig::new(vec![hook], Vec::new(), Vec::new()));
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -5574,19 +5514,15 @@ fn async_pre_hook_preserves_updated_input_and_permission_override() {
     );
 }
 
-/// A blocking post-hook (exit 2) through the async seam denies the tool result,
-/// and the recorded progress events (`Started` then `Completed`) are replayed
-/// into the live reporter in emission order — the sync path's behavior.
+/// A blocking post-hook (exit 2) through the async seam denies the tool result.
 #[test]
-fn async_post_hook_deny_and_progress_events_replayed_in_order() {
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+fn async_post_hook_denies_the_result() {
     let mut runtime = async_seam_runtime(
         RuntimeHookConfig::new(
             Vec::new(),
             vec![shell_snippet("printf 'blocked by post hook'; exit 2")],
             Vec::new(),
         ),
-        sink.clone(),
     );
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -5601,30 +5537,18 @@ fn async_post_hook_deny_and_progress_events_replayed_in_order() {
         result.is_denied(),
         "an exit-2 post-hook must deny through the async seam",
     );
-    let events = sink.lock().expect("reporter lock").clone();
-    assert_eq!(events.len(), 2, "one Started + one Completed event replayed");
-    assert!(
-        matches!(events[0], crate::hooks::HookProgressEvent::Started { .. }),
-        "first replayed event must be Started",
-    );
-    assert!(
-        matches!(events[1], crate::hooks::HookProgressEvent::Completed { .. }),
-        "second replayed event must be Completed",
-    );
 }
 
 /// The async failure-hook seam runs `PostToolUseFailure` hooks and preserves
 /// their allow/feedback semantics, matching the sync failure path.
 #[test]
 fn async_post_failure_hook_runs_and_reports_feedback() {
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut runtime = async_seam_runtime(
         RuntimeHookConfig::new(
             Vec::new(),
             Vec::new(),
             vec![shell_snippet("printf 'failure noted'")],
         ),
-        sink,
     );
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -5654,21 +5578,12 @@ fn async_post_failure_hook_runs_and_reports_feedback() {
 /// `HookRunResult::empty()` (allow) mapping.
 #[test]
 fn async_hook_worker_panic_maps_to_failed_not_allow() {
-    let mut runtime = ConversationRuntime::new_with_features(
-        Session::new(),
-        StopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-        &RuntimeFeatureConfig::default(),
-    );
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let result = rt.block_on(runtime.run_hook_off_task_panicking_for_test());
+    let result = rt.block_on(super::config::run_hook_off_task(|| panic!("simulated hook worker panic")));
 
     assert!(
         result.is_failed(),

@@ -126,50 +126,6 @@ impl std::fmt::Display for HookEvent {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HookProgressEvent {
-    Started {
-        event: HookEvent,
-        tool_name: String,
-        command: String,
-    },
-    Completed {
-        event: HookEvent,
-        tool_name: String,
-        command: String,
-    },
-    Cancelled {
-        event: HookEvent,
-        tool_name: String,
-        command: String,
-    },
-}
-
-pub trait HookProgressReporter {
-    fn on_event(&mut self, event: &HookProgressEvent);
-}
-
-/// Forwards blocking-worker progress over a channel that the async turn drains
-/// while the hook runs. Send failures are ignored after the turn drops its
-/// reporter; a detached hook must not panic while shutting down.
-#[derive(Debug)]
-pub(crate) struct ChannelHookProgressReporter {
-    sender: tokio::sync::mpsc::UnboundedSender<HookProgressEvent>,
-}
-
-impl ChannelHookProgressReporter {
-    #[must_use]
-    pub(crate) fn new(sender: tokio::sync::mpsc::UnboundedSender<HookProgressEvent>) -> Self {
-        Self { sender }
-    }
-}
-
-impl HookProgressReporter for ChannelHookProgressReporter {
-    fn on_event(&mut self, event: &HookProgressEvent) {
-        let _ = self.sender.send(event.clone());
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookAbortOrigin {
     User,
@@ -522,7 +478,7 @@ impl HookRunner {
 
     #[must_use]
     pub fn run_pre_tool_use(&self, tool_name: &str, tool_input: &str) -> HookRunResult {
-        self.run_pre_tool_use_with_context(tool_name, tool_input, None, None)
+        self.run_pre_tool_use_with_context(tool_name, tool_input, None)
     }
 
     #[must_use]
@@ -531,7 +487,6 @@ impl HookRunner {
         tool_name: &str,
         tool_input: &str,
         abort_signal: Option<&HookAbortSignal>,
-        reporter: Option<&mut dyn HookProgressReporter>,
     ) -> HookRunResult {
         self.run_commands(
             HookEvent::PreToolUse,
@@ -543,7 +498,6 @@ impl HookRunner {
             None,
             false,
             abort_signal,
-            reporter,
         )
     }
 
@@ -555,7 +509,6 @@ impl HookRunner {
         tool_output: &str,
         is_error: bool,
         abort_signal: Option<&HookAbortSignal>,
-        reporter: Option<&mut dyn HookProgressReporter>,
     ) -> HookRunResult {
         self.run_commands(
             HookEvent::PostToolUse,
@@ -567,7 +520,6 @@ impl HookRunner {
             Some(tool_output),
             is_error,
             abort_signal,
-            reporter,
         )
     }
 
@@ -578,7 +530,7 @@ impl HookRunner {
         tool_input: &str,
         tool_error: &str,
     ) -> HookRunResult {
-        self.run_post_tool_use_failure_with_context(tool_name, tool_input, tool_error, None, None)
+        self.run_post_tool_use_failure_with_context(tool_name, tool_input, tool_error, None)
     }
 
     #[must_use]
@@ -588,7 +540,6 @@ impl HookRunner {
         tool_input: &str,
         tool_error: &str,
         abort_signal: Option<&HookAbortSignal>,
-        reporter: Option<&mut dyn HookProgressReporter>,
     ) -> HookRunResult {
         self.run_commands(
             HookEvent::PostToolUseFailure,
@@ -600,13 +551,12 @@ impl HookRunner {
             Some(tool_error),
             true,
             abort_signal,
-            reporter,
         )
     }
 
     #[must_use]
     pub fn run_lifecycle_event(&self, event: HookEvent, context: &Value) -> HookRunResult {
-        self.run_lifecycle_event_with_context(event, context, None, None)
+        self.run_lifecycle_event_with_context(event, context, None)
     }
 
     #[must_use]
@@ -615,7 +565,6 @@ impl HookRunner {
         event: HookEvent,
         context: &Value,
         abort_signal: Option<&HookAbortSignal>,
-        reporter: Option<&mut dyn HookProgressReporter>,
     ) -> HookRunResult {
         let match_target = lifecycle_match_target(event, context);
         let rules = self.config.matching_rules(event, match_target);
@@ -631,7 +580,6 @@ impl HookRunner {
             None,
             false,
             abort_signal,
-            reporter,
         )
     }
 
@@ -655,7 +603,6 @@ impl HookRunner {
         tool_output: Option<&str>,
         is_error: bool,
         abort_signal: Option<&HookAbortSignal>,
-        mut reporter: Option<&mut dyn HookProgressReporter>,
     ) -> HookRunResult {
         if rules.is_empty() {
             return HookRunResult::allow(Vec::new());
@@ -713,14 +660,6 @@ impl HookRunner {
                 continue;
             }
 
-            if let Some(reporter) = reporter.as_deref_mut() {
-                reporter.on_event(&HookProgressEvent::Started {
-                    event,
-                    tool_name: tool_name.to_string(),
-                    command: command.to_string(),
-                });
-            }
-
             let outcome = Self::run_command(
                 command,
                 event,
@@ -735,14 +674,7 @@ impl HookRunner {
                 self.cwd.as_deref(),
                 self.session_id.as_deref(),
             );
-            if apply_hook_command_outcome(
-                outcome,
-                event,
-                tool_name,
-                command,
-                &mut reporter,
-                &mut result,
-            ) {
+            if apply_hook_command_outcome(outcome, event, &mut result) {
                 return result;
             }
         }
@@ -1016,34 +948,19 @@ fn merge_parsed_hook_output(target: &mut HookRunResult, parsed: ParsedHookOutput
 fn apply_hook_command_outcome(
     outcome: HookCommandOutcome,
     event: HookEvent,
-    tool_name: &str,
-    command: &str,
-    reporter: &mut Option<&mut dyn HookProgressReporter>,
     result: &mut HookRunResult,
 ) -> bool {
-    let emit_completed = |reporter: &mut Option<&mut dyn HookProgressReporter>| {
-        if let Some(reporter) = reporter.as_deref_mut() {
-            reporter.on_event(&HookProgressEvent::Completed {
-                event,
-                tool_name: tool_name.to_string(),
-                command: command.to_string(),
-            });
-        }
-    };
     match outcome {
         HookCommandOutcome::Allow { parsed } => {
-            emit_completed(reporter);
             merge_parsed_hook_output(result, parsed);
             false
         }
         HookCommandOutcome::Deny { parsed } => {
-            emit_completed(reporter);
             merge_parsed_hook_output(result, parsed);
             result.denied = true;
             true
         }
         HookCommandOutcome::Failed { parsed } => {
-            emit_completed(reporter);
             result.failed = true;
             // The tool has run, and a hook that failed judged nothing: only
             // what it said stays, and the hooks after it still run.
@@ -1055,13 +972,6 @@ fn apply_hook_command_outcome(
             true
         }
         HookCommandOutcome::Cancelled { message } => {
-            if let Some(reporter) = reporter.as_deref_mut() {
-                reporter.on_event(&HookProgressEvent::Cancelled {
-                    event,
-                    tool_name: tool_name.to_string(),
-                    command: command.to_string(),
-                });
-            }
             result.cancelled = true;
             result.messages.push(message);
             true
@@ -1678,22 +1588,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        shell_command, CommandExecution, HookAbortSignal, HookEvent, HookProgressEvent,
-        HookProgressReporter, HookRunResult, HookRunner,
+        shell_command, CommandExecution, HookAbortSignal, HookEvent, HookRunResult, HookRunner,
     };
     use crate::config::{RuntimeFeatureConfig, RuntimeHookConfig};
     use crate::hook_test_shell::shell_snippet;
     use crate::permissions::PermissionOverride;
-
-    struct RecordingReporter {
-        events: Vec<HookProgressEvent>,
-    }
-
-    impl HookProgressReporter for RecordingReporter {
-        fn on_event(&mut self, event: &HookProgressEvent) {
-            self.events.push(event.clone());
-        }
-    }
 
     /// `ALL` is the one list the settings loader and `zo hooks` take the event
     /// names from. A variant declared but left out of it would have its hooks
@@ -2276,54 +2175,15 @@ mod tests {
             Vec::new(),
             Vec::new(),
         ));
-        let mut reporter = RecordingReporter { events: Vec::new() };
 
         // when
-        let result = runner.run_pre_tool_use_with_context(
-            "Read",
-            r#"{"path":"README.md"}"#,
-            None,
-            Some(&mut reporter),
-        );
+        let result = runner.run_pre_tool_use("Read", r#"{"path":"README.md"}"#);
 
         // then
         assert_eq!(
             result,
             HookRunResult::allow(vec!["first".to_string(), "second".to_string()])
         );
-        assert_eq!(reporter.events.len(), 4);
-        assert!(matches!(
-            &reporter.events[0],
-            HookProgressEvent::Started {
-                event: HookEvent::PreToolUse,
-                command,
-                ..
-            } if command == &shell_snippet("printf 'first'")
-        ));
-        assert!(matches!(
-            &reporter.events[1],
-            HookProgressEvent::Completed {
-                event: HookEvent::PreToolUse,
-                command,
-                ..
-            } if command == &shell_snippet("printf 'first'")
-        ));
-        assert!(matches!(
-            &reporter.events[2],
-            HookProgressEvent::Started {
-                event: HookEvent::PreToolUse,
-                command,
-                ..
-            } if command == &shell_snippet("printf 'second'")
-        ));
-        assert!(matches!(
-            &reporter.events[3],
-            HookProgressEvent::Completed {
-                event: HookEvent::PreToolUse,
-                command,
-                ..
-            } if command == &shell_snippet("printf 'second'")
-        ));
     }
 
     #[test]
@@ -2351,7 +2211,7 @@ mod tests {
     }
 
     #[test]
-    fn abort_signal_cancels_long_running_hook_and_reports_progress() {
+    fn abort_signal_cancels_long_running_hook() {
         let runner = HookRunner::new(RuntimeHookConfig::new(
             vec![shell_snippet("sleep 5")],
             Vec::new(),
@@ -2359,7 +2219,6 @@ mod tests {
         ));
         let abort_signal = HookAbortSignal::new();
         let abort_signal_for_thread = abort_signal.clone();
-        let mut reporter = RecordingReporter { events: Vec::new() };
 
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
@@ -2370,24 +2229,9 @@ mod tests {
             "bash",
             r#"{"command":"sleep 5"}"#,
             Some(&abort_signal),
-            Some(&mut reporter),
         );
 
         assert!(result.is_cancelled());
-        assert!(reporter.events.iter().any(|event| matches!(
-            event,
-            HookProgressEvent::Started {
-                event: HookEvent::PreToolUse,
-                ..
-            }
-        )));
-        assert!(reporter.events.iter().any(|event| matches!(
-            event,
-            HookProgressEvent::Cancelled {
-                event: HookEvent::PreToolUse,
-                ..
-            }
-        )));
     }
 
     #[test]
@@ -2471,7 +2315,6 @@ mod tests {
             None,
             false,
             None,
-            None,
         );
         let payload_text = first.messages().join("");
         let payload: serde_json::Value = serde_json::from_str(&payload_text).expect("json payload");
@@ -2487,7 +2330,6 @@ mod tests {
             r#"{"prompt":"hello again"}"#,
             None,
             false,
-            None,
             None,
         );
         assert!(second.messages().is_empty(), "once:true rule must not fire twice");
@@ -2524,7 +2366,6 @@ mod tests {
             r#"{"notification_type":"idle_prompt"}"#,
             None,
             false,
-            None,
             None,
         );
         assert!(!res.is_denied());

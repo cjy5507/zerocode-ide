@@ -132,7 +132,7 @@ use repetition::{
 
 use crate::compact::{estimate_session_tokens, CompactionConfig, CompactionResult};
 use crate::config::RuntimeFeatureConfig;
-use crate::hooks::{HookAbortSignal, HookEvent, HookProgressReporter, HookRunResult, HookRunner};
+use crate::hooks::{HookAbortSignal, HookEvent, HookRunResult, HookRunner};
 use crate::memory::render_recalled_memory_section;
 use crate::message_stream::anthropic::tools::format_tool_result_from_raw;
 use crate::message_stream::types::{
@@ -890,12 +890,6 @@ pub struct ConversationRuntime<C, T> {
     /// `hook_abort_signal`, which ends the whole turn — see
     /// [`crate::tool_cancel`].
     tool_cancel_signal: crate::tool_cancel::ToolCancelSignal,
-    // `+ Send` so the whole `ConversationRuntime` is `Send`: `zo serve`
-    // builds sessions on a `spawn_blocking` worker and shares them across the
-    // multi-thread runtime's tasks. The test recorder is already `Send`; the
-    // bound is on the box type, not the trait, so `&mut dyn
-    // HookProgressReporter` call sites are unaffected.
-    hook_progress_reporter: Option<Box<dyn HookProgressReporter + Send>>,
     session_tracer: Option<SessionTracer>,
     async_api_client: Option<Arc<dyn AsyncApiClient>>,
     /// Optional dispatch function for parallel tool execution.
@@ -1817,7 +1811,6 @@ where
             context_window,
             hook_abort_signal: HookAbortSignal::default(),
             tool_cancel_signal: crate::tool_cancel::ToolCancelSignal::default(),
-            hook_progress_reporter: None,
             session_tracer: None,
             async_api_client: None,
             concurrent_dispatch: None,

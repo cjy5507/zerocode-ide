@@ -223,7 +223,7 @@ fn hooks_test_output(
             let matched = merged.matching_rules(event, Some(tool)).len();
             (
                 matched,
-                runner.run_post_tool_use_with_context(tool, input_text, "", false, None, None),
+                runner.run_post_tool_use_with_context(tool, input_text, "", false, None),
             )
         }
         HookEvent::PostToolUseFailure => {
