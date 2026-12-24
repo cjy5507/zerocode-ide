@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use api::sync_bridge::run_blocking;
 use runtime::message_stream::{BlockIdGen, RenderBlock, SystemLevel};
@@ -834,11 +834,19 @@ pub(crate) fn discover_pending_mcp_tools_in_background(
     registry: GlobalToolRegistry,
     blocks: &Sender<RenderBlock>,
 ) {
-    mcp_state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .open_turn(registry.clone(), blocks);
-    let Some(pending) = begin_pending_discovery(mcp_state) else {
+    // The thread that opens the turn runs this. A call, a helper's too, holds
+    // the servers until it ends; the turn does not wait for it, and the next
+    // one lists what is pending.
+    let pending = match mcp_state.try_lock() {
+        Ok(state) => Some(state),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+    .and_then(|mut state| {
+        state.open_turn(registry.clone(), blocks);
+        state.begin_discovery()
+    });
+    let Some(pending) = pending else {
         return;
     };
     let thread_mcp_state = Arc::clone(mcp_state);
@@ -946,13 +954,6 @@ fn release_unused_servers_after(
             released.join(", ")
         );
     }
-}
-
-fn begin_pending_discovery(mcp_state: &Arc<Mutex<RuntimeMcpState>>) -> Option<Vec<String>> {
-    mcp_state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .begin_discovery()
 }
 
 fn finish_pending_discovery(mcp_state: &Arc<Mutex<RuntimeMcpState>>) {
@@ -1217,8 +1218,8 @@ fn mcp_annotation_flag(tool: &McpTool, key: &str) -> bool {
 mod tests {
     use super::{
         DiscoveryFailure, DiscoveryPassGuard, GlobalToolRegistry, RuntimeMcpState,
-        RuntimeToolDefinition, begin_pending_discovery, detach_scheduled_discovery_units,
-        discover_pending_mcp_tools, finish_pending_discovery, join_discovery_class_futures,
+        RuntimeToolDefinition, detach_scheduled_discovery_units, discover_pending_mcp_tools,
+        discover_pending_mcp_tools_in_background, finish_pending_discovery, join_discovery_class_futures,
         mcp_tool_result_text, mcp_wrapper_tool_definitions, run_blocking,
         permission_mode_for_mcp_tool, release_unused_servers_after,
         render_tool_call_result,
@@ -1367,7 +1368,7 @@ mod tests {
         let state = Arc::new(Mutex::new(RuntimeMcpState::from_manager_for_test(
             McpServerManager::from_servers(&servers),
         )));
-        let pending = begin_pending_discovery(&state).expect("pending servers");
+        let pending = state.lock().expect("state").begin_discovery().expect("pending servers");
 
         let (stdio_units, remote_units) = detach_scheduled_discovery_units(&state, &pending);
         finish_pending_discovery(&state);
@@ -1493,7 +1494,7 @@ mod tests {
         manager.remember_tool_listings(listings);
         let state = Arc::new(Mutex::new(RuntimeMcpState::from_manager_for_test(manager)));
         let registry = GlobalToolRegistry::builtin();
-        let pending = begin_pending_discovery(&state).expect("a pending server");
+        let pending = state.lock().expect("state").begin_discovery().expect("a pending server");
         discover_pending_mcp_tools(&state, &registry, &pending);
         finish_pending_discovery(&state);
         assert_eq!(advertised(&registry), [mcp_tool_name("alpha", "echo")]);
@@ -1544,7 +1545,7 @@ mod tests {
         let state = Arc::new(Mutex::new(RuntimeMcpState::from_manager_for_test(manager)));
         let registry = GlobalToolRegistry::builtin();
         let start_turn = || {
-            let pending = begin_pending_discovery(&state).unwrap_or_default();
+            let pending = state.lock().expect("state").begin_discovery().unwrap_or_default();
             if !pending.is_empty() {
                 discover_pending_mcp_tools(&state, &registry, &pending);
                 finish_pending_discovery(&state);
@@ -1596,7 +1597,7 @@ mod tests {
         )));
         let registry = GlobalToolRegistry::builtin();
         registry.set_runtime_tools(mcp_wrapper_tool_definitions()).expect("zo's own MCP tools");
-        let pending = begin_pending_discovery(&state).expect("a pending server");
+        let pending = state.lock().expect("state").begin_discovery().expect("a pending server");
         discover_pending_mcp_tools(&state, &registry, &pending);
         finish_pending_discovery(&state);
 
@@ -1723,6 +1724,34 @@ mod tests {
         assert!(!searched().contains("`alpha`"), "{}", searched());
     }
 
+    /// A call that holds the servers — a helper's, or one of the turn before —
+    /// does not hold the turn that opens now. The next turn lists them.
+    #[test]
+    fn a_turn_opens_while_a_call_holds_the_servers() {
+        let state = Arc::new(Mutex::new(RuntimeMcpState::from_manager_for_test(
+            McpServerManager::from_servers(&std::collections::BTreeMap::from([(
+                "alpha".to_string(),
+                stdio_server("unused", &[]),
+            )])),
+        )));
+        let registry = GlobalToolRegistry::builtin();
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+
+        let call = state.lock().expect("state");
+        let turn_state = Arc::clone(&state);
+        let turn = std::thread::spawn(move || {
+            let (blocks, _shown) = tokio::sync::mpsc::channel(8);
+            discover_pending_mcp_tools_in_background(&turn_state, registry, &blocks);
+            opened_tx.send(()).expect("the test waits for the turn");
+        });
+        let opened = opened_rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(call);
+        turn.join().expect("the turn's thread");
+
+        opened.expect("the turn opened while the call ran");
+        assert!(state.lock().expect("state").begin_discovery().is_some(), "the next turn lists the server");
+    }
+
     /// A second listing that fails leaves the session the tools of the first,
     /// and the server is not asked at every turn from then on. A server that
     /// never listed any stays to be asked.
@@ -1755,7 +1784,7 @@ mod tests {
         let state = Arc::new(Mutex::new(RuntimeMcpState::from_manager_for_test(
             McpServerManager::from_servers(&servers),
         )));
-        begin_pending_discovery(&state).expect("pending servers");
+        state.lock().expect("state").begin_discovery().expect("pending servers");
 
         // A panic OUTSIDE the per-unit catch_unwind (registry splice, commit
         // path, run_blocking machinery) unwinds the pass. The guard must still
@@ -1767,7 +1796,7 @@ mod tests {
         }));
         assert!(unwound.is_err(), "the pass must actually have panicked");
 
-        let retried = begin_pending_discovery(&state);
+        let retried = state.lock().expect("state").begin_discovery();
         assert!(
             retried.is_some(),
             "a later pass must be able to start after a panicked one"
