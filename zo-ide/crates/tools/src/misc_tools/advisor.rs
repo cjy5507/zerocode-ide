@@ -37,7 +37,7 @@ pub(crate) const CAP_REACHED: &str =
 
 /// The one line the advisor's request carries beyond the caller's own, as the
 /// person's message after the caller's calls are answered.
-const ASK: &str = "You are now the advisor: a stronger model reading another agent's whole \
+const ASK: &str = "You are now the advisor, reading another agent's whole \
 conversation, which asked you for advice with this call. Answer that agent in a few short, \
 concrete paragraphs (no full-file rewrites): (1) whether its approach holds and what hidden \
 state machines, conflicting flags, or regressions it missed; (2) the smallest non-breaking \

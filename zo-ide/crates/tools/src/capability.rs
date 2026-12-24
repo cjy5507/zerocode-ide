@@ -53,8 +53,8 @@ pub fn unwrap_capability_invoke(input: &Value) -> Result<CapabilityCall, String>
             input: arguments.to_string(),
         }),
         Err(NoCarriedCall::NoName) => Err(
-            "CapabilityInvoke needs `name`: the exact name of the tool to run. Find it with \
-             ToolSearch."
+            "CapabilityInvoke needs `name`: the exact name of the tool to run. ToolSearch finds \
+             one you do not know."
                 .to_string(),
         ),
         // Not a stack-overflow guard alone — a nested call is always a

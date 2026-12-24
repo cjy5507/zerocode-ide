@@ -806,8 +806,8 @@ const BACKGROUND_AGENT_NOTE: &str = "Agent is running in the background; you wil
     your turn is still running, its result reaches you mid-turn at your next tool boundary as a \
     task notification; if your turn has ended, it arrives as a follow-up message. Do NOT poll the \
     output file and do NOT idle-wait; when nothing is left but waiting, end your turn. To steer it \
-    mid-run, or to follow up after it finishes without losing its context, call SendMessage with its \
-    name (load the schema via ToolSearch if needed). If it stops being worth its remaining cost, end \
+    mid-run, or to follow up after it finishes without losing its context, call SendMessage with \
+    {to, message}, its name as `to`. If it stops being worth its remaining cost, end \
     it with StopAgent and this agentId rather than leaving it running unwatched.";
 
 /// Why an agent the model did not start in the background goes on there.

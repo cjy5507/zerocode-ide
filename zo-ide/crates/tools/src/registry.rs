@@ -411,8 +411,8 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     // that names them names them in TEXT the model is already reading — a
     // truncation notice, a compaction continuation, a prompt section — and
     // `execute` resolves any registered spec by name whether or not it was
-    // advertised, so a blind call still runs; a name the model cannot place
-    // gets `unknown_tool_error`'s "load it with ToolSearch first".
+    // advertised, so a blind call still runs; a name no tool has gets the
+    // nearest ones from `unknown_tool_error`.
     //
     // `retrieve_tool_output` and `session_recall` carry manifest hooks below,
     // because they are the two whose name alone does not say what they undo.
@@ -478,7 +478,7 @@ pub(crate) fn is_deferred_tool(name: &str) -> bool {
 /// it (t-146919 `v2-rest/real-run/`). Only such a session is sent it.
 pub const ADVISOR_HOOK: &str = "The person set an advisor model: before committing to a non-trivial or unfamiliar design, \
      touching hidden state transitions, finalizing risky/multi-file changes, or when stuck after an approach fails, \
-     run CapabilityInvoke({name:\"Advisor\",input:{}}) — a stronger model reads this whole conversation and advises on \
+     run CapabilityInvoke({name:\"Advisor\",input:{}}) — the advisor model reads this whole conversation and advises on \
      non-breaking UX/DX/AX tradeoffs and proven patterns. \
      Skip it for simple lookups, status checks, or single-command verifications.";
 
@@ -1628,11 +1628,12 @@ impl GlobalToolRegistry {
 
 /// Compose the human/model-readable body of an "unsupported tool" error:
 /// the offending name, up to two nearest registered names (only when close
-/// enough to be a real typo — never a noise guess), and the always-present
-/// deferred-tool hint. Rendered through [`ToolError::NotFound`]'s
+/// enough to be a real typo — never a noise guess), and, always, where a name
+/// that is in no prompt is found: a deferred tool runs by its name and never
+/// comes here. Rendered through [`ToolError::NotFound`]'s
 /// `"unsupported tool: {0}"` shell, so the full line reads e.g.
-/// `unsupported tool: reed — did you mean `Read`? If this is a deferred tool,
-/// load it with ToolSearch first (query "select:<Name>").`
+/// `unsupported tool: reed — did you mean `Read`? For an MCP or plugin tool,
+/// find its name with ToolSearch.`
 fn unknown_tool_message(name: &str, candidates: &[String]) -> String {
     use std::fmt::Write as _;
 
@@ -1656,9 +1657,7 @@ fn unknown_tool_message(name: &str, candidates: &[String]) -> String {
             let _ = write!(message, " — did you mean `{first}` or `{second}`?");
         }
     }
-    message.push_str(
-        " If this is a deferred tool, load it with ToolSearch first (query \"select:<Name>\").",
-    );
+    message.push_str(" For an MCP or plugin tool, find its name with ToolSearch.");
     message
 }
 
@@ -2449,17 +2448,17 @@ mod tests {
             "expected a suggestion, got: {close}"
         );
         assert!(
-            close.contains("If this is a deferred tool, load it with ToolSearch first"),
+            close.contains("For an MCP or plugin tool, find its name with ToolSearch."),
             "hint must always be present, got: {close}"
         );
 
         // A name far from everything gets NO suggestion (no wild guesses) but
-        // still the deferred-tool ToolSearch hint.
+        // still the ToolSearch hint.
         let far = super::unknown_tool_message("frobnicate", &candidates);
         assert!(far.starts_with("frobnicate"), "got: {far}");
         assert!(!far.contains("did you mean"), "no wild guess, got: {far}");
         assert!(
-            far.contains("If this is a deferred tool, load it with ToolSearch first"),
+            far.contains("For an MCP or plugin tool, find its name with ToolSearch."),
             "hint must still be present, got: {far}"
         );
 
@@ -2508,7 +2507,7 @@ mod tests {
             "rendered: {rendered}"
         );
         assert!(
-            rendered.contains("load it with ToolSearch first"),
+            rendered.contains("find its name with ToolSearch"),
             "rendered: {rendered}"
         );
     }

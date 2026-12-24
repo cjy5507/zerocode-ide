@@ -24,7 +24,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "Skill",
-            description: "Load and follow a discovered Zo skill when the user names it or the task clearly requires it.",
+            description: "Load an installed skill by its name and follow it.",
             // A range of a skill rides in `skill` itself — `computer-use#L476-L1070`, the call the
             // note on a skill shortened past 50,000 chars names (`runtime::SkillRange`, t-116290) —
             // since declaring `offset` and `limit` here broke the r49 tool budget (+54 tokens).
@@ -42,7 +42,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "skill_search",
-            description: "Rank every installed skill against the work at hand and return the best ones' full SKILL.md. Use it when the system prompt lists no skills, or when more are installed than it lists.",
+            description: "Rank every installed skill against the work at hand and return the best ones' full SKILL.md. Use it when more are installed than the system prompt lists.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -186,7 +186,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ToolSearch",
-            description: "Find deferred tools by `select:Name1,Name2` or keywords. Returns schemas without changing the wire list; batch expected names, then call them via CapabilityInvoke.",
+            description: "Find MCP, plugin and other hidden tools by keywords or `select:Name1,Name2`. Returns their schemas. Run one via CapabilityInvoke; a name you know needs no search.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -308,7 +308,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             // request is what goes — nothing to summarise, and no schema a
             // deferred load would have to fetch first. Offered only to a
             // session built with an advisor model (`advisorModel`).
-            description: "Ask a stronger advisor model for advice. No input: your whole conversation — this request's instructions, tools, and every call and result so far — goes to the advisor model the person chose, and its advice comes back as the result. Call it before committing to a non-trivial or unfamiliar design, touching hidden state transitions, finalizing risky/multi-file changes, or when stuck after an approach fails, to get concise guidance on hidden invariants, proven patterns, and non-breaking UX/DX/AX tradeoffs; skip it for simple lookups, status checks, or single-command verifications.",
+            description: "Ask the advisor model the person chose for advice. No input: your whole conversation — this request's instructions, tools, and every call and result so far — goes to it, and its advice comes back as the result. Call it before committing to a non-trivial or unfamiliar design, touching hidden state transitions, finalizing risky/multi-file changes, or when stuck after an approach fails, to get concise guidance on hidden invariants, proven patterns, and non-breaking UX/DX/AX tradeoffs; skip it for simple lookups, status checks, or single-command verifications.",
             input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             // Reading the conversation the caller already holds asks for no
             // authority; the advisor's own request calls no tool.
