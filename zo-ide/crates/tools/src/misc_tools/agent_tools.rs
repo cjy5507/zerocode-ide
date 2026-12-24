@@ -1132,18 +1132,25 @@ fn limited_by_its_file(input: &AgentInput) -> bool {
 }
 
 /// Whether this launch becomes a worker of the window's ledger.
-///
-/// Such a worker is a program of its own: neither this session's permissions
-/// nor the limits an agent's file sets reach it. Plain delegation under either
-/// keeps its native executor; an explicit ledger choice still goes to the
-/// ledger, which refuses it without substitution.
 pub(crate) fn takes_the_ledger(input: &AgentInput) -> bool {
+    ledger::available() && suits_the_ledger(input)
+}
+
+/// Whether the ledger could run this launch as it was asked for.
+///
+/// A ledger worker is a program of its own: neither this session's permissions
+/// nor the limits an agent's file sets reach it, and it works in a folder the
+/// ledger gives it, not in one the launch brings (a workflow's
+/// `isolation: "worktree"`). Plain delegation with any of these keeps its
+/// native executor; an explicit ledger choice still goes to the ledger, which
+/// refuses it without substitution.
+fn suits_the_ledger(input: &AgentInput) -> bool {
     let explicit = input.launch.agent.is_some()
         || input.launch.effort.is_some() || input.launch.worktree.is_some();
-    ledger::available()
-        && (explicit
-            || input.parent_permission_mode.is_none_or(|mode| mode == PermissionMode::DangerFullAccess)
-                && !limited_by_its_file(input))
+    explicit
+        || (input.cwd.is_none()
+            && input.parent_permission_mode.is_none_or(|mode| mode == PermissionMode::DangerFullAccess)
+            && !limited_by_its_file(input))
 }
 
 pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<String> {

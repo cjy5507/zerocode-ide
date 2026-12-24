@@ -1670,6 +1670,21 @@ fn an_agent_is_limited_by_what_its_file_sets() {
     }
 }
 
+/// A member of an isolated workflow brings its own worktree. The ledger refuses
+/// such a launch, so it runs here unless the call asked for the ledger.
+#[test]
+fn a_member_with_its_own_folder_stays_out_of_the_ledger() {
+    let dir = tempfile::tempdir().expect("definitions");
+    let _guard = EnvGuard::set("ZO_AGENT_DEFS_DIR", dir.path().to_string_lossy().as_ref());
+    let mut input = sample_agent_input();
+    input.parent_permission_mode = Some(PermissionMode::DangerFullAccess);
+    assert!(suits_the_ledger(&input));
+    input.cwd = Some(PathBuf::from("own-worktree"));
+    assert!(!suits_the_ledger(&input));
+    input.launch.agent = Some("codex".to_string());
+    assert!(suits_the_ledger(&input), "an explicit choice is the ledger's to refuse");
+}
+
 /// A file whose limits cannot be read starts nobody. Its helper used to start
 /// as a general-purpose one, with every tool.
 #[test]
