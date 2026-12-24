@@ -222,12 +222,12 @@ impl Autonomy {
     }
 
     /// A person's own word — a `/goal` or `/loop` start or resume (t-122771),
-    /// or a message of theirs — renews the session's budget: each is a new
-    /// consent, and what runs after it is held to the four limits again. The
-    /// budget is goal and loop together, so a loop's share renews too — but a
-    /// loop the spent budget paused stays paused. A block on unknown cost
-    /// stays, and a reopened session, the scheduler's own wakeup or a line the
-    /// window typed renews nothing.
+    /// a loop on the command line or a message of theirs — renews the session's
+    /// budget: each is a new consent, and what runs after it is held to the
+    /// four limits again. The budget is goal and loop together, so a loop's
+    /// share renews too — but a loop the spent budget paused stays paused. A
+    /// block on unknown cost stays, and a reopened session, the scheduler's own
+    /// wakeup or a line the window typed renews nothing.
     pub fn renew_session_budget(&mut self) -> io::Result<()> {
         if (self.budget.assistant_turns, self.budget.output_tokens, self.budget.active_millis) == (0, 0, 0) {
             return Ok(());

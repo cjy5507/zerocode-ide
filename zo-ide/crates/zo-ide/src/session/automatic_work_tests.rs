@@ -326,6 +326,24 @@ fn unknown_scheduled_outcome_blocks_future_automation_after_reload() {
     assert!(executor.block_on(provider.captured_requests()).is_empty());
 }
 
+/// `zo --resume <id> --loop-every 5m` on a conversation whose budget is spent
+/// starts a loop as `/loop 5m` does: its first run goes out.
+#[test]
+fn a_loop_from_the_command_line_renews_the_unattended_budget() {
+    if isolated_process("a_loop_from_the_command_line_renews_the_unattended_budget") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::ReadOnly);
+    session.autonomy.record_usage(u64::MAX, 1).unwrap();
+    assert!(session.autonomy.exhaustion().is_some());
+
+    let every = crate::autonomy::scheduler::Trigger::Every { seconds: 300 };
+    session.start_headless_loop(every, "look again".to_string(), Some(2), false).unwrap();
+    assert!(session.dispatch_loop_turn().unwrap().is_some(), "the loop ended before its first run");
+}
+
 /// The person's next message renews the budget unattended turns run on; a line
 /// the window opened a turn with does not.
 #[test]

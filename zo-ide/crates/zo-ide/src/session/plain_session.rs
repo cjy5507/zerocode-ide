@@ -2552,9 +2552,14 @@ impl PlainSession {
         max_runs: Option<u32>,
         allow_writes: bool,
     ) -> Result<String, String> {
-        self.autonomy
+        let id = self
+            .autonomy
             .loops
-            .start_headless(trigger, prompt, max_runs, allow_writes, now_unix_ms())
+            .start_headless(trigger, prompt, max_runs, allow_writes, now_unix_ms())?;
+        self.autonomy
+            .renew_session_budget()
+            .map_err(|error| error.to_string())?;
+        Ok(id)
     }
 
     #[must_use]
