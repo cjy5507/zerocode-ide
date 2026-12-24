@@ -10,6 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use core_types::json::settings_value;
 use serde_json::{Map, Value};
 
 use crate::effort::Effort;
@@ -152,7 +153,7 @@ pub fn load_from_path(path: &Path) -> Preferences {
     let Ok(contents) = fs::read_to_string(path) else {
         return Preferences::default();
     };
-    let Ok(value) = serde_json::from_str::<Value>(&contents) else {
+    let Ok(value) = settings_value(&contents) else {
         return Preferences::default();
     };
     let Some(object) = value.as_object() else {
@@ -263,7 +264,7 @@ fn with_top_level_string(
     };
     let not_one_object =
         || io::Error::new(io::ErrorKind::InvalidData, "the settings file is not one JSON object");
-    let Ok(Value::Object(mut wanted)) = serde_json::from_str::<Value>(text) else {
+    let Ok(Value::Object(mut wanted)) = settings_value(text) else {
         return Err(not_one_object());
     };
     let edited = if let Some(value) = value {
@@ -274,7 +275,7 @@ fn with_top_level_string(
         remove_member(text, key)
     }
     .ok_or_else(not_one_object)?;
-    if serde_json::from_str::<Value>(&edited).ok() != Some(Value::Object(wanted)) {
+    if settings_value(&edited).ok() != Some(Value::Object(wanted)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the settings file could not be changed in place",
@@ -464,7 +465,7 @@ fn save_model_settings(
 ) -> io::Result<()> {
     let _guard = runtime::file_ops::SettingsFileLock::acquire(path)?;
     let mut object: Map<String, Value> = match fs::read_to_string(path) {
-        Ok(contents) => serde_json::from_str(&contents).map_err(io::Error::other)?,
+        Ok(contents) => settings_value(&contents).and_then(serde_json::from_value).map_err(io::Error::other)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Map::new(),
         Err(error) => return Err(error),
     };
@@ -539,7 +540,7 @@ fn model_choice(value: Option<&Value>) -> Option<tools::HelperModel> {
 fn read_object(path: &Path) -> Map<String, Value> {
     fs::read_to_string(path)
         .ok()
-        .and_then(|contents| serde_json::from_str::<Value>(&contents).ok())
+        .and_then(|contents| settings_value(&contents).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
 }
@@ -724,6 +725,22 @@ mod tests {
             let effort = load_from_path(&path).helper_model.and_then(|choice| choice.effort);
             assert_eq!(effort.as_deref(), Some(read), "{written}");
         }
+    }
+
+    /// zo starts with such a file, so the model saved in it is the one it
+    /// starts on, and the next choice is saved into it.
+    #[test]
+    fn a_settings_file_with_a_trailing_comma_is_read_and_saved_into() {
+        let path = path("trailing-comma");
+        fs::write(&path, "{\n  \"model\": \"kept\",\n  \"reasoningEffort\": \"low\",\n  \"unrelated\": [1, 2,],\n}\n").unwrap();
+        let read = load_from_path(&path);
+        assert_eq!((read.model.as_deref(), read.effort), (Some("kept"), Some(Effort::Low)));
+
+        save_lead(&path, "sample/model").expect("the choice is saved");
+        assert_eq!(load_from_path(&path).model.as_deref(), Some("sample/model"));
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["unrelated"], serde_json::json!([1, 2]));
+        let _ = fs::remove_dir_all(path.parent().expect("test parent"));
     }
 
     #[test]
@@ -950,6 +967,10 @@ mod tests {
                 Some("c"),
                 Some(r#"{"theme":"a","x":1,"theme":"c"}"#),
             ),
+            // A comma after the last member stays where it is.
+            (Some("{\n  \"a\": 1,\n}\n"), Some("nord"), Some("{\n  \"a\": 1,\n  \"theme\": \"nord\",\n}\n")),
+            (Some(r#"{"a":1,"theme":"nord",}"#), None, Some(r#"{"a":1,}"#)),
+            (Some(r#"{"theme":"nord",}"#), None, Some("{}")),
         ];
         for (before, slug, after) in cases {
             let written = super::with_top_level_string(*before, super::THEME_KEY, *slug)
@@ -957,7 +978,7 @@ mod tests {
             assert_eq!(written.as_deref(), *after, "{before:?} with {slug:?}");
         }
         // Something other than one JSON object is not edited at all.
-        for damaged in ["not json", "[1]", r#"{"a":1,}"#, r#"{"a":1} trailing"#, "\"theme\""] {
+        for damaged in ["not json", "[1]", r#"{"a":1,"#, r#"{"a":1} trailing"#, "\"theme\""] {
             for slug in [Some("dracula"), None] {
                 let refused = super::with_top_level_string(Some(damaged), super::THEME_KEY, slug);
                 assert_eq!(

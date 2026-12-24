@@ -241,7 +241,7 @@ pub fn choice_from(env: Option<&str>, settings: &Path) -> ModeChoice {
         .or_else(|| {
             std::fs::read_to_string(settings)
                 .ok()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|text| core_types::json::settings_value(&text).ok())
                 .and_then(|value| {
                     value
                         .get(SETTINGS_MODE_KEY)
@@ -771,7 +771,7 @@ impl Limits {
     pub fn load() -> Self {
         let settings = std::fs::read_to_string(crate::default_config_home().join("settings.json"))
             .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+            .and_then(|text| core_types::json::settings_value(&text).ok());
         Self::from_settings(settings.as_ref())
     }
 }

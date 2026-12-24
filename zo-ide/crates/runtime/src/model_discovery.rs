@@ -375,7 +375,7 @@ pub fn ttl_secs_from(path: &Path) -> u64 {
 fn settings_object(path: &Path) -> Map<String, Value> {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|raw| core_types::json::settings_value(&raw).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
 }

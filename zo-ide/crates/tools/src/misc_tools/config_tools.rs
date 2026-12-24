@@ -312,7 +312,7 @@ pub(crate) fn read_json_object(path: &Path) -> Result<serde_json::Map<String, Va
             if contents.trim().is_empty() {
                 return Ok(serde_json::Map::new());
             }
-            serde_json::from_str::<Value>(&contents)
+            core_types::json::settings_value(&contents)
                 .map_err(|error| error.to_string())?
                 .as_object()
                 .cloned()

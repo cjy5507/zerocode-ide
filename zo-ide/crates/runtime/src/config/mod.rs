@@ -1681,7 +1681,7 @@ pub fn write_local_settings_for_a_tool(
     };
     let read_now = match &standing {
         Some((_, contents)) if !contents.trim().is_empty() => {
-            match serde_json::from_str::<serde_json::Value>(contents) {
+            match core_types::json::settings_value(contents) {
                 Ok(serde_json::Value::Object(document)) => document,
                 _ => {
                     return Err(ConfigError::Parse(format!(

@@ -184,6 +184,22 @@ impl JsonValue {
     }
 }
 
+/// `source`, the text of a settings file, for a reader that works on
+/// `serde_json`'s value. What [`JsonValue::parse`] takes besides JSON is taken
+/// here too, so a file zo starts with is one its other readers can read.
+///
+/// # Errors
+///
+/// The text is not JSON, and [`JsonValue::parse`] does not take it either.
+pub fn settings_value(source: &str) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_str(source).or_else(|error| {
+        JsonValue::parse(source)
+            .ok()
+            .and_then(|value| serde_json::from_str(&value.render()).ok())
+            .ok_or(error)
+    })
+}
+
 fn render_string_into(rendered: &mut String, value: &str) {
     rendered.push('"');
     for ch in value.chars() {
@@ -486,6 +502,9 @@ mod tests {
         let source = "{\"list\":[1,2,],\"text\":\"a\n\tb\",\"count\":007,}";
         let value = JsonValue::parse(source).expect("a hand-written file parses");
         assert_eq!(value.render(), r#"{"count":7,"list":[1,2],"text":"a\n\tb"}"#);
+        let read = super::settings_value(source).expect("and so does the other reader");
+        assert_eq!(read, serde_json::json!({"count": 7, "list": [1, 2], "text": "a\n\tb"}));
+        assert!(super::settings_value("{\"list\":[1,2,]").is_err(), "a cut-off file is refused");
     }
 
     #[test]

@@ -463,7 +463,7 @@ fn read_overlay_file(path: &Path) -> io::Result<Option<Overlay>> {
 fn read_settings(path: &Path) -> io::Result<Map<String, Value>> {
     match fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(Map::new()),
-        Ok(text) => serde_json::from_str::<Value>(&text)
+        Ok(text) => core_types::json::settings_value(&text)
             .map_err(|error| invalid_data(path, format_args!("{error}")))?
             .as_object()
             .cloned()

@@ -15,10 +15,10 @@ fn bindings() -> &'static RwLock<BTreeMap<String, BTreeSet<String>>> {
 
 /// The caller holds the common settings lock while pairing this document with a key.
 pub(crate) fn read_settings(path: &std::path::Path) -> Result<Value, crate::ApiError> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take(judgment_provider::MAX_RESPONSE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > judgment_provider::MAX_RESPONSE_BYTES { return Err(crate::ApiError::ConnectionChanged); }
-    let root: Value = serde_json::from_slice(&bytes)?;
+    let mut text = String::new();
+    std::fs::File::open(path)?.take(judgment_provider::MAX_RESPONSE_BYTES as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > judgment_provider::MAX_RESPONSE_BYTES { return Err(crate::ApiError::ConnectionChanged); }
+    let root = core_types::json::settings_value(&text)?;
     if !root.is_object() { return Err(crate::ApiError::ConnectionChanged); }
     Ok(root)
 }
@@ -49,10 +49,10 @@ fn settings_routes() -> BTreeMap<String, BTreeSet<String>> {
     // Writers replace or truncate the whole file, so the unlocked read sees a committed document or fails to parse.
     let _guard = zerocode_core::settings_file_lock::SettingsFileLock::acquire(&path).ok();
     if let Ok(file) = std::fs::File::open(&path) {
-        let mut bytes = Vec::new();
-        if file.take(judgment_provider::MAX_RESPONSE_BYTES as u64 + 1).read_to_end(&mut bytes).is_ok()
-            && bytes.len() <= judgment_provider::MAX_RESPONSE_BYTES {
-            if let Ok(root) = serde_json::from_slice::<Value>(&bytes) { add_rows(&mut routes, root.get("providers").and_then(Value::as_array)); }
+        let mut text = String::new();
+        if file.take(judgment_provider::MAX_RESPONSE_BYTES as u64 + 1).read_to_string(&mut text).is_ok()
+            && text.len() <= judgment_provider::MAX_RESPONSE_BYTES {
+            if let Ok(root) = core_types::json::settings_value(&text) { add_rows(&mut routes, root.get("providers").and_then(Value::as_array)); }
         }
     }
     // An operator-exported catalog is also part of the launch's declared routes.
