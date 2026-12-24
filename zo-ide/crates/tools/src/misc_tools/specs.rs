@@ -147,8 +147,8 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                     "name": { "type": "string" },
                     "agent": { "type": "string" },
                     "effort": { "type": "string" },
-                    "worktree": { "type": "boolean", "description": "False = --shared (leader's checkout); the default only for code-reviewer." },
-                    "model": { "type": "string", "description": "Ledger: exact CLI id. Native: inherit the session model; same provider family." },
+                    "worktree": { "type": "boolean", "description": "False = --shared (leader's checkout); the default for read-only roles and outside a git repository." },
+                    "model": { "type": "string", "description": "Only one the person named; omitted, the person's helper model runs, else one is picked for the task. Ledger: exact CLI id. Native: same provider family." },
                     "allow_cross_provider": { "type": "boolean", "description": "For user-requested read-only delegation only." },
                     "background": { "type": "boolean" },
                     "sees": {
@@ -356,7 +356,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "SpawnMultiAgent",
-            description: "Spawn multiple sub-agents in one flat parallel fan-out and collect their results once all finish. Use this for independent research, review, verification, or implementation slices that should run as a real swarm; use `Workflow` instead when phases depend on earlier results. Size the fan-out to the ask, not the session mode: never spawn a swarm or a multi-perspective verification panel for a simple question, a lookup, or a bounded single-file fix — those take zero agents, or at most one. Each entry's `subagent_type` selects that agent's harness (see Agent). Provider requests flow through an adaptive per-provider rate governor that opens with genuine parallelism when headroom is healthy, stays serial during recent rate-limit pressure, ramps while quota has headroom, and backs off on rate limits; optional `concurrency` can only tighten this. Sub-agents inherit the active parent/session model by default; a per-agent `model` is honored inside the same provider family, and read-only cross-family delegation requires `allow_cross_provider: true` only when the user named that model. Implementation stays in the parent's provider and reserved models require the person's launch/settings pin; model-authored flags cannot authorize exceptions. Never substitute a different model when the user named one. The user-level ZO_AGENT_MODEL override still forces one model for every sub-agent. Task difficulty tunes the inherited model's reasoning budget/effort rather than silently switching to a different model.",
+            description: "Spawn multiple sub-agents in one flat parallel fan-out and collect their results once all finish. Use this for independent research, review, verification, or implementation slices that should run as a real swarm; use `Workflow` instead when phases depend on earlier results. Size the fan-out to the ask, not the session mode: never spawn a swarm or a multi-perspective verification panel for a simple question, a lookup, or a bounded single-file fix — those take zero agents, or at most one. Each entry's `subagent_type` selects that agent's harness (see Agent). Provider requests flow through an adaptive per-provider rate governor that opens with genuine parallelism when headroom is healthy, stays serial during recent rate-limit pressure, ramps while quota has headroom, and backs off on rate limits; optional `concurrency` can only tighten this. Omit a member's `model` unless the user named one: the person's helper model runs, else one is picked for the member's task. A per-agent `model` is honored inside the same provider family, and read-only cross-family delegation requires `allow_cross_provider: true` only when the user named that model. Outside ZeroCode, implementation stays in the parent's provider and reserved models require the person's launch/settings pin; model-authored flags cannot authorize exceptions. Never substitute a different model when the user named one. Outside ZeroCode, the user-level ZO_AGENT_MODEL override forces one model for every sub-agent.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -372,9 +372,9 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                                 "name": { "type": "string" },
                                 "agent": { "type": "string", "description": "Exact ZeroCode catalog id; defaults to zo inside ZeroCode." },
                                 "effort": { "type": "string", "description": "Exact ledger launch effort; never substituted." },
-                                "worktree": { "type": "boolean", "description": "Ledger: true cuts a worktree. False sends --shared for the team leader's checkout. Defaults to false for code-reviewer and true otherwise." },
-                                "model": { "type": "string", "description": "Semantic model alias or explicit provider/model pin. Prefer versionless aliases and never infer a concrete release id from stale knowledge." },
-                                "allow_cross_provider": { "type": "boolean", "description": "Read-only delegation only, when the user named a cross-family model. Implementation exceptions require a launch/settings pin." },
+                                "worktree": { "type": "boolean", "description": "Ledger: true cuts a worktree. False sends --shared for the team leader's checkout. Defaults to false for read-only roles and outside a git repository, true otherwise." },
+                                "model": { "type": "string", "description": "Only one the user named, as a semantic alias or explicit provider/model pin; omitted, the person's helper model runs, else one is picked for the task. Prefer versionless aliases and never infer a concrete release id from stale knowledge." },
+                                "allow_cross_provider": { "type": "boolean", "description": "Outside ZeroCode: read-only delegation only, when the user named a cross-family model. Implementation exceptions require a launch/settings pin." },
                                 "sees": {
                                     "type": "array",
                                     "items": { "type": "string" },

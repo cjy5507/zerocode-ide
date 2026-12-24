@@ -160,57 +160,25 @@ fn spawn_multi_agent_description_sizes_fanout_to_the_ask() {
 }
 
 #[test]
-fn agent_descriptions_match_parent_model_inheritance_policy() {
+fn agent_descriptions_say_an_omitted_model_is_picked_for_the_task() {
+    // A helper whose model nobody named is routed by its task unless routing
+    // is off, so no text may say that it inherits the session's: a caller that
+    // reads so names a model of its own to avoid it.
     let specs = mvp_tool_specs();
-    // `Agent` is on the wire (t-2903) and states the policy where a caller
-    // reads it — on the `model` property, in one line: inherit by default,
-    // same provider family for an explicit value. `SpawnMultiAgent` is
-    // deferred and keeps the full text, including that difficulty tunes the
-    // reasoning budget rather than routing to another model.
-    let agent = specs
-        .iter()
-        .find(|spec| spec.name == "Agent")
-        .expect("Agent spec should be present");
-    let model_doc = agent.input_schema["properties"]["model"]["description"]
-        .as_str()
-        .expect("Agent.model carries its policy");
-    assert!(
-        model_doc.contains("inherit the session model"),
-        "Agent.model must describe session model inheritance"
-    );
-    assert!(
-        model_doc.contains("same provider family"),
-        "Agent.model must describe same-provider-family explicit model limits"
-    );
-    for tool_name in ["SpawnMultiAgent"] {
-        let spec = specs
-            .iter()
-            .find(|spec| spec.name == tool_name)
-            .expect("tool spec should be present");
-        let description = spec.description;
-        assert!(
-            description.contains("inherit the active parent/session model"),
-            "{tool_name} must describe parent/session model inheritance"
-        );
-        assert!(
-            description.contains("same provider family"),
-            "{tool_name} must describe same-provider-family explicit model limits"
-        );
-        assert!(
-            description.contains("reasoning") && description.contains("budget"),
-            "{tool_name} must describe difficulty as effort/budget tuning, not model routing"
-        );
-        for stale in [
-            "quick OpenAI/GPT work uses Spark",
-            "quick work to a cheap model",
-            "hard work to a strong one",
-            "auto-route by difficulty",
-        ] {
-            assert!(
-                !description.contains(stale),
-                "{tool_name} description must not advertise stale model auto-routing phrase: {stale}"
-            );
-        }
+    let spec = |name: &str| specs.iter().find(|spec| spec.name == name).expect("a spec");
+    let batch = spec("SpawnMultiAgent");
+    let [agent, member, phase] = [
+        &spec("Agent").input_schema["properties"],
+        &batch.input_schema["properties"]["agents"]["items"]["properties"],
+        &spec("Workflow").input_schema["properties"]["phases"]["items"]["properties"],
+    ]
+    .map(|properties| properties["model"]["description"].as_str().expect("a description"));
+    for text in [agent, batch.description, member, phase] {
+        assert!(text.contains("picked for the"), "says what an omitted model does: {text}");
+        assert!(!text.contains("inherit"), "says a helper inherits a model: {text}");
+    }
+    for text in [agent, batch.description] {
+        assert!(text.contains("same provider family"), "says how far a named one reaches: {text}");
     }
 }
 

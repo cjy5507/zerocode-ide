@@ -65,13 +65,13 @@ touched by the person. These are the rest of the rules list that starts in
   category: `cyber`, `bio`, `frontier_llm`, `reasoning_extraction`, …) —
   Claude Code says "<Model>'s safeguards flagged this message". Fable 5.x
   and Opus 5/5.5 carry these classifiers; Opus 4.8 does not. A summoned
-  Claude worker launched with no model at all — no `--model`, and no row of
-  the summon profiles to fill one — is launched so its own CLI
+  Claude worker launched with no model at all — no `--model`, and no row,
+  the person's or the list's, to fill one — is launched so its own CLI
   continues the declined turn on the model the provider routes the category
   to (`cyber` → Opus 4.8) instead of pausing — the flag rides that worker's
   launch only; the person's settings, their panes and yours are untouched.
   A worker summoned with `--model` is pinned, and so is one launched on its
-  profile row's model when you left the dial to Jev: its CLI is launched with
+  difficulty row's model when you left the dial to Jev: its CLI is launched with
   that switch OFF (zo: `--classifier-fallback off`), whatever the person's
   file says, because the model it launched on is binding and the CLI's own route
   is neither that model nor a rung you declared; where its task goes is

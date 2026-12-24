@@ -82,8 +82,9 @@ five minutes, or without `wait`, the silence is ordinary `went_quiet` news.
 under a declared order.** The ladder is one table, walked in order: ① an
 UNPINNED worker's own CLI continues the declined turn on the category's
 route — no wait, nothing typed, and a `model_deviated` row says so (a
-worker you pinned with `--model` never takes this rung: its CLI is told
-not to switch, and a declaration does not turn that switch back on); ② for
+worker launched on a model, yours or its row's, never takes this rung: its
+CLI is told not to switch, and a declaration does not turn that switch back
+on); ② for
 a routed category (`cyber`, `bio`, `frontier_llm`) that still stopped, the
 handover you declared with `handover-policy --on-classifier-decline
 <agent[:model[:effort]]> [--wip-commit]` (a part you leave out is the
