@@ -265,7 +265,28 @@
             </button>
             <p class="sr-only" id="live-stream-status" role="status" aria-live="polite"></p>
             <div class="bots-empty" id="transcript-empty" hidden>
-              <span data-i18n="bots.emptyTranscript">아직 대화가 없습니다. 첫 메시지를 보내 보세요.</span>
+              <strong id="room-start-title"></strong>
+              <p id="room-start-how" data-i18n="bots.startHow">
+                진행자가 혼자 답할지, 모두에게 물을지, 일을 나눌지 정합니다. 직접 골라도 됩니다.
+              </p>
+              <div class="bots-start" id="room-start-list" role="group" aria-labelledby="room-start-title">
+                <button type="button" class="bots-start-row" data-start="everyone">
+                  <strong data-i18n="bots.startEveryone">모두에게 묻기</strong>
+                  <span data-i18n="bots.startEveryoneNote">봇마다 한 번씩 답합니다</span>
+                </button>
+                <button type="button" class="bots-start-row" data-start="discuss">
+                  <strong data-i18n="bots.startDiscussion">주제 토론</strong>
+                  <span data-i18n="bots.startDiscussNote">함께 결론을 내고, IDE에 초안으로 보낼 수 있습니다</span>
+                </button>
+                <button type="button" class="bots-start-row" data-start="split">
+                  <strong data-i18n="bots.startSplit">일 나눠 맡기기</strong>
+                  <span data-i18n="bots.startSplitNote">진행자에게 나눠 달라고 부탁합니다</span>
+                </button>
+                <button type="button" class="bots-start-row" data-start="one">
+                  <strong data-i18n="bots.startOne">한 봇과 이야기</strong>
+                  <span data-i18n="bots.startOneNote">@로 부른 봇만 답합니다</span>
+                </button>
+              </div>
             </div>
             <section class="bots-onboard" id="bots-onboard" aria-labelledby="bots-onboard-title" hidden>
               <h2 id="bots-onboard-title" data-i18n="bots.onboardTitle">첫 봇을 만들어 보세요</h2>

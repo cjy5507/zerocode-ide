@@ -127,6 +127,8 @@ body {
 .bots-row-delete:focus-visible,
 .bots-channel-btn:focus-visible,
 .bots-ask-one:focus-visible,
+.bots-start-row:focus-visible,
+.bots-approval-card:focus-visible,
 .bots-room-chip:focus-visible,
 .bots-folder-display:focus-visible,
 .bots-md-table-wrap:focus-visible,
@@ -339,8 +341,10 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* Its words stand on the card's own edge; the ground behind them shows only under the pointer. */
 .bots-card-edit {
   justify-self: start;
+  margin-inline-start: calc(-1 * var(--space-3));
 }
 
 .bots-insp-tabs {
@@ -776,31 +780,59 @@ body {
 }
 
 .bots-channel-btn {
-  justify-content: space-between;
-  gap: var(--space-1);
-  min-block-size: var(--control-height-md);
-  padding: var(--space-1) var(--space-2);
-  font: var(--type-label-13-mono);
+  gap: var(--space-3);
+  padding: var(--space-2);
 }
 
 .bots-channel-copy {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--rule-width);
   min-width: 0;
   flex: 1;
 }
 
-.bots-channel-summary {
-  font: var(--type-label-12);
-  color: var(--ink-mist);
+.bots-channel-top {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
 }
 
-.bots-channel-name,
-.bots-channel-summary {
+.bots-channel-name {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
+  font: var(--type-label-13-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.bots-channel-time {
+  flex: none;
+  color: var(--ink-label);
+  font: var(--type-label-12);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The time stands at the row's top right, so its presses stand under it, clear of the last line. They are always
+ * there: a delete that showed only under the pointer was not found. */
+.bots-channels-list .bots-rail-row {
+  position: relative;
+}
+
+.bots-row-acts {
+  position: absolute;
+  inset-block-end: var(--space-1);
+  inset-inline-end: var(--space-1);
+  display: flex;
+}
+
+.bots-channels-list .bots-item-sub {
+  margin-inline-end: 26px;
+}
+
+.bots-channels-list .bots-rail-row:has(.bots-row-delete) .bots-item-sub {
+  margin-inline-end: 52px;
 }
 
 /* A name the person gave is words, not an id: the interface font has the glyphs the id's mono face lacks. */
@@ -808,24 +840,10 @@ body {
   font-family: var(--font-ui);
 }
 
-.bots-unread {
-  flex: none;
-  min-width: 18px;
-  height: 18px;
-  margin-left: var(--space-2);
-  padding: 0 var(--space-1);
-  border-radius: 9px;
-  background: var(--signal-you-solid);
-  color: var(--ink-on-solid);
-  font: var(--type-label-12);
-  line-height: 18px;
-  text-align: center;
-}
-
+/* A room's bots, a few faces wide in its bar. In the list they are the room's own mark, as a chat list draws a group,
+ * and what is unread sits on it. */
 .bots-room-faces {
   display: inline-flex;
-  max-width: 50%;
-  overflow: hidden;
 }
 
 .bots-room-faces .bot-avatar {
@@ -835,6 +853,47 @@ body {
 
 .bots-room-faces .bot-avatar + .bot-avatar {
   margin-inline-start: calc(-1 * var(--space-2));
+}
+
+.bots-channel-btn .bots-room-faces {
+  position: relative;
+  flex: none;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  place-items: center;
+  place-content: center;
+  inline-size: 34px;
+  block-size: 34px;
+}
+
+.bots-channel-btn .bots-room-faces .bot-avatar {
+  width: 17px;
+  height: 17px;
+  margin: 0;
+}
+
+.bots-channel-btn .bots-room-faces:not(:has(.bot-avatar + .bot-avatar)) {
+  grid-template-columns: 1fr;
+}
+
+.bots-channel-btn .bots-room-faces:not(:has(.bot-avatar + .bot-avatar)) .bot-avatar {
+  width: 28px;
+  height: 28px;
+}
+
+.bots-unread {
+  position: absolute;
+  inset-block-start: calc(-1 * var(--space-1));
+  inset-inline-end: calc(-1 * var(--space-1));
+  min-width: 18px;
+  height: 18px;
+  padding: 0 var(--space-1);
+  border-radius: 9px;
+  background: var(--signal-you-solid);
+  color: var(--ink-on-solid);
+  font: var(--type-label-12);
+  line-height: 18px;
+  text-align: center;
 }
 
 .bots-room-faces .bot-avatar[data-mood] .bot-eye {
@@ -1063,6 +1122,10 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.bots-elsewhere-line > .bots-request-until {
+  margin-inline-end: var(--space-2);
 }
 
 .bots-request-until {
@@ -1946,14 +2009,63 @@ h3.bots-md-h {
 .bots-empty {
   position: absolute;
   inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: grid;
+  align-content: safe center;
+  justify-items: center;
+  gap: var(--space-2);
+  overflow-y: auto;
+  padding: var(--space-4);
   color: var(--ink-mist);
-  pointer-events: none;
+  text-align: center;
 }
 
-.bots-empty[hidden] {
+.bots-empty > strong {
+  color: var(--ink-chalk);
+  font: var(--type-heading-16);
+}
+
+.bots-empty > p {
+  max-inline-size: 420px;
+  margin: 0;
+  font: var(--type-copy-13);
+  text-wrap: balance;
+}
+
+.bots-start {
+  display: grid;
+  inline-size: min(420px, 100%);
+  margin-block-start: var(--space-2);
+  border-block-start: var(--rule-width) solid var(--edge-rule);
+}
+
+.bots-start-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-2);
+  border: 0;
+  border-block-end: var(--rule-width) solid var(--edge-rule);
+  background: transparent;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  text-align: start;
+  cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-start-row:hover {
+  background: var(--row-hover);
+}
+
+.bots-start-row > strong {
+  flex: none;
+  inline-size: 96px;
+  color: var(--ink-chalk);
+  font: var(--type-label-13);
+  font-weight: 500;
+}
+
+:is(.bots-empty, .bots-empty > p, .bots-start, .bots-start-row)[hidden] {
   display: none;
 }
 
@@ -2202,7 +2314,7 @@ h3.bots-md-h {
   justify-content: space-between;
   gap: 0 var(--space-3);
   min-block-size: 1lh;
-  margin-block-end: var(--space-3);
+  margin-block-end: var(--space-2);
   margin-inline: max(var(--space-4), calc((100% - var(--reading-column-wide-4)) / 2));
   padding-inline: var(--space-3);
   font: var(--type-copy-13);
@@ -2283,9 +2395,13 @@ h3.bots-md-h {
 }
 
 .bots-inspector-actions {
+  position: sticky;
+  inset-block-end: calc(-1 * var(--space-4));
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  padding-block: var(--space-3);
+  background: var(--surface-deck);
 }
 
 .bots-field-hint {
@@ -2705,6 +2821,10 @@ h3.bots-md-h {
     opacity var(--motion-fast) var(--ease-standard);
 }
 
+.bot-avatar[hidden] {
+  display: none;
+}
+
 .bot-avatar.is-lg {
   width: 48px;
   height: 48px;
@@ -2820,22 +2940,24 @@ h3.bots-md-h {
 
 /* A room's header under the stage's: its topic in one line, the bots that talk in it as chips — the first is the chair,
  * who opens the round and closes it — and the room's settings. */
-/* One bar over the talk, always as high, so nothing under it moves when a turn starts or ends. */
+/* One bar over the talk, always as high, so nothing under it moves when a turn starts or ends. Its buttons go to a second
+ * line where they would leave the room's name too little, whatever the language. */
 .bots-room-bar {
   position: relative;
   z-index: 20;
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1);
   min-block-size: 56px;
-  padding: var(--space-2) var(--space-4);
+  padding: var(--space-1) var(--space-4);
   background: var(--surface-deck);
   border-bottom: 1px solid var(--edge-rule);
 }
 
 .bots-room-title {
-  flex: 1;
+  flex: 1 1 11rem;
   min-inline-size: 0;
   margin-inline-end: var(--space-2);
 }
@@ -4179,6 +4301,7 @@ h3.bots-md-h {
   .bots-room-clear-btn,
   .bots-channel-btn,
   .bots-ask-one,
+  .bots-start-row,
   .bots-room-chip,
   .bots-room-fork-badge,
   .bots-delegation-badge,
@@ -4291,17 +4414,19 @@ h3.bots-md-h {
   }
 }
 
-/* The name takes its own line once the buttons beside it would leave it none. */
+/* The faces give their place to the name; the button still says how many bots there are. */
+@container (max-width: 38rem) {
+  #btn-room-members .bots-room-faces {
+    display: none;
+  }
+}
+
 @container (max-width: 32rem) {
   .bots-room-bar {
-    flex-wrap: wrap;
     padding: var(--space-1) var(--space-2);
   }
   .bots-room-title {
     flex-basis: 60%;
-  }
-  #btn-room-members .bots-room-faces {
-    display: none;
   }
 }
 

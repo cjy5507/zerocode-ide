@@ -61,6 +61,7 @@
     roomModes: [],
     roundActions: new Set(),
     unread: new Map(),
+    lastLines: new Map(),
     maxRoomMembers: null,
     approvalLimitMs: null,
     activeBotId: null,
@@ -448,6 +449,9 @@
     spacer: document.getElementById("transcript-spacer"),
     itemsHost: document.getElementById("transcript-items"),
     empty: document.getElementById("transcript-empty"),
+    roomStartTitle: document.getElementById("room-start-title"),
+    roomStartHow: document.getElementById("room-start-how"),
+    roomStartList: document.getElementById("room-start-list"),
     liveStreamBanner: document.getElementById("live-stream-banner"),
     liveStreamStatus: document.getElementById("live-stream-status"),
     failedTurnStrip: document.getElementById("failed-turn-strip"),
@@ -655,7 +659,32 @@
     dom.onboard.hidden = !noBots;
     dom.viewport.inert = noBots;
     dom.empty.hidden = noBots || transcriptStatus !== "ready" || state.messages.length > 0;
+    renderRoomStart();
     renderMoreRound();
+  }
+
+  /* What a room of several bots can do, as presses that only set the message box: nothing is sent, nothing is spent. */
+  function renderRoomStart() {
+    if (dom.empty.hidden) return;
+    const several = roomMembers().length >= 2;
+    dom.roomStartHow.hidden = !several || !hasChair();
+    dom.roomStartList.hidden = !several;
+    dom.roomStartList.querySelector('[data-start="split"]').hidden = !["auto", "delegate"].includes(roomDefault());
+    dom.roomStartTitle.textContent = several ? t("bots.startTitle", "그냥 적어 보내도 됩니다")
+      : t("bots.startTitleOne", "{{name}}에게 첫 말을 건네 보세요", { name: recipientName(composerTarget([])) });
+  }
+
+  function startWith(way) {
+    if (way === "one") return openAskOne();
+    pickAsk(way === "split" ? "room" : way);
+    if (way !== "split" || dom.composerInput.value.trim()) return;
+    dom.composerInput.value = `${t("bots.startSplitDraft", "나눠서 맡아 줘:")} `;
+    syncComposerTarget();
+  }
+
+  /* A room whose way has a chair: one bot gets what the person sends, and closes a discussion. */
+  function hasChair(channelId = state.activeChannelId) {
+    return state.roomModes.find((option) => option.id === roomDefault(channelId))?.uses_chair !== false;
   }
 
   function resetMessages(list) {
@@ -684,8 +713,28 @@
     if (state.approvals.length) renderApprovals();
   }
 
+  /* The last thing said in each room, for its row in the list: somebody's words, not the window's own notes. */
+  const NOT_SAID = new Set(["system_handoff", "turn_stopped", "discussion_skip", "room_result", "ide_work"]);
+  const isSaid = (msg) => Boolean(msg?.text) && !msg._optimistic && !NOT_SAID.has(msg.kind);
+  function keepLastLine(msg) {
+    if (!isSaid(msg) || state.lastLines.get(msg.channel_id)?.seq > msg.seq) return;
+    state.lastLines.set(msg.channel_id, msg);
+    paintRoomLine(msg.channel_id);
+  }
+
+  /* A saved line as plain words: a card's own words without its labels, and no marks of its markdown. */
+  function lineWords(msg) {
+    const text = msg.kind === "turn_failed" ? turnFailedNote(msg.text)
+      : msg.kind === "delegation_plan" ? t("bots.delegationTitle", "업무 분담")
+        : msg.kind === "discussion_conclusion" ? parseCardSections(msg.text, { conclusion: "", dissent: "", next: "" }).conclusion
+          : msg.kind === "delegation_result" ? parseCardSections(msg.text, { result: "", who: "", remaining: "", next: "" }).result
+            : msg.text;
+    return text.slice(0, 300).replace(/\*\*|`|^\s*(?:#{1,6}|[-*>])\s+/gm, "").replace(/\s+/g, " ").trim();
+  }
+
   function appendMessageIfNew(msg) {
     if (!msg) return false;
+    keepLastLine(msg);
     if (typeof msg.seq === "number") {
       if (state.seenSeqs.has(msg.seq)) return false;
       state.seenSeqs.add(msg.seq);
@@ -862,7 +911,8 @@
     if (!timeFormats.has(key)) {
       timeFormats.set(key, new Intl.DateTimeFormat(lang, kind === "clock"
         ? { hour: "numeric", minute: "2-digit" }
-        : { year: "numeric", month: "long", day: "numeric", weekday: "long" }));
+        : kind === "date" ? { month: "numeric", day: "numeric" }
+          : { year: "numeric", month: "long", day: "numeric", weekday: "long" }));
     }
     return timeFormats.get(key).format(ms);
   }
@@ -2982,9 +3032,9 @@
       askBtn.className = "bots-row-edit";
       askBtn.dataset.botAsk = bot.id;
       askBtn.textContent = "@";
-      askBtn.title = t("bots.askOnlyAria", "{{name}}에게만 말하기", { name: bot.name });
+      askBtn.title = t("bots.askOnlyAria", "@ {{name}}에게만 말하기", { name: bot.name });
       askBtn.setAttribute("aria-label", askBtn.title);
-      askBtn.addEventListener("click", () => askOnly(bot));
+      askBtn.addEventListener("click", () => askOnly(state.registry.bots.find((one) => one.id === bot.id)));
 
       li.append(btn, askBtn);
       frag.appendChild(li);
@@ -3008,6 +3058,7 @@
       row.querySelector(".bot-avatar").title = [bot.name, bot.binding?.yolo && t("bots.yoloBadge", "YOLO"), said].filter(Boolean).join(" · ");
     }
     paintCardState();
+    state.channels.forEach(paintRoomLine);
   }
 
   function standingWords({ words, channelId }) {
@@ -3092,13 +3143,11 @@
     syncComposerTarget(true);
   }
 
+  /* Takes a bot's mentions out of the draft, each with the Korean particle on its name. */
   function dropMention(bot) {
-    const aliases = [...new Set([mentionAlias(bot), bot.name.trim(), bot.id].filter(Boolean))]
-      .sort((a, b) => [...b].length - [...a].length);
     let next = dom.composerInput.value;
-    for (const alias of aliases) {
-      const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      next = next.replace(new RegExp(`(?<![\\p{Alphabetic}\\p{N}_])@${escaped}(?![\\p{Alphabetic}\\p{N}_-]) *`, "giu"), "");
+    for (const { start, end } of mentionsIn(next).filter((mention) => mention.bot === bot).reverse()) {
+      next = next.slice(0, start) + next.slice(end).replace(/^\p{Script=Hangul}* */u, "");
     }
     dom.composerInput.value = next;
   }
@@ -3143,8 +3192,12 @@
     syncComposerTarget();
   }
 
-  // Match parse_mentioned_bot_ids: longest alias first, ID before a name of equal length.
   function mentionedBots(text) {
+    return [...new Set(mentionsIn(text).map(({ bot }) => bot))];
+  }
+
+  // Match parse_mentioned_bot_ids: longest alias first, ID before a name of equal length.
+  function mentionsIn(text) {
     const ats = [...text.matchAll(/(?<![\p{Alphabetic}\p{N}_])@/gu)];
     if (!ats.length) return [];
     const bots = state.registry.bots;
@@ -3157,20 +3210,21 @@
         prefix: new RegExp(`^${alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, flags),
         asciiEnd: /[\x00-\x7f]$/.test(alias),
       }));
-    const found = new Set();
-    for (const at of ats) {
-      const suffix = text.slice(at.index + 1);
-      const match = aliases.find(({ prefix, asciiEnd }) => {
+    const found = [];
+    for (const { index: start } of ats) {
+      const suffix = text.slice(start + 1);
+      for (const { bot, prefix, asciiEnd } of aliases) {
         const hit = prefix.exec(suffix);
-        if (!hit) return false;
+        if (!hit) continue;
         const rest = suffix.slice(hit[0].length);
         // The runtime accepts Korean particles attached to a non-ASCII name.
-        return asciiEnd ? !/^[A-Za-z0-9_-]/.test(rest)
-          : !/^[\p{L}\p{M}\p{N}]/u.test(rest) || /^\p{Script=Hangul}/u.test(rest);
-      });
-      if (match) found.add(match.bot);
+        if (asciiEnd ? /^[A-Za-z0-9_-]/.test(rest)
+          : /^[\p{L}\p{M}\p{N}]/u.test(rest) && !/^\p{Script=Hangul}/u.test(rest)) continue;
+        found.push({ bot, start, end: start + 1 + hit[0].length });
+        break;
+      }
     }
-    return [...found];
+    return found;
   }
 
   function mentionRange() {
@@ -3390,7 +3444,9 @@
     const asked = ask === "everyone" || ask === "discuss";
     const send = dom.btnSend.dataset.mode;
     let words = "";
-    if (send === "queue") {
+    if (send === "queue" && isQueueHeld(target)) {
+      words = t("bots.queueHeld", "{{name}}의 대기 줄이 멈춰 있습니다 · 「다시 보내기」를 눌러야 나갑니다", { name });
+    } else if (send === "queue") {
       words = t("bots.queueAfter", "{{name}}의 답이 끝난 뒤 차례로 보냅니다 · 사용량에 포함됩니다", { name });
     } else if (tags.length > 1) {
       words = t("bots.firstRecipient", "@{{name}}에게 먼저 전송 · 다음 후보: {{peers}}", {
@@ -3581,13 +3637,53 @@
     if (split?.phase === "live" && split.members.some((member) => member.state === "working" || member.state === "waiting")) {
       return ["busy", t("bots.roomShares", "업무 분담 {{total}}건 중 {{done}}건 끝", { total: split.total, done: split.done })];
     }
+    const running = runningWords(channelId);
+    if (running) return ["busy", running];
+    const work = workFacts.get(workKey(newestWork()));
+    return work ? [work.active ? "busy" : "rest", workSentence(work)] : ["rest", channelTopic(channelId) ? "" : roomAnswerer()];
+  }
+
+  /* Who a message to this room asks when it names nobody: the chair, or the only bot. */
+  function roomAnswerer() {
+    const members = roomMembers();
+    if (members.length === 1) return recipientName(members[0]);
+    return members.length && hasChair() ? `${t("bots.roomChair", "진행자")} ${recipientName(members[0])}` : "";
+  }
+
+  function runningWords(channelId) {
     const busy = activeTurnBotsInChannel(channelId)
       .filter((bot) => botStanding(bot).kind === "busy" && !state.cancelledStreams.has(streamKey(channelId, bot.id)));
-    if (busy.length > 1) return ["busy", t("bots.roomReplying", "{{count}}명이 답하는 중", { count: busy.length })];
-    if (busy.length) return ["busy", botDoing(recipientName(busy[0]), botStanding(busy[0]).words)];
-    if (state.backgroundActiveByChannel.get(channelId)) return ["busy", t("bots.roomNextTurn", "다음 차례를 준비하는 중")];
-    const work = workFacts.get(workKey(newestWork()));
-    return work ? [work.active ? "busy" : "rest", workSentence(work)] : ["rest", ""];
+    if (busy.length > 1) return t("bots.roomReplying", "{{count}}명이 답하는 중", { count: busy.length });
+    if (busy.length) return botDoing(recipientName(busy[0]), botStanding(busy[0]).words);
+    return state.backgroundActiveByChannel.get(channelId) ? t("bots.roomNextTurn", "다음 차례를 준비하는 중") : "";
+  }
+
+  /* A room's line in the list: what waits for the person or runs there, else the last thing said. The open room says
+   * the first two in its own bar. */
+  function roomLine(channelId) {
+    if (channelId !== state.activeChannelId) {
+      const cards = waitingCards(channelId);
+      if (cards.length) return ["you", waitingWords(cards)];
+      const running = runningWords(channelId);
+      if (running) return ["busy", running];
+    }
+    const last = state.lastLines.get(channelId);
+    return ["rest", last ? `${last.kind === "human" ? t("bots.youLabel", "나") : botName(last.sender_id)}: ${lineWords(last)}`
+      : t("bots.emptyTranscript", "아직 대화가 없습니다")];
+  }
+
+  /* Painted in place, as a bot's row is: drawn again under the pointer, the row would lose the press. */
+  function paintRoomLine(channelId) {
+    const row = dom.channelsList.querySelector(`.bots-channel-btn[data-channel-id="${CSS.escape(channelId)}"]`);
+    if (!row) return;
+    const [standing, words] = roomLine(channelId);
+    if (row.dataset.standing !== standing) row.dataset.standing = standing;
+    const line = row.querySelector(".bots-item-sub");
+    if (line.textContent !== words) line.title = line.textContent = words;
+    const at = state.lastLines.get(channelId)?.created_at_ms;
+    const clock = at ? formatTime(sameDay(at, Date.now()) ? "clock" : "date", at) : "";
+    const time = row.querySelector(".bots-channel-time");
+    if (time.textContent !== clock) time.textContent = clock;
   }
 
   function workSentence(work) {
@@ -3901,10 +3997,11 @@
     dom.roomTopic.textContent = channelTopic(state.activeChannelId);
     dom.roomTopic.title = dom.roomTopic.textContent;
     dom.btnRoomMembers.replaceChildren(roomFaces(members), t("bots.membersCount", "봇 {{count}}명", { count: members.length }));
-    const chaired = members.length > 1 && state.roomModes.find((option) => option.id === mode)?.uses_chair !== false;
+    const chaired = members.length > 1 && hasChair();
     const rows = document.createDocumentFragment();
     members.forEach((bot, index) => {
       const row = document.createElement("li");
+      row.dataset.botId = bot.id;
       const name = document.createElement("span");
       name.textContent = recipientName(bot);
       row.append(roomAvatar(bot, roomMemberMood(bot)), name);
@@ -3959,7 +4056,7 @@
     try {
       await saveRoom(state.activeChannelId, { member_bot_ids: [botId, ...ids.filter((id) => id !== botId)] }, ev);
       // The pressed button went with the old order.
-      if (!dom.roomRoster.contains(document.activeElement)) dom.btnRoomMembers.focus();
+      if (document.activeElement === document.body) dom.btnRoomMembers.focus();
     } catch (err) {
       dom.compileInfo.textContent = plainError(err);
     }
@@ -4299,6 +4396,7 @@
     forgetChannelActivity(channelId);
     clearMemoryKeysForChannel(channelId);
     state.undoRewindChannels.delete(channelId);
+    state.lastLines.delete(channelId);
     if (channelId === state.activeChannelId) {
       dom.compileInfo.textContent = "";
       if (!document.hidden) {
@@ -4495,6 +4593,7 @@
     state.channels = state.channels.filter((ch) => ch !== channelId);
     state.channelNames.delete(channelId);
     state.rooms.delete(channelId);
+    state.lastLines.delete(channelId);
     state.undoRewindChannels.delete(channelId);
     state.roundActions.delete(channelId);
     state.sendingTurns.delete(channelId);
@@ -4549,36 +4648,29 @@
       name.className = "bots-channel-name";
       name.textContent = `#${label}`;
       if (state.channelNames.has(ch) && state.channelNames.get(ch) !== ch) name.classList.add("is-named");
-      const members = roomMembers(ch);
+      const time = document.createElement("span");
+      time.className = "bots-channel-time";
+      const top = document.createElement("span");
+      top.className = "bots-channel-top";
+      top.append(name, time);
+      const line = document.createElement("span");
+      line.className = "bots-item-sub";
+      line.id = `room-line-${ch}`;
       const copy = document.createElement("span");
       copy.className = "bots-channel-copy";
-      copy.appendChild(name);
-      const description = channelTopic(ch) || members.map(recipientName).join(", ");
-      if (description) {
-        const summary = document.createElement("span");
-        summary.className = "bots-channel-summary";
-        summary.setAttribute("aria-hidden", "true");
-        summary.textContent = description;
-        copy.appendChild(summary);
-        btn.title = description;
-      }
-      btn.appendChild(copy);
-      if (members.length) {
-        const faces = document.createElement("span");
-        faces.className = "bots-room-faces";
-        faces.setAttribute("aria-hidden", "true");
-        faces.append(...members.map((bot) => roomAvatar(bot, "idle")));
-        btn.appendChild(faces);
-      }
+      copy.append(top, line);
+      const faces = roomFaces(roomMembers(ch));
+      btn.append(faces, copy);
+      btn.setAttribute("aria-describedby", line.id);
       const unread = ch === state.activeChannelId ? 0 : state.unread.get(ch)?.size ?? 0;
       if (unread) {
         const badge = document.createElement("span");
         badge.className = "bots-unread";
-        badge.setAttribute("aria-hidden", "true");
         badge.textContent = unread > 99 ? "99+" : String(unread);
-        btn.appendChild(badge);
-        btn.setAttribute("aria-label", `${name.textContent}, ${t("bots.unreadCount", "읽지 않은 메시지 {{count}}개", { count: unread })}`);
+        faces.appendChild(badge);
       }
+      btn.setAttribute("aria-label", unread
+        ? `${name.textContent}, ${t("bots.unreadCount", "읽지 않은 메시지 {{count}}개", { count: unread })}` : name.textContent);
       btn.addEventListener("click", () => void switchChannel(ch));
 
       const editBtn = document.createElement("button");
@@ -4593,7 +4685,10 @@
         openRoomModal(ch, ev.currentTarget);
       });
 
-      li.append(btn, editBtn);
+      const acts = document.createElement("div");
+      acts.className = "bots-row-acts";
+      acts.appendChild(editBtn);
+      li.append(btn, acts);
       if (ch !== "ch-main") {
         const delBtn = document.createElement("button");
         delBtn.type = "button";
@@ -4607,11 +4702,12 @@
           ev.stopPropagation();
           openRoomModal(ch, ev.currentTarget, { startDelete: true });
         });
-        li.appendChild(delBtn);
+        acts.appendChild(delBtn);
       }
       frag.appendChild(li);
     }
     replaceKeepingFocus(dom.channelsList, frag);
+    state.channels.forEach(paintRoomLine);
   }
 
   // Returning to the same room starts a new visit even before its first page arrives.
@@ -4662,6 +4758,9 @@
       setTranscriptStatus("ready");
       // A live answer may have arrived after the store read its snapshot.
       resetMessages([...page.messages, ...state.messages.filter((msg) => !before.has(msg))]);
+      state.lastLines.delete(channelId);
+      keepLastLine(state.messages.findLast(isSaid));
+      paintRoomLine(channelId);
     } catch {
       if (!current() || read !== transcriptRead) return;
       setTranscriptStatus("failed");
@@ -4767,6 +4866,12 @@
     dom.cardError.hidden = !err;
   }
 
+  /* An answer can come after the person has opened another bot's card. */
+  function switchFailed(bot, err) {
+    if (state.activeBotId === bot.id) showCardError(err);
+    else dom.compileInfo.textContent = `${recipientName(bot)} · ${plainError(err)}`;
+  }
+
   /* One card for each request a bot waits on. A card stays where it is while it is pending, so what the person has
    * chosen or typed into a question survives the redraws a streaming turn causes. */
   function renderApprovals() {
@@ -4860,7 +4965,10 @@
       const go = document.createElement("button");
       go.dataset.goRoom = room;
       go.textContent = t("bots.goToRoom", "방으로 가기");
-      go.addEventListener("click", () => void switchChannel(room));
+      go.addEventListener("click", async () => {
+        await switchChannel(room);
+        focusRequest(ids[0]);
+      });
       for (const button of [answer, go]) {
         button.type = "button";
         button.className = "bots-btn bots-btn-ghost";
@@ -4872,8 +4980,12 @@
     replaceKeepingFocus(dom.requestsElsewhere, frag);
   }
 
+  /* The card itself, not its first button: the key that brought the person here, still held, would press Allow. */
   function focusRequest(id) {
-    dom.approvalsStrip.querySelector(`[data-approval-id="${CSS.escape(id)}"] :is(button, input)`)?.focus();
+    const card = dom.approvalsStrip.querySelector(`[data-approval-id="${CSS.escape(id)}"]`);
+    if (!card) return;
+    card.tabIndex = -1;
+    card.focus();
   }
 
   /* Until when the turn waits for the person: a clock time, so nothing on a card has to tick. */
@@ -4921,10 +5033,9 @@
     const text = document.createElement("span");
     const toolLabel = typeof appr.tool === "string" ? appr.tool.trim() : "";
     const summaryLabel = typeof appr.summary === "string" ? appr.summary : "";
-    text.append(title, ` ${toolLabel ? `${toolLabel}: ` : ""}${summaryLabel}`);
+    text.append(title, ` ${toolLabel ? `${toolLabel}: ` : ""}${summaryLabel} `, requestUntil(appr));
     const actions = document.createElement("div");
     actions.className = "bots-approval-actions";
-    actions.appendChild(requestUntil(appr));
 
     for (const [decision, label, cls] of [
       ["allow", t("bots.allow", "허용"), "bots-btn bots-btn-primary"],
@@ -5323,16 +5434,16 @@
     return plan?.channel_id === channelId && state.stoppedPlans.get(channelId) !== plan.seq ? plan : null;
   }
 
-  /* The turn the Stop button ends: the active bot's when it runs in this room, else another bot's turn running here.
+  /* The turn the Stop button ends: the one just asked for, else the active bot's, else another running in this room.
    * A delta names the room its turn runs in; a bot already busy when the window opened is taken to run in this one,
    * and the backend says whether anything was running there. */
   function stoppableTurn(channelId = state.activeChannelId) {
-    const active = activeBot();
+    const pendingSend = state.sendingTurns.get(channelId);
     const running = activeTurnBotsInChannel(channelId).filter((bot) => state.stoppingBots.has(bot.id)
       || !state.cancelledStreams.has(streamKey(channelId, bot.id)));
-    const bot = (active && running.find((candidate) => candidate.id === active.id)) || running[0];
+    const bot = [pendingSend?.botId, state.activeBotId].map((id) => running.find((candidate) => candidate.id === id)).find(Boolean)
+      || running[0];
     if (bot) return { bot, channelId };
-    const pendingSend = state.sendingTurns.get(channelId);
     if (pendingSend && !pendingSend.ended && !state.cancelledStreams.has(streamKey(channelId, pendingSend.botId))) {
       const sendingBot = state.registry.bots.find((candidate) => candidate.id === pendingSend.botId);
       if (sendingBot) return { bot: sendingBot, channelId };
@@ -6300,6 +6411,12 @@
     return state.queuedMessages.filter((item) => bots.has(item.bot_id));
   }
 
+  /* A message put in now waits for the person, not for the bot. */
+  function isQueueHeld(bot) {
+    return state.takeoverByBot.has(bot.id)
+      || Boolean(queueStatusLabel(state.queuedMessages.find((item) => item.bot_id === bot.id)?.status));
+  }
+
   function renderQueueTray() {
     const items = queuedHere();
     dom.queueTray.hidden = items.length === 0;
@@ -6390,11 +6507,13 @@
       if (isComposerMatchingOriginal(draft)) {
         dom.composerInput.value = "";
         state.channelDrafts.delete(channel_id);
+        state.askByChannel.delete(channel_id);
         closeMentionPopup();
         syncSendButtonState();
       }
     } else if (isDraftMatchingTextOnly(state.channelDrafts.get(channel_id), draft)) {
       state.channelDrafts.delete(channel_id);
+      state.askByChannel.delete(channel_id);
     }
   }
 
@@ -6437,6 +6556,7 @@
     if (!key) return false;
     applyDraft(draft);
     if (draft.ask) state.askByChannel.set(channelId, draft.ask);
+    else state.askByChannel.delete(channelId);
     state.failedDrafts.delete(key);
     return true;
   }
@@ -7398,7 +7518,7 @@
     if (!leaving) return;
     // On a phone-wide window the rows are put away, and the button that brings them stands in.
     if (mobileRail.matches) dom.btnToggleRail.focus();
-    else dom.botsList.querySelector(`[data-bot-id="${CSS.escape(state.activeBotId ?? "")}"]`)?.focus();
+    else (dom.botsList.querySelector(`[data-bot-id="${CSS.escape(state.activeBotId ?? "")}"]`) ?? document.getElementById("btn-view-shared-settings")).focus();
   }
 
   function setRailOpen(open) {
@@ -7976,8 +8096,9 @@
           if (ev.message.channel_id === state.activeChannelId) {
             if (appendMessageIfNew(ev.message)) appended = true;
             if (ev.message.kind === "ide_work") readNewestWork();
-          } else if (markUnread(ev.message)) {
-            unreadChanged = true;
+          } else {
+            keepLastLine(ev.message);
+            if (markUnread(ev.message)) unreadChanged = true;
           }
         }
         if ((ev.kind === "turn_completed" || ev.kind === "peer_reply" || ev.kind === "routine_completed")
@@ -8172,10 +8293,12 @@
     paintInspectorVisibility();
     dom.btnCloseCard.addEventListener("click", () => setInspectorOpen(false));
     dom.btnAskThisBot.addEventListener("click", () => askOnly(activeBot()));
-    // The two lists under the room's name close as a menu does: a press elsewhere, or Escape.
+    // The two lists under the room's name close as a menu does: a press elsewhere, or Escape. So does the bot list
+    // where it lies over the talk, and over the button that brought it.
     const pops = [dom.roomRoster, dom.roomDetails];
     document.addEventListener("pointerdown", ({ target }) => {
       for (const pop of pops) if (!pop.contains(target)) pop.open = false;
+      if (dom.rail.classList.contains("is-open") && !dom.rail.contains(target) && !modalCtrl.active) setRailOpen(false);
     });
     for (const pop of pops) {
       pop.addEventListener("keydown", (ev) => {
@@ -8212,6 +8335,10 @@
     document.getElementById("btn-open-ide-accounts").addEventListener("click", () => void openIdeAccounts());
     dom.btnRefreshContext.addEventListener("click", () => void refreshSharedContext());
 
+    dom.roomStartList.addEventListener("click", ({ target }) => {
+      const row = target.closest("[data-start]");
+      if (row) startWith(row.dataset.start);
+    });
     document.getElementById("btn-new-bot").addEventListener("click", (ev) => openBotModal(null, ev.currentTarget));
     document.getElementById("btn-first-bot").addEventListener("click", (ev) => openBotModal(null, ev.currentTarget));
     dom.btnOnboardAutogen.addEventListener("click", (ev) => {
@@ -8240,7 +8367,7 @@
         renderStageBanner();
         vlist.refreshNow();
       } catch (err) {
-        showCardError(err);
+        switchFailed(bot, err);
       } finally {
         dom.btnToggleYolo.disabled = false;
       }
@@ -9085,7 +9212,7 @@
         renderBotsRail();
         renderStageBanner();
       } catch (err) {
-        showCardError(err);
+        switchFailed(bot, err);
       }
     });
 
@@ -9294,6 +9421,7 @@
     for (const room of snap.channel_infos ?? []) {
       if (room?.id) rememberChannel(room);
     }
+    state.lastLines = new Map(Object.entries(snap.last_lines));
     state.moods = snap.moods || {};
     state.stoppingBots.clear();
     state.turnChannels.clear();
