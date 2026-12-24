@@ -3030,6 +3030,37 @@ mod tests {
         }
     }
 
+    /// The errand skill is quick by the effort it asks for: the turn it is
+    /// loaded in goes on at low effort in the session that talks with the
+    /// person (six errands in 47.5 s; the same six through a helper were not
+    /// done after 331, for whoever talks with the person looks again at their
+    /// own effort — 2026-12-24). So it names an effort and no fork, and says
+    /// when it must stay unloaded: a turn that also writes code keeps the
+    /// effort the person chose. What it types are the browser door's verbs.
+    #[test]
+    fn the_web_errand_skill_lowers_its_own_turn_and_says_when_not_to_load_it() {
+        let content = bundled_skill("web-errand").map_or("", |skill| skill.content);
+        let front = content.split("\n---\n").next().unwrap_or_default();
+        assert!(front.contains("\neffort: low"), "{front}");
+        assert!(!front.contains("\ncontext:"), "{front}");
+        for says in [
+            "the WHOLE of what was asked",
+            "asks for code",
+            "do not load it",
+        ] {
+            assert!(front.contains(says), "{says}");
+        }
+        let typed: Vec<&str> = content
+            .split(['\n', '&', ';', '`'])
+            .filter_map(|part| part.trim_start().strip_prefix("B "))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert!(typed.len() > 8, "{typed:?}");
+        for verb in typed {
+            assert!(crate::agent_browser::VERBS.contains(&verb), "{verb}");
+        }
+    }
+
     #[test]
     fn a_name_this_build_does_not_carry_is_refused() {
         let home = tempfile::tempdir().unwrap();
