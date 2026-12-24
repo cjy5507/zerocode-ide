@@ -1090,4 +1090,18 @@ fn baseline_high_is_the_hard_row_as_it_ran_not_any_summons_of_its_model() {
             .baseline_high,
         "a request that named the hard row's model ran no row: {reply}"
     );
+    // A list that ranks no model for hard work: the agent's CLI chose.
+    let unranked = serde_json::json!({"models": [{"provider": "claude", "id": "model-d"}]});
+    let (reply, prepared) = summon(&Assigned {
+        lineup: Lineup::from_catalog(&unranked, "claude").unwrap(),
+        ..Assigned::late()
+    });
+    assert_eq!(reply["dials"]["modelFrom"], "cli-default", "{reply}");
+    assert!(
+        !prepared
+            .difficulty_shadow
+            .expect("a difficulty row")
+            .baseline_high,
+        "the hard row named nothing to run: {reply}"
+    );
 }

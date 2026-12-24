@@ -26159,7 +26159,8 @@ fn plan_inner(
             // pair at the hard difficulty, the row's own model rather than a
             // pick in its place, or the request named that pair whole. With
             // no effort on the row, a summons that merely names its model
-            // ran no row.
+            // ran no row; and a row that names neither dial ran nothing: the
+            // agent's CLI chose.
             let baseline_high = launcher
                 .difficulty_profile(
                     &agent,
@@ -26169,13 +26170,14 @@ fn plan_inner(
                 .ok()
                 .flatten()
                 .is_some_and(|hard| {
+                    let names_a_dial = hard.model.is_some() || hard.effort.is_some();
                     let same_pair = model == hard.model && effort == hard.effort;
                     let row_ran = model_pick.is_none()
                         && profile
                             .as_ref()
                             .is_some_and(|row| row.difficulty == hard.difficulty);
                     let named_whole = model_was_pinned && hard.effort.is_some();
-                    same_pair && (row_ran || named_whole)
+                    names_a_dial && same_pair && (row_ran || named_whole)
                 });
             prepared_worker_start.model_shadow = said.and(model_shadow);
             let picked_from = model_pick.as_ref().map(|(_, _, from)| *from);
