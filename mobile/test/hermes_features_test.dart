@@ -609,7 +609,25 @@ void main() {
 
     test('new tools (skill_save/read/list/delete, memory_patch, session_search, routine_*) run through DirectAssistantService', () async {
       final vault = FakeVault();
-      final direct = await phoneService(provider, vault: vault, grantAccess: true);
+      // The phone rings by itself, also for a routine the app has forgotten.
+      final rings = {'rforgotten'};
+      var answer = 'refused';
+      const native = MethodChannel('test/assistant_native');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(native, (call) async {
+        if (call.method == 'keepRoutines') rings.retainAll((call.arguments as Map)['ids'] as List);
+        if (call.method != 'scheduleAlert') return null;
+        if (answer == 'scheduled') rings.add((call.arguments as Map)['id'] as String);
+        return answer;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(native, null));
+      final direct = await phoneService(
+        provider,
+        vault: vault,
+        phone: FakePhone(platform: TargetPlatform.iOS),
+        grantAccess: true,
+      );
+      expect(rings, isEmpty);
 
       // skill_save (tier 1 auto-install) -> skill_list -> skill_read -> skill_delete (asks)
       provider.replies
@@ -657,22 +675,28 @@ void main() {
       expect(toolByWire('reminder_complete')!.checkAvailable(const ToolSession(platform: TargetPlatform.iOS)), isTrue);
       expect(toolByWire('reminder_complete')!.checkAvailable(const ToolSession(platform: TargetPlatform.android)), isFalse);
 
-      provider.replies
-        ..add(chatCall('rs', 'routine_schedule', {
+      for (final list in [false, true]) {
+        provider.replies.add(chatCall('rs', 'routine_schedule', {
           'title': 'Evening Review',
           'prompt': 'Summarize today',
           'schedule': 'daily',
           'hour': 20,
           'minute': 15,
-        }))
-        ..add(chatCall('rl', 'routine_list', {}))
-        ..add(chatText('Routine listed.'));
-      await post(direct, {'action': 'send', 'text': 'schedule evening review'});
-      final askRoutine = await settled(direct);
-      await post(direct, {'action': 'confirmTool', 'actionId': (askRoutine['pendingAction'] as Map)['actionId']});
-      await settled(direct);
+        }));
+        if (list) provider.replies.add(chatCall('rl', 'routine_list', {}));
+        provider.replies.add(chatText('Routine listed.'));
+        await post(direct, {'action': 'send', 'text': 'schedule evening review'});
+        final askRoutine = await settled(direct);
+        await post(direct, {'action': 'confirmTool', 'actionId': (askRoutine['pendingAction'] as Map)['actionId']});
+        await settled(direct);
+        if (list) continue;
+        expect(lastToolResult(provider), contains('could not do this'));
+        expect(await AssistantRoutineStore(vault).load(), isEmpty, reason: 'nothing would ring');
+        answer = 'scheduled';
+      }
       expect(lastToolResult(provider), contains('Evening Review'));
       final routineId = (await AssistantRoutineStore(vault).load()).single.id;
+      expect(rings, {routineId});
 
       provider.replies
         ..add(chatCall('rd', 'routine_delete', {'id': routineId}))
@@ -685,6 +709,7 @@ void main() {
       await post(direct, {'action': 'confirmTool', 'actionId': (askSd['pendingAction'] as Map)['actionId']});
       await settled(direct);
       expect(await AssistantRoutineStore(vault).load(), isEmpty);
+      expect(rings, isEmpty);
       expect(await AssistantSkillStore(vault).load(), isEmpty);
     });
   });

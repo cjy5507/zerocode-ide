@@ -780,14 +780,17 @@ Future<ToolOutput> _alert(Map<String, dynamic> args, ToolRuntime rt, ToolCard? c
     card!.data! as DateTime,
     origin: rt.alertOrigin,
   );
-  return switch (result) {
-    AlertResult.scheduled => say('Scheduled the notification.'),
-    AlertResult.full => throw const ToolUnavailableError(
-      'Not scheduled: ${AssistantNative.maxAlerts} notifications already wait on this phone.',
-    ),
-    AlertResult.refused => throw const ToolUnavailableError(),
-  };
+  _mustRing(result);
+  return say('Scheduled the notification.');
 }
+
+void _mustRing(AlertResult result) => switch (result) {
+  AlertResult.scheduled => null,
+  AlertResult.full => throw const ToolUnavailableError(
+    'Not scheduled: ${AssistantNative.maxAlerts} notifications already wait on this phone.',
+  ),
+  AlertResult.refused => throw const ToolUnavailableError(),
+};
 
 Future<ToolOutput> _mail(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
   final mail = rt.mail;
@@ -1227,12 +1230,10 @@ DateTime _nextRoutineOccurrence(AssistantRoutine routine, DateTime now) {
 }
 
 Future<ToolOutput> _routineSchedule(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
-  final store = _routinesOf(rt);
-  final routine = await store.save(card!.data! as AssistantRoutine);
-  final nextAt = _nextRoutineOccurrence(routine, rt.now());
-  final alertResult = await rt.phone.native.scheduleAlert(
+  final routine = card!.data! as AssistantRoutine;
+  final result = await rt.phone.native.scheduleAlert(
     routine.title,
-    nextAt,
+    _nextRoutineOccurrence(routine, rt.now()),
     id: routine.id,
     body: routine.prompt,
     repeat: routine.schedule == 'once' ? null : routine.schedule,
@@ -1241,14 +1242,14 @@ Future<ToolOutput> _routineSchedule(Map<String, dynamic> _, ToolRuntime rt, Tool
     weekday: routine.weekday,
     origin: rt.alertOrigin,
   );
-  if (alertResult == AlertResult.full) {
-    await store.delete(routine.id);
-    throw const ToolUnavailableError(
-      'Not scheduled: ${AssistantNative.maxAlerts} notifications already wait on this phone.',
-    );
-  }
+  _mustRing(result);
+  await _routinesOf(rt).save(routine);
+  await _ringOnlyListed(rt);
   return say('Scheduled routine "${routine.title}" (${routine.id}).');
 }
+
+Future<void> _ringOnlyListed(ToolRuntime rt) async =>
+    rt.phone.native.keepRoutines([for (final one in await _routinesOf(rt).load()) one.id]);
 
 Future<ToolOutput> _routineList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
   final list = await _routinesOf(rt).load();
@@ -1265,6 +1266,7 @@ Future<ToolCard> _routineDeleteCard(Map<String, dynamic> args, ToolRuntime rt) a
 
 Future<ToolOutput> _routineDelete(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
   await _routinesOf(rt).delete(card!.data! as String);
+  await _ringOnlyListed(rt);
   return say('Deleted routine ${card.data}.');
 }
 
@@ -2153,11 +2155,12 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.schedule,
     tier: 2,
     confirm: true,
-    checkAvailable: _mobileOnly,
-    description: 'Schedules a one-time, daily, or weekly assistant routine with a local notification after confirmation.',
+    checkAvailable: _iosOnly,
+    description:
+        'Schedules a notification that comes once, daily or weekly, after confirmation. You do not run when it comes: pressing it opens this conversation.',
     params: [
       ToolParam('title', 'Short routine title.', maxLength: 80),
-      ToolParam('prompt', 'What the assistant should do when the routine runs.', maxLength: 400),
+      ToolParam('prompt', 'What the notification says to the person.', maxLength: 400),
       ToolParam('schedule', 'daily, weekly, or once.', maxLength: 16, choices: ['daily', 'weekly', 'once']),
       ToolParam('hour', 'Hour of day 0-23.', type: 'integer', min: 0, max: 23),
       ToolParam('minute', 'Minute 0-59.', type: 'integer', min: 0, max: 59),
@@ -2177,6 +2180,7 @@ final assistantTools = <ToolSpec>[
     wire: 'routine_list',
     group: ToolGroup.schedule,
     tier: 1,
+    checkAvailable: _iosOnly,
     description: 'Lists saved scheduled routines on this phone with their ids, schedules, and times.',
     params: [],
     run: _routineList,
@@ -2186,6 +2190,7 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.schedule,
     tier: 2,
     confirm: true,
+    checkAvailable: _iosOnly,
     description: 'Deletes one scheduled routine by its id after the person confirms it.',
     params: [ToolParam('id', 'Routine id from routine_list.', maxLength: 64)],
     prepare: _routineDeleteCard,

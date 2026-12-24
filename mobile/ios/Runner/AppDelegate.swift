@@ -181,7 +181,7 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
     case "requestPermissions": requestPermissions(args, result: result)
     case "searchContacts": searchContacts(args, result: result)
     case "scheduleAlert": scheduleAlert(args, result: result)
-    case "cancelAlerts": cancelAlerts(result: result)
+    case "keepRoutines": keepRoutines(args, result: result)
     case "takeAlertTap":
       result(alertTap)
       alertTap = nil
@@ -243,6 +243,8 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
         DispatchQueue.main.async(execute: startTask)
       }
     case "endBackgroundTask":
+      // What it says is being done is over.
+      UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [Self.statusBannerId])
       let finishTask = {
         if self.cuBackgroundTask != .invalid {
           let active = self.cuBackgroundTask
@@ -355,11 +357,15 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
     done()
   }
 
-  private func cancelAlerts(result: @escaping FlutterResult) {
+  /// iOS rings a routine for good, so one the app no longer lists is taken
+  /// back here. Its name begins with "r"; that of a single alert is a UUID.
+  private func keepRoutines(_ args: [String: Any], result: @escaping FlutterResult) {
+    guard let ids = args["ids"] as? [String] else { return result(nil) }
+    let kept = Set(ids.map { Self.prefix + $0 })
     let center = UNUserNotificationCenter.current()
     center.getPendingNotificationRequests { pending in
-      let ours = pending.map(\.identifier).filter { $0.hasPrefix(Self.prefix) }
-      center.removePendingNotificationRequests(withIdentifiers: ours)
+      let gone = pending.map(\.identifier).filter { $0.hasPrefix(Self.prefix + "r") && !kept.contains($0) }
+      center.removePendingNotificationRequests(withIdentifiers: gone)
       DispatchQueue.main.async { result(nil) }
     }
   }

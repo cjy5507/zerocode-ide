@@ -1729,7 +1729,7 @@ class DirectAssistantService extends ChangeNotifier {
     await _refreshSkillCache();
     await _refreshMiniAppCache();
     try {
-      await _routines.load();
+      unawaited(_effectiveNative.keepRoutines([for (final one in await _routines.load()) one.id]));
     } catch (_) {}
     try {
       _mcpServers = await _mcpStore.load();

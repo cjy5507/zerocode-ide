@@ -99,7 +99,8 @@ class AssistantNative {
     };
   }
 
-  Future<void> cancelAlerts() => _call<void>('cancelAlerts');
+  /// Takes back the notification of every routine that is not among [ids].
+  Future<void> keepRoutines(List<String> ids) => _call<void>('keepRoutines', {'ids': ids});
 
   /// The words of [bytes] in an older character set, such as EUC-KR. Null when
   /// the phone does not know that one.

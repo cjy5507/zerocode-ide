@@ -69,7 +69,7 @@ void main() {
       final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       final nativeMethods = <String>[];
       messenger.setMockMethodCallHandler(nativeChannel, (call) async {
-        nativeMethods.add(call.method);
+        if (call.method.endsWith('BackgroundTask')) nativeMethods.add(call.method);
         return true;
       });
       addTearDown(() => messenger.setMockMethodCallHandler(nativeChannel, null));
