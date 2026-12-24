@@ -11313,12 +11313,23 @@ pub(super) async fn answer_browser_command(
         {
             cmd::browser::await_last_act(app, &state, label).await;
         }
+        // The page may open one window for what its agent does there, and none
+        // for what was not sent.
+        let pressed = label.filter(|_| matches!(verb, "click" | "type" | "press" | "fill"));
+        if let Some(label) = pressed {
+            cmd::browser::note_press(label);
+        }
         let sent_at = epoch_ms_now().unsigned_abs();
         let answer = computer_use::confirm::behind_unread(
             unseen.filter(|_| matches!(verb, "click" | "press")),
             dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched),
         )
         .await;
+        if let Some(label) = pressed
+            && dispatched == crate::browser_workspace::Dispatch::NotSent
+        {
+            cmd::browser::spend_press(label);
+        }
         let acted_on = match verb {
             "open" => opened_browser_label(&answer.stdout),
             _ if sets_off(verb) && dispatched != crate::browser_workspace::Dispatch::NotSent => {

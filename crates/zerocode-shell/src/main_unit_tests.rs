@@ -34979,6 +34979,10 @@ mod browser_look_settle_pin {
         // stands, and an answer that is one JSON object stays one.
         let door = block_after(shipped_backend(), "async fn answer_browser_command(");
         let steps = [
+            // The page may open it for this press, before the press is sent.
+            "cmd::browser::note_press(",
+            "dispatch_browser_command(",
+            "cmd::browser::spend_press(",
             "cmd::browser::note_act(",
             "cmd::browser::await_new_tab(",
             "operation.settle(dispatched)",

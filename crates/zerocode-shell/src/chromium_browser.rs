@@ -89,6 +89,15 @@ const CEF_SWITCH_USE_MOCK_KEYCHAIN: &str = "use-mock-keychain";
 /// (`code_sign_clone::sweep_after_first_paint`).
 const CEF_SWITCH_DISABLE_FEATURES: &str = "disable-features";
 const CEF_DISABLED_FEATURES: &str = "HttpsUpgrades,HttpsFirstBalancedMode,WebBluetooth";
+/// Chromium's own popup blocker is off, and the window keeps its rule in
+/// [`crate::cmd::browser::admit_popup`]: one window for one press. The blocker
+/// stops a window that no person's press asked for before `on_before_popup`
+/// hears of it, and an agent's press is sent by script: every link that opens a
+/// tab did nothing under an agent's hand, and the press said it was sent
+/// (measured 2026-12-24, five kinds of link, none opened). Telling Chromium that
+/// the press is a person's (`userGesture`) would let the page at more than a
+/// window: the person's clipboard, a file panel, the whole screen.
+const CEF_SWITCH_DISABLE_POPUP_BLOCKING: &str = "disable-popup-blocking";
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static EXIT_PENDING: AtomicBool = AtomicBool::new(false);
 static LOADED: AtomicBool = AtomicBool::new(false);
@@ -370,6 +379,8 @@ wrap_app! {
         ) {
             if let Some(command_line) = command_line {
                 command_line.append_switch(Some(&CefString::from(CEF_SWITCH_USE_MOCK_KEYCHAIN)));
+                command_line
+                    .append_switch(Some(&CefString::from(CEF_SWITCH_DISABLE_POPUP_BLOCKING)));
                 command_line.append_switch_with_value(
                     Some(&CefString::from(CEF_SWITCH_DISABLE_FEATURES)),
                     Some(&CefString::from(CEF_DISABLED_FEATURES)),
@@ -2661,7 +2672,7 @@ wrap_life_span_handler! {
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
-            _user_gesture: i32,
+            user_gesture: i32,
             _popup_features: Option<&PopupFeatures>,
             window_info: Option<&mut WindowInfo>,
             client: Option<&mut Option<Client>>,
@@ -2684,9 +2695,12 @@ wrap_life_span_handler! {
                 return 1;
             };
             let url = target_url.map(CefString::to_string).unwrap_or_default();
-            let Some(admitted) =
-                crate::cmd::browser::admit_popup(&self.inner.app, &self.inner.label, &url)
-            else {
+            let Some(admitted) = crate::cmd::browser::admit_popup(
+                &self.inner.app,
+                &self.inner.label,
+                &url,
+                user_gesture != 0,
+            ) else {
                 return 1;
             };
             let mut seat = WindowInfo::default().set_as_child(parent_view, &POPUP_BIRTH_SEAT);

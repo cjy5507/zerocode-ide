@@ -4,10 +4,12 @@
 //! each kind of popup when `on_before_popup` cancels it (`--mode cancel`, what the
 //! window did before t-90671), when it lets CEF build it (`--mode real`, a person's
 //! popup), and when the first request also waits for a later verdict (`--mode
-//! settled`, an agent's popup, which `with_agent_popup` may still refuse).
+//! settled`, an agent's popup, which `with_agent_popup` may still refuse). `--mode
+//! pressed` is `settled` with every press sent as the window sends an agent's.
 //!
-//! Clicks are DevTools `Runtime.evaluate` calls with `userGesture`, delivered to
-//! this probe's own page. No desktop input is sent to anything.
+//! Clicks are DevTools `Runtime.evaluate` calls, delivered to this probe's own
+//! page: with `userGesture` they are a person's, and without it an agent's. No
+//! desktop input is sent to anything.
 
 use cef::*;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
@@ -32,12 +34,14 @@ const CASES: &[(&str, bool)] = &[
     ("opener-callback", true),
     ("link-blank", true),
     ("open-noopener", true),
+    ("open-later", true),
     ("form-noopener", true),
     ("link-download", true),
     ("slow-download-closed", true),
     ("refused-settle", true),
     ("refused-data", true),
     ("refused-later", true),
+    ("second-window", true),
     ("no-gesture", false),
 ];
 const CASE_MS: i64 = 3_000;
@@ -84,6 +88,9 @@ impl Gate {
 struct Probe {
     real: bool,
     settled: bool,
+    pressed: bool,
+    /// An agent's press that has not opened its window yet.
+    press: bool,
     origin: String,
     parent: usize,
     events: Option<std::fs::File>,
@@ -415,6 +422,11 @@ wrap_life_span_handler! {
             note(json!({"ev": "before_popup", "url": url, "frame": text(target_frame_name),
                 "disposition": format!("{disposition:?}"), "gesture": gesture,
                 "no_js": no_javascript_access.as_ref().map(|value| **value)}));
+            // The window's own rule (`opens_for_a_press`), as Chromium's blocker is
+            // off here as there: no press, no window, and one window for one.
+            if gesture == 0 && !with(|probe| std::mem::take(&mut probe.press)) {
+                return 1;
+            }
             let (real, parent) = with(|probe| (probe.real, probe.parent));
             if !(url.is_empty() || browsable(&url)) {
                 return 1;
@@ -515,16 +527,17 @@ fn next_case() {
 }
 
 fn fire_case() {
-    let (opener, case) = with(|probe| (probe.opener.clone(), probe.case));
-    let (Some(opener), Some(&(_, gesture))) =
+    let (opener, case, by_agent) = with(|probe| (probe.opener.clone(), probe.case, probe.pressed));
+    let (Some(opener), Some(&(_, press))) =
         (opener, case.checked_sub(1).and_then(|at| CASES.get(at)))
     else {
         return;
     };
+    with(|probe| probe.press = press && by_agent);
     send(
         &opener,
         "Runtime.evaluate",
-        json!({"expression": "window.__fire()", "userGesture": gesture}),
+        json!({"expression": "window.__fire()", "userGesture": press && !by_agent}),
         10,
     );
 }
@@ -543,6 +556,7 @@ wrap_app! {
         fn on_before_command_line_processing(&self, _process: Option<&CefString>, line: Option<&mut CommandLine>) {
             if let Some(line) = line {
                 line.append_switch(Some(&CefString::from("use-mock-keychain")));
+                line.append_switch(Some(&CefString::from("disable-popup-blocking")));
             }
         }
     }
@@ -605,7 +619,7 @@ fn main() {
             .and_then(|at| arguments.get(at + 1))
             .cloned()
     };
-    let mode = option("--mode").expect("--mode cancel|real|settled");
+    let mode = option("--mode").expect("--mode cancel|real|settled|pressed");
     let origin = option("--origin").expect("--origin");
     let events = PathBuf::from(option("--events").expect("--events"));
     let root = PathBuf::from(option("--root").expect("--root"));
@@ -635,8 +649,9 @@ fn main() {
     let parent: *mut AnyObject = unsafe { msg_send![window, contentView] };
 
     with(|probe| {
-        probe.real = mode == "real" || mode == "settled";
-        probe.settled = mode == "settled";
+        probe.pressed = mode == "pressed";
+        probe.settled = mode == "settled" || probe.pressed;
+        probe.real = mode == "real" || probe.settled;
         probe.origin = origin;
         probe.parent = parent as usize;
         probe.downloads = root.clone();
