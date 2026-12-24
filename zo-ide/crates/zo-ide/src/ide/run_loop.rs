@@ -567,7 +567,9 @@ fn render_options(flags: RenderFlags, session: &PlainSession) -> RenderOptions {
     }
 }
 
-/// `--last-message` 를 쓴다. 두 프런트엔드가 같은 함수를 부른다.
+/// 화면의 `--last-message`. 한 번에 갈아끼우므로 파일을 기다리는 호출자가 반만
+/// 쓰인 답을 읽지 않는다. 파이프는 `finalize_run` 이 같은 방식으로 쓰되,
+/// 실패하거나 멈춘 턴에는 쓰지 않는다 — 화면은 마지막으로 끝난 답을 남긴다.
 ///
 /// 훅과 드리머가 끝난 **뒤**에 부른다 — 호출자가 이 파일을 보고 다음 단계를
 /// 시작하므로, 파일이 나타났을 때 세션은 이미 정리돼 있어야 한다. 빈 답(도구만
@@ -580,7 +582,7 @@ pub fn write_last_message(path: Option<&std::path::Path>, answer: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Err(error) = std::fs::write(path, answer) {
+    if let Err(error) = crate::write_atomic(path, answer.as_bytes()) {
         eprintln!("zo: --last-message {}: {error}", path.display());
     }
 }
@@ -3023,6 +3025,24 @@ mod tests {
         let mut disabled = super::PasteModeGuard { enabled: false };
         disabled.exit_to(&mut json_out);
         assert!(json_out.is_empty());
+    }
+
+    /// A caller that has the file open keeps the whole old answer: the new one
+    /// takes the name, never the bytes underneath a reader.
+    #[cfg(unix)]
+    #[test]
+    fn the_last_message_replaces_the_file_whole() {
+        use std::io::Read as _;
+
+        let folder = tempfile::tempdir().expect("temp dir");
+        let path = folder.path().join("answer.txt");
+        std::fs::write(&path, "the old answer").expect("old answer");
+        let mut reader = std::fs::File::open(&path).expect("open the old answer");
+        super::write_last_message(Some(&path), "new");
+        let mut read = String::new();
+        reader.read_to_string(&mut read).expect("read");
+        assert_eq!(read, "the old answer");
+        assert_eq!(std::fs::read_to_string(&path).expect("new answer"), "new");
     }
 
     #[test]
