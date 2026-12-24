@@ -62,7 +62,7 @@ const FIXTURE_LINEUP = {
   ],
   zo: [
     { id: FIXTURE_AUTO.claude.low.model, fresh: false, provider: "claude", connection: false, efforts: FIXTURE_EFFORTS, effortsKnown: true, fits: ["low", "mid", "high"] },
-    { id: "fixture-router/model-x", fresh: false, provider: "fixture-router", connection: true, efforts: ["medium", "high", "max"], effortsKnown: false, fits: ["low"] },
+    { id: "fixture-router/model-x", fresh: false, provider: "fixture-router", connection: true, efforts: ["medium", "high", "max"], effortsKnown: false, fits: [] },
   ],
 };
 /* The rows each agent runs when nobody wrote one: the lineup's model, and for

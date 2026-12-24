@@ -112,9 +112,9 @@ when there is one. In the place of a row of the list another model of that
 list may run: the agent's own default, the one the model question picks, or a
 newer one on trial (one summons in four, at `low` and `mid`).
 `dials.modelFrom` says which; with `modelFrom: cli-default` none was named, and
-`dials.cliDefault` says why. A model of the person's own connections runs only
-where they wrote it, or where you name it. An omitted effort is the CLI's
-default, unless the person's row or the model question sets one.
+`dials.cliDefault`, when set, says why. A model of the person's own connections
+runs only where they wrote it, or where you name it. An omitted effort is the
+CLI's default, unless the person's row or the model question sets one.
 
 On a row of the list, a model its provider refuses now gives way to the next
 harder row's, never to one the person wrote; where none is left it still runs.
@@ -134,8 +134,8 @@ only evidence that keeps the question acting or takes it back, and a summons
 that named its model grades no answer. Read what a summons came to from the
 reply's `model`, `effort` and `dials`, and from `worker-show`; the settings
 card, the Jev tab and `summonJudgment.applies` in `agent-list` say whether the
-question is acting or still recording. `summonJudgment.unjudged` is how its last
-question ended: the next summons asks again.
+question is acting or still recording. `summonJudgment.unjudged` says why a
+summons goes without its answer: unless it is switched off, the next asks again.
 
 Still say the classification out loud, in one line each, where the person
 reads the round's plan — which agent, which slice, and how hard you judge it.

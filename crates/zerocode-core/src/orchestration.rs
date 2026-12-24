@@ -20737,7 +20737,7 @@ fn seat_unjudged(seat: &str, outcome: Option<&str>) -> serde_json::Value {
     let says = match (why, status, Refused::from_token(why)) {
         (UNJUDGED_NOT_ASKED, _, _) => {
             format!(
-                "No {seat} judgment: it was not asked (its switch is off, or the summons left it nothing to choose)."
+                "No {seat} judgment: it was not asked (its switch is off, it has not been asked since it came on, or the summons left it nothing to choose)."
             )
         }
         (UNJUDGED_NOT_APPLIED, _, _) => {

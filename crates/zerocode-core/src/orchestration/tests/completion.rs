@@ -70,12 +70,18 @@ fn completion_waits_for_independent_acceptance_and_survives_rebuild() {
 
 /// Most verified work merges nothing — an audit, a review, a design. It counts
 /// as a pass once the coordinator says so, not only where it fails: a short
-/// one whose report is its words alone, too, and to the moment it was said.
+/// one whose report is its words alone, too. Passed or not, its time runs to
+/// the moment the coordinator said so.
 #[test]
 fn a_verified_work_with_nothing_to_merge_passed_its_first_attempt() {
-    for body in [
-        "{\"ok\":true,\"head\":\"abc1234\"}",
-        "{\"ok\":true,\"summary\":\"nothing-found\"}",
+    for (body, before, after) in [
+        ("{\"ok\":true,\"head\":\"abc1234\"}", None, true),
+        ("{\"ok\":true,\"summary\":\"nothing-found\"}", None, true),
+        (
+            "{\"ok\":false,\"summary\":\"stopped-short\"}",
+            Some(false),
+            false,
+        ),
     ] {
         let (mut bench, task, dispatch) = reported_with(body);
         let report = bench.ledger.runs()[0]
@@ -93,10 +99,10 @@ fn a_verified_work_with_nothing_to_merge_passed_its_first_attempt() {
         let started = bench.ledger.runs()[0].dispatches[0].started_ms;
         bench.clock = 9_000;
         for (review, passed, wall) in [
-            ("{\"verified\":true}", None, None),
+            ("{\"verified\":true}", before, None),
             (
                 "{\"verified\":true,\"nothingToLand\":true}",
-                Some(true),
+                Some(after),
                 Some(9_001 - started),
             ),
         ] {

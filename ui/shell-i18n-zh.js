@@ -1340,7 +1340,7 @@ registerI18nCatalog("zh", {
     "settings.typesafe.summonSummary": "判断工作者要做的工作由哪个代理来做更合适。开启后，在以 auto 指定代理的召唤中按此判断选择。",
     "settings.typesafe.summon_difficulty": "工作者模型和思考深度",
     "settings.typesafe.summon_difficultySummary": "根据任务难度选择模型和思考深度。自动应用前记录判断。",
-    "settings.typesafe.summon_difficultyHint": "比较相同难度下实际执行的首次成功、返工、令牌和时间。协调者合并了工作者报告的内容，或确认了无需合并的工作，才算成功；未测量值保持未知。保留明确指定的模型和思考深度。",
+    "settings.typesafe.summon_difficultyHint": "比较相同难度下实际执行的首次成功、返工、令牌和时间。协调者合并了工作者报告的提交或文件，或确认了无需合并的工作，才算成功；未测量值保持未知。保留明确指定的模型和思考深度。",
     "settings.typesafe.summon_model": "工作者模型选择",
     "settings.typesafe.summon_modelSummary": "为未指定模型的工作者，从今天可用的模型中选出适合这项工作的模型。新模型会自动加入候选。",
     "settings.typesafe.summon_modelHint": "在不指定模型召唤工作者时，从该代理今天接受的模型列表（zo 从各提供商获取的列表）中选出适合这项工作的模型。思考深度也由这项判断与模型一起选出，设置中写有思考深度时以其为准。发送的内容是任务标题和规格的前 400 个字符，以及每个模型的等级、思考深度、是否新推出、使用限额和在本机完成工作的成绩。没有判断依据时会弃权，按难度的默认模型启动。记录很少的新模型会在简单和普通工作中每四次先试用一次，结果成为下一次判断的依据。明确指定的模型和设置中写下的模型不会被更改。准确度以所选模型执行的工作是否首次尝试就完成来衡量。",

@@ -30,8 +30,9 @@
 //!   row says which release it was ([`Row::written_superseded`]). A summons
 //!   that names its own `--model` runs it as named.
 //! - A model without a band is offered only at the lowest difficulty: nothing
-//!   says it can carry more. A folded model — unlisted, or an older release
-//!   of its own line — is nobody's choice.
+//!   says it can carry more. A model of the person's own connections is
+//!   offered at none and runs where they write it. A folded model — unlisted,
+//!   or an older release of its own line — is nobody's choice.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -152,10 +153,12 @@ impl LiveModel {
 
     /// The difficulties this model is offered at: its rungs; the top band
     /// (which plans and verifies) and a second band without a rung at the
-    /// highest; anything else — no band at all included — at the lowest.
+    /// highest; anything else — no band at all included — at the lowest. A
+    /// model of the person's own connections at none: the list says nothing of
+    /// what it can do (one may only read pictures) or what it costs.
     #[must_use]
     pub fn difficulties(&self) -> BTreeSet<&'static str> {
-        if self.folded() {
+        if self.folded() || self.connection {
             return BTreeSet::new();
         }
         let mut at: BTreeSet<&'static str> =
@@ -603,7 +606,7 @@ pub enum Source {
     Person,
     /// Today's lineup, by the model's rung.
     Lineup,
-    /// The CLI selects its own model when the row only supplies an effort.
+    /// The CLI selects its own model: the row names none.
     CliDefault,
     /// The agent's own default: nobody wrote this row, and the agent's
     /// catalog row names the model a summons that names nothing runs
@@ -755,7 +758,9 @@ fn effort_on(model: Option<&LiveModel>, wanted: String) -> (String, Option<Clamp
 
 /// Every difficulty `agent` has a row at, read against today's lineup — and
 /// with no lineup read, only the rows the person wrote and the agent's own
-/// default: no model of ours stands in for the list (t-125871).
+/// default: no model of ours stands in for the list (t-125871). A lineup
+/// that offers nothing at a difficulty still has its row, which names no
+/// model, so the person has a cell to write one in.
 ///
 /// # Errors
 /// A person's row that cannot launch ([`super::written_launchable`]).
@@ -862,6 +867,7 @@ fn build(
             }
             None => match auto.clone() {
                 Some(auto) => auto,
+                None if lineup.is_some() => written_pick(&Written::default(), None, lineup),
                 None => continue,
             },
         };
@@ -1069,17 +1075,14 @@ pub fn check_written(
 }
 
 /// The live models `lineup` offers at `difficulty`, the ones whose rung it
-/// is first. A model of the person's own connections is none: the list says
-/// nothing of what it can do (one may only read pictures) or what it costs,
-/// so it runs where they write it.
+/// is first.
 fn offered<'a>(
     lineup: &'a Lineup,
     difficulty: &'a str,
 ) -> impl Iterator<Item = &'a LiveModel> + 'a {
     let rung = Rung::of(difficulty);
     let exact = move |model: &&LiveModel| rung.is_some_and(|rung| model.rungs.contains(&rung));
-    let at =
-        move |model: &&LiveModel| !model.connection && model.difficulties().contains(difficulty);
+    let at = move |model: &&LiveModel| model.difficulties().contains(difficulty);
     lineup
         .models
         .iter()
@@ -1811,6 +1814,7 @@ mod tests {
         assert!(!picks[0].connection);
         assert_eq!(picks[1].provider, "custom-a");
         assert!(picks[1].connection);
+        assert!(picks[1].fits.is_empty(), "it is offered nowhere by itself");
         assert!(!picks[1].efforts_known);
         assert_eq!(
             picks[1].efforts,
@@ -1828,7 +1832,8 @@ mod tests {
     }
 
     /// Nothing ranks a connection's model, so no row, no challenger's turn and
-    /// no question takes one by itself; it runs where the person wrote it.
+    /// no question takes one by itself; it runs where the person wrote it, and
+    /// a list of nothing else still has the cells to write it in.
     #[test]
     fn a_connections_model_runs_only_where_it_is_written() {
         let connections =
@@ -1860,10 +1865,14 @@ mod tests {
         assert_eq!(row(&read, LOW).model.as_deref(), Some("custom-a/model-x"));
         let alone = Lineup::from_catalog_all(&json!({"customProviders": connections})).unwrap();
         let read = rows(&Value::Null, "zo", Some(&alone), None, NOW).unwrap();
-        assert!(
-            read.is_empty(),
-            "the command line's own model runs: {read:?}"
-        );
+        assert_eq!(read.len(), LADDER.len(), "{read:?}");
+        for row in &read {
+            assert_eq!(
+                (row.model.as_deref(), row.from, row.candidates.len()),
+                (None, Source::CliDefault, 0),
+                "the command line's own model runs"
+            );
+        }
     }
 
     /// A row may leave either field to the lineup (the settings screen's
