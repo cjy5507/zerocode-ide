@@ -35,6 +35,8 @@ const standSettings = (page) => page.addInitScript(() => {
 });
 
 const reopen = async (page) => {
+  // Resting on a button, the pointer asks for its words while the new page's scripts are still arriving.
+  await page.mouse.move(0, 0);
   await page.reload();
   await page.waitForFunction(() => typeof BOUND !== "undefined" && BOUND.size > 0);
   await waitBootRestored(page);

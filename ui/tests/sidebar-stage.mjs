@@ -619,6 +619,8 @@ export async function testSidebarStage(browser, origin, ok) {
     const A = await page.evaluate(async (CHECKOUT_B) => {
       const A = activeWorktreePath;
       window.__ANSWER__.read_text_file = () => ({ text: "saved", version: "1" });
+      // A window opens with its projects folded, and a folded project draws no rows to press.
+      closedProjects.delete(activeProjectPath);
       await activateWorktree(CHECKOUT_B);
       return A;
     }, CHECKOUT_B);
