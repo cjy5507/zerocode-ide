@@ -1,10 +1,15 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use core_types::tool_names::{handler_call, tool_key, wire_tool_name, CoreTool, CAPABILITY_INVOKE};
+use core_types::tool_input::parse_tool_arguments;
+use core_types::tool_names::{
+    handler_call, tool_key, wire_tool_name, CoreTool, APPLY_PATCH, CAPABILITY_INVOKE,
+};
 use serde_json::Value;
 use zerocode_core::shell_rule::kill::KillVerdict;
 
+use crate::apply_patch::{parse_patch, PatchOperation};
 use crate::config::RuntimePermissionRuleConfig;
 
 pub use core_types::PermissionMode;
@@ -623,16 +628,30 @@ impl PermissionPolicy {
     ///   rule must be a deny and every rule of the tool after it a deny too —
     ///   a later `allow`/`ask` with a subject lets some input through.
     ///
+    /// A patch is judged by the files it changes too, so every one is refused
+    /// when a patch that only edits and one that only adds both would be.
+    ///
     /// A phase block is not counted: it lifts when the phase ends. Nor is the
     /// mode: a session's mode changes under it.
     #[must_use]
     pub fn denies_every_call(&self, tool_name: &str) -> bool {
         let tool = tool_key(tool_name);
+        let (edit, write) = (CoreTool::Edit.handler(), CoreTool::Write.handler());
+        if tool == APPLY_PATCH {
+            return self.denies_outright(&[APPLY_PATCH, edit])
+                && self.denies_outright(&[APPLY_PATCH, write, edit]);
+        }
+        self.denies_outright(&[&tool])
+    }
+
+    /// Whether the rules refuse everything that goes by all of `names`.
+    fn denies_outright(&self, names: &[&str]) -> bool {
+        let names_it = |rule: &PermissionRule| names.contains(&rule.tool_name.as_str());
         if !self.ordered_rules.is_empty() {
             let mine = self
                 .ordered_rules
                 .iter()
-                .filter(|rule| rule.rule.tool_name == tool)
+                .filter(|rule| names_it(&rule.rule))
                 .collect::<Vec<_>>();
             let Some(last_whole) = mine
                 .iter()
@@ -646,7 +665,7 @@ impl PermissionPolicy {
         }
         self.deny_rules
             .iter()
-            .any(|rule| rule.tool_name == tool && matches!(rule.matcher, PermissionRuleMatcher::Any))
+            .any(|rule| names_it(rule) && matches!(rule.matcher, PermissionRuleMatcher::Any))
     }
 
     #[must_use]
@@ -1058,59 +1077,156 @@ impl PermissionPolicy {
         }
     }
 
-    fn find_matching_rule<'a>(
-        rules: &'a [PermissionRule],
-        tool: &str,
-        input: &str,
-    ) -> Option<&'a PermissionRule> {
-        rules.iter().find(|rule| rule.matches(tool, input))
+    /// Resolve what the configured rules say about a `(tool, input)` pair,
+    /// independent of mode and hook overrides: the strictest they say of
+    /// anything the call does ([`acts`]). One act refused refuses the call, one
+    /// asked about is a question about it, and it runs unasked by a rule only
+    /// when every act may.
+    fn rule_signals(&self, tool_name: &str, input: &str) -> RuleSignals {
+        let mut call = RuleSignals { deny: None, ask: None, allow: true };
+        for act in acts(tool_name, input) {
+            let said = self.rules_on(&act);
+            call.deny = call.deny.or(said.deny);
+            call.ask = call.ask.or(said.ask);
+            call.allow &= said.allow;
+        }
+        call
     }
 
-    /// Resolve what the configured rules say about a `(tool, input)` pair,
-    /// independent of mode and hook overrides.
+    /// What the rules say of one act, under any name it goes by.
     ///
     /// When OpenCode-compatible ordered rules are configured they are the sole
-    /// authority and the *last* matching rule wins. Otherwise the legacy
-    /// category vectors apply (first match within each, deny > ask > allow).
-    fn rule_signals(&self, tool_name: &str, input: &str) -> RuleSignals {
-        // A rule holds its tool name as the tool's key; the call's is read the
-        // same way, so `Bash(rm:*)` meets a call to `bash` (t-81312) and
-        // `Edit(src/**)` one to `edit_file` (t-96186).
-        let tool = tool_key(tool_name);
-        if !self.ordered_rules.is_empty() {
-            let matched = self
-                .ordered_rules
+    /// authority and the *last* matching rule wins; an allow of a name that
+    /// grants nothing only takes back what an earlier rule said of that name.
+    /// Otherwise the legacy category vectors apply (first match within each,
+    /// deny > ask > allow).
+    fn rules_on(&self, act: &Act<'_>) -> RuleSignals {
+        let known_as = |rule: &PermissionRule, granting: bool| {
+            act.names
                 .iter()
-                .rev()
-                .find(|rule| rule.rule.matches(&tool, input));
-            return match matched.map(|rule| (rule.action, rule.rule.raw.as_str())) {
-                Some((PermissionRuleAction::Deny, raw)) => RuleSignals {
-                    deny: Some(deny_rule_reason(tool_name, raw)),
-                    ask: None,
-                    allow: false,
-                },
-                Some((PermissionRuleAction::Ask, raw)) => RuleSignals {
-                    deny: None,
-                    ask: Some(ask_rule_reason(tool_name, raw)),
-                    allow: false,
-                },
-                Some((PermissionRuleAction::Allow, _)) => RuleSignals {
-                    deny: None,
-                    ask: None,
-                    allow: true,
-                },
-                None => RuleSignals::default(),
-            };
+                .find(|name| (name.grants || !granting) && rule.matches(&name.tool, &name.input))
+        };
+        if !self.ordered_rules.is_empty() {
+            let mut taken_back = false;
+            for PermissionDecisionRule { rule, action } in self.ordered_rules.iter().rev() {
+                let Some(name) = known_as(rule, taken_back) else {
+                    continue;
+                };
+                match action {
+                    PermissionRuleAction::Deny => {
+                        return RuleSignals {
+                            deny: Some(deny_rule_reason(&act.shown, &rule.raw)),
+                            ..RuleSignals::default()
+                        };
+                    }
+                    PermissionRuleAction::Ask => {
+                        return RuleSignals {
+                            ask: Some(ask_rule_reason(&act.shown, &rule.raw)),
+                            ..RuleSignals::default()
+                        };
+                    }
+                    PermissionRuleAction::Allow if name.grants => {
+                        return RuleSignals { allow: true, ..RuleSignals::default() };
+                    }
+                    PermissionRuleAction::Allow => taken_back = true,
+                }
+            }
+            return RuleSignals::default();
         }
 
+        let known = |rule: &&PermissionRule| known_as(rule, false).is_some();
         RuleSignals {
-            deny: Self::find_matching_rule(&self.deny_rules, &tool, input)
-                .map(|rule| deny_rule_reason(tool_name, &rule.raw)),
-            ask: Self::find_matching_rule(&self.ask_rules, &tool, input)
-                .map(|rule| ask_rule_reason(tool_name, &rule.raw)),
-            allow: Self::find_matching_rule(&self.allow_rules, &tool, input).is_some(),
+            deny: self
+                .deny_rules
+                .iter()
+                .find(known)
+                .map(|rule| deny_rule_reason(&act.shown, &rule.raw)),
+            ask: self
+                .ask_rules
+                .iter()
+                .find(known)
+                .map(|rule| ask_rule_reason(&act.shown, &rule.raw)),
+            allow: self.allow_rules.iter().any(|rule| known_as(rule, true).is_some()),
         }
     }
+}
+
+/// One thing a call does, as the rules know it.
+struct Act<'a> {
+    /// What a refusal and a question call it.
+    shown: Cow<'a, str>,
+    /// Every name a rule may know it by.
+    names: Vec<ActName<'a>>,
+}
+
+/// One name of an [`Act`]: a tool, and the input a rule of that tool is matched
+/// against.
+struct ActName<'a> {
+    /// The tool's key. A rule holds its tool name the same way, so `Bash(rm:*)`
+    /// meets a call to `bash` (t-81312) and `Edit(src/**)` one to `edit_file`
+    /// (t-96186).
+    tool: Cow<'a, str>,
+    input: Cow<'a, str>,
+    /// Whether an allow of this name lets the act run, or only what is refused
+    /// or asked about under it holds.
+    grants: bool,
+}
+
+/// What a call does, act by act. A patch changes several files in one call, so
+/// each is an act of its own, known as the patch and as the `Edit` or `Write`
+/// it amounts to; for a file it puts there, deletes or moves onto, what the
+/// person refuses or wants to be asked about for `Edit` holds as well, and an
+/// allowed `Edit` is not an allowed `Write`. Every other call is one act.
+fn acts<'a>(tool_name: &'a str, input: &'a str) -> Vec<Act<'a>> {
+    let call = || ActName {
+        tool: Cow::Owned(tool_key(tool_name)),
+        input: Cow::Borrowed(input),
+        grants: true,
+    };
+    let files = patched_files(tool_name, input);
+    if files.is_empty() {
+        return vec![Act { shown: Cow::Borrowed(tool_name), names: vec![call()] }];
+    }
+    files
+        .into_iter()
+        .map(|(amounts_to, path)| {
+            let file = serde_json::json!({ "path": path }).to_string();
+            let change = |tool: CoreTool, grants| ActName {
+                tool: Cow::Borrowed(tool.handler()),
+                input: Cow::Owned(file.clone()),
+                grants,
+            };
+            let mut names = vec![call(), change(amounts_to, true)];
+            if amounts_to != CoreTool::Edit {
+                names.push(change(CoreTool::Edit, false));
+            }
+            Act { shown: Cow::Owned(format!("{tool_name} on {path}")), names }
+        })
+        .collect()
+}
+
+/// The files a call of the patch tool changes, each with the core tool the
+/// change amounts to. The call and the patch are read as the tool reads them,
+/// so what is judged is what runs; a patch it cannot read changes nothing and
+/// has none.
+fn patched_files(tool_name: &str, input: &str) -> Vec<(CoreTool, String)> {
+    if tool_key(tool_name) != APPLY_PATCH {
+        return Vec::new();
+    }
+    let Ok(arguments) = parse_tool_arguments(input) else {
+        return Vec::new();
+    };
+    let patch = arguments.get("input").and_then(Value::as_str).unwrap_or_default();
+    parse_patch(patch).map_or_else(
+        |_| Vec::new(),
+        |operations| {
+            operations
+                .iter()
+                .flat_map(PatchOperation::changes)
+                .map(|(amounts_to, path)| (amounts_to, path.to_string()))
+                .collect()
+        },
+    )
 }
 
 /// What the mode, the rules and the hooks would do with a call by themselves
@@ -1443,7 +1559,7 @@ pub(crate) fn carried_call(tool_name: &str, input: &str) -> Option<(String, Stri
     if tool_name != CAPABILITY_INVOKE {
         return None;
     }
-    let wrapper = core_types::tool_input::parse_tool_arguments(input).ok()?;
+    let wrapper = parse_tool_arguments(input).ok()?;
     let (name, arguments) = core_types::tool_names::carried_call(&wrapper).ok()?;
     let arguments = arguments.to_string();
     Some(match handler_call(&name, &arguments) {
@@ -2928,6 +3044,135 @@ mod tests {
             policy.authorize("edit_file", r#"{"file_path":"src/main.rs"}"#, None),
             PermissionOutcome::Allow
         );
+    }
+
+    /// A call of the patch tool with `operations`.
+    fn patch_call(operations: &str) -> String {
+        serde_json::json!({ "input": format!("*** Begin Patch\n{operations}\n*** End Patch") }).to_string()
+    }
+
+    /// What the rules say of a patch is the strictest of what they say of its
+    /// files, each under the tool its change amounts to: refused or asked about
+    /// when one is, and run unasked only when every one may be. A deny or an
+    /// ask of `Edit` holds for a file the patch adds; an allow of it does not.
+    #[test]
+    fn a_patch_is_judged_by_every_file_it_changes() {
+        const EDIT_SRC: &str = "*** Update File: src/a.rs\n-x\n+y";
+        const ADD_SRC: &str = "*** Add File: src/b.rs\n+x";
+        const EDIT_DOC: &str = "*** Update File: doc/a.md\n-x\n+y";
+        const ADD_DOC: &str = "*** Add File: doc/b.md\n+x";
+        const MOVE_OUT: &str = "*** Update File: src/a.rs\n*** Move to: doc/c.md\n-x\n+y";
+
+        // The rules as ordered specs. Each case is read a second time as the
+        // three lists where its rules mean the same there (`in_lists`).
+        let in_lists = true;
+        for (rules, files, said, as_lists) in [
+            (vec![], vec![EDIT_SRC], "nothing", in_lists),
+            (vec!["Edit(src/**)=allow"], vec![EDIT_SRC], "allow", in_lists),
+            (vec!["Edit(src/**)=allow"], vec![ADD_SRC], "nothing", in_lists),
+            (vec!["Edit(src/**)=allow"], vec![EDIT_SRC, EDIT_DOC], "nothing", in_lists),
+            (vec!["Edit(src/**)=allow"], vec![MOVE_OUT], "nothing", in_lists),
+            (vec!["Edit(src/**)=allow", "Write(src/**)=allow"], vec![EDIT_SRC, ADD_SRC], "allow", in_lists),
+            (vec!["Write(src/**)=allow"], vec![EDIT_SRC], "nothing", in_lists),
+            (vec!["Write(src/**)=deny"], vec![EDIT_SRC], "nothing", in_lists),
+            (vec!["Write(doc/**)=deny"], vec![MOVE_OUT], "deny", in_lists),
+            (vec!["Edit(doc/**)=ask"], vec![EDIT_SRC, ADD_DOC], "ask", in_lists),
+            (vec!["Edit(src/**)=ask", "Edit(doc/**)=deny"], vec![EDIT_SRC, ADD_DOC], "deny", in_lists),
+            (vec!["apply_patch=allow"], vec![EDIT_SRC, ADD_DOC], "allow", in_lists),
+            (vec!["apply_patch=deny"], vec![EDIT_SRC], "deny", in_lists),
+            (vec!["apply_patch=allow", "Edit(doc/**)=deny"], vec![EDIT_SRC], "allow", in_lists),
+            (vec!["apply_patch=allow", "Edit(doc/**)=deny"], vec![EDIT_SRC, ADD_DOC], "deny", in_lists),
+            // The last rule that knows a file decides, by whichever name.
+            (vec!["Edit(doc/**)=deny", "apply_patch=allow"], vec![EDIT_DOC], "allow", false),
+            (vec!["Edit=deny", "Edit(src/**)=allow"], vec![EDIT_SRC], "allow", false),
+            (vec!["Edit=deny", "Edit(src/**)=allow"], vec![EDIT_SRC, EDIT_DOC], "deny", false),
+            // For a file it adds, a later allowed `Edit` takes the refusal of
+            // `Edit` back and grants nothing, and takes no other back.
+            (vec!["Edit=deny", "Edit(src/**)=allow"], vec![ADD_SRC], "nothing", false),
+            (vec!["Write=deny", "Edit(src/**)=allow"], vec![ADD_SRC], "deny", false),
+            (vec!["Edit=deny", "Write(src/**)=allow"], vec![ADD_SRC], "allow", false),
+        ] {
+            let patch = patch_call(&files.join("\n"));
+            let of = |action: &str| {
+                rules
+                    .iter()
+                    .filter_map(|rule| rule.strip_suffix(action)?.strip_suffix('='))
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            };
+            let ordered = RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), Vec::new())
+                .with_rules(rules.iter().map(|rule| (*rule).to_string()).collect());
+            let lists = RuntimePermissionRuleConfig::new(of("allow"), of("deny"), of("ask"));
+            for config in [Some(ordered), as_lists.then_some(lists)].into_iter().flatten() {
+                let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&config);
+                let signals = policy.rule_signals("apply_patch", &patch);
+                let read = match (&signals.deny, &signals.ask, signals.allow) {
+                    (Some(_), ..) => "deny",
+                    (None, Some(_), _) => "ask",
+                    (None, None, true) => "allow",
+                    (None, None, false) => "nothing",
+                };
+                assert_eq!(read, said, "{config:?}: {patch}");
+                // The refusal the enforcer keeps where the mode asks a person.
+                assert_eq!(policy.deny_reason("apply_patch", &patch).is_some(), said == "deny", "{config:?}: {patch}");
+            }
+        }
+    }
+
+    /// A question about a patch is one question, however many of its files are
+    /// asked about, and names the file and the rule.
+    #[test]
+    fn a_patch_with_two_files_asked_about_is_one_question() {
+        let rules = RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), vec!["Edit(doc/**)".to_string()]);
+        let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&rules);
+        let mut prompter = RecordingPrompter { seen: Vec::new(), allow: true };
+        let patch = patch_call("*** Update File: doc/a.md\n-x\n+y\n*** Add File: doc/b.md\n+x");
+        assert_eq!(policy.authorize("apply_patch", &patch, Some(&mut prompter)), PermissionOutcome::Allow);
+        let [question] = prompter.seen.as_slice() else {
+            panic!("one question: {:?}", prompter.seen);
+        };
+        assert_eq!(question.tool_name, "apply_patch");
+        assert_eq!(
+            question.reason.as_deref().map(|reason| reason.contains("apply_patch on doc/a.md") && reason.contains("'Edit(doc/**)'")),
+            Some(true),
+            "{question:?}"
+        );
+    }
+
+    /// The patch tool is left out of what a model is offered exactly when every
+    /// patch would be refused.
+    #[test]
+    fn the_patch_tool_is_not_offered_when_every_patch_is_refused() {
+        for (rules, hidden) in [
+            (vec!["Edit=deny"], true),
+            (vec!["apply_patch=deny"], true),
+            (vec!["Write=deny"], false),
+            (vec!["Edit(src/**)=deny"], false),
+            (vec!["Edit=deny", "Edit(src/**)=allow"], false),
+            (vec!["Edit=deny", "Write(src/**)=allow"], false),
+            (vec!["Edit=deny", "Write(src/**)=ask"], false),
+            (vec!["Edit=deny", "apply_patch=allow"], false),
+            (vec!["Edit(src/**)=allow", "Write=allow", "Edit=deny"], true),
+        ] {
+            let config = RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), Vec::new())
+                .with_rules(rules.iter().map(|rule| (*rule).to_string()).collect());
+            let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&config);
+            assert_eq!(policy.denies_every_call("apply_patch"), hidden, "{rules:?}");
+            let every_one_refused = [
+                "*** Update File: src/a.rs\n-x\n+y",
+                "*** Add File: src/b.rs\n+x",
+                "*** Update File: doc/a.md\n-x\n+y",
+                "*** Add File: doc/b.md\n+x",
+            ]
+            .iter()
+            .all(|operation| policy.deny_reason("apply_patch", &patch_call(operation)).is_some());
+            assert_eq!(every_one_refused, hidden, "{rules:?}");
+        }
+        for (deny, hidden) in [("Edit", true), ("apply_patch", true), ("Write", false), ("Edit(src/**)", false)] {
+            let config = RuntimePermissionRuleConfig::new(Vec::new(), vec![deny.to_string()], Vec::new());
+            let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&config);
+            assert_eq!(policy.denies_every_call("apply_patch"), hidden, "{deny}");
+        }
     }
 
     #[test]

@@ -3409,6 +3409,8 @@ mod tests;
 mod queue_tests;
 #[cfg(test)]
 mod refusal_repeat_tests;
+#[cfg(test)]
+mod rules_in_a_turn_tests;
 
 #[cfg(test)]
 mod surface_repetition_tests;

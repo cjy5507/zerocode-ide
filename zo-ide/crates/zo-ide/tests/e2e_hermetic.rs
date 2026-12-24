@@ -14019,6 +14019,47 @@ async fn e2e_a_deny_rule_in_claude_code_spelling_stops_the_models_rm() {
     );
 }
 
+/// A patch names its files inside its text, and the person's `Edit(*.env)`
+/// holds for each of them: a patch that changes `.env` is refused whole — the
+/// file it would add beside it, which no rule names, is not written either —
+/// and the model is told which file and which rule. The main conversation let
+/// such a patch through, where the same change by the edit tool was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_an_edit_deny_rule_stops_a_patch_of_the_file_and_all_it_changes() {
+    let layout = Layout::new();
+    layout.with_permissions(&serde_json::json!({"deny": ["Edit(*.env)"]}));
+    let secret = layout.cwd.join(".env");
+    fs::write(&secret, "TOKEN=1\n").expect("env file");
+    let patch = "*** Begin Patch\n*** Add File: notes.md\n+x\n*** Update File: .env\n-TOKEN=1\n+TOKEN=2\n*** End Patch";
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("apply_patch", serde_json::json!({"input": patch}))],
+        "patch-rule-finished-marker",
+    )
+    .await
+    .expect("start patch script");
+    let output = run_pipe(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &["--plain", "--permission-mode", "danger-full-access"],
+        b"Change the token\n/exit\n",
+    )
+    .expect("run zo in pipe mode");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "pipe exited with {:?}:\n{stdout}", output.status);
+    assert_eq!(fs::read_to_string(&secret).expect("env file"), "TOKEN=1\n", "the patch changed .env:\n{stdout}");
+    assert!(!layout.cwd.join("notes.md").exists(), "half of a refused patch was written:\n{stdout}");
+    let requests = service.request_bodies().await;
+    assert!(
+        requests
+            .get(1)
+            .is_some_and(|body| body.contains("apply_patch on .env has been denied by rule 'Edit(*.env)'")),
+        "the model is not told which file and which rule: {requests:?}"
+    );
+}
+
 /// `--settings <file>` (152): a file the person names on the command line
 /// is read as one of their own settings documents, merged last — its deny
 /// rule stops the model's `rm` as the same rule in their settings does.

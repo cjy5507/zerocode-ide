@@ -23,6 +23,8 @@
 //! punctuation (`–` for `-`, `“` for `"`), in that order, first exact match
 //! wins. A hunk that still matches nothing fails the whole patch.
 
+use core_types::tool_names::CoreTool;
+
 const BEGIN_PATCH: &str = "*** Begin Patch";
 const END_PATCH: &str = "*** End Patch";
 const ADD_FILE: &str = "*** Add File: ";
@@ -58,6 +60,17 @@ impl<'a> PatchOperation<'a> {
         match self {
             Self::Add { path, .. } | Self::Delete { path } | Self::Update { path, .. } => path,
         }
+    }
+
+    /// The files the operation changes, each with the core tool the change
+    /// amounts to: an update is an `Edit` of its file, and a file added,
+    /// deleted or moved onto a `Write`.
+    pub fn changes(&self) -> impl Iterator<Item = (CoreTool, &'a str)> {
+        let (amounts_to, moved_to) = match *self {
+            Self::Add { .. } | Self::Delete { .. } => (CoreTool::Write, None),
+            Self::Update { move_to, .. } => (CoreTool::Edit, move_to),
+        };
+        std::iter::once((amounts_to, self.path())).chain(moved_to.map(|path| (CoreTool::Write, path)))
     }
 }
 
