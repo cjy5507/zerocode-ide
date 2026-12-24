@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -17,7 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::mcp_client::McpRemoteTransport;
 use crate::mcp_http_common::{
-    InboundBuffer, apply_headers_with_auth, broken_stream, build_http_client, read_bounded_body,
+    CONNECT_TIMEOUT, InboundBuffer, apply_headers_with_auth, broken_stream, build_http_client, read_bounded_body,
     resolve_headers_helper, select_jsonrpc_response_frame,
 };
 use crate::mcp_limits::guard_mcp_read_growth;
@@ -27,11 +26,6 @@ use crate::mcp_stdio::{
     McpListToolsResult, McpReadResourceParams, McpReadResourceResult, McpToolCallParams,
     McpToolCallResult, inbound_event_for_notification, notification_message,
 };
-
-/// How long a server may take to accept the event stream and name its message
-/// endpoint. Nothing else ends that wait, and it is held under the lock every
-/// MCP call of the session goes through.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// An active SSE connection to a remote MCP server.
 ///
@@ -88,7 +82,7 @@ impl McpSseProcess {
     ) -> io::Result<Self> {
         // Merge statically-configured headers with any extras from the helper script.
         let mut merged_headers = transport.headers.clone();
-        let helper_headers = resolve_headers_helper(transport.headers_helper.as_deref(), false)?;
+        let helper_headers = resolve_headers_helper(transport.headers_helper.as_deref(), false).await?;
         merged_headers.extend(helper_headers);
 
         let client = build_http_client(&merged_headers)?;
@@ -553,6 +547,8 @@ pub async fn connect_mcp_sse(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -1007,6 +1003,27 @@ mod tests {
             let error = McpSseProcess::connect(&transport, None).await.expect_err("nobody listens");
             assert!(!error.to_string().contains(&addr.to_string()), "{error}");
         }
+    }
+
+    /// A headers command that never ends is given up at the limit of the
+    /// connection it holds up. The clock stands still but for that limit.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_headers_command_that_hangs_is_given_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let command = std::env::temp_dir().join(format!("zo-hanging-headers-{}", std::process::id()));
+        std::fs::write(&command, "#!/bin/sh\nsleep 3\n").expect("write the command");
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).expect("make it run");
+        let transport = McpRemoteTransport {
+            url: "http://127.0.0.1:9/sse".to_string(),
+            headers: BTreeMap::new(),
+            headers_helper: Some(command.to_string_lossy().into_owned()),
+            auth: crate::mcp_client::McpClientAuth::None,
+        };
+        let error = connect_mcp_sse(&transport, None).await.expect_err("the command hangs");
+        let _ = std::fs::remove_file(&command);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     }
 
     #[tokio::test]

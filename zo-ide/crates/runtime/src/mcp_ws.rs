@@ -54,7 +54,7 @@ impl McpWsProcess {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
         let mut merged_headers = transport.headers.clone();
-        let helper_headers = resolve_headers_helper(transport.headers_helper.as_deref(), false)?;
+        let helper_headers = resolve_headers_helper(transport.headers_helper.as_deref(), false).await?;
         merged_headers.extend(helper_headers);
         if let Some(token) = auth_server_name
             .as_deref()

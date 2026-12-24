@@ -1689,6 +1689,7 @@ async fn open_mcp_process(bootstrap: &McpClientBootstrap) -> io::Result<ManagedM
         }
         McpClientTransport::Http(transport) => {
             crate::mcp_http::connect_mcp_http(transport, Some(oauth_server_name(bootstrap)))
+                .await
                 .map(ManagedMcpProcess::Http)
         }
         McpClientTransport::WebSocket(transport) => {

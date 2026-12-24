@@ -61,13 +61,13 @@ impl McpHttpProcess {
     ///
     /// Unlike SSE, no initial handshake is needed — the first JSON-RPC request
     /// (typically `initialize`) establishes the session.
-    pub fn connect(
+    pub async fn connect(
         transport: &McpRemoteTransport,
         auth_server_name: Option<String>,
     ) -> io::Result<Self> {
         // Merge statically-configured headers with any extras from the helper script.
         let mut merged_headers = transport.headers.clone();
-        let helper_headers = resolve_headers_helper(transport.headers_helper.as_deref(), false)?;
+        let helper_headers = resolve_headers_helper(transport.headers_helper.as_deref(), false).await?;
         merged_headers.extend(helper_headers);
 
         let client = build_http_client(&merged_headers)?;
@@ -340,11 +340,11 @@ impl McpHttpProcess {
 ///
 /// This is the HTTP counterpart to [`crate::mcp_stdio::spawn_mcp_stdio_process`]
 /// and [`crate::mcp_sse::connect_mcp_sse`].
-pub fn connect_mcp_http(
+pub async fn connect_mcp_http(
     transport: &McpRemoteTransport,
     auth_server_name: Option<String>,
 ) -> io::Result<McpHttpProcess> {
-    McpHttpProcess::connect(transport, auth_server_name)
+    McpHttpProcess::connect(transport, auth_server_name).await
 }
 
 #[cfg(test)]
@@ -396,7 +396,7 @@ mod tests {
             headers_helper: None,
             auth: crate::mcp_client::McpClientAuth::None,
         };
-        let process = McpHttpProcess::connect(&transport, None).expect("connect");
+        let process = McpHttpProcess::connect(&transport, None).await.expect("connect");
 
         let response: JsonRpcResponse<serde_json::Value> = process
             .request(JsonRpcId::Number(1), "ping", None::<()>)
@@ -439,7 +439,7 @@ mod tests {
             headers_helper: None,
             auth: crate::mcp_client::McpClientAuth::None,
         };
-        let process = McpHttpProcess::connect(&transport, None).expect("connect");
+        let process = McpHttpProcess::connect(&transport, None).await.expect("connect");
 
         let refused: io::Result<JsonRpcResponse<serde_json::Value>> =
             process.request(JsonRpcId::Number(1), "tools/call", None::<()>).await;
@@ -504,8 +504,8 @@ mod tests {
         server.abort();
     }
 
-    #[test]
-    fn creates_http_process_from_transport() {
+    #[tokio::test]
+    async fn creates_http_process_from_transport() {
         let transport = McpRemoteTransport {
             url: "https://mcp.example.com/rpc".to_string(),
             headers: BTreeMap::from([("X-Api-Key".to_string(), "test-key".to_string())]),
@@ -513,13 +513,13 @@ mod tests {
             auth: crate::mcp_client::McpClientAuth::None,
         };
 
-        let process = McpHttpProcess::connect(&transport, None).unwrap();
+        let process = McpHttpProcess::connect(&transport, None).await.unwrap();
         assert_eq!(process.url(), "https://mcp.example.com/rpc");
         assert!(process.current_session_id().is_none());
     }
 
-    #[test]
-    fn session_id_round_trips() {
+    #[tokio::test]
+    async fn session_id_round_trips() {
         let transport = McpRemoteTransport {
             url: "https://mcp.example.com/rpc".to_string(),
             headers: BTreeMap::new(),
@@ -527,7 +527,7 @@ mod tests {
             auth: crate::mcp_client::McpClientAuth::None,
         };
 
-        let process = McpHttpProcess::connect(&transport, None).unwrap();
+        let process = McpHttpProcess::connect(&transport, None).await.unwrap();
         assert!(process.current_session_id().is_none());
 
         process.set_session_id("session-42");
@@ -538,7 +538,7 @@ mod tests {
         assert_eq!(process.current_session_id().as_deref(), Some("session-42"));
     }
 
-    fn http_process() -> McpHttpProcess {
+    async fn http_process() -> McpHttpProcess {
         McpHttpProcess::connect(
             &McpRemoteTransport {
                 url: "https://mcp.example.com/rpc".to_string(),
@@ -548,15 +548,16 @@ mod tests {
             },
             None,
         )
+        .await
         .unwrap()
     }
 
-    #[test]
-    fn surfaces_tools_list_changed_interleaved_in_a_response_body() {
+    #[tokio::test]
+    async fn surfaces_tools_list_changed_interleaved_in_a_response_body() {
         // Regression: a Streamable-HTTP server may emit `tools/list_changed` in
         // the SSE frames of a POST reply. Previously HTTP dropped every inbound
         // notification, so a mid-session tool change was never picked up.
-        let mut process = http_process();
+        let mut process = http_process().await;
         let body =
             "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n\
                     data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
@@ -568,9 +569,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn response_only_body_surfaces_nothing_and_notifications_dedup() {
-        let mut process = http_process();
+    #[tokio::test]
+    async fn response_only_body_surfaces_nothing_and_notifications_dedup() {
+        let mut process = http_process().await;
         // A plain response (has an `id`) is not a notification.
         process.capture_inbound_notifications(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
         assert!(process.poll_inbound().is_empty());

@@ -6,12 +6,20 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::process::Command;
+use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::process::Command;
+
 use crate::mcp_limits::MAX_MCP_MESSAGE_BYTES;
 use crate::mcp_stdio::InboundEvent;
+
+/// How long a remote server may take to be ready for its first request: its
+/// headers command to end, and an SSE server to accept the event stream and
+/// name its message endpoint. Nothing else ends those waits, and they are held
+/// under the lock every MCP call of the session goes through.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// A deduplicating, drainable buffer of inbound MCP events captured off a remote
 /// transport's read path.
@@ -125,9 +133,9 @@ pub fn apply_headers_with_auth(
 /// user-level (global) helpers are executed.
 ///
 /// Errors from the helper process (non-zero exit, spawn failure, non-UTF-8
-/// output) are surfaced as `io::Error` so the caller can decide whether to
+/// output, no end within [`CONNECT_TIMEOUT`]) are surfaced as `io::Error` so the caller can decide whether to
 /// propagate or treat them as best-effort.
-pub(crate) fn resolve_headers_helper(
+pub(crate) async fn resolve_headers_helper(
     headers_helper: Option<&str>,
     project_scoped: bool,
 ) -> io::Result<BTreeMap<String, String>> {
@@ -146,12 +154,21 @@ pub(crate) fn resolve_headers_helper(
         return Ok(BTreeMap::new());
     }
 
-    let output = Command::new(script).output().map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("headers_helper `{script}` failed to spawn: {e}"),
-        )
-    })?;
+    let running = Command::new(script).stdin(Stdio::null()).kill_on_drop(true).output();
+    let output = tokio::time::timeout(CONNECT_TIMEOUT, running)
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("headers_helper `{script}` did not end within {} s", CONNECT_TIMEOUT.as_secs()),
+            )
+        })?
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("headers_helper `{script}` failed to spawn: {e}"),
+            )
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -320,31 +337,31 @@ mod tests {
         let _builder = apply_headers(builder, &headers);
     }
 
-    #[test]
-    fn resolve_headers_helper_returns_empty_for_none() {
-        let result = resolve_headers_helper(None, false).unwrap();
+    #[tokio::test]
+    async fn resolve_headers_helper_returns_empty_for_none() {
+        let result = resolve_headers_helper(None, false).await.unwrap();
         assert!(result.is_empty());
     }
 
-    #[test]
-    fn resolve_headers_helper_returns_empty_for_empty_string() {
-        let result = resolve_headers_helper(Some(""), false).unwrap();
+    #[tokio::test]
+    async fn resolve_headers_helper_returns_empty_for_empty_string() {
+        let result = resolve_headers_helper(Some(""), false).await.unwrap();
         assert!(result.is_empty());
     }
 
-    #[test]
-    fn resolve_headers_helper_errors_on_missing_script() {
-        let result = resolve_headers_helper(Some("/nonexistent/helper-script-xyz"), false);
+    #[tokio::test]
+    async fn resolve_headers_helper_errors_on_missing_script() {
+        let result = resolve_headers_helper(Some("/nonexistent/helper-script-xyz"), false).await;
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
-    #[test]
-    fn resolve_headers_helper_rejects_project_scoped() {
+    #[tokio::test]
+    async fn resolve_headers_helper_rejects_project_scoped() {
         // Project-scoped helpers must be refused to prevent command injection
         // via malicious repository configs.
-        let result = resolve_headers_helper(Some("/usr/bin/env"), true).unwrap();
+        let result = resolve_headers_helper(Some("/usr/bin/env"), true).await.unwrap();
         assert!(result.is_empty());
     }
 
