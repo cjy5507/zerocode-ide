@@ -537,24 +537,9 @@ async fn read_response_limited(mut response: Response) -> Result<ReadPage, ToolE
 }
 
 fn normalize_fetch_url(url: &str) -> Result<String, ToolError> {
-    let parsed =
-        reqwest::Url::parse(url).map_err(|error| ToolError::InvalidInput(error.to_string()))?;
-    let normalized = if parsed.scheme() == "http" {
-        let host = parsed.host_str().unwrap_or_default();
-        if host != "localhost" && host != "127.0.0.1" && host != "::1" {
-            let mut upgraded = parsed.clone();
-            upgraded
-                .set_scheme("https")
-                .map_err(|()| ToolError::Execution("failed to upgrade URL to https".into()))?;
-            upgraded
-        } else {
-            parsed
-        }
-    } else {
-        parsed
-    };
-    guard_against_ssrf(&normalized)?;
-    Ok(normalized.to_string())
+    let address = runtime::address_fetched(url).map_err(ToolError::InvalidInput)?;
+    guard_against_ssrf(&address)?;
+    Ok(address.to_string())
 }
 
 /// `true` when the operator has opted into fetching local/private targets

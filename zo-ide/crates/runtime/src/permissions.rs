@@ -13,6 +13,7 @@ use zerocode_core::shell_rule::kill::KillVerdict;
 use crate::apply_patch::{parse_patch, PatchOperation};
 use crate::config::RuntimePermissionRuleConfig;
 use crate::file_ops::glob_roots;
+use crate::BuiltinSubagentProfile;
 
 pub use core_types::PermissionMode;
 
@@ -324,7 +325,7 @@ impl PermissionPolicy {
     /// Idempotent — duplicates are not re-added.
     pub fn grant_always(&mut self, tool_name: &str, input: &str) {
         let arguments = arguments_as_read(tool_name, input).unwrap_or_default();
-        let rule_str = match subjects(&tool_key(tool_name), &arguments, input).first() {
+        let rule_str = match subjects(&tool_key(tool_name), &arguments, input).named.first() {
             Some(subject) => format!("{tool_name}({})", escape_rule_subject(&literal_rule_content(subject))),
             None => tool_name.to_string(),
         };
@@ -1113,7 +1114,7 @@ impl PermissionPolicy {
             let mut names = act.names.as_slice();
             let mut said = RuleSignals::default();
             for PermissionDecisionRule { rule, action } in self.ordered_rules.iter().rev() {
-                let Some(nearest) = names.iter().position(|name| rule.matches(name)) else {
+                let Some(nearest) = names.iter().position(|name| rule.matches(name, *action)) else {
                     continue;
                 };
                 match action {
@@ -1131,14 +1132,13 @@ impl PermissionPolicy {
             return said;
         }
 
-        let known = |rule: &&PermissionRule| act.names.iter().any(|name| rule.matches(name));
+        let meets = |rule: &PermissionRule, action| act.names.iter().any(|name| rule.matches(name, action));
         RuleSignals {
-            deny: self.deny_rules.iter().find(known).map(deny),
-            ask: self.ask_rules.iter().find(known).map(ask),
-            allow: self
-                .allow_rules
-                .iter()
-                .any(|rule| act.names.iter().any(|name| name.grants && rule.matches(name))),
+            deny: self.deny_rules.iter().find(|rule| meets(rule, PermissionRuleAction::Deny)).map(deny),
+            ask: self.ask_rules.iter().find(|rule| meets(rule, PermissionRuleAction::Ask)).map(ask),
+            allow: self.allow_rules.iter().any(|rule| {
+                act.names.iter().any(|name| name.grants && rule.matches(name, PermissionRuleAction::Allow))
+            }),
         }
     }
 }
@@ -1158,11 +1158,20 @@ struct ActName<'a> {
     /// meets a call to `bash` (t-81312) and `Edit(src/**)` one to `edit_file`
     /// (t-96186).
     tool: String,
-    /// The texts a rule's subject is matched against.
-    about: Vec<Cow<'a, str>>,
+    about: About<'a>,
     /// Whether an allow of this name lets the act run, or only what is refused
     /// or asked about under it holds.
     grants: bool,
+}
+
+/// The texts a rule's subject is matched against.
+#[derive(Clone, Default)]
+struct About<'a> {
+    /// What the act is about: what an allow has to name.
+    named: Vec<Cow<'a, str>>,
+    /// What else the call says, or comes to: a refusal or a question may name it
+    /// too.
+    also: Vec<Cow<'a, str>>,
 }
 
 /// What a call does, act by act, read as its tool reads it, so that what is
@@ -1181,13 +1190,17 @@ fn acts<'a>(tool_name: &str, input: &'a str) -> Vec<Act<'a>> {
     }
     let about = subjects(&tool, &arguments, input);
     let searches = [CoreTool::Grep.handler(), CoreTool::Glob.handler()].contains(&tool.as_str());
-    let held = if searches { places_searched(&tool, &arguments) } else { about.clone() };
+    let held = if searches {
+        About { named: places_searched(&tool, &arguments), ..About::default() }
+    } else {
+        about.clone()
+    };
     vec![Act { shown: tool_name.to_string(), names: names_of(&tool, about, held) }]
 }
 
 /// The names of an act of `tool`: its own, which is `about` this, and the one
 /// of the tool whose refusals hold for it, under which it is about `held`.
-fn names_of<'a>(tool: &str, about: Vec<Cow<'a, str>>, held: Vec<Cow<'a, str>>) -> Vec<ActName<'a>> {
+fn names_of<'a>(tool: &str, about: About<'a>, held: About<'a>) -> Vec<ActName<'a>> {
     let own = ActName { tool: tool.to_string(), about, grants: true };
     let holder = held_by(tool).map(|holder| ActName { tool: holder.to_string(), about: held, grants: false });
     std::iter::once(own).chain(holder).collect()
@@ -1239,8 +1252,9 @@ fn files_patched<'a>(tool_name: &str, arguments: &Value, input: &'a str) -> Vec<
         .iter()
         .flat_map(PatchOperation::changes)
         .map(|(amounts_to, path)| {
-            let patch = ActName { tool: APPLY_PATCH.to_string(), about: vec![Cow::Borrowed(input.trim())], grants: true };
-            let file: Vec<Cow<'_, str>> = vec![Cow::Owned(path.to_string())];
+            let whole = About { named: vec![Cow::Borrowed(input.trim())], ..About::default() };
+            let patch = ActName { tool: APPLY_PATCH.to_string(), about: whole, grants: true };
+            let file = About { named: vec![Cow::Owned(path.to_string())], ..About::default() };
             let change = names_of(amounts_to.handler(), file.clone(), file);
             Act { shown: format!("{tool_name} on {path}"), names: std::iter::once(patch).chain(change).collect() }
         })
@@ -1263,13 +1277,21 @@ fn helpers_started<'a>(tool_name: &str, arguments: &Value, input: &'a str) -> Ve
         .map(|helper| {
             let kind = helper.get("subagent_type").and_then(Value::as_str).map(str::trim).filter(|kind| !kind.is_empty());
             let typed = kind.map(|kind| Cow::Owned(kind.to_string()));
-            let about = std::iter::once(Cow::Borrowed(input.trim())).chain(typed).collect::<Vec<_>>();
+            let about = About {
+                named: std::iter::once(Cow::Borrowed(input.trim())).chain(typed).collect(),
+                also: kind.is_none().then(untyped_helper).into_iter().collect(),
+            };
             Act {
                 shown: kind.map_or_else(|| tool_name.to_string(), |kind| format!("{tool_name} for {kind}")),
                 names: names_of(SPAWN_MULTI_AGENT, about.clone(), about),
             }
         })
         .collect()
+}
+
+/// The type a helper is given when its call names none.
+fn untyped_helper() -> Cow<'static, str> {
+    Cow::Borrowed(BuiltinSubagentProfile::GeneralPurpose.key())
 }
 
 /// What the mode, the rules and the hooks would do with a call by themselves
@@ -1512,29 +1534,41 @@ enum PermissionRuleMatcher {
     /// never fire on — turning a `deny` rule into a no-op. `glob::Pattern`
     /// derives `Eq`, so the enclosing `PermissionRule` keeps its derives.
     Glob(glob::Pattern),
+    /// The hosts a `WebFetch(domain:…)` rule names ([`host_matcher`]).
+    Host(glob::Pattern),
 }
 
 impl PermissionRule {
     fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
-        let (tool_name, content) = split_rule(trimmed);
-        Self {
-            raw: trimmed.to_string(),
-            tool_name: tool_key(tool_name),
-            matcher: content.map_or(PermissionRuleMatcher::Any, parse_rule_matcher),
-        }
+        let (named, content) = split_rule(trimmed);
+        let tool_name = tool_key(named);
+        let domain = content.and_then(|content| content.trim().strip_prefix(DOMAIN));
+        let matcher = match (domain, content) {
+            (Some(domain), _) if tool_name == WEB_FETCH => host_matcher(domain),
+            (_, content) => content.map_or(PermissionRuleMatcher::Any, parse_rule_matcher),
+        };
+        Self { raw: trimmed.to_string(), tool_name, matcher }
     }
 
-    /// Whether the rule knows an act by `name`.
-    fn matches(&self, name: &ActName<'_>) -> bool {
+    /// Whether the rule, which stands for `action`, knows an act by `name`. An
+    /// allow has to name what the act is about; a refusal or a question may name
+    /// whatever else the call says.
+    fn matches(&self, name: &ActName<'_>, action: PermissionRuleAction) -> bool {
+        let About { named, also } = &name.about;
+        let also: &[Cow<'_, str>] = if action == PermissionRuleAction::Allow { &[] } else { also };
+        let any = |meets: &dyn Fn(&str) -> bool| named.iter().chain(also).any(|text| meets(text));
         self.tool_name == name.tool
             && match &self.matcher {
                 PermissionRuleMatcher::Any => true,
-                PermissionRuleMatcher::Exact(expected) => name.about.iter().any(|text| text == expected),
-                PermissionRuleMatcher::Prefix(prefix) => {
-                    name.about.iter().any(|text| text.starts_with(prefix.as_str()))
-                }
-                PermissionRuleMatcher::Glob(pattern) => name.about.iter().any(|text| pattern.matches(text)),
+                PermissionRuleMatcher::Exact(expected) => any(&|text| text == expected),
+                PermissionRuleMatcher::Prefix(prefix) => any(&|text| text.starts_with(prefix.as_str())),
+                PermissionRuleMatcher::Glob(pattern) => any(&|text| pattern.matches(text)),
+                PermissionRuleMatcher::Host(pattern) => any(&|text| {
+                    let one_label = glob::MatchOptions { require_literal_separator: true, ..glob::MatchOptions::new() };
+                    text.strip_prefix(DOMAIN)
+                        .is_some_and(|host| pattern.matches_with(&host.replace('.', "/"), one_label))
+                }),
             }
     }
 }
@@ -1585,6 +1619,13 @@ const POWERSHELL_TOOL: &str = "powershell";
 
 /// The key of the tool that starts several helpers in one call.
 const SPAWN_MULTI_AGENT: &str = "spawnmultiagent";
+
+/// The key of the tool that fetches a page.
+const WEB_FETCH: &str = "webfetch";
+
+/// What a rule about the host of an address begins with, and the text such a
+/// rule is matched against: `domain:example.com`.
+const DOMAIN: &str = "domain:";
 
 /// The call a call through the wrapper carries
 /// ([`core_types::tool_names::CAPABILITY_INVOKE`]), as a direct call of the
@@ -1668,6 +1709,28 @@ fn parse_rule_matcher(content: &str) -> PermissionRuleMatcher {
     } else {
         PermissionRuleMatcher::Exact(unescaped)
     }
+}
+
+/// The matcher of `WebFetch(domain:…)`, read as Claude Code reads it: the host of
+/// the address, however it is spelled. A `*` stands within one label, a leading
+/// `*.` for whatever stands before the rest, at any depth, and a bare `*` for
+/// every host. What is no host, one with a path or a port, meets nothing.
+fn host_matcher(domain: &str) -> PermissionRuleMatcher {
+    let domain = domain.trim();
+    let host = (!domain.contains(['/', '\\', '?', '#', '@', ':', '[']))
+        .then(|| reqwest::Url::parse(&format!("https://{domain}")).ok())
+        .flatten()
+        .and_then(|address| host_of(&address));
+    // The labels stand as the parts of a path, which is what a glob knows.
+    let labels = host.map(|host| host.replace('.', "/"));
+    let pattern = labels.map(|labels| match labels.strip_prefix('*') {
+        Some("") => "**".to_string(),
+        Some(rest) if rest.starts_with('/') => format!("*/**{rest}"),
+        _ => labels,
+    });
+    pattern
+        .and_then(|pattern| glob::Pattern::new(&pattern).ok())
+        .map_or_else(|| PermissionRuleMatcher::Exact(format!("{DOMAIN}{domain}")), PermissionRuleMatcher::Host)
 }
 
 /// Whether `s` carries a glob metacharacter (`*`, `?`, or a `[` class opener)
@@ -1761,7 +1824,7 @@ pub(crate) fn narrowed_allow_rule(rule: &str) -> Result<AllowRuleNarrowing, Stri
     let (tool, Some(content)) = split_rule(trimmed) else {
         return Ok(AllowRuleNarrowing::Keep);
     };
-    let PermissionRuleMatcher::Glob(saved) = parse_rule_matcher(content) else {
+    let PermissionRuleMatcher::Glob(saved) = PermissionRule::parse(trimmed).matcher else {
         return Ok(AllowRuleNarrowing::Keep);
     };
     let approved = unescape_rule_content(content.trim());
@@ -1847,7 +1910,7 @@ fn find_last_unescaped(value: &str, needle: char) -> Option<usize> {
 }
 
 /// The fields a call's subject is read from, the first it has. A typed action
-/// comes last, so that a tool with a richer subject is known by that; it lets a
+/// comes last, so that a tool with a richer subject is allowed by that; it lets a
 /// rule name one verb, `Cargo(test)`.
 const SUBJECT_FIELDS: [&str; 11] = [
     "command",
@@ -1900,6 +1963,22 @@ fn fields_read_by(tool: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// The fields an allow of a call may name. They are the ones the tool reads, but
+/// for `Computer`, where a field says what an act does in some of them only: the
+/// folder a program is started in is not the program. A call that starts one is
+/// allowed by the whole of it or by `Computer` alone.
+fn fields_allowed_by(tool: &str, arguments: &Value) -> Option<&'static [&'static str]> {
+    if tool != "computer" {
+        return fields_read_by(tool);
+    }
+    Some(match arguments.get("action").and_then(Value::as_str).map_or("", str::trim) {
+        "" | "run" => &[],
+        "open" => &["path", "url"],
+        action if action.starts_with("recipe_") => &["action", "name"],
+        _ => &["action"],
+    })
+}
+
 /// A call's arguments as its tool reads them: a slip the executor mends is
 /// mended, and each field stands under the name the tool has for it. `None` for
 /// arguments no tool runs.
@@ -1908,21 +1987,56 @@ fn arguments_as_read(tool_name: &str, input: &str) -> Option<Value> {
     Some(input_from_wire(tool_name, &sent).unwrap_or(sent))
 }
 
-/// The texts a rule of the call's own tool is matched against: its subject, the
-/// first of [`SUBJECT_FIELDS`], or the whole input when it has none of them;
-/// and what it goes by, [`NAME_FIELDS`]. A blank field counts as absent, so no
-/// text here is empty. A tool whose subject sits deeper in its input is known by
-/// the whole of it: scope a rule of one with `Tool` alone.
-fn subjects<'a>(tool: &str, arguments: &Value, input: &'a str) -> Vec<Cow<'a, str>> {
-    let read = fields_read_by(tool);
-    let text = |field: &&str| {
-        let value = arguments.get(*field)?.as_str()?.trim();
-        let counts = !value.is_empty() && read.is_none_or(|read| read.contains(field));
-        counts.then(|| Cow::Owned(value.to_string()))
+/// The texts a rule of the call's own tool is matched against. An allow has to
+/// name its subject, the first of [`SUBJECT_FIELDS`], or the whole input when it
+/// has none of them, or what it goes by, [`NAME_FIELDS`]. A refusal and a question
+/// may name any of those fields: `Artifact(publish)` holds for a call that names a
+/// file too. A blank field counts as absent, so no text here is empty. A tool whose
+/// subject sits deeper in its input is known by the whole of it: scope a rule of
+/// one with `Tool` alone.
+fn subjects<'a>(tool: &str, arguments: &Value, input: &'a str) -> About<'a> {
+    let texts = |fields: &[&str], read: Option<&'static [&'static str]>| -> Vec<Cow<'a, str>> {
+        let text = |field: &&str| Some(arguments.get(*field)?.as_str()?.trim()).filter(|text| !text.is_empty());
+        let counts = |&field: &&&str| read.is_none_or(|read| read.contains(field));
+        fields.iter().filter(counts).filter_map(text).map(|text| Cow::Owned(text.to_string())).collect()
     };
+    let (allowed_by, read) = (fields_allowed_by(tool, arguments), fields_read_by(tool));
     let whole = Some(input.trim()).filter(|input| !input.is_empty()).map(Cow::Borrowed);
-    let subject = SUBJECT_FIELDS.iter().find_map(&text).or(whole);
-    subject.into_iter().chain(NAME_FIELDS.iter().filter_map(&text)).collect()
+    let subject = texts(&SUBJECT_FIELDS, allowed_by).into_iter().next().or(whole);
+    let mut named: Vec<Cow<'a, str>> = subject.into_iter().chain(texts(&NAME_FIELDS, allowed_by)).collect();
+    let mut also = [texts(&SUBJECT_FIELDS, read), texts(&NAME_FIELDS, read)].concat();
+    match tool {
+        "agent" if also.is_empty() => also.push(untyped_helper()),
+        // The address as it is opened, and its host.
+        WEB_FETCH => {
+            if let Some(address) = named.first().and_then(|typed| address_fetched(typed).ok()) {
+                named.extend(host_of(&address).map(|host| Cow::Owned(format!("{DOMAIN}{host}"))));
+                named.push(Cow::Owned(address.to_string()));
+            }
+        }
+        _ => {}
+    }
+    About { named, also }
+}
+
+/// The address `WebFetch` opens for `url`: by `https`, except on this machine.
+///
+/// # Errors
+///
+/// Why `url` is no address.
+pub fn address_fetched(url: &str) -> Result<reqwest::Url, String> {
+    let mut address = reqwest::Url::parse(url).map_err(|error| error.to_string())?;
+    let here = matches!(address.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if address.scheme() == "http" && !here {
+        address.set_scheme("https").map_err(|()| "failed to upgrade URL to https".to_string())?;
+    }
+    Ok(address)
+}
+
+/// The host of `address` as a rule names it, without the dot a full name may end
+/// with.
+fn host_of(address: &reqwest::Url) -> Option<String> {
+    address.host_str().map(|host| host.trim_end_matches('.').to_string())
 }
 
 /// The command a bash tool input holds, read as the tool reads it. Accepts both
@@ -1940,7 +2054,7 @@ fn extract_bash_command(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        narrowed_allow_rule, narrowed_ordered_allow_rule, AllowRuleNarrowing, PermissionContext,
+        address_fetched, narrowed_allow_rule, narrowed_ordered_allow_rule, AllowRuleNarrowing, PermissionContext,
         PermissionMode, PermissionOutcome, PermissionOverride, PermissionPolicy,
         PermissionPromptDecision, PermissionPrompter, PermissionRequest, ReadOnlyHold, RuleSignals,
     };
@@ -3129,6 +3243,89 @@ mod tests {
             ("mcp__notes__open(diary)=ask", "mcp__notes__open", json!({ "name": "diary" }), "ask"),
         ] {
             assert_eq!(rules_say(&under(rule), tool, &input.to_string()), said, "{rule} on {tool} {input}");
+        }
+    }
+
+    /// A refusal or a question may name anything a call says. An allow has to name
+    /// what the call is about, and a program `Computer` starts is allowed by no
+    /// other of its fields.
+    #[test]
+    fn a_refusal_may_name_any_field_and_an_allow_what_the_call_is_about() {
+        use serde_json::json;
+        let run = json!({ "action": "run", "program": "make", "path": "/repo" });
+        let open = json!({ "action": "open", "path": "/repo/a.html" });
+        let recipe = json!({ "action": "recipe_run", "name": "deploy" });
+        for (rule, tool, input, said) in [
+            ("Artifact(publish)=deny", "Artifact", json!({ "action": "publish", "file_path": "a.html" }), "deny"),
+            ("Artifact(publish)=allow", "Artifact", json!({ "action": "publish", "file_path": "a.html" }), "nothing"),
+            ("Grep(TODO)=deny", "Grep", json!({ "pattern": "TODO", "path": "src" }), "deny"),
+            ("Grep(TODO)=allow", "Grep", json!({ "pattern": "TODO", "path": "src" }), "nothing"),
+            ("mcp__web__get(https://b.test)=deny", "mcp__web__get", json!({ "path": "a", "url": "https://b.test" }), "deny"),
+            ("mcp__web__get(https://b.test)=allow", "mcp__web__get", json!({ "path": "a", "url": "https://b.test" }), "nothing"),
+            ("Computer(run)=deny", "computer", run.clone(), "deny"),
+            ("Computer(/repo)=ask", "computer", run.clone(), "ask"),
+            ("Computer(run)=allow", "computer", run.clone(), "nothing"),
+            ("Computer(/repo)=allow", "computer", run.clone(), "nothing"),
+            ("Computer=allow", "computer", run.clone(), "allow"),
+            ("Computer(/repo/**)=allow", "computer", open.clone(), "allow"),
+            ("Computer(open)=deny", "computer", open, "deny"),
+            ("Computer(deploy)=allow", "computer", recipe, "allow"),
+            ("Computer(deploy)=allow", "computer", json!({ "action": "left_click", "name": "deploy" }), "nothing"),
+            ("Computer(left_click)=allow", "computer", json!({ "action": "left_click" }), "allow"),
+            // A helper without a type is a general-purpose one.
+            ("Agent(general-purpose)=deny", "Agent", json!({ "prompt": "a" }), "deny"),
+            ("Agent(general-purpose)=allow", "Agent", json!({ "prompt": "a" }), "nothing"),
+            ("Agent(general-purpose)=deny", "Agent", json!({ "prompt": "a", "subagent_type": "Explore" }), "nothing"),
+            ("Agent(general-purpose)=ask", "SpawnMultiAgent", json!({ "agents": [{ "prompt": "a" }] }), "ask"),
+        ] {
+            assert_eq!(rules_say(&under(rule), tool, &input.to_string()), said, "{rule} on {tool} {input}");
+        }
+
+        // "Always allow" of a program allows that program, not the next one in the
+        // same folder.
+        let mut policy = PermissionPolicy::new(PermissionMode::DangerFullAccess);
+        policy.grant_always("computer", &run.to_string());
+        assert_eq!(rules_say(&policy, "computer", &run.to_string()), "allow");
+        let other = json!({ "action": "run", "program": "sh", "path": "/repo" });
+        assert_eq!(rules_say(&policy, "computer", &other.to_string()), "nothing");
+    }
+
+    /// A rule of `WebFetch` knows the address that is opened, however it was typed,
+    /// and its host, as `domain:` names it in Claude Code.
+    #[test]
+    fn a_web_rule_knows_the_address_that_is_opened_and_its_host() {
+        for (rule, url, said) in [
+            ("WebFetch(domain:example.com)=deny", "https://EXAMPLE.com./x", "deny"),
+            ("WebFetch(domain:example.com)=deny", "http://dev@example.com:8443/", "deny"),
+            ("WebFetch(domain:example.com)=deny", "https://api.example.com/", "nothing"),
+            ("WebFetch(domain:example.com)=deny", "https://example.com.b.test/", "nothing"),
+            ("WebFetch(domain:Example.COM.)=ask", "https://example.com/", "ask"),
+            ("WebFetch(domain:*.example.com)=deny", "https://a.b.example.com/", "deny"),
+            ("WebFetch(domain:*.example.com)=deny", "https://example.com/", "nothing"),
+            ("WebFetch(domain:*.example.com)=deny", "https://notexample.com/", "nothing"),
+            ("WebFetch(domain:example.*)=allow", "https://example.org/", "allow"),
+            ("WebFetch(domain:example.*)=allow", "https://example.b.test/", "nothing"),
+            ("WebFetch(domain:*)=ask", "https://a.test/", "ask"),
+            ("WebFetch(domain:bücher.example)=deny", "https://xn--bcher-kva.example/", "deny"),
+            // A path or a port is no part of a host.
+            ("WebFetch(domain:example.com/docs)=allow", "https://example.com/docs", "nothing"),
+            ("WebFetch(domain:example.com:8443)=allow", "https://example.com:8443/", "nothing"),
+            ("WebFetch(https://b.test/*)=deny", "HTTP://B.test/x", "deny"),
+            ("WebFetch(https://docs.test)=allow", "https://docs.test", "allow"),
+            ("WebFetch(https://docs.test/*)=allow", "https://docs.test/a", "allow"),
+        ] {
+            let call = serde_json::json!({ "url": url }).to_string();
+            assert_eq!(rules_say(&under(rule), "WebFetch", &call), said, "{rule} on {url}");
+        }
+        // A rule about hosts is not one an older zo saved as a glob.
+        assert_eq!(narrowed_allow_rule("WebFetch(domain:*.example.com)"), Ok(AllowRuleNarrowing::Keep));
+
+        for (typed, opened) in [
+            ("http://example.com/a", "https://example.com/a"),
+            ("http://localhost:3000/", "http://localhost:3000/"),
+            ("http://[::1]:3000/", "http://[::1]:3000/"),
+        ] {
+            assert_eq!(address_fetched(typed).expect("an address").as_str(), opened);
         }
     }
 

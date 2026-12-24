@@ -297,7 +297,7 @@ pub use oauth::{
     OpenAiOAuthTokens, PkceChallengeMethod, PkceCodePair,
 };
 pub use permissions::{
-    normalize_tool_name, rule_tool_names, PermissionContext, PermissionMode, PermissionOutcome,
+    address_fetched, normalize_tool_name, rule_tool_names, PermissionContext, PermissionMode, PermissionOutcome,
     PermissionOverride, PermissionPolicy, PermissionPromptDecision, PermissionPrompter,
     PermissionRequest, ReadOnlyHold, RuleToolName, TemporaryAllowGrant,
 };
