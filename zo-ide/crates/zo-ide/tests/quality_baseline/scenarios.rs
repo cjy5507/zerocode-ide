@@ -53,7 +53,7 @@ async fn scenario(task: &str, repeat: u64, root: &Path) -> Fields {
     let fixture = baseline::fixture();
     command(&["python3", fixture.join("fixture.py").to_str().unwrap(), "prepare", root.to_str().unwrap()], &fixture);
     for dir in ["home", "sessions", "state"] { fs::create_dir_all(root.join(dir)).unwrap(); }
-    fs::write(root.join("home/settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#).unwrap();
+    fs::write(root.join("home/settings.json"), "{}").unwrap();
     let patch = fixture.join("answers").join(format!("{task}.patch"));
     let service = ScriptedAnthropicService::baseline(task, root.to_str().unwrap(), patch.to_str().unwrap()).await.unwrap();
     let prompt = fs::read_to_string(fixture.join("tasks").join(task).join("prompt.txt")).unwrap();

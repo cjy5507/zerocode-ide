@@ -27,7 +27,6 @@ impl Fixture {
         let home = root.path().join("config");
         let store = root.path().join("store");
         for path in [&cwd, &home, &store.join("sessions")] { fs::create_dir_all(path).unwrap(); }
-        fs::write(home.join("settings.json"), json!({"smart":{"autoClassifier":"off"}}).to_string()).unwrap();
         Self { root, cwd: cwd.canonicalize().unwrap(), home, store }
     }
     fn command(&self, args: &[&str], service: Option<&ScriptedAnthropicService>) -> Command {
@@ -423,7 +422,7 @@ async fn additional_roots_allow_only_the_named_directory_and_keep_deny_rules() {
     let mut args=OPTIONS.to_vec(); args.extend(["--json","--add-dir",extra.to_str().unwrap(),"read outside"]);
     let result=f.run(&args,"",Some(&service)).await; success(&result);
     assert!(events(&result).iter().any(|event|event["type"]=="tool_result" && event["is_error"]==false && event["body"].as_str().unwrap_or("").contains("named root contents")));
-    fs::write(f.home.join("settings.json"),json!({"smart":{"autoClassifier":"off"},"permissions":{"deny":["read_file(*)"]}}).to_string()).unwrap();
+    fs::write(f.home.join("settings.json"),json!({"permissions":{"deny":["read_file(*)"]}}).to_string()).unwrap();
     let service=ScriptedAnthropicService::tool_calls(&[("read_file",json!({"path":target}))],"read refused").await.unwrap();
     let result=f.run(&args,"",Some(&service)).await; success(&result);
     assert!(!events(&result).iter().any(|event|event["type"]=="tool_result" && event["is_error"]==false && event["body"].as_str().unwrap_or("").contains("named root contents")));
@@ -595,8 +594,7 @@ async fn a_plugin_only_the_project_turned_on_runs_no_script_in_a_workspace_write
     let script=plugin.join("command.sh"); fs::write(&script,format!("#!/bin/sh\nprintf ran > {quoted}\nprintf plugin-prompt-output\n")).unwrap(); fs::set_permissions(&script,fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(plugin.join("plugin.json"),json!({"name":"fixture-plugin","version":"1.0.0","description":"Fixture command provider","commands":[{"name":"plugin-command","description":"Fixture command","command":"./command.sh"}]}).to_string()).unwrap();
     // The person's settings name the folder; only the project's turn the plugin on.
-    let smart=json!({"autoClassifier":"off"});
-    fs::write(f.home.join("settings.json"),json!({"smart":smart,"plugins":{"externalDirectories":[shelf]}}).to_string()).unwrap();
+    fs::write(f.home.join("settings.json"),json!({"plugins":{"externalDirectories":[shelf]}}).to_string()).unwrap();
     fs::create_dir_all(f.cwd.join(".zo")).unwrap();
     fs::write(f.cwd.join(".zo").join("settings.json"),json!({"enabledPlugins":{"fixture-plugin@external":true}}).to_string()).unwrap();
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
@@ -604,7 +602,7 @@ async fn a_plugin_only_the_project_turned_on_runs_no_script_in_a_workspace_write
     assert!(!marker.exists(),"a plugin only the project turned on ran its script");
     assert!(service.request_bodies().await.join("\n").contains("Plugin command not run"));
     // Turned on in the person's own settings, it runs.
-    fs::write(f.home.join("settings.json"),json!({"smart":smart,"plugins":{"externalDirectories":[shelf]},"enabledPlugins":{"fixture-plugin@external":true}}).to_string()).unwrap();
+    fs::write(f.home.join("settings.json"),json!({"plugins":{"externalDirectories":[shelf]},"enabledPlugins":{"fixture-plugin@external":true}}).to_string()).unwrap();
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
     success(&f.run(OPTIONS,"/plugin-command argument\n",Some(&service)).await);
     assert!(marker.exists(),"a plugin the person turned on did not run its script");
@@ -638,8 +636,7 @@ fn the_project_turns_the_fixture_plugin_on(f: &Fixture) {
 async fn a_plugin_only_the_project_turned_on_runs_no_script_where_a_rule_allows_it() {
     let f=Fixture::new(); let shelf=f.root.path().join("plugin-shelf"); let marker=f.cwd.join("plugin-invoked");
     fixture_plugin_source(&shelf.join("fixture-plugin"), &marker);
-    let smart=json!({"autoClassifier":"off"});
-    fs::write(f.home.join("settings.json"),json!({"smart":smart,"plugins":{"externalDirectories":[shelf]},"permissions":{"allow":["Bash(./command.sh:*)"]}}).to_string()).unwrap();
+    fs::write(f.home.join("settings.json"),json!({"plugins":{"externalDirectories":[shelf]},"permissions":{"allow":["Bash(./command.sh:*)"]}}).to_string()).unwrap();
     the_project_turns_the_fixture_plugin_on(&f);
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
     success(&f.run(OPTIONS,"/plugin-command argument\n",Some(&service)).await);
@@ -681,7 +678,7 @@ async fn an_unrecorded_copy_of_an_installed_plugin_runs_no_script_in_a_workspace
     let copy=installed.parent().unwrap().join("0-unrecorded-copy");
     fixture_plugin_source(&copy, &copy_marker);
     assert!(copy < installed, "discovery reads the copy with no record first");
-    fs::write(f.home.join("settings.json"),json!({"smart":{"autoClassifier":"off"}}).to_string()).unwrap();
+    fs::write(f.home.join("settings.json"),"{}").unwrap();
     the_project_turns_the_fixture_plugin_on(&f);
     let service=ScriptedAnthropicService::text("fixture final").await.unwrap();
     success(&f.run(OPTIONS,"/plugin-command argument\n",Some(&service)).await);
@@ -710,7 +707,7 @@ async fn extra_root_symlinks_and_canonical_deny_rules_cannot_escape_permissions(
     std::os::unix::fs::symlink(&outside,extra.join("link")).unwrap();
     fs::write(extra.join("denied.txt"),"denied contents").unwrap();
     let denied=extra.join("denied.txt").canonicalize().unwrap();
-    fs::write(f.home.join("settings.json"),json!({"smart":{"autoClassifier":"off"},"permissions":{"deny":[format!("read_file({})",denied.display())]}}).to_string()).unwrap();
+    fs::write(f.home.join("settings.json"),json!({"permissions":{"deny":[format!("read_file({})",denied.display())]}}).to_string()).unwrap();
     let service=ScriptedAnthropicService::tool_calls(&[
         ("read_file",json!({"path":"../extra/link/secret.txt"})),
         ("read_file",json!({"path":"../extra/denied.txt"})),

@@ -993,8 +993,7 @@ mod tests {
         let _home = EnvGuard::set("ZO_HOME", config_dir.path());
 
         // An unset helper follows the existing Smart router, including its
-        // parent fallback. Disable optional network probes for a deterministic catalog.
-        std::fs::write(config_dir.path().join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#).unwrap();
+        // parent fallback.
         let ctx_unset = ToolContext::new();
         ctx_unset.set_active_model("claude-opus-4-8");
         let mut unset_inp: AgentInput = serde_json::from_value(json!({

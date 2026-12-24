@@ -88,7 +88,7 @@ impl Layout {
             home.join("settings.json"),
             br#"{"smart":{"autoClassifier":"off"}}"#,
         )
-        .expect("disable routing probe in e2e home");
+        .expect("write the e2e home's settings");
         Self {
             root,
             cwd,
@@ -109,13 +109,9 @@ impl Layout {
         fs::write(self.cwd.join("fixture.txt"), contents).expect("fixture file");
     }
 
-    /// Rewrite `settings.json` with hooks beside the routing-probe switch.
-    ///
-    /// The switch has to survive: without it the session opens a classifier
-    /// request no scenario scripted, and the hook cases count requests.
+    /// Rewrite `settings.json` with hooks alone.
     fn with_hooks(&self, hooks: &serde_json::Value) {
         let settings = serde_json::json!({
-            "smart": {"autoClassifier": "off"},
             "hooks": hooks.clone(),
         });
         fs::write(
@@ -125,12 +121,9 @@ impl Layout {
         .expect("rewrite e2e settings with hooks");
     }
 
-    /// Rewrite `settings.json` with the person's `permissions` beside the
-    /// routing-probe switch, which has to survive for the same reason as in
-    /// [`Self::with_hooks`].
+    /// Rewrite `settings.json` with the person's `permissions` alone.
     fn with_permissions(&self, permissions: &serde_json::Value) {
         let settings = serde_json::json!({
-            "smart": {"autoClassifier": "off"},
             "permissions": permissions.clone(),
         });
         fs::write(
@@ -11554,11 +11547,9 @@ impl Drop for FakeParent {
 
 impl Layout {
     /// The lifecycle numbers, small enough for a test to wait out
-    /// (`runtime::subagent_panes::Limits`, settings `subagents.*`), beside
-    /// the routing-probe switch every scenario needs.
+    /// (`runtime::subagent_panes::Limits`, settings `subagents.*`).
     fn with_subagent_limits(&self, limits: &serde_json::Value) {
         let settings = serde_json::json!({
-            "smart": {"autoClassifier": "off"},
             "subagents": limits,
         });
         fs::write(

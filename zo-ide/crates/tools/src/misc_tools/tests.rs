@@ -3349,8 +3349,6 @@ fn a_fan_out_lets_go_when_the_turn_waiting_on_it_stops() {
     let env = env_lock();
     let _store = super::agent_tools::lock_completion_store_for_tests();
     let home = crate::tests::ConfigHome::empty(&env);
-    std::fs::write(home.path().join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#)
-        .expect("settings");
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
     let base_url = format!("http://{}", silent.local_addr().expect("its address"));
     let _isolated = [
@@ -3431,8 +3429,6 @@ fn a_background_agent_call_waits_where_no_host_brings_its_result_back() {
     let env = env_lock();
     let _store = super::agent_tools::lock_completion_store_for_tests();
     let home = crate::tests::ConfigHome::empty(&env);
-    std::fs::write(home.path().join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#)
-        .expect("settings");
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
     let base_url = format!("http://{}", silent.local_addr().expect("its address"));
     let _isolated = [
@@ -3489,8 +3485,6 @@ fn a_model_the_person_named_runs_a_fan_out_and_a_workflow() {
     let env = env_lock();
     let _store = super::agent_tools::lock_completion_store_for_tests();
     let home = crate::tests::ConfigHome::empty(&env);
-    std::fs::write(home.path().join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#)
-        .expect("settings");
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
     let base_url = format!("http://{}", silent.local_addr().expect("its address"));
     let _isolated = [

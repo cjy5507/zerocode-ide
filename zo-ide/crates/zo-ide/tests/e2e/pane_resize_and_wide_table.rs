@@ -57,11 +57,7 @@ impl Layout {
         for path in [&cwd, &home, &sessions, &state] {
             fs::create_dir_all(path).expect("e2e directory");
         }
-        fs::write(
-            home.join("settings.json"),
-            br#"{"smart":{"autoClassifier":"off"}}"#,
-        )
-        .expect("disable routing probe in e2e home");
+        fs::write(home.join("settings.json"), "{}").expect("write the e2e home's settings");
         Self {
             _root: root,
             cwd,

@@ -24,7 +24,6 @@ impl Fixture {
             fs::create_dir_all(path).unwrap();
         }
         fs::write(root.path().join("config/settings.json"), json!({
-            "smart": {"autoClassifier":"off"},
             "mcpServers": {}
         }).to_string()).unwrap();
         Self { root, cwd, sessions }

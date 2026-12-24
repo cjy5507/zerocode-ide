@@ -46,7 +46,6 @@ impl World {
         let state = directory("state");
         let store = directory("workflows");
         let sessions = directory("sessions");
-        fs::write(home.join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#).unwrap();
         let values: Vec<(&str, OsString)> = vec![
             ("HOME", home.clone().into_os_string()),
             ("USERPROFILE", home.clone().into_os_string()),
