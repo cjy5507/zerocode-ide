@@ -236,6 +236,12 @@ fn a_challengers_turn_sends_the_difficulty_alone() {
     let model = prepared.model_shadow.expect("the question is kept");
     assert!(model.challenge);
     assert_eq!(model.receipt, None, "nothing was asked on the path for it");
+    let difficulty = prepared.difficulty_shadow.and_then(|asked| asked.receipt);
+    assert_eq!(
+        difficulty.expect("the answer")[crate::summon_model::CHALLENGE_KEY],
+        true,
+        "the trial's outcome would grade the difficulty answer"
+    );
 }
 
 /// A4: a late or broken answer leaves both defaults — the row for unjudged
@@ -510,6 +516,28 @@ fn a_refused_model_gives_way_to_the_next_row_until_it_answers_again() {
     assert_eq!(at(&mut bench, 9_950), passed_over);
 }
 
+/// The harder model that ran in a refused one's place grades neither answer:
+/// the difficulty's row did not run, and the reply still says why the judge
+/// chose no model.
+#[test]
+fn a_model_that_stood_in_grades_no_answer() {
+    let (mut bench, _) = refused_on("claude", "model-b");
+    let planned = planned_on(&mut bench.ledger, &mut bench.team, &unsure(), OPEN, 9_200);
+    let reply: serde_json::Value = serde_json::from_str(&planned.reply.stdout).unwrap();
+    assert_eq!(reply["dials"]["difficulty"], LADDER[0].0, "{reply}");
+    assert!(
+        reply["dials"]["modelUnjudged"]["why"].is_string(),
+        "{reply}"
+    );
+    let difficulty = planned
+        .prepared_worker_start
+        .and_then(|prepared| prepared.difficulty_shadow)
+        .and_then(|asked| asked.receipt)
+        .expect("the answer");
+    assert_eq!(difficulty["chosen"], LADDER[0].0, "{difficulty}");
+    assert_eq!(difficulty["applied"], false, "{difficulty}");
+}
+
 /// A model named by its alias is the release the list holds: refused under one
 /// name, it is passed over under the other.
 #[test]
@@ -622,10 +650,12 @@ fn a_refused_model_still_runs_where_nothing_may_stand_in_for_it() {
     let mut hardest = unsure();
     hardest.difficulty["chosen"] = LADDER[2].0.into();
     let named = format!("{OPEN} --model model-b");
+    let whole = format!("{named} --effort max");
     for (launcher, line, model, from) in [
-        (&persons, OPEN, "model-b", "person"),
-        (&persons, named.as_str(), "model-b", "request"),
-        (&hardest, OPEN, "model-a", "lineup"),
+        (&persons, OPEN, "model-b", Some("person")),
+        (&persons, named.as_str(), "model-b", Some("request")),
+        (&persons, whole.as_str(), "model-b", None),
+        (&hardest, OPEN, "model-a", Some("lineup")),
     ] {
         let (mut bench, _) = refused_on("claude", model);
         let reply = reply_at(&mut bench, launcher, line, 9_200);

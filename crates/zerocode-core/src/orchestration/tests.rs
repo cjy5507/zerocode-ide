@@ -28465,74 +28465,41 @@ fn a_switch_leaves_one_receipt_and_no_credential_anywhere() {
     assert_eq!(typed.reply.exit_code, 1, "{}", typed.reply.stdout);
 }
 
+/// A summons that names its model leaves the difficulty nothing to set — the
+/// answer picks a row, and a row fills an open model only (t-74181) — so it
+/// waits on no question, whether it names its effort or not.
 #[test]
-fn summon_difficulty_preserves_pins_and_defaults_and_turns_no_difficulty_into_an_effort() {
-    struct DifficultyLauncher {
-        calls: std::cell::Cell<usize>,
-        receipt: Option<serde_json::Value>,
-    }
-    impl Launcher for DifficultyLauncher {
+fn a_summons_that_names_its_model_waits_on_no_difficulty() {
+    struct Asked(std::cell::Cell<usize>);
+    impl Launcher for Asked {
         fn command_for(
             &self,
             agent: &str,
             prompt: &str,
             tuning: &[String],
         ) -> Result<String, String> {
-            Catalog(&["claude", "codex", "antigravity", "cursor"])
-                .command_for(agent, prompt, tuning)
+            Catalog(&["claude"]).command_for(agent, prompt, tuning)
         }
         fn choose_assign(
             &self,
-            asked: &crate::summon_assign::AssignAsk,
+            _asked: &crate::summon_assign::AssignAsk,
             _origin: [&str; 3],
         ) -> crate::summon_assign::Receipts {
-            self.calls.set(self.calls.get() + 1);
-            assert_eq!(
-                asked.difficulty.as_ref().map(|look| look.spec.as_str()),
-                Some("translate-labels")
-            );
+            self.0.set(self.0.get() + 1);
             crate::summon_assign::Receipts {
-                difficulty: self.receipt.clone(),
-                model: None,
+                difficulty: Some(serde_json::json!({"chosen": "low", "applied": true})),
                 ..Default::default()
             }
         }
     }
-    for (receipt, flag, expected, calls) in [
-        (None, "", None, 1),
-        (
-            Some(serde_json::json!({"outcome":"timeout", "applied":false})),
-            "",
-            None,
-            1,
-        ),
-        // t-74181: the difficulty seat's answer sets no effort — before, `low`
-        // ran this named model at a coded `medium` (and `high` at `max`).
-        (
-            Some(serde_json::json!({"chosen":"low", "applied":true})),
-            "",
-            None,
-            1,
-        ),
-        (
-            Some(serde_json::json!({"chosen":"low", "applied":true})),
-            "--effort max",
-            Some("max"),
-            0,
-        ),
-        (
-            Some(serde_json::json!({"chosen":"low", "applied":true})),
-            "--effort xhigh",
-            Some("xhigh"),
-            0,
-        ),
+    for (flag, effort) in [
+        ("", None),
+        ("--effort max", Some("max")),
+        ("--effort xhigh", Some("xhigh")),
     ] {
         let mut bench = Bench::new();
         bench.json("run-create --name difficulty");
-        let launcher = DifficultyLauncher {
-            calls: std::cell::Cell::new(0),
-            receipt,
-        };
+        let launcher = Asked(std::cell::Cell::new(0));
         let planned = planned_on(
             &mut bench.ledger,
             &mut bench.team,
@@ -28543,17 +28510,16 @@ fn summon_difficulty_preserves_pins_and_defaults_and_turns_no_difficulty_into_an
         assert_eq!(planned.reply.exit_code, 0, "{}", planned.reply.stderr);
         let reply: serde_json::Value = serde_json::from_str(&planned.reply.stdout).unwrap();
         assert_eq!(reply["model"], "opus");
-        assert_eq!(reply["effort"].as_str(), expected);
-        assert_eq!(launcher.calls.get(), calls);
+        assert_eq!(reply["effort"].as_str(), effort);
+        assert_eq!(launcher.0.get(), 0, "`{flag}` waited on a question");
+        // The window still asks it for the record, once the pane is open.
         let shadow = planned
             .prepared_worker_start
             .unwrap()
             .difficulty_shadow
             .unwrap();
-        assert_eq!(
-            shadow.teacher_effort.as_deref(),
-            if calls == 0 { expected } else { None }
-        );
+        assert_eq!(shadow.receipt, None);
+        assert_eq!(shadow.teacher_effort.as_deref(), effort);
     }
     // What a model that names no efforts is offered at: what its CLI takes.
     assert_eq!(ladder_efforts("antigravity"), ["low", "medium", "high"]);

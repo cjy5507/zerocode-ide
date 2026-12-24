@@ -20694,7 +20694,7 @@ const DIALS_FROM_FACTS: &str = "facts";
 /// time.
 const DIALS_FROM_NONE: &str = "none";
 /// `dials.unjudged.why`: the difficulty question was never asked (its
-/// switch off, or every dial named).
+/// switch off, or the model named).
 const UNJUDGED_NOT_ASKED: &str = "not_asked";
 /// `dials.unjudged.why`: the question was answered, and the answer was only
 /// recorded.
@@ -20734,7 +20734,7 @@ fn seat_unjudged(seat: &str, outcome: Option<&str>) -> serde_json::Value {
     let says = match (why, status, Refused::from_token(why)) {
         (UNJUDGED_NOT_ASKED, _, _) => {
             format!(
-                "No {seat} judgment: it was not asked (its switch is off, or the summons named every dial)."
+                "No {seat} judgment: it was not asked (its switch is off, or the summons left it nothing to choose)."
             )
         }
         (UNJUDGED_NOT_APPLIED, _, _) => {
@@ -25498,7 +25498,7 @@ fn plan_inner(
                 let assign = match crate::summon_choice::ask(&look, &summon_options) {
                     Some(agent) => crate::summon_assign::AssignAsk {
                         agent: Some(agent),
-                        difficulty: ((effort.is_none() || model.is_none())
+                        difficulty: (model.is_none()
                             && open
                             && summon_options
                                 .iter()
@@ -25560,8 +25560,9 @@ fn plan_inner(
                 model,
                 effort,
             } = pinned;
-            let asks_difficulty =
-                (effort.is_none() || model.is_none()) && open && takes_difficulty(&agent);
+            // The difficulty picks a row, and a row fills an open model only:
+            // a summons that names its model waits on no answer.
+            let asks_difficulty = model.is_none() && open && takes_difficulty(&agent);
             // The agent the gate left is the agent the joined request planned
             // for, or the plan is made again for the one it left.
             let (plan, mut receipts) = match ridden {
@@ -26150,15 +26151,26 @@ fn plan_inner(
                     same_pair && (row_ran || named_whole)
                 });
             prepared_worker_start.model_shadow = said.and(model_shadow);
+            let picked_from = model_pick.as_ref().map(|(_, _, from)| *from);
             prepared_worker_start.difficulty_shadow =
                 said.map(|_| crate::summon_difficulty::Shadow {
                     look: difficulty_look,
                     teacher_effort,
                     baseline_high,
                     receipt: difficulty_receipt.map(|mut receipt| {
-                        if model.is_none() && effort_from != DIALS_FROM_PERSON {
-                            // The chosen row supplied neither launch dial.
+                        let supplied = model.is_some() || effort_from == DIALS_FROM_PERSON;
+                        if profile.is_none()
+                            || !supplied
+                            || picked_from == Some(DIALS_FROM_NEXT_ROW)
+                        {
+                            // The answer's row supplied neither launch dial: the
+                            // summons named its model, the row held none, or its
+                            // model gave way to a harder row's.
                             receipt["applied"] = serde_json::json!(false);
+                        }
+                        if picked_from == Some(DIALS_FROM_CHALLENGE) {
+                            // A trial's outcome grades no answer.
+                            receipt[crate::summon_model::CHALLENGE_KEY] = serde_json::json!(true);
                         }
                         receipt
                     }),
