@@ -2757,9 +2757,9 @@ fn main() -> ExitCode {
         // Versioned updates (t-3191): the feed check and the signed
         // download. Registered, not granted — `capabilities/default.json`
         // names neither plugin, so the window's only roads are the five
-        // `update_*` commands and the way out's `leave_now`, which reaches
-        // `relaunch_window` once its notice has stood (design §2.3, §3;
-        // t-67936).
+        // `update_*` commands and the way out, which reaches
+        // `relaunch_window` on a press or once a wait's notice has stood
+        // (design §2.3, §3; t-67936).
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         // Every command asks the second wall first (t-73906).

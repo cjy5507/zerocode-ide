@@ -136,13 +136,12 @@ mod tests {
         // (t-3191), the settings notice's button and the window material's
         // relaunch — each ask `askBeforeRestart` with their own word. And no
         // door reaches the restart road itself (t-67936): nothing busy goes
-        // by the way out's `leave_now`, unasked, whose restart stands its
-        // notice on the screen first — the window invokes `relaunch_window`
-        // nowhere.
+        // by the way out's `leave_now`, unasked — the window invokes
+        // `relaunch_window` nowhere.
         assert_eq!(
             window.matches("invoke(\"relaunch_window\"").count(),
             0,
-            "a door restarts the window with no notice on the screen"
+            "a door restarts the window past the way out"
         );
         let asking = block_after(window, "async function askBeforeRestart(");
         assert!(
@@ -151,7 +150,7 @@ mod tests {
                 && asking.contains(
                     "invoke(\"leave_now\", { road: \"restart\", door, by, unasked: true }, { hand: flowHand(started) })"
                 ),
-            "the restart question lost its census or its notice:\n{asking}"
+            "the restart question lost its census or its way out:\n{asking}"
         );
         let doors = include_str!("../../src/exit_runtime.rs");
         for door in [

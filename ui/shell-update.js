@@ -151,11 +151,9 @@ function restartToInstall() {
  * minutes, the patience — is the backend's; this file keeps no clock.
  *
  * And no door restarts the window by itself (t-67936): every one goes by the
- * way out's `leave_now`, whose restart stands its notice first — the line
- * below — and the beat takes the one restart road when the notice ends. Each
- * says whose hand pressed it (`handSaid`), read before the census's await
- * takes the event away, and carries that hand to the way out (`flowHand`,
- * t-75209). */
+ * way out's `leave_now`. Each says whose hand pressed it (`handSaid`), read
+ * before the census's await takes the event away, and carries that hand to the
+ * way out (`flowHand`, t-75209). */
 const EXIT_WAIT_MARK = "exit-wait";
 
 async function askBeforeRestart(door) {
@@ -169,7 +167,7 @@ async function askBeforeRestart(door) {
   }
   if (census && !census.busy?.busy) {
     try {
-      standExitNotice(await invoke("leave_now", { road: "restart", door, by, unasked: true }, { hand: flowHand(started) }));
+      await invoke("leave_now", { road: "restart", door, by, unasked: true }, { hand: flowHand(started) });
     } catch (error) {
       showError(error);
     }
@@ -301,7 +299,7 @@ async function askLeaving(census, lead, started = "none") {
     if (answer === true) {
       standExitWait(await invoke("leave_when_idle", { road, door, by, closeId }, { hand: flowHand(started) }));
     } else if (answer === false) {
-      standExitNotice(await invoke("leave_now", { road, door, by, closeId }, { hand: flowHand(started) }));
+      await invoke("leave_now", { road, door, by, closeId }, { hand: flowHand(started) });
     }
   } catch (error) {
     if (road === "close") withdrawClose(closeId);
@@ -369,12 +367,12 @@ listen("exit:withdraw-notice", (event) => advanceExit(event?.payload, "done", ["
 
 /* ---- 다시 시작 예고 (t-67936) ----
  *
- * A restart decided — a door pressed, 「지금 다시 시작」, or a wait that found
- * its gap — stands one line with its own 「취소」 before it goes:
- * 「10초 뒤 1.1.86(으)로 다시 시작합니다」, said again in place each whole
- * second the beat counts, led by 「입력 중이라 미룹니다」 while the person's
- * typing holds it. On 2026-10-21 the window went twice by this road with no
- * word at all, and the person read it as 「갑자기 꺼짐」. The seconds and the
+ * A 「끝나면 다시 시작」 that found its gap stands one line with its own
+ * 「취소」 before it goes: 「10초 뒤 1.1.86(으)로 다시 시작합니다」, said again
+ * in place each whole second the beat counts, led by 「입력 중이라 미룹니다」
+ * while the person's typing holds it. A restart the person pressed goes at
+ * once. On 2026-10-21 the window went twice by a wait with no word at all,
+ * and the person read it as 「갑자기 꺼짐」. The seconds and the
  * hold are the backend's (`exit_runtime`'s table); this file reports the
  * person's keys while the line stands (`leave_hold`) and keeps no clock. */
 const EXIT_NOTICE_MARK = "exit-notice";
@@ -404,9 +402,9 @@ function exitNoticeWords(line) {
 
 /* One line stands for the notice, said again in place — and the person's
  * last key reported with each saying, so a word typed just before the
- * notice holds it too. A road that went at once (`null`) stands nothing. */
-function standExitNotice(line, update = false) {
-  if (!standExitLine(line, "notice", exitNoticeWords, update)) return;
+ * notice holds it too. */
+function standExitNotice(line) {
+  if (!standExitLine(line, "notice", exitNoticeWords, true)) return;
   exitNoticeKeyed = false;
   holdExitNotice(performance.now() - handKeyedAt);
 }
@@ -418,7 +416,7 @@ function holdExitNotice(agoMs) {
   invoke("leave_hold", { agoMs: Math.max(0, Math.round(agoMs)) }).catch(() => {});
 }
 
-listen("exit:notice", (event) => standExitNotice(event?.payload, true));
+listen("exit:notice", (event) => standExitNotice(event?.payload));
 
 /* A key the person presses while the notice stands holds it — anywhere in
  * the window: a pane, a field, a conversation's composer. */

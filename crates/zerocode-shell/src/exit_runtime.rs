@@ -134,9 +134,8 @@ pub(crate) struct Patience {
     /// The longest 「끝나면」 waits for the first gap: nothing running under
     /// any worker's pane and nothing the window could not read.
     pub(crate) gap_wait_ms: i64,
-    /// How long the road's notice stands on the screen before it goes, once
-    /// it has been decided (t-67936) — by a press, or by a wait that found
-    /// its gap; `None` goes at once.
+    /// How long the road's notice stands on the screen before a wait that
+    /// found its gap goes (t-67936); `None` goes at once, as a press does.
     pub(crate) notice_ms: Option<i64>,
     /// How long the person's hands must have rested before a standing notice
     /// may end (t-67936): a key they pressed inside it holds the road until
@@ -150,16 +149,16 @@ pub(crate) struct Patience {
 /// within 30 — a turn is not waited out (half run past 56 minutes), only
 /// what runs under it.
 ///
-/// And it never goes unseen (t-67936). On 2026-10-21 the window restarted
-/// twice by this road (05:05 and 12:37, each a clean exit), and the person
-/// saw both as 「갑자기 꺼짐」: a wait goes at a gap the census finds, which
-/// can come half an hour after the press, in the middle of a sentence. So
-/// the road shows its notice ten seconds first — long enough to read one
-/// line and reach its 취소, short enough that a restart somebody pressed is
-/// still a restart — and a key pressed inside it holds the road until the
-/// hands have rested five seconds: five of the window's typing-run gaps
+/// And a wait never goes unseen (t-67936). On 2026-10-21 the window
+/// restarted twice by this road (05:05 and 12:37, each a clean exit), and the
+/// person saw both as 「갑자기 꺼짐」: a wait goes at a gap the census finds,
+/// which can come half an hour after the press, in the middle of a sentence.
+/// So the road shows its notice ten seconds first — long enough to read one
+/// line and reach its 취소 — and a key pressed inside it holds the road until
+/// the hands have rested five seconds: five of the window's typing-run gaps
 /// (`TYPING_RUN_GAP_MS`, the longest pause inside a word), so a person who
-/// stopped that long is reading, not mid-word.
+/// stopped that long is reading, not mid-word. A restart pressed 「지금」, or
+/// with nothing to cut, goes at once: the person is looking at it.
 const RESTART_PATIENCE: Patience = Patience {
     gap_wait_ms: 30 * MINUTE_MS,
     notice_ms: Some(10 * SECOND_MS),
@@ -249,14 +248,13 @@ impl WaitLine {
     }
 }
 
-/// A road decided and not gone yet (t-67936): its notice stands on the
-/// screen — which road, what the person chose, when it was raised and the
-/// earliest it may go, and what its line last said (whole seconds left, and
-/// whether the person's typing holds it).
+/// A wait that found its gap and has not gone yet (t-67936): its notice
+/// stands on the screen — which road, when it was raised and the earliest it
+/// may go, and what its line last said (whole seconds left, and whether the
+/// person's typing holds it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Notice {
     asking: Asking,
-    choice: Choice,
     raised_ms: i64,
     due_ms: i64,
     told: Option<(i64, bool)>,
@@ -582,23 +580,19 @@ pub(crate) fn arm(
 }
 
 /// 「지금」 — or a door that asked nothing, because nothing it would cut was
-/// running (`Choice::Unasked`): this road goes, pressed by `by`. A road that
-/// shows a notice raises it here and answers its first line (t-67936); one
-/// that shows none is settled, and `None` tells the caller to go now.
+/// running (`Choice::Unasked`): this road is settled, pressed by `by`, and
+/// the caller goes.
 pub(crate) fn leave_now(
     asking: Asking,
     choice: Choice,
     by: Option<&str>,
-    now_ms: i64,
     close_id: Option<u64>,
-) -> Result<Option<NoticeLine>, String> {
+) -> Result<(), String> {
     let mut state = exiting();
     answer(&mut state, asking, close_id)?;
     state.by = Some((asking, crate::cmd::board::window_word(by)));
-    Ok(match go(&mut state, asking, choice, now_ms) {
-        ExitBeat::Notice(line) => Some(line),
-        _ => None,
-    })
+    settle(&mut state, asking, choice);
+    Ok(())
 }
 
 /// A wait can become a question or a notice without changing its ID.
@@ -668,8 +662,8 @@ fn hands_at(state: &mut Exiting, at_ms: i64) {
 /// Every road out's own line in the window's log, said once per exit
 /// (t-67936): the road taken, whose hand moved it, what the person chose,
 /// and for a restart how long its notice stood and their typing held it — or
-/// that it went with no notice at all, the line a restart nobody saw coming
-/// would leave. `None` once it has been said.
+/// that it went with none, as a pressed one does; a `gap` with none would be a
+/// restart nobody saw coming. `None` once it has been said.
 pub(crate) fn door_line(road: ExitRoad) -> Option<String> {
     let mut state = exiting();
     if std::mem::replace(&mut state.door_told, true) {
@@ -1152,7 +1146,7 @@ fn step(
     };
     // A restart can resume a worker between commands. Quit cannot.
     if busy.gap && (wait.asking != Asking::Close || !busy.busy) {
-        return go(state, wait.asking, Choice::Gap, now_ms);
+        return go(state, wait.asking, now_ms);
     }
     let patience = wait.asking.patience();
     if now_ms.saturating_sub(wait.since_ms) >= patience.gap_wait_ms {
@@ -1178,18 +1172,17 @@ fn step(
     ExitBeat::Tell(line)
 }
 
-/// A road decided goes (t-67936): at once when its table shows no notice,
-/// else its notice is raised from now and its first line answered.
-fn go(state: &mut Exiting, asking: Asking, choice: Choice, now_ms: i64) -> ExitBeat {
+/// A wait that found its gap goes (t-67936): at once when its table shows no
+/// notice, else its notice is raised from now and its first line answered.
+fn go(state: &mut Exiting, asking: Asking, now_ms: i64) -> ExitBeat {
     let Some(notice_ms) = asking.patience().notice_ms else {
-        return settle(state, asking, choice);
+        return settle(state, asking, Choice::Gap);
     };
     state.question = None;
     state.wait = None;
     state.hand_ms = None;
     state.notice = Some(Notice {
         asking,
-        choice,
         raised_ms: now_ms,
         due_ms: now_ms.saturating_add(notice_ms),
         told: None,
@@ -1213,7 +1206,7 @@ fn noticed(state: &mut Exiting, now_ms: i64) -> ExitBeat {
             stood_ms: now_ms.saturating_sub(notice.raised_ms),
             held_ms: goes_ms.saturating_sub(notice.due_ms),
         });
-        return settle(state, notice.asking, notice.choice);
+        return settle(state, notice.asking, Choice::Gap);
     }
     let left_ms = goes_ms.saturating_sub(now_ms);
     let told = (
@@ -1333,13 +1326,12 @@ mod tests {
     }
 
     /// t-67936: 2026-10-21's two restarts went by this road at a gap nobody
-    /// was watching for, and the person read both as 「갑자기 꺼짐」. A
-    /// restart decided — pressed, or a wait that found its gap — raises a
-    /// notice of the table's ten seconds first, says it once a second, and a
-    /// key the person presses inside it holds the road until their hands
-    /// have rested the table's five.
+    /// was watching for, and the person read both as 「갑자기 꺼짐」. A wait
+    /// that found its gap raises a notice of the table's ten seconds first,
+    /// says it once a second, and a key the person presses inside it holds
+    /// the road until their hands have rested the table's five.
     #[test]
-    fn a_restart_goes_only_after_its_notice_and_the_persons_typing_holds_it() {
+    fn a_wait_goes_only_after_its_notice_and_the_persons_typing_holds_it() {
         let toast = Asking::Restart(Some(RestartDoor::UpdateToast));
         let mut state = Exiting::default();
         let line = |seconds, held| {
@@ -1351,7 +1343,7 @@ mod tests {
                 held,
             })
         };
-        assert_eq!(go(&mut state, toast, Choice::Now, 0), line(10, false));
+        assert_eq!(go(&mut state, toast, 0), line(10, false));
         assert!(!state.confirmed && state.notice.is_some());
         // The same whole second again says nothing; the next one says itself.
         assert_eq!(step(&mut state, 500, None), ExitBeat::Nothing);
@@ -1363,7 +1355,7 @@ mod tests {
         assert_eq!(step(&mut state, 10_000, None), line(3, true));
         assert_eq!(step(&mut state, 12_999, None), line(1, true));
         assert_eq!(step(&mut state, 13_000, None), ExitBeat::Leave(toast));
-        assert_eq!(state.choice, Choice::Now);
+        assert_eq!(state.choice, Choice::Gap);
         assert_eq!(
             state.went,
             Some(Went {
@@ -1384,12 +1376,12 @@ mod tests {
     fn a_close_goes_without_a_notice_and_a_question_takes_a_notices_place() {
         let mut close = Exiting::default();
         assert_eq!(
-            go(&mut close, Asking::Close, Choice::Now, 0),
+            go(&mut close, Asking::Close, 0),
             ExitBeat::Leave(Asking::Close)
         );
         assert!(close.notice.is_none() && close.confirmed);
         let mut state = Exiting::default();
-        let _ = go(&mut state, Asking::Restart(None), Choice::Unasked, 0);
+        let _ = go(&mut state, Asking::Restart(None), 0);
         assert!(state.notice.is_some());
         asked(&mut state, UNREAD);
         assert!(state.notice.is_none() && state.question.is_some());
@@ -1656,7 +1648,7 @@ mod tests {
         assert!(!in_hand(&Exiting::default()));
         assert!(!in_hand(&waiting_on(Asking::Restart(None))));
         let mut noticed = Exiting::default();
-        let _ = go(&mut noticed, Asking::Restart(None), Choice::Now, 0);
+        let _ = go(&mut noticed, Asking::Restart(None), 0);
         assert!(noticed.notice.is_some() && !in_hand(&noticed));
 
         assert!(in_hand(&Exiting {
@@ -2159,7 +2151,7 @@ mod tests {
         assert!(claim(&mut state, fresh, Display::Web));
         answer(&mut state, Asking::Close, Some(fresh)).unwrap();
         assert_eq!(
-            go(&mut state, Asking::Close, Choice::Now, 0),
+            settle(&mut state, Asking::Close, Choice::Now),
             ExitBeat::Leave(Asking::Close)
         );
     }
@@ -2238,7 +2230,7 @@ mod tests {
         answer(&mut state, Asking::Close, Some(id)).unwrap();
         state.by = Some((Asking::Close, "person".into()));
         assert_eq!(
-            go(&mut state, Asking::Close, Choice::Now, 0),
+            settle(&mut state, Asking::Close, Choice::Now),
             ExitBeat::Leave(Asking::Close)
         );
         assert!(state.confirmed && state.quit == Some(ExitRoad::Terminate));
@@ -2346,7 +2338,7 @@ mod tests {
     #[test]
     fn a_page_stalled_after_ack_can_be_replaced_without_a_second_census() {
         let cell = a_window();
-        go(&mut lock(cell), Asking::Restart(None), Choice::Now, 0);
+        go(&mut lock(cell), Asking::Restart(None), 0);
         let (mailbox, _actor) = an_idle_actor();
         let (window, asked) = Window::new(mailbox, UNREAD);
         assert!(press_close(cell, window, Some(ExitRoad::Tray)));
@@ -2373,7 +2365,7 @@ mod tests {
     fn quit_retracts_a_restart_notice_but_does_not_interrupt_teardown() {
         let cell = a_window();
         let restart = Asking::Restart(Some(RestartDoor::UpdateToast));
-        go(&mut lock(cell), restart, Choice::Now, 0);
+        go(&mut lock(cell), restart, 0);
         let (mailbox, _idle) = an_idle_actor();
         let (window, said) = Window::new(mailbox.clone(), Busy::default());
         assert!(press_close(cell, window, Some(ExitRoad::Terminate)));
@@ -2386,7 +2378,7 @@ mod tests {
         assert_eq!(lock(cell).quit, Some(ExitRoad::Terminate));
 
         let cell = a_window();
-        go(&mut lock(cell), restart, Choice::Now, 0);
+        go(&mut lock(cell), restart, 0);
         assert_eq!(
             step(&mut lock(cell), 10 * SECOND_MS, None),
             ExitBeat::Leave(restart)

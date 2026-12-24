@@ -1265,10 +1265,11 @@ pub(crate) fn take_census(app: &AppHandle) -> crate::orchestration::restart_cens
 /// the goodbye's line; a word no door wears is a restart all the same.
 ///
 /// Not a command of the window's (t-67936): every restart reaches this road
-/// through [`leave`], after its notice stood on the screen — a restart the
-/// window could invoke here directly would be one nobody saw coming. Before
-/// it goes it says its door's line (whose hand, the choice, how long the
-/// notice stood) and leaves the note the next window says it came back by.
+/// through [`leave`], on the person's press or after a wait's notice stood on
+/// the screen — a restart the window could invoke here directly would be one
+/// nobody saw coming. Before it goes it says its door's line (whose hand, the
+/// choice, how long the notice stood) and leaves the note the next window
+/// says it came back by.
 pub(crate) fn relaunch_window(app: AppHandle, door: Option<String>) {
     let _crumb = crate::crumbs::Command::enter("relaunch_window");
     let road = crate::exit_runtime::begin(crate::exit_runtime::ExitRoad::Restart(
@@ -1506,11 +1507,9 @@ pub(crate) fn leave_when_idle(
     ))
 }
 
-/// 「지금」: this road goes, and the goodbye says it was chosen — or, with
-/// `unasked`, that a door went without asking because nothing it would cut
-/// was running. A restart goes by its notice (t-67936): the notice's first
-/// line is the answer, and the beat takes the road when it ends. `None` is
-/// a road that went at once.
+/// 「지금」: this road goes at once, and the goodbye says it was chosen — or,
+/// with `unasked`, that a door went without asking because nothing it would
+/// cut was running.
 #[tauri::command]
 pub(crate) fn leave_now(
     app: AppHandle,
@@ -1519,7 +1518,7 @@ pub(crate) fn leave_now(
     by: Option<String>,
     unasked: Option<bool>,
     close_id: Option<u64>,
-) -> Result<Option<exit_runtime::NoticeLine>, String> {
+) -> Result<(), String> {
     let _crumb = crate::crumbs::Command::enter("leave_now");
     let asking = asking_of(&road, door.as_deref())?;
     let choice = if unasked == Some(true) && asking != exit_runtime::Asking::Close {
@@ -1527,17 +1526,9 @@ pub(crate) fn leave_now(
     } else {
         exit_runtime::Choice::Now
     };
-    let line = exit_runtime::leave_now(
-        asking,
-        choice,
-        by.as_deref(),
-        crate::now_epoch_ms(),
-        close_id,
-    )?;
-    if line.is_none() {
-        leave(&app, asking);
-    }
-    Ok(line)
+    exit_runtime::leave_now(asking, choice, by.as_deref(), close_id)?;
+    leave(&app, asking);
+    Ok(())
 }
 
 /// 「취소」 applies only to the question, wait or notice that sent it.
@@ -1600,9 +1591,9 @@ pub(crate) fn boot_after_restart(webview: tauri::Webview, app: AppHandle) -> Opt
 /// Only an armed wait reads the census. When the wait expires, ask again
 /// with that same reading. A wait's census that does not answer within
 /// [`exit_runtime::LEDGER_PATIENCE`] is unknown, and unknown counts as busy:
-/// the wait stands, said once in the window's log (t-49062). A restart
-/// decided shows its notice first and says its line each whole second; the
-/// road goes when the notice ends (t-67936).
+/// the wait stands, said once in the window's log (t-49062). A restart whose
+/// wait found its gap shows its notice first and says its line each whole
+/// second; the road goes when the notice ends (t-67936).
 pub(crate) fn beat_leaving(app: &AppHandle) {
     if !exit_runtime::watching() {
         return;

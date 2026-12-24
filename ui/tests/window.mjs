@@ -938,7 +938,7 @@ suite("sidebar-activity", testSidebarActivity);
 suite("sidebar-roles", testSidebarRoles);
 suite("sidebar-crew-reclaim", testSidebarCrewReclaim);
 suite("sidebar-hierarchy", testSidebarHierarchy);
-// A tab holding a coordinator's or a worker's seat asks before it closes, and a restart stands its notice first (t-67936).
+// A tab holding a coordinator's or a worker's seat asks before it closes, and a wait's restart stands its notice first (t-67936).
 suite("close-guard", async (context) => {
   await testCloseGuard(context);
   const { browser, origin, faults, ok } = context;
