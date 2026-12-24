@@ -1,6 +1,7 @@
 //! Phase spawning and scheduling: isolation resolution, per-item agent
 //! spawn units, completion accounting, worktree merge-back, and rounds.
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use core_types::helper_run::HelperRun;
@@ -165,11 +166,12 @@ pub(super) fn run_phase(
         for agent_id in &folded_lanes {
             attribution::record_fold_outcome_for_agent(backend.agent_registry().as_deref(), agent_id);
         }
-        if selective_repeat {
+        // A stopped isolated run may have left these items' changes unmerged.
+        if selective_repeat && !(iso.is_some() && is_cancelled(opts.cancel)) {
             store_semantic_cache_passes(phase, input_text, opts, &accumulated);
         }
 
-        if state.budget_exhausted {
+        if state.budget_exhausted || is_cancelled(opts.cancel) {
             break;
         }
         // `until: no_new` — stop once a round contributes nothing new.
@@ -266,6 +268,9 @@ fn run_fix_until_verified(
         attempts += 1;
         let actionable: Vec<Finding> = findings.iter().filter(|finding| is_actionable_finding(finding)).cloned().collect();
         for finding in actionable {
+            if is_cancelled(opts.cancel) {
+                break;
+            }
             if state.budget_blocks_spawn() || state.output_tokens_exhausted() || state.cost_exhausted() {
                 state.mark_exhausted();
                 mark_finding_state(&mut findings, &finding.id, FindingState::Escalated, attempts as usize);
@@ -441,8 +446,8 @@ fn run_fix_until_verified(
         }
     }
 
-    let final_green = opts.check.is_some_and(|check| check(&repair_loop.final_check.command) == 0);
-    if !final_green {
+    let final_check = || opts.check.is_some_and(|check| check(&repair_loop.final_check.command) == 0);
+    if !is_cancelled(opts.cancel) && !final_check() {
         let final_id = format!("final-check:{}", phase.id);
         if let Some(sink) = opts.progress {
             sink.emit(ProgressEvent::FindingBlocked {
@@ -836,7 +841,7 @@ fn run_single_repair_agent(
             run: HelperRun::default(),
         });
     if let Some(ctx) = iso.filter(|ctx| ctx.merge_back) {
-        merge_back_batch(&guards, ctx.provider, &phase.id, state);
+        merge_back_batch(&guards, ctx.provider, &phase.id, opts.cancel, state);
     }
     let loaded_skills = backend
         .activity(&agent_id)
@@ -1567,7 +1572,7 @@ pub(super) fn spawn_batched(
         // guards drop (teardown removes the worktree). Only runs under
         // `apply:"sequential"`; a clean tree contributes no patch.
         if let Some(ctx) = iso.filter(|ctx| ctx.merge_back) {
-            merge_back_batch(&guards, ctx.provider, &phase.id, state);
+            merge_back_batch(&guards, ctx.provider, &phase.id, opts.cancel, state);
         }
         // `guards` drop here, removing this batch's worktrees before the next.
     }
@@ -1992,7 +1997,7 @@ pub(super) fn timeout_retry_pass(
             state,
         );
         if let Some(ctx) = iso.filter(|ctx| ctx.merge_back) {
-            merge_back_batch(&guards, ctx.provider, &phase.id, state);
+            merge_back_batch(&guards, ctx.provider, &phase.id, opts.cancel, state);
         }
     }
 }
@@ -2001,16 +2006,21 @@ pub(super) fn timeout_retry_pass(
 /// main working tree in spawn order (`apply:"sequential"`). A clean worktree
 /// yields no patch; a patch that fails to collect or apply is recorded as an
 /// honest note (and left for manual resolution) rather than aborting the run —
-/// sibling change-sets still merge.
+/// sibling change-sets still merge. Nothing is written into the tree after the
+/// run was cancelled.
 pub(super) fn merge_back_batch(
     guards: &[Box<dyn WorktreeGuard>],
     provider: &dyn WorktreeProvider,
     phase_id: &str,
+    cancel: Option<&AtomicBool>,
     state: &mut EngineState,
 ) {
     for guard in guards {
         match guard.collect_patch() {
             Ok(None) => {}
+            Ok(Some(_)) if is_cancelled(cancel) => state.record_apply_failure(format!(
+                "phase `{phase_id}`: the run was stopped before this change-set was merged"
+            )),
             Ok(Some(patch)) => match provider.apply_patch(&patch) {
                 Ok(()) => state.record_patch_applied(),
                 Err(err) => state.record_apply_failure(format!("phase `{phase_id}`: {err}")),

@@ -980,7 +980,9 @@ fn run_phases(
         }
         // BUG-R4: once a phase carries unfinished stragglers, stop extending the
         // cache so the stored prefix is only ever fully-complete phases.
-        cacheable &= !phase_has_stragglers(&report);
+        // A stop may have cut this phase short or left its changes unmerged,
+        // and a resumed run must not take it for done.
+        cacheable &= !phase_has_stragglers(&report) && !is_cancelled(opts.cancel);
         // A phase whose every agent failed cannot feed the phases after it —
         // running them anyway verifies/synthesizes against work that never
         // happened (the live bug: `implement` failed on a provider error and
@@ -1196,7 +1198,8 @@ fn finalize(
     opts: &RunOptions,
     state: &mut EngineState,
 ) -> WorkflowReport {
-    let synthesis = match workflow.synthesize.as_ref().filter(|_| !cancelled) {
+    let stopped = || cancelled || is_cancelled(opts.cancel);
+    let synthesis = match workflow.synthesize.as_ref().filter(|_| !stopped()) {
         None => None,
         Some(synth) => {
             if let Some(reason) = state.exhaustion_reason() {
@@ -1216,7 +1219,7 @@ fn finalize(
         }
     };
 
-    let judgement = match workflow.judge.as_ref().filter(|_| !cancelled) {
+    let judgement = match workflow.judge.as_ref().filter(|_| !stopped()) {
         None => None,
         Some(judge) => {
             if let Some(reason) = state.exhaustion_reason() {
@@ -1282,7 +1285,7 @@ fn finalize(
     let gate_failed = verification_gate_failed(&reports, &mut notes);
 
     let status = final_status(
-        &reports, cancelled || is_cancelled(opts.cancel), gate_failed, state,
+        &reports, stopped(), gate_failed, state,
     );
 
     if state.unmetered_agents > 0 {

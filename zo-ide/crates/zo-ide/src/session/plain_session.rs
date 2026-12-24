@@ -4381,6 +4381,26 @@ mod turn_arming_tests {
         );
     }
 
+    /// A running `Workflow` reads neither of the turn's flags: it has one of
+    /// its own, and only the host can raise it. It must be up before the tool
+    /// is let go, like the others.
+    #[test]
+    fn cancelling_a_turn_stops_the_workflow_it_waits_for() {
+        let source = include_str!("turn_scaffold.rs");
+        let body = source
+            .split("pub(crate) fn cancel_turn(&self)")
+            .nth(1)
+            .expect("cancel_turn exists");
+        let body = &body[..body.find("\n    }").expect("its body ends")];
+        let stop = body
+            .find("tools::request_foreground_workflow_cancel()")
+            .expect("cancel_turn raises the workflow engine's own flag");
+        let fire = body
+            .find("self.tool_cancel.cancel_running_tools()")
+            .expect("cancel_turn releases a tool that is running right now");
+        assert!(stop < fire, "the engine's flag goes up before the tool is let go");
+    }
+
     /// A person's turn runs until it ends, the way it does in Claude Code and
     /// Codex: the host asks for its budgets with the attendance of THIS turn,
     /// and attendance is read from both signals that mean "nobody can press

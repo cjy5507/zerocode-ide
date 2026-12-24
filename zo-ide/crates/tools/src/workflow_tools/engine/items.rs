@@ -13,8 +13,8 @@ use super::prompts::{
 };
 use super::spawn::{wait_and_account, Spawned};
 use super::{
-    AgentBackend, EngineState, Finding, FindingState, ItemResult, PassReceipt, Risk, RunOptions,
-    SemanticVerdict, INPUT_SENTINEL, STATUS_COMPLETED, STATUS_FAILED, STATUS_STILL_RUNNING,
+    is_cancelled, AgentBackend, EngineState, Finding, FindingState, ItemResult, PassReceipt, Risk,
+    RunOptions, SemanticVerdict, INPUT_SENTINEL, STATUS_COMPLETED, STATUS_FAILED, STATUS_STILL_RUNNING,
 };
 
 /// Per-line cap (bytes) for the `{seen}` relay.
@@ -625,6 +625,9 @@ pub(super) fn schema_retry_pass(
     for item in items.iter_mut() {
         if item.status != STATUS_COMPLETED || item.structured.is_some() {
             continue;
+        }
+        if is_cancelled(opts.cancel) {
+            break;
         }
         if state.budget_blocks_spawn() {
             state.mark_exhausted();
