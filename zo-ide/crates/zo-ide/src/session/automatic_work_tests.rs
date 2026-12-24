@@ -343,6 +343,40 @@ fn a_loop_from_the_command_line_renews_the_unattended_budget() {
     assert!(session.dispatch_loop_turn().unwrap().is_some(), "the loop ended before its first run");
 }
 
+/// The screen folds a quiet iteration away with its notice, so the one a loop
+/// ends or pauses with is not a quiet one.
+#[test]
+fn the_last_iteration_of_a_loop_is_not_a_quiet_one() {
+    if isolated_process("the_last_iteration_of_a_loop_is_not_a_quiet_one") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::ReadOnly);
+    for (max_runs, quiet) in [(2, true), (1, false)] {
+        let now = crate::autonomy::scheduler::Trigger::Immediate;
+        session.start_headless_loop(now, "look again".to_string(), Some(max_runs), false).unwrap();
+        let turn = session.dispatch_loop_turn().unwrap().expect("a first run");
+        let receipt = TurnReceipt {
+            workspace_before: String::new(),
+            workspace_after: String::new(),
+            gate: None,
+            output_tokens: 1,
+            active_millis: 1,
+            blocked: None,
+            todo_completed_delta: 0,
+            loop_schedule: Some(crate::autonomy::loops::LoopScheduleRequest {
+                delay_secs: 600,
+                noop: true,
+                stop: false,
+                reason: None,
+            }),
+        };
+        let (notice, was_quiet) = session.record_loop_turn(&turn, receipt).unwrap();
+        assert_eq!(was_quiet, quiet, "{notice}");
+    }
+}
+
 /// The person's next message renews the budget unattended turns run on; a line
 /// the window opened a turn with does not.
 #[test]

@@ -30,7 +30,7 @@ use super::{BuiltRuntime, SessionHandle, TurnHarness};
 use crate::cli_args::{AllowedToolSet, DisallowedToolSet};
 use crate::effort::Effort;
 use crate::autonomy::crons::CronTurn;
-use crate::autonomy::loops::{LoopTurn, LoopTurnKind};
+use crate::autonomy::loops::{LoopPhase, LoopTurn, LoopTurnKind};
 use crate::autonomy::runner::TurnReceipt;
 use crate::autonomy::scheduler::now_unix_ms;
 use crate::autonomy::Autonomy;
@@ -2610,7 +2610,8 @@ impl PlainSession {
         self.autonomy.loops.expected_gate(turn)
     }
 
-    /// The turn's notice, and whether a `/loop <text>` iteration was quiet.
+    /// The turn's notice, and whether a `/loop <text>` iteration was quiet. A
+    /// turn the loop ended or paused with is not: its notice says so.
     pub fn record_loop_turn(
         &mut self,
         turn: &LoopTurn,
@@ -2631,6 +2632,7 @@ impl PlainSession {
             .autonomy
             .loops
             .record_turn(turn, receipt, now_unix_ms())?;
+        let quiet = quiet && self.autonomy.loops.phase(&turn.id) == Some(LoopPhase::Running);
         if !folded && !records.is_empty() {
             let notices = self.autonomy.loops.adopt_wakeups(&records, now_unix_ms())?;
             self.autonomy_notices.extend(notices);
