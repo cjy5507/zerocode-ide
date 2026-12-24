@@ -2607,10 +2607,9 @@ pub const NOTIFY: JevUse = JevUse {
     id: "notify",
     setting: "jevNotify",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    // Stands until the question search (§6-8) decides (§7, t-6342): replayed
-    // twice over 1,051 calls it agreed 47.7% where today's rule agreed
-    // 54.7%. Its redesign — fact questions, the call left to code — is
-    // judged on the same replay, and it stops if that loses too.
+    // Replayed over 1,051 calls, the first version of its questions agreed
+    // 47.7% where today's rule agreed 54.7% (t-6342). Its redesign — fact
+    // questions, the call left to code — is judged on its own ledger.
     repeat: None,
     sends: &[
         Sent {

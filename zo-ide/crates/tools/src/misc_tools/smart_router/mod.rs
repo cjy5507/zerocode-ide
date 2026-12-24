@@ -15,8 +15,6 @@ mod settings;
 mod shadow_ledger;
 mod rerank_shadow;
 #[cfg(test)]
-mod question_discovery;
-#[cfg(test)]
 mod review_replay;
 #[cfg(test)]
 mod skills_impact;

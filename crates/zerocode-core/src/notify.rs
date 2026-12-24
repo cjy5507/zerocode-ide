@@ -397,9 +397,8 @@ pub const fn verb(ring: Ring, interrupted: bool) -> &'static str {
 /// ([`verb`]): both `finished` and `stopped` name a completion. `None` for a
 /// word that is no verb of this table.
 ///
-/// One reading for every replay that rebuilds a ring from a seed's verb
-/// (the notify seat's, the question search's): a second match on the four
-/// words would be a second table.
+/// One reading for a replay that rebuilds a ring from a seed's verb: a second
+/// match on the four words would be a second table.
 #[must_use]
 pub fn from_verb(verb: &str) -> Option<Ring> {
     match verb {

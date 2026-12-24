@@ -12,27 +12,80 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import importlib.util
 import json
+import math
 import os
-import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parents[2]
 MAX_BYTES = 128 * 1024 * 1024
 MAX_CASES = 512
 MIN_DEV_GROUPS = 5
 MIN_HELD_GROUPS = 5
-
-_spec = importlib.util.spec_from_file_location("jev_question_review_loop", Path(__file__).with_name("loop.py"))
-loop = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = loop
-_spec.loader.exec_module(loop)
+# The share of cases, oldest first, a candidate may be written from. The rest
+# is held out and judged once.
+DEV_SHARE = 0.7
 
 
 class Refused(ValueError):
     """Evidence or a study transition is not sufficient for a comparison."""
+
+
+class Row(NamedTuple):
+    """One reviewed case, as far as the split reads it."""
+    id: str
+    at: int
+    # The session or task it came from.
+    group: str
+    # What its state says, so the same input in another session is found.
+    duplicate: str = ""
+
+
+def bundle_ids(rows):
+    """Connected components of session/task groups and exact state-content
+    duplicates. A retry in another pane cannot cross a split."""
+    parent = list(range(len(rows)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    seen = {}
+    for i, row in enumerate(rows):
+        for key in (("group", row.group), ("duplicate", row.duplicate)):
+            if not key[1]:
+                continue
+            if key in seen:
+                parent[root(i)] = root(seen[key])
+            else:
+                seen[key] = i
+    return [root(i) for i in range(len(rows))]
+
+
+def split(rows, dev_share=DEV_SHARE):
+    """Oldest first: the development set, the held-out set, and how many rows
+    were purged between them. The cut moves forward to the next bundle
+    boundary, and every later row of a bundle the development set holds is
+    purged: it is learned from once and judged never, not both."""
+    rows = sorted(rows, key=lambda row: (row.at, row.id))
+    bundles = bundle_ids(rows)
+    cut = int(round(len(rows) * dev_share))
+    while 0 < cut < len(rows) and bundles[cut] == bundles[cut - 1]:
+        cut += 1
+    seen = set(bundles[:cut])
+    held = [row for row, bundle in zip(rows[cut:], bundles[cut:]) if bundle not in seen]
+    return rows[:cut], held, len(rows) - cut - len(held)
+
+
+def wilson_lower(hits, total, z=1.959963984540054):
+    if total == 0:
+        return None
+    p = hits / total
+    return (p + z * z / (2 * total) - z * math.sqrt(p * (1 - p) / total + z * z / (4 * total * total))) / (1 + z * z / total)
 
 
 def canonical(value):
@@ -183,11 +236,11 @@ def prepare(source, workdir, seat, rubric, model, reviewer="human"):
         key = pair_key(case)
         if key not in latest or (case["at"], case["id"]) > (latest[key]["at"], latest[key]["id"]):
             latest[key] = case
-    rows = [loop.Row(case["id"], case["at"], index, case.get("originGroup") or "unknown-origin", False, {}, state_group(case))
-            for index, case in enumerate(sorted(latest.values(), key=lambda one: (one["at"], one["id"])))]
-    dev, held = loop.split(rows)
+    rows = [Row(case["id"], case["at"], case.get("originGroup") or "unknown-origin", state_group(case))
+            for case in sorted(latest.values(), key=lambda one: (one["at"], one["id"]))]
+    dev, held, purged = split(rows)
     dev_ids, held_ids = [row.id for row in dev], [row.id for row in held]
-    bundles = dict(zip([row.id for row in rows], loop.bundle_ids(rows)))
+    bundles = dict(zip([row.id for row in rows], bundle_ids(rows)))
     groups = lambda ids: len({bundles[identity] for identity in ids})
     known_origins = all(cases[identity].get("originGroup") for identity in dev_ids + held_ids)
     value = {"schemaVersion": 1, "source": str(source), "sourceSha256": source_hash,
@@ -195,7 +248,7 @@ def prepare(source, workdir, seat, rubric, model, reviewer="human"):
              "development": dev_ids, "heldout": held_ids,
              "developmentGroups": groups(dev_ids), "heldoutGroups": groups(held_ids),
              "originKnown": bool(known_origins), "bundles": bundles,
-             "purged": loop.purged(rows), "label": "explicit correctness review of the captured answer",
+             "purged": purged, "label": "explicit correctness review of the captured answer",
              "judgeable": bool(known_origins) and groups(dev_ids) >= MIN_DEV_GROUPS and groups(held_ids) >= MIN_HELD_GROUPS}
     workdir.mkdir(mode=0o700, parents=True, exist_ok=False)
     create(workdir / "manifest.json", value)
@@ -339,7 +392,7 @@ def evaluate(workdir, candidate_export, *, development=False, candidate_path=Non
     scores = [(sum(a for a, _ in pairs) / len(pairs), sum(b for _, b in pairs) / len(pairs)) for pairs in groups.values()]
     wins = sum(b > a for a, b in scores)
     losses = sum(b < a for a, b in scores)
-    lower = loop.wilson_lower(wins, wins + losses)
+    lower = wilson_lower(wins, wins + losses)
     result = {"phase": "development" if development else "heldout", "candidateSha256": digest(definition),
         "groups": len(scores), "questions": questions, "wins": wins, "losses": losses,
         "baselineAgreement": sum(a for a, _ in scores) / len(scores) if scores else None,
