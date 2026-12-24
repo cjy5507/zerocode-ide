@@ -255,6 +255,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (key === "assistant.auth" && device) note.append(button("work-link", t("assistant.accounts"), accounts));
     note.hidden = !key;
   };
+  // What went wrong stays written until the next thing is done.
+  const fail = (key) => {
+    if (!visible) return;
+    failure = key;
+    say(key);
+    paintInput();
+  };
 
   // What the phone learned by itself, with the press that takes it back.
   function learningReceipts() {
@@ -315,11 +322,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     for (const one of buttons) one.disabled = false;
     if (start !== generation || key !== binding?.key) return;
     if (status !== 200 || value?.remember !== on) {
-      say("memory.openFailed");
+      fail("memory.openFailed");
       void refresh();
       return;
     }
-    say("");
+    fail("");
     binding.remember = on;
     binding.memories = value.memories;
     memoryNode = node("aside", "work-learned", icon("notes"), node("span", "work-body", t(on ? "memory.on" : "memory.later")),
@@ -556,7 +563,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     stopAudio();
     paintInput();
     const { status } = await device("accounts");
-    if (start === generation && visible && status !== 200) say("assistant.accountsFailed");
+    if (start === generation && visible && status !== 200) fail("assistant.accountsFailed");
     void refresh();
   }
 
@@ -593,7 +600,7 @@ self.phoneAssistant = function phoneAssistant(context) {
             isPairedIde() !== snap.pairedIde ||
             !(binding.providers ?? []).some((one) => one.id === provider.id)) {
           closePickerSheet();
-          say("assistant.changed");
+          fail("assistant.changed");
           return;
         }
         if (provider.id === binding.agent) {
@@ -611,7 +618,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function picker(options = null) {
-    if (binding?.inCall || checking === "call") return say("call.active");
+    if (binding?.inCall || checking === "call") return fail("call.active");
     const snap = {
       key: binding?.key,
       agent: binding?.agent,
@@ -658,7 +665,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           isPairedIde() !== snap.pairedIde ||
           (provider && !(binding.providers ?? []).some((one) => one.id === provider.id))) {
         closePickerSheet();
-        say("assistant.changed");
+        fail("assistant.changed");
         return;
       }
       void select(provider?.id ?? null, snap, resume);
@@ -683,12 +690,12 @@ self.phoneAssistant = function phoneAssistant(context) {
         binding.agent !== snapshot.agent || binding.scope !== snapshot.scope ||
         isPairedIde() !== snapshot.pairedIde)) {
       closePickerSheet();
-      say("assistant.changed");
+      fail("assistant.changed");
       return;
     }
     if (!local && pcUnavailable()) {
       closePickerSheet();
-      say("assistant.unavailable");
+      fail("assistant.unavailable");
       return;
     }
     closePickerSheet();
@@ -703,8 +710,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (start !== generation) return;
     pending = false;
     if (!binding || binding.key !== expectedKey || binding.agent !== expectedAgent || binding.scope !== expectedScope) {
-      say("assistant.changed");
-      paintInput();
+      fail("assistant.changed");
       return;
     }
     if (status === 200 && value?.agent === agent) {
@@ -723,8 +729,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       render();
       if (goesOn) void read();
     } else {
-      say(value?.error === "action-changed" ? "answer.changed" : "assistant.changed");
-      paintInput();
+      fail(value?.error === "action-changed" ? "answer.changed" : "assistant.changed");
     }
     void refresh();
   }
@@ -1411,7 +1416,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const value = answer.value;
     if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
         value.automation !== on || !Array.isArray(value.tools)) {
-      say("device.changeFailed");
+      fail("device.changeFailed");
       syncSheetStorage?.(true);
       void refresh();
       return;
@@ -1424,7 +1429,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     syncSheetStorage?.();
     appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
     paintAccess();
-    if (value.saved === false) say("device.unsaved");
+    if (value.saved === false) fail("device.unsaved");
     if (!on) {
       stopAudio(true);
       if (photo) removePhoto();
@@ -1563,7 +1568,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     return self.phonePlaces(item.places.length, context, {
       ask: async (size) => (await send({ action: "placeMap", ...size }))?.map,
       open: async (how, place) => {
-        if (!await send({ action: "openPlace", how, place })) say("apps.error");
+        if (!await send({ action: "openPlace", how, place })) fail("apps.error");
       },
     });
   }
@@ -1666,7 +1671,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const draft = text.trim();
     if (draftIssue(draft)) return paintInput();
     void device("imageStudio", { key, text: draft, ...(photo ? { photo: photo.data } : {}) }).then(({ status }) => {
-      if (binding?.key === key && status !== 200) say("apps.unavailable");
+      if (binding?.key === key && status !== 200) fail("apps.unavailable");
     });
   }
 
@@ -1726,16 +1731,16 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (binding?.direct && !isPairedIde() && !activeTeam()) {
       const document = button("work-choice", t("web.document"), async (event) => {
         if (!event.isTrusted || !ready() || pending || waiting || asking || activeTeam()) return;
-        if (photo) return say("apps.photoExists");
+        if (photo) return fail("apps.photoExists");
         const start = generation;
         const key = binding.key;
         dismiss();
         if (listening || liveVoice) stopAudio();
         const { status, value } = await device("pickDocument", {});
         if (start !== generation || !visible || !ready() || binding?.key !== key || activeTeam() || status === 204) return;
-        if (status !== 200) return say("web.fileError");
+        if (status !== 200) return fail("web.fileError");
         if (value?.photo) attach("document", value.photo);
-        else if (!value?.text || !insertDraftText(value.text).ok) say("web.fileError");
+        else if (!value?.text || !insertDraftText(value.text).ok) fail("web.fileError");
       }, "folder");
       document.dataset.fileAction = "open";
       pictures.append(document);
@@ -1964,7 +1969,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     dismiss();
     const start = generation;
     const { status } = await device(path);
-    if (start === generation && status !== 200) say("memory.openFailed");
+    if (start === generation && status !== 200) fail("memory.openFailed");
   }
   const personalize = () => openPersonal("personalization");
   const memories = () => openPersonal("memories");
@@ -4668,7 +4673,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         if (selected) return access();
         dismiss();
         if (!appAccessPlatform() || stamp !== teamStamp() || (target && !binding.screenTargets?.[target])) {
-          return say("assistant.changed");
+          return fail("assistant.changed");
         }
         const value = await threadAction({ action: "selectScreenTarget", target });
         if (!value || !binding?.direct || value.scope !== binding.scope || value.key !== binding.key) return;
@@ -4995,7 +5000,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   async function applyTeam(choice, stamp) {
     dismiss();
-    if (!binding?.direct || stamp !== teamStamp()) return say("assistant.changed");
+    if (!binding?.direct || stamp !== teamStamp()) return fail("assistant.changed");
     const value = await threadAction({ action: "setTeam", ...(choice ? teamPayload(choice) : { team: null }) });
     if (!value || !binding?.direct || value.scope !== binding.scope || value.key !== binding.key) return;
     binding.teamPreset = value.teamPreset ?? null;
@@ -5261,7 +5266,7 @@ self.phoneAssistant = function phoneAssistant(context) {
             const { status } = await request(endpoint, { action: "copyReply", key: binding.key, index });
             if (!copy.isConnected) return;
             copy.disabled = false;
-            if (status !== 200) return say("apps.error");
+            if (status !== 200) return fail("apps.error");
             copy.replaceChildren(icon("ok"));
             copy.setAttribute("aria-label", t("work.copied"));
             setTimeout(() => {
@@ -6479,7 +6484,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const { status, value } = await device(source);
     picking = false;
     if (start !== generation || status === 204) return;
-    if (status !== 200 || !value) return say("assistant.noPhoto");
+    if (status !== 200 || !value) return fail("assistant.noPhoto");
     photo = { source, data: value };
     paintPhoto();
     paintInput();
@@ -6490,7 +6495,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const start = generation;
     const { status, value } = await device("location");
     if (start !== generation) return;
-    if (status !== 200 || !value) return say("assistant.noLocation");
+    if (status !== 200 || !value) return fail("assistant.noLocation");
     preview(t("assistant.approx", { where: value }));
   }
 
@@ -6500,7 +6505,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const start = generation;
     const { status, value } = await device("today");
     if (start !== generation) return;
-    if (status !== 200) return say("assistant.noCalendar");
+    if (status !== 200) return fail("assistant.noCalendar");
     const list = value.map((event) => {
       const summary = [event.at ? clock(event.at) : t("assistant.allDay"), event.title].join(" · ");
       return button("work-choice", summary, () => preview(summary), "calendar");
@@ -6513,7 +6518,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     dismiss();
     const start = generation;
     const reply = await device("addEvent", { title: text });
-    if (start === generation && reply.status !== 200) say("assistant.noCalendar");
+    if (start === generation && reply.status !== 200) fail("assistant.noCalendar");
   }
 
   function numbers() {
@@ -6558,7 +6563,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const { status, value } = await device("contact");
     picking = false;
     if (start !== generation || status === 204) return;
-    if (status !== 200) return say("assistant.noContact");
+    if (status !== 200) return fail("assistant.noContact");
     const { name, number, international } = value;
     sheet(name || t("assistant.dial"), node("p", "work-number", number),
       node("p", "work-sub", t("assistant.phoneHint")),
@@ -6566,7 +6571,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         dismiss();
         if (start !== generation || !ready()) return;
         const reply = await device("dial", { number });
-        if (start === generation && reply.status !== 200) say("assistant.noDial");
+        if (start === generation && reply.status !== 200) fail("assistant.noDial");
       }, "call"),
       ...(binding.direct || isPairedIde()) ? [] : [button("work-choice", t("call.delegate"), () => confirmCall(name, international), "voice")],
       button("work-choice", t("assistant.planCall"), () => preview(t("assistant.callDraft")), "assistant"));
@@ -6592,7 +6597,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (dial.disabled || !task || issue(task) || !ready()) return;
       if (key !== binding.key) {
         dismiss();
-        say("assistant.changed");
+        fail("assistant.changed");
         return;
       }
       dial.disabled = true;
@@ -6695,7 +6700,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       // An uncertain initiation is never repeated. Only ask for the PC's
       // current state, which may already have an active call.
       call = { ...call, error: true };
-      say("call.unknown");
+      fail("call.unknown");
       void refresh();
     }
     paintCall();

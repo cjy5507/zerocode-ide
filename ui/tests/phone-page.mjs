@@ -6515,6 +6515,27 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "what went wrong stays written until the next thing is done", async () => {
+      const phone = await oneAction({ next: 1, status: "idle", skipped: false, live: "", events: [] });
+      const { page, answer } = phone;
+      const editor = page.locator(".work-private .work-editor");
+      try {
+        await editor.locator(".work-icon").first().click();
+        await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.location"), exact: true }).click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("location", 503, null);
+        const note = page.locator(".work-private").getByText(await said(page, "assistant.noLocation"));
+        const atOnce = await note.isVisible();
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: oneVoice });
+        const afterRead = await note.isVisible();
+        await editor.locator(".work-entry").fill("역 근처");
+        ok("why the place could not be read stays through the next look at the PC, and goes as the person writes",
+          atOnce && afterRead && await note.count() === 0 && !phone.faults.length,
+          JSON.stringify({ atOnce, afterRead, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "a reply made only of code is announced, not read out", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, answer, sent } = phone;
