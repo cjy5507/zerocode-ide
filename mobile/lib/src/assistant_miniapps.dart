@@ -230,29 +230,4 @@ class AssistantMiniAppStore {
     await _write(kept);
     return true;
   });
-
-  /// Compact single-line index of saved mini-apps, newest-first, capped at
-  /// [maxChars].
-  Future<String> frozenSummary({int maxChars = 900}) async {
-    final apps = await list();
-    if (apps.isEmpty || maxChars <= 0) return '';
-    final buffer = StringBuffer();
-    for (final app in apps) {
-      final entry = app.description.isNotEmpty
-          ? '${app.slug} (${app.name}: ${app.description})'
-          : '${app.slug} (${app.name})';
-      final sep = buffer.isEmpty ? '' : '; ';
-      final candidateLen = buffer.length + sep.length + entry.length;
-      if (candidateLen > maxChars) {
-        if (buffer.isEmpty) {
-          final take = maxChars <= 1 ? maxChars : maxChars - 1;
-          return maxChars <= 1 ? entry.substring(0, take) : '${entry.substring(0, take)}…';
-        }
-        break;
-      }
-      if (sep.isNotEmpty) buffer.write(sep);
-      buffer.write(entry);
-    }
-    return buffer.toString();
-  }
 }

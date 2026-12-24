@@ -81,7 +81,7 @@ void main() {
   });
 
   group('AssistantMiniApp and AssistantMiniAppStore', () {
-    test('validates slug, enforces 128 KiB HTML limit, supports CRUD, caps at 24 apps, and builds 1-line frozenSummary', () async {
+    test('validates slug, enforces 128 KiB HTML limit, supports CRUD, and caps at 24 apps', () async {
       expect(AssistantMiniApp.normalizeSlug('Tip-Calc_1'), 'tip-calc_1');
       expect(AssistantMiniApp.normalizeSlug('a' * 32), 'a' * 32);
       expect(AssistantMiniApp.normalizeSlug(''), isNull);
@@ -128,12 +128,6 @@ void main() {
       final listed = await store.list();
       expect([for (final a in listed) a.slug], ['pomo-timer', 'tip-calc']);
       expect((await store.read('tip-calc'))!.name, '팁 계산기 v2');
-
-      final summary = await store.frozenSummary();
-      expect(summary.contains('\n'), isFalse);
-      expect(summary, contains('pomo-timer (포모도로: 25분 집중 타이머)'));
-      expect(summary, contains('tip-calc (팁 계산기 v2: 인원별 정산 포함)'));
-      expect((await store.frozenSummary(maxChars: 24)).length, lessThanOrEqualTo(24));
 
       // Exact 128 KiB (131072 UTF-8 bytes) succeeds; 131073 bytes fails.
       final exact128KiB = 'x' * AssistantMiniApp.maxHtmlBytes;
@@ -294,10 +288,12 @@ void main() {
       expect(done['status'], 'idle');
       expect(done.containsKey('pendingAction'), isFalse);
 
-      final systemPrompt = ((provider.asked.last.body['messages'] as List).first as Map)['content'] as String;
-      expect(systemPrompt, contains('skill_install'));
-      expect(systemPrompt, contains('miniapp_save'));
-      expect(systemPrompt, contains('right in Tools & Connections → Mini-Apps.'));
+      String system() => ((provider.asked.last.body['messages'] as List).first as Map)['content'] as String;
+      expect(system(), contains('skill_install'));
+      expect(system(), contains('miniapp_save'));
+      expect(system(), contains('right in Tools & Connections → Mini-Apps.'));
+      // The ids it would replace, as they stand at each request.
+      expect(system(), contains('Saved mini-apps by slug (miniapp_save on one of these replaces it): counter-app (탭 카운터).'));
 
       final readJson = jsonDecode(lastToolResult(provider)) as Map<String, dynamic>;
       expect(readJson['slug'], 'counter-app');
@@ -320,6 +316,7 @@ void main() {
       final afterDelete = await settled(direct);
       expect(afterDelete['status'], 'idle');
       expect(await AssistantMiniAppStore(vault).list(), isEmpty);
+      expect(system(), isNot(contains('counter-app')));
       expect(direct.describe()['miniAppCount'], 0);
     });
 

@@ -1412,7 +1412,6 @@ class DirectAssistantService extends ChangeNotifier {
   FoundPlaces _found = FoundPlaces();
   bool _checkingWeb = false;
   String _skillIndex = '';
-  String _miniAppSummary = '';
   List<AssistantSkill> _cachedSkills = const [];
   List<AssistantMiniApp> _cachedMiniApps = const [];
 
@@ -2273,10 +2272,8 @@ class DirectAssistantService extends ChangeNotifier {
   Future<void> _refreshMiniAppCache() async {
     try {
       _cachedMiniApps = await _miniApps.list();
-      _miniAppSummary = await _miniApps.frozenSummary();
     } catch (_) {
       _cachedMiniApps = const [];
-      _miniAppSummary = '';
     }
   }
 
@@ -3002,8 +2999,6 @@ class DirectAssistantService extends ChangeNotifier {
             : 'To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with the number '
                   'it returned; the person confirms on screen.',
       if (offered.containsAll(const {'skill_install', 'skill_save', 'miniapp_save'})) _skillsAndMiniAppsSystemHint,
-      if (!local && _miniAppSummary.isNotEmpty)
-        'Saved mini-apps in the coding workspace (frozen at session start): $_miniAppSummary',
       'Local time when this conversation began: ${began.toIso8601String()} '
           '(${weekdays[began.weekday - 1]}, UTC offset ${began.timeZoneOffset.inMinutes} minutes).',
     ].join(' ');
@@ -3147,6 +3142,9 @@ class DirectAssistantService extends ChangeNotifier {
       if (profile.isNotEmpty) profile,
       if (!_localResults && _skillIndex.isNotEmpty && offered.any((s) => s.wire == 'skill_read'))
         'Saved reusable skills (call skill_read before running):\n$_skillIndex',
+      if (!_localResults && _cachedMiniApps.isNotEmpty && offered.any((s) => s.wire == 'miniapp_save'))
+        'Saved mini-apps by slug (miniapp_save on one of these replaces it): '
+            '${[for (final app in _cachedMiniApps) '${app.slug} (${app.name})'].join(', ')}.',
       if (!_localResults && _memory?.preferences.learn == true && _skillIndex.isNotEmpty &&
           offered.any((s) => s.wire == 'skill_save'))
         'When the user explicitly corrects a recurring workflow, read the matching skill and propose '
@@ -5244,10 +5242,6 @@ class DirectAssistantService extends ChangeNotifier {
       _found.addAll(output.places ?? const {});
       if (spec.wire == 'skill_save' || spec.wire == 'skill_install' || spec.wire == 'skill_delete') {
         await _refreshSkillCache();
-        notifyListeners();
-        if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
-      } else if (spec.wire == 'miniapp_save' || spec.wire == 'miniapp_delete') {
-        await _refreshMiniAppCache();
         notifyListeners();
         if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
       }
