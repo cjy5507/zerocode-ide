@@ -910,16 +910,9 @@ fn live_ledger_blocks_write_nothing() {
     let rendered = render(
         RenderOptions::default(),
         Box::new(FrozenClock(0)),
-        vec![
-            RenderBlock::Image {
-                id: BlockId(1),
-                data: vec![0, 1, 2],
-                media_type: "image/png".to_string(),
-            },
-            RenderBlock::CompactionProgress {
-                streamed_chars: 120,
-            },
-        ],
+        vec![RenderBlock::CompactionProgress {
+            streamed_chars: 120,
+        }],
     );
     assert_eq!(rendered, "");
 }

@@ -42,7 +42,7 @@ pub use provider::{
 };
 pub use questions::{AskedQuestion, QuestionMove, QuestionRound, QuestionStep};
 pub use types::{
-    ActiveModel, AgentResultStatus, BashResult, BlockId, BlockIdGen, DiffHunk, DiffLine,
+    AgentResultStatus, BashResult, BlockId, BlockIdGen, DiffHunk, DiffLine,
     DiffLineKind, DiffView, NotificationRoad, PermissionChoice, PermissionDecision,
     PermissionPrompt, QuestionOption, RenderBlock, SystemLevel, TodoResultItem, TodoResultStatus, ToolCallId, ToolCallStatus,
     ToolPresentation, ToolPreview, ToolResultBody, UserQuestionPrompt, WireModel,

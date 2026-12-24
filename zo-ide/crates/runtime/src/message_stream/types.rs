@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use core_types::{CardModel, RateLimitSnapshot};
+use core_types::RateLimitSnapshot;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -37,30 +37,6 @@ pub struct BlockId(pub u64);
 /// The TUI never inspects the contents.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ToolCallId(pub String);
-
-// ============================================================================
-// Active model
-// ============================================================================
-
-/// Provider-aware handle to the currently active model.
-///
-/// Read by the HUD's model field and written by the `/model` switcher.
-/// The TUI never looks up provider-specific configuration; it only
-/// reads `display_name`, `context_limit`, and (optionally) the
-/// `provider` tag for badge styling.
-#[derive(Debug, Clone)]
-pub struct ActiveModel {
-    /// Stable provider id, e.g. `"anthropic"`, `"codex"`. Matches
-    /// [`crate::message_stream::ProviderStream::id`].
-    pub provider: &'static str,
-    /// Provider-specific alias or model id, e.g. `"opus"`, `"sonnet"`,
-    /// or `"openai-latest"`.
-    pub alias: String,
-    /// Human-readable name shown in the HUD.
-    pub display_name: String,
-    /// Context window size in tokens.
-    pub context_limit: u32,
-}
 
 // ============================================================================
 // Top-level enum
@@ -157,19 +133,6 @@ pub enum RenderBlock {
     /// responder instead of writing directly to stdin/stdout.
     UserQuestionPrompt(UserQuestionPrompt),
 
-    /// An inline image attachment (e.g. pasted from the clipboard).
-    ///
-    /// The TUI renders this via terminal image protocols (iTerm2 /
-    /// Kitty) when available, falling back to a styled badge.
-    Image {
-        /// Stable id of the image block.
-        id: BlockId,
-        /// Raw image bytes (PNG, JPEG, etc.).
-        data: Vec<u8>,
-        /// MIME type, e.g. `"image/png"`.
-        media_type: String,
-    },
-
     /// A user-submitted message shown in the transcript.
     UserMessage {
         /// Stable id for this user message block.
@@ -184,7 +147,7 @@ pub enum RenderBlock {
     /// Distinct from [`RenderBlock::System`] notices: this is content the model
     /// wants the user to read *now* (findings, a diff, a URL), so the TUI frames
     /// it in a dedicated "to you" panel rather than a muted status line. Like
-    /// [`RenderBlock::Card`] and folded user messages it has no live payload, so
+    /// a folded user message it has no live payload, so
     /// on the wire it projects to a `System` notice (see the CLI's
     /// `SerializableRenderBlock::from_block`).
     UserNotice {
@@ -222,17 +185,6 @@ pub enum RenderBlock {
         level: SystemLevel,
         /// Display text (no ANSI).
         text: String,
-    },
-
-    /// A structured command-output **card** — the rich form of slash
-    /// command output (`/status`, `/cost`, `/context`, …). The TUI
-    /// renders [`CardModel`] into a bordered, gauged panel; headless
-    /// sinks fall back to [`CardModel::plain_text`].
-    Card {
-        /// Stable id of the card block.
-        id: BlockId,
-        /// Structured card content.
-        card: CardModel,
     },
 
     /// A finished **background sub-agent's result**, landing in the transcript

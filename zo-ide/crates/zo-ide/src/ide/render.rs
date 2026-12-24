@@ -99,7 +99,7 @@ const IDLE_MARKER: &str = "❯ ";
 /// * `reasoning` — `--show-thinking` 일 때만.
 /// * `tool_call` / `tool_result` — `id` 로 이어진다. 본문은 접지 않은 원문.
 /// * `agent_result` — 하위 에이전트 한 판의 보고.
-/// * `system` / `notice` / `card` — 호스트가 내는 알림.
+/// * `system` / `notice` — 호스트가 내는 알림.
 /// * `usage` — 누적 토큰: 합계와 그 네 몫(입력·출력·캐시 쓰기·캐시 읽기).
 /// * `stream_phase` — 모델 요청의 자리: 보냈고 아직 첫 이벤트가 없다
 ///   (`request_sent`), 또는 재시도를 기다린다(`retrying`). 자동화가 "멈췄나"를
@@ -121,7 +121,6 @@ pub const JSON_EVENT_TYPES: &[&str] = &[
     "system",
     "notice",
     "notify",
-    "card",
     "usage",
     "stream_phase",
     "wire_model",
@@ -458,7 +457,6 @@ impl<W: Write> Renderer<W> {
                     self.emit(&crate::tui::bell::terminal_notification(&title, &body));
                 }
             }
-            RenderBlock::Card { card, .. } => self.verbatim_block(&card.plain_text()),
             RenderBlock::Usage { cumulative, .. } => {
                 self.usage_total = Some(cumulative.total_tokens_u64());
             }
@@ -480,10 +478,9 @@ impl<W: Write> Renderer<W> {
                 self.question_options(&prompt.options);
                 return Some(PendingPrompt::Question(prompt));
             }
-            // 패인에 자리가 없는 것들: 이미지·레이트리밋·압축 진행률은 라이브
+            // 패인에 자리가 없는 것들: 레이트리밋·압축 진행률은 라이브
             // 원장(TUI)의 재료지 트랜스크립트의 재료가 아니다.
-            RenderBlock::Image { .. }
-            | RenderBlock::RateLimit(_)
+            RenderBlock::RateLimit(_)
             | RenderBlock::StreamPhase(_)
             | RenderBlock::WireModel(_)
             | RenderBlock::CompactionProgress { .. } => {}
@@ -545,9 +542,6 @@ impl<W: Write> Renderer<W> {
                     "road": road.as_str(),
                 }));
             }
-            RenderBlock::Card { card, .. } => {
-                self.json_line(&serde_json::json!({"type": "card", "text": card.plain_text()}));
-            }
             RenderBlock::Usage { cumulative, .. } => {
                 let total = cumulative.total_tokens_u64();
                 self.usage_total = Some(total);
@@ -585,9 +579,7 @@ impl<W: Write> Renderer<W> {
                     "type": "wire_model", "model": wire.model, "source": wire.source.as_tag()
                 }));
             }
-            RenderBlock::Image { .. }
-            | RenderBlock::RateLimit(_)
-            | RenderBlock::CompactionProgress { .. } => {}
+            RenderBlock::RateLimit(_) | RenderBlock::CompactionProgress { .. } => {}
         }
         None
     }

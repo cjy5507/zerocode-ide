@@ -6807,12 +6807,6 @@ impl Ui {
                     self.painter.emit_raw(&bell::terminal_notification(&title, &body));
                 }
             }
-            RenderBlock::Card { card, .. } => {
-                self.words_newest = None;
-                self.close_segment();
-                let cell = cells::verbatim_cell(&card.plain_text(), width);
-                self.history(&cell);
-            }
             RenderBlock::PermissionPrompt(prompt) => {
                 self.words_newest = None;
                 self.close_segment();
@@ -6841,9 +6835,7 @@ impl Ui {
             }
             // 유저 셀은 제출 순간 이미 넣었다. 나머지는 라이브 원장의 재료지
             // 트랜스크립트의 재료가 아니다.
-            RenderBlock::UserMessage { .. }
-            | RenderBlock::Image { .. }
-            | RenderBlock::RateLimit(_) => {}
+            RenderBlock::UserMessage { .. } | RenderBlock::RateLimit(_) => {}
             // How far a compaction's summary has come — the turn's own or a
             // `/compact` — counts on the status row, never in the transcript.
             RenderBlock::CompactionProgress { streamed_chars } => {
