@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 /// Chromium tells the accessibility side what a page says with the frame it
 /// draws it in, and a page nobody sees draws no frame: what a press in a window
@@ -20,13 +21,19 @@ public enum UnseenPage {
     /// an act that sees no change asks and reads once more.
     public static let onTheirWayMicros: UInt32 = 30_000
 
-    /// Whether the windows above it leave no part of a window to be seen on any
-    /// display. A see-through window above counts as covering: a page asked
-    /// without need is only asked.
-    public static func isUnseen(_ window: CGRect, above: [CGRect], displays: [CGRect]) -> Bool {
-        displays.allSatisfy { display in
+    /// Whether the apps' windows above it, among the window server's rows, leave
+    /// no part of a window to be seen on any display. The system's own surfaces
+    /// have rows above every window, the Dock one as large as the display, and
+    /// what is under them is seen.
+    public static func isUnseen(_ window: CGRect, above rows: [[String: Any]], displays: [CGRect]) -> Bool {
+        let over = rows.compactMap { row -> CGRect? in
+            guard row[kCGWindowLayer as String] as? Int == 0, (row[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let bounds = row[kCGWindowBounds as String] as? [String: Any] else { return nil }
+            return CGRect(dictionaryRepresentation: bounds as CFDictionary)
+        }
+        return displays.allSatisfy { display in
             let shown = window.intersection(display)
-            return shown.isEmpty || shown.remainder(minus: above).isEmpty
+            return shown.isEmpty || shown.remainder(minus: over).isEmpty
         }
     }
 }

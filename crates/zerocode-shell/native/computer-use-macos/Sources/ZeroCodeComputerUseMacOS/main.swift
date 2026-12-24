@@ -2255,12 +2255,11 @@ final class Provider {
 
     /// Whether the windows above it leave nothing of a window to be seen.
     private func isUnseen(_ window: WindowCapture) -> Bool {
-        let above = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements], window.windowId) as? [[String: Any]] ?? []
         var displays = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
         CGGetActiveDisplayList(UInt32(displays.count), &displays, &count)
         return UnseenPage.isUnseen(
             window.bounds,
-            above: above.compactMap { ($0[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) } },
+            above: CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements], window.windowId) as? [[String: Any]] ?? [],
             displays: displays.prefix(Int(count)).map { CGDisplayBounds($0) }
         )
     }
