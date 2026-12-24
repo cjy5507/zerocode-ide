@@ -294,17 +294,9 @@ pub fn network_outage_address(message: &str) -> Option<(String, u16)> {
 /// `lower` MUST already be ASCII-lowercased by the caller.
 #[must_use]
 pub fn is_transient_text(lower: &str) -> bool {
-    lower.contains("500")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("504")
-        || lower.contains("520")
-        || lower.contains("521")
-        || lower.contains("522")
-        || lower.contains("523")
-        || lower.contains("524")
-        || lower.contains("525")
-        || lower.contains("526")
+    ["500", "502", "503", "504", "520", "521", "522", "523", "524", "525", "526"]
+        .iter()
+        .any(|code| names_status(lower, code))
         || lower.contains("connection reset")
         || lower.contains("connection refused")
         || lower.contains("connection closed")
@@ -343,7 +335,7 @@ pub fn is_transient_text(lower: &str) -> bool {
 /// counts as retryable.
 ///
 /// It answers a different question than [`is_transient_text`]. That one decides
-/// whether to *retry*, so a loose match on "500" anywhere costs at most one more
+/// whether to *retry*, so a loose match on any "500" costs at most one more
 /// attempt. This one decides whether to *change the model* once the retries are
 /// spent — a lighter tier answers a server that dropped this request and nothing
 /// else — so it is anchored on the two shapes `api::ApiError` displays. An HTTP
@@ -428,8 +420,8 @@ pub fn classify_error_text(error_message: &str) -> RetrySignal {
     // A body that was refused for its SIZE — or for its TEXT by a gateway's
     // content filter — is deterministic: the same bytes will be refused again,
     // so this must never fall through to the transient or rate-limit arms and
-    // burn a retry budget on an identical request (a request id's digits can
-    // spell `520` and look transient). The structured API layer classifies them
+    // burn a retry budget on an identical request, whatever status it came
+    // with. The structured API layer classifies them
     // as `ContextOverflow` / `ContentRefused` and changes the request before
     // re-sending; this flattened-text path has no such lever, so `Fatal` is the
     // honest answer.
@@ -984,6 +976,13 @@ mod tests {
         for id in ["req_4291", "8c429f", "req_5290"] {
             let text = format!("api returned 500 Internal Server Error: failed ({id})");
             assert_eq!(classify_error_text(&text), RetrySignal::Transient, "{text}");
+        }
+        for id in ["req_5001", "8c503f", "req_5201"] {
+            let text = format!("api returned 400 Bad Request (invalid_request_error): failed ({id})");
+            assert_eq!(classify_error_text(&text), RetrySignal::Fatal, "{text}");
+        }
+        for text in ["upstream answered: status: 503", r#"{"error":{"code":502,"message":"failed"}}"#] {
+            assert_eq!(classify_error_text(text), RetrySignal::Transient, "{text}");
         }
         assert_eq!(classify_error_text("upstream answered: status 429"), RetrySignal::RateLimit);
         assert_eq!(classify_error_text("upstream error (529)"), RetrySignal::Overloaded);
