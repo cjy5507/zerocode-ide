@@ -42,7 +42,7 @@ class WebEvidence {
       final text = result['text'];
       final url = result['url'];
       // A page that has moved stays as a search found it: it may have moved to a sign-in page.
-      final found = url == asked ? null : _rows[asked];
+      final found = _rows[url == asked ? _moved[asked] : asked];
       if (text is! String || text.trim().isEmpty || !_record({...result, ...?found}, read: true)) return;
       if (url is String && url != asked) {
         if (found != null) _rows.remove(url);
@@ -63,7 +63,7 @@ class WebEvidence {
   bool _record(Map row, {bool read = false}) {
     final url = row['url'];
     if (url is! String || url.length > 512 || parseAnswerLink(url) == null) return false;
-    if (_rows.containsKey(url) && !read) return true;
+    if (!read && (_rows.containsKey(url) || _rows.containsKey(_moved[url]))) return true;
     final title = row['title'];
     _rows[url] = {
       'url': url,

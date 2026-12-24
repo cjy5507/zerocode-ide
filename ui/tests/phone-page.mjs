@@ -3674,7 +3674,8 @@ export async function testPhonePage(browser, ok) {
       const told = async (next, events, live = "", status = "working") => {
         await page.clock.runFor(1200);
         await answer(endpoint, 200, { ...assistant, page: { next, status, skipped: false, live, events } });
-        await page.clock.runFor(4000);
+        // Within the minute after which the list never answered here counts as a PC out of reach.
+        await page.clock.runFor(2000);
       };
       const ask = async (words) => {
         await page.locator(".work-private .work-editor textarea").fill(words);
@@ -3729,14 +3730,20 @@ export async function testPhonePage(browser, ok) {
         const wordy = "아주 긴 질문입니다. ".repeat(30).trim();
         await ask(wordy);
         await told(7, [{ role: "user", text: wordy }], lines(30));
-        const under = await log.evaluate((el) => Math.round(el.querySelector(".work-stream").getBoundingClientRect().top -
-          el.getBoundingClientRect().top - parseFloat(getComputedStyle(el).paddingTop)));
+        const answered = () => log.evaluate((el) => Math.round([...el.querySelectorAll('.work-message[data-role="user"]')].at(-1)
+          .nextElementSibling.getBoundingClientRect().top - el.getBoundingClientRect().top - parseFloat(getComputedStyle(el).paddingTop)));
+        const under = await answered();
         ok("under a long question the answer itself comes first", Math.abs(under) < 2, String(under));
-        await told(8, [{ role: "assistant", text: lines(30) }], "", "idle");
+        await told(8, [{ role: "assistant", text: lines(30) }]);
+        const working = await answered();
+        await told(9, [{ role: "assistant", text: lines(3) }], "", "idle");
+        const over = await answered();
+        ok("and stays first while the assistant goes on to a tool and to its last words", Math.abs(working) < 2 && Math.abs(over) < 2 &&
+          await page.locator(".work-private .work-stream").count() === 0, JSON.stringify({ working, over }));
         // Short enough for a whole view, too long for what a turned phone or a keyboard leaves of it.
         const middling = "넷째 질문입니다. ".repeat(6).trim();
         await ask(middling);
-        await told(9, [{ role: "user", text: middling }], lines(30));
+        await told(10, [{ role: "user", text: middling }], lines(30));
         // The long question above takes fewer lines on a wide screen.
         const upright = page.viewportSize();
         const turned = async (size) => {
@@ -3745,17 +3752,17 @@ export async function testPhonePage(browser, ok) {
           return at();
         };
         const wide = await turned({ width: upright.height, height: upright.width });
-        await told(9, [], lines(32));
+        await told(10, [], lines(32));
         const on = await at();
         const again = await turned(upright);
         const typing = await turned({ width: upright.width, height: 420 });
-        await told(9, [], lines(34));
+        await told(10, [], lines(34));
         const more = await at();
         await turned(upright);
         ok("a phone turned on its side and back, or typed on, keeps the question it stopped at while the answer goes on",
           [wide, on, again, typing, more].every(first), JSON.stringify({ wide, on, again, typing, more }));
         await log.evaluate((el) => { el.scrollTop += 200; });
-        await told(10, [{ role: "assistant", text: lines(40) }], "", "idle");
+        await told(11, [{ role: "assistant", text: lines(40) }], "", "idle");
         ok("an answer read while it was written is no new record when it ends", await down.isVisible() &&
           await down.getAttribute("aria-label") === await said(page, "work.new") && !phone.faults.length,
           await down.getAttribute("aria-label") + phone.faults.join("\n"));
@@ -4303,14 +4310,18 @@ export async function testPhonePage(browser, ok) {
         await field.fill("정류장");
         await sheet.locator(".work-primary").click();
         await answer(endpoint, 200, { ...fresh, key: `web${turn}`, sources: [{ url, kind: "search", title: "시간표" }] });
-        await sheet.locator(".work-web-source").click();
-        await answer("openLink", 503, null);
-        await sheet.locator("header .work-icon").click();
         const unopened = page.locator(".work-private").getByText(await said(page, "link.failed"), { exact: true });
+        const follow = async (status) => {
+          await sheet.locator(".work-web-source").click();
+          await answer("openLink", status, null);
+          return unopened.count();
+        };
+        const tries = [await follow(503), await follow(200), await follow(503)];
+        await sheet.locator("header .work-icon").click();
         const told = await unopened.isVisible();
         await menu.click();
-        ok("a found link that did not open says so once its sheet is closed, until the next press", told && !await unopened.count(),
-          String(told));
+        ok("a found link that did not open says so once its sheet is closed, until the next press or a try that works",
+          String(tries) === "1,0,1" && told && !await unopened.count(), JSON.stringify({ tries, told }));
         await page.locator("[data-file-action]").click();
         await answer("pickDocument", 200, { photo: "/9j/AAAA" });
         ok("a document that is a picture is attached as one", await page.locator(".work-private .work-attachment img").isVisible() &&

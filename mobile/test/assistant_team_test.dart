@@ -568,6 +568,11 @@ void main() {
     expect(under('Try [it](${at(30)}).'), [21, 20, 41, 1, 10, 11, 12, 13]);
     expect(under('Try [it](${at(40)}).'), [41, 20, 21, 1, 10, 11, 12, 13]);
     expect([for (final row in evidence.under('').take(3)) row['title']], [null, 'Page 21', 'New home']);
+    // Found again, or read by its other address, it is still that one page.
+    evidence
+      ..add(jsonEncode({'results': [{'url': at(30)}, {'url': at(40)}]}))
+      ..add(jsonEncode({'url': at(30), 'text': 'words'}), asked: at(30));
+    expect(under('No link.'), [20, 21, 41, 1, 10, 11, 12, 13]);
   });
 
   test('only a successful tool read upgrades a result, and a local-only account reads the page too', () async {

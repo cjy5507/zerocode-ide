@@ -266,12 +266,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     failure = missed = key;
     paintInput();
   };
-  addEventListener("click", (event) => {
-    const { target } = event;
-    if (!missed || !target.closest?.("button, a, input, select, summary") || target.closest("dialog, .work-house-screen")) return;
+  const forget = () => {
+    if (!missed) return;
     if (failure === missed) failure = "";
     missed = "";
     paintInput();
+  };
+  addEventListener("click", (event) => {
+    if (visible && event.target.closest?.("button, a, input, select, summary") &&
+        !document.querySelector("dialog[open], .work-house-screen")) forget();
   }, true);
 
   // What the phone learned by itself, with the press that takes it back.
@@ -337,7 +340,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       void refresh();
       return;
     }
-    fail("");
+    forget();
     binding.remember = on;
     binding.memories = value.memories;
     memoryNode = node("aside", "work-learned", icon("notes"), node("span", "work-body", t(on ? "memory.on" : "memory.later")),
@@ -571,6 +574,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!device) return;
     const start = generation;
     dismiss();
+    forget();
     stopAudio();
     paintInput();
     const { status } = await device("accounts");
@@ -1471,7 +1475,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const host = new URL(url).hostname;
       const title = typeof row.title === "string" ? row.title.trim() : "";
       const open = button("work-team-source work-web-source", "", (event) =>
-        void context.openLink(url, event, (key) => key && fail(key)));
+        void context.openLink(url, event, (key) => key ? fail(key) : forget()));
       const badge = t(row.kind === "page" ? "web.read" : "web.result");
       open.append(node("span", "", node("strong", "", title || host),
         node("small", "", title ? `${host} · ${badge}` : badge)), icon("next"));
@@ -1851,6 +1855,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   async function openPersonal(path) {
     if (!device) return;
     dismiss();
+    forget();
     const start = generation;
     const { status } = await device(path);
     if (start === generation && status !== 200) fail("memory.openFailed");
@@ -4732,13 +4737,15 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   // A long answer is read from its question on; under a long question, or
   // while a team's work stands open between them, from its own first line.
-  // Where the log has `stopped` for this question, it stays.
+  // What the log has `stopped` at holds until the next question: the question,
+  // the team's work, or the answer, whose first line may have a new box by now.
   function opening(stopped) {
     const asked = drawn.get(turns.findLast((turn) => turn.role === "user"));
-    if (stopped?.offsetHeight && !(asked?.compareDocumentPosition(stopped) & Node.DOCUMENT_POSITION_PRECEDING)) return stopped;
     const report = teamReport?.node;
-    if (report?.open) return report.nextElementSibling;
-    return asked && asked.offsetHeight * 3 > log.clientHeight ? asked.nextElementSibling : asked;
+    if (stopped && (stopped === asked || stopped === report)) return stopped;
+    const past = (box) => !!stopped && box?.compareDocumentPosition(stopped) === Node.DOCUMENT_POSITION_FOLLOWING;
+    if (report?.open || past(report)) return report.nextElementSibling;
+    return asked && (past(asked) || asked.offsetHeight * 3 > log.clientHeight) ? asked.nextElementSibling : asked;
   }
 
   function draw() {
