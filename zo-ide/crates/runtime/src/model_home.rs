@@ -208,7 +208,7 @@ mod tests {
     use std::ffi::OsString;
 
     use super::*;
-    use crate::model_catalog::CatalogProvider;
+    use crate::model_catalog::CATALOG_FILE;
 
     /// One environment variable as the test found it, put back on drop.
     struct Var(&'static str, Option<OsString>);
@@ -269,15 +269,15 @@ mod tests {
     /// per built-in provider, none spelled as that provider's models are,
     /// and one more that a provider of the person's lists too.
     fn catalog(home: &std::path::Path) -> ModelCatalog {
-        let mut catalog = ModelCatalog::load_from_home(home).expect("an empty home loads");
-        for (provider, id) in [
-            (CatalogProvider::Google, "zq-row-on-google"),
-            (CatalogProvider::Anthropic, "zq-row-on-anthropic"),
-            (CatalogProvider::Openai, "zq-row-on-openai"),
-            (CatalogProvider::Google, "zq-both-list"),
-        ] {
-            catalog.add(provider, id, id).expect("the row is added");
-        }
+        let models = [
+            ("google", "zq-row-on-google"),
+            ("anthropic", "zq-row-on-anthropic"),
+            ("openai", "zq-row-on-openai"),
+            ("google", "zq-both-list"),
+        ]
+        .map(|(provider, id)| serde_json::json!({ "provider": provider, "id": id, "displayName": id }));
+        std::fs::write(home.join(CATALOG_FILE), serde_json::json!({ "models": models }).to_string())
+            .expect("the rows are written");
         ModelCatalog::load_from_home(home).expect("the written catalog loads")
     }
 

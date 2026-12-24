@@ -1218,7 +1218,7 @@ mod list_price_tests {
 #[cfg(test)]
 mod model_catalog_overlay_tests {
     use super::model_inventory_from_authorized_providers_with_catalog;
-    use crate::model_catalog::{CatalogProvider, ModelCatalog};
+    use crate::model_catalog::{ModelCatalog, CATALOG_FILE};
     use api::ProviderKind;
 
     #[test]
@@ -1230,16 +1230,13 @@ mod model_catalog_overlay_tests {
         ));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        let mut catalog = ModelCatalog::load_from_home(&home).unwrap();
-        catalog
-            .add(CatalogProvider::Google, "future-flash-2027", "Future Flash")
-            .unwrap();
-        let builtin = catalog
-            .rows(&[CatalogProvider::Google], false)
-            .into_iter()
-            .find(|row| row.id == "gemini-3.5-flash")
-            .unwrap();
-        catalog.delete_or_hide(&builtin).unwrap();
+        std::fs::write(
+            home.join(CATALOG_FILE),
+            r#"{"models":[{"provider":"google","id":"future-flash-2027","displayName":"Future Flash"}],
+                "hidden":[{"provider":"google","id":"gemini-3.5-flash"}]}"#,
+        )
+        .unwrap();
+        let catalog = ModelCatalog::load_from_home(&home).unwrap();
 
         let inventory = model_inventory_from_authorized_providers_with_catalog(
             "gemini-3.1-pro-preview",

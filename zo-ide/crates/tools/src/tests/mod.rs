@@ -201,26 +201,32 @@ impl<'held> ConfigHome<'held> {
     /// The catalog holding exactly `rows` from here on, as an edit made in
     /// another pane leaves it while a session runs.
     pub(crate) fn catalog_now(&self, rows: &[(runtime::model_catalog::CatalogProvider, &str)]) {
-        let _ = fs::remove_file(self.home.path().join(runtime::model_catalog::CATALOG_FILE));
-        let mut catalog = runtime::model_catalog::ModelCatalog::load_from_home(self.home.path())
-            .expect("the config home loads");
-        for (provider, id) in rows {
-            catalog
-                .add_with_auth_route(*provider, id, id, api::AuthRoute::ApiKey)
-                .expect("the row is added");
-        }
+        let models: Vec<_> = rows.iter().map(|(provider, id)| written_row(*provider, id)).collect();
+        fs::write(
+            self.home.path().join(runtime::model_catalog::CATALOG_FILE),
+            serde_json::json!({ "models": models }).to_string(),
+        )
+        .expect("the rows are written");
     }
 
     /// Write a row into the catalog by hand, as a person does: `id` under
     /// `provider`, with no wire mapping, dialled with that provider's API
     /// key (a test machine holds no login).
     pub(crate) fn catalog_row(self, provider: runtime::model_catalog::CatalogProvider, id: &str) -> Self {
-        runtime::model_catalog::ModelCatalog::load_from_home(self.home.path())
-            .expect("the config home loads")
-            .add_with_auth_route(provider, id, id, api::AuthRoute::ApiKey)
-            .expect("the row is added");
+        let file = self.home.path().join(runtime::model_catalog::CATALOG_FILE);
+        let mut overlay = fs::read_to_string(&file).map_or_else(
+            |_| serde_json::json!({ "models": [] }),
+            |text| serde_json::from_str(&text).expect("the rows so far"),
+        );
+        overlay["models"].as_array_mut().expect("a list of rows").push(written_row(provider, id));
+        fs::write(file, overlay.to_string()).expect("the row is written");
         self
     }
+}
+
+/// A catalog row that pins `id` to `provider`'s API key.
+fn written_row(provider: runtime::model_catalog::CatalogProvider, id: &str) -> serde_json::Value {
+    serde_json::json!({ "provider": provider, "id": id, "displayName": id, "authRoute": "api-key" })
 }
 
 impl Drop for ConfigHome<'_> {

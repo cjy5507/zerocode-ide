@@ -12,7 +12,7 @@
 //! An operator may export the variable themselves. That export is a decision,
 //! so it is captured once and always kept — and kept FIRST, because the catalog
 //! resolves to the first entry that names a model, which makes leading position
-//! precedence. The overlay (`model-catalog.json`, or the legacy settings key)
+//! precedence. The overlay (`model-catalog.json`, or the settings key)
 //! is layered after it, and discovered entries after that, each contributing
 //! only what the layers ahead did not declare. `zo models --refresh` leaves the
 //! whole picture — every layer in that order, the shipped seed last — as

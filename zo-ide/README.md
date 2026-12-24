@@ -160,7 +160,7 @@ zo-ide/
 
 ## 데이터
 `~/.zo/settings.json`(model 가족 별칭·reasoningEffort·providers·mcpServers·workspaceTrust·autonomy 오버레이),
-`~/.zo/model-catalog.json`(모델 카탈로그 오버레이 — settings 의 `modelCatalog` 키는 파일이 없을 때만 읽는 레거시),
+`~/.zo/model-catalog.json`(모델 카탈로그 오버레이 — settings 의 `modelCatalog` 키로도 적고, 파일이 있으면 키는 읽지 않는다),
 `~/.zo/projects/<slug>/sessions/*.jsonl`(턴마다 영속), `~/.zo/projects/<slug>/state/agents/`(헬퍼 명부 — 세션 소유 registry + 채택 미러, t-2511 착지),
 `~/.zo/cache/`(모델 카탈로그·프롬프트 캐시 원장), `~/.zo/logs/zo-ide.log`.
 
