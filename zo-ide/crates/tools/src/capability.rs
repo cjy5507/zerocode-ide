@@ -14,11 +14,10 @@
 //!
 //! **It is an address, not a privilege.** Unwrapping happens at the TOP of an
 //! executor's `execute`, and the inner name goes back through the same
-//! entrypoint: allow-lists, deny-lists, the permission enforcer, the plan
-//! gate, disabled-tool toggles and the audit ledger all see the inner tool
-//! exactly as if the model had called it directly. Nothing here re-implements
-//! a check, which is the only way a wrapper like this stays safe as those
-//! checks change.
+//! entrypoint: allow-lists, deny-lists, the permission enforcer and the
+//! disabled-tool toggles all see the inner tool exactly as if the model had
+//! called it directly. Nothing here re-implements a check, which is the only
+//! way a wrapper like this stays safe as those checks change.
 
 use core_types::tool_names::{carried_call, NoCarriedCall};
 use serde_json::Value;

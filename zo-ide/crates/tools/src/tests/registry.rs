@@ -185,8 +185,6 @@ fn exposes_mvp_tools() {
     assert!(names.contains(&"WorkflowRuns"));
     assert!(names.contains(&"WorkflowSkillProject"));
     assert!(names.contains(&"Config"));
-    assert!(names.contains(&"EnterPlanMode"));
-    assert!(names.contains(&"ExitPlanMode"));
     assert!(names.contains(&"StructuredOutput"));
     assert!(names.contains(&"REPL"));
     assert!(names.contains(&"PowerShell"));

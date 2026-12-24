@@ -87,11 +87,7 @@ pub use agent_tools::{
     AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
 };
 pub(crate) use config_tools::write_plan_artifact;
-pub use config_tools::{
-    execute_config, execute_enter_plan_mode, execute_exit_plan_mode, forget_plan_mode_put_backs,
-    ConfigInput, ConfigOutput,
-    ConfigValue, EnterPlanModeInput, ExitPlanModeInput, PlanModeOutput,
-};
+pub use config_tools::{execute_config, ConfigInput, ConfigOutput, ConfigValue};
 #[allow(unused_imports)]
 pub(crate) use notebook_tools::{NotebookCellType, NotebookEditInput, NotebookEditMode};
 pub(crate) use retrieve_output::{run_retrieve_tool_output, RetrieveToolOutputInput};
@@ -2320,14 +2316,6 @@ fn wait_window_label(timeout: Duration) -> String {
 
 pub(crate) fn run_config(input: ConfigInput) -> Result<String, ToolError> {
     to_pretty_json(config_tools::execute_config(input)?)
-}
-
-pub(crate) fn run_enter_plan_mode(input: EnterPlanModeInput) -> Result<String, ToolError> {
-    to_pretty_json(config_tools::execute_enter_plan_mode(input)?)
-}
-
-pub(crate) fn run_exit_plan_mode(input: ExitPlanModeInput) -> Result<String, ToolError> {
-    to_pretty_json(config_tools::execute_exit_plan_mode(input)?)
 }
 
 pub(crate) fn run_structured_output(input: StructuredOutputInput) -> Result<String, ToolError> {

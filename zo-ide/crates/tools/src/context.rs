@@ -364,23 +364,6 @@ pub struct ToolContext {
     /// no runtime rebuild. `None` leaves the boundary keyed off the enforcer
     /// alone (tests, harness runs, sub-agents that carry an explicit enforcer).
     pub session_permission_mode: Arc<Mutex<Option<runtime::PermissionMode>>>,
-    /// `true` when the user has explicitly selected Plan (Shift+Tab plan stop
-    /// or `/plan on`). Plan enforces runtime [`runtime::PermissionMode::ReadOnly`],
-    /// so `session_permission_mode` alone cannot tell user-selected Plan apart
-    /// from plain read-only — this authoritative flag carries the distinction
-    /// into the registry so the tool surface can be mode-driven, not
-    /// prompt-inferred: while set, [`crate::registry::GlobalToolRegistry`] drops
-    /// the write-gated `EnterPlanMode` / legacy `ExitPlanMode` from the wire
-    /// advertisement and handles any stale in-flight call to them idempotently,
-    /// instead of letting the generic `WorkspaceWrite` denial recur.
-    ///
-    /// `Arc<Mutex<…>>` (like [`Self::session_permission_mode`]) so a live
-    /// Shift+Tab / `/plan` toggle propagates to **every** registry clone —
-    /// including the concurrent-dispatch closure and the request builder — with
-    /// no runtime rebuild. Set only by the user-driven seam
-    /// (`LiveCli::set_plan_selected`); the model never toggles it and can never
-    /// use it to restore write access.
-    plan_selected: Arc<Mutex<bool>>,
     /// Canonical workspace root used to validate file-tool paths.
     ///
     /// `None` disables boundary enforcement (e.g. unit tests, harness
@@ -694,7 +677,6 @@ impl ToolContext {
             session_id: Arc::new(Mutex::new(None)),
             agent_registry: Arc::new(Mutex::new(None)),
             session_permission_mode: Arc::new(Mutex::new(None)),
-            plan_selected: Arc::new(Mutex::new(false)),
             workspace_root: None,
             cwd: None,
             worktree_confinement: None,
@@ -1236,28 +1218,6 @@ impl ToolContext {
     pub fn session_permission_mode(&self) -> Option<runtime::PermissionMode> {
         *self
             .session_permission_mode
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Record whether the user has explicitly selected Plan (shared cell, like
-    /// [`Self::set_permission_mode`]) so the registry can drive its plan-mode
-    /// tool surface from authoritative state rather than prompt inference.
-    /// Propagates to every registry clone, so a live Shift+Tab / `/plan` toggle
-    /// takes effect without a runtime rebuild. Set only by the user-driven seam.
-    pub fn set_plan_selected(&self, selected: bool) {
-        *self
-            .plan_selected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = selected;
-    }
-
-    /// `true` when the user has explicitly selected Plan (see the field doc on
-    /// [`Self::plan_selected`]).
-    #[must_use]
-    pub fn plan_selected(&self) -> bool {
-        *self
-            .plan_selected
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }

@@ -51,6 +51,8 @@ pub const TOOL_NAME_ALIASES: &[(&str, &str)] = &[
     ("notebook_edit", "NotebookEdit"),
     ("web_fetch", "WebFetch"),
     ("web_search", "WebSearch"),
+    // Claude Code's name for the tool a plan is submitted through.
+    ("exitplanmode", PLAN_SUBMISSION),
 ];
 
 /// Codex's patch-envelope edit tool (`*** Begin Patch` … `*** End Patch`). One
@@ -71,6 +73,9 @@ pub const ADVISOR: &str = "Advisor";
 /// The `advisorModel` word that has the caller's own provider pick its top
 /// model when advice is asked, in place of a model id.
 pub const ADVISOR_AUTO: &str = "auto";
+/// The tool a plan is submitted through, for the person to approve. It is
+/// read-only and never gives write access back.
+pub const PLAN_SUBMISSION: &str = "ExitPlanModeV2";
 
 /// The field of a [`CAPABILITY_INVOKE`] input that names the tool it carries.
 const CARRIED_NAME: &str = "name";
@@ -444,10 +449,15 @@ pub fn input_from_wire(name: &str, input: &Value) -> Option<Value> {
 /// A call as its handler stores it, from the name and JSON text a model sent:
 /// the handler's name, and the input in the handler's fields when they
 /// differed (`None` keeps the text as sent). `None` for a tool outside the
-/// core.
+/// core, but for a plan submitted under Claude Code's name: the permission
+/// policy grades a call by the name it is stored under and holds a name it
+/// does not know to full access, so the call would be refused in plan mode,
+/// the one mode it is for.
 #[must_use]
 pub fn handler_call(name: &str, input: &str) -> Option<(&'static str, Option<String>)> {
-    let tool = CoreTool::of(name)?;
+    let Some(tool) = CoreTool::of(name) else {
+        return (same_tool_alias(name) == Some(PLAN_SUBMISSION)).then_some((PLAN_SUBMISSION, None));
+    };
     let input = serde_json::from_str::<Value>(input)
         .ok()
         .and_then(|value| input_from_wire(tool.handler(), &value))
@@ -636,6 +646,19 @@ mod tests {
         assert_eq!(handler_call("Bash", r#"{"command":"ls"}"#), Some(("bash", None)));
         assert_eq!(handler_call("read_file", r#"{"path":"a.rs"}"#), Some(("read_file", None)));
         assert_eq!(handler_call("Agent", "{}"), None);
+    }
+
+    /// A model that learned Claude Code submits a plan with `ExitPlanMode`:
+    /// the call runs, is stored and meets a rule as zo's own submission.
+    #[test]
+    fn a_plan_submitted_under_claude_codes_name_is_zos_submission() {
+        assert_eq!(canonical_tool_name("ExitPlanMode"), PLAN_SUBMISSION);
+        assert_eq!(tool_key("ExitPlanMode"), tool_key(PLAN_SUBMISSION));
+        assert_eq!(
+            handler_call("ExitPlanMode", r#"{"plan":"1. Read"}"#),
+            Some((PLAN_SUBMISSION, None))
+        );
+        assert_eq!(handler_call(PLAN_SUBMISSION, "{}"), None, "its own name needs no change");
     }
 
     /// The wrapper's input is read one way: the tool it names and that tool's

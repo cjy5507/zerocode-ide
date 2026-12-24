@@ -645,20 +645,15 @@ fn a_judge_back_inside_the_wait_is_waited_for_again() {
 
 #[test]
 fn replace_by_prefix_keeps_exactly_one_reminder_across_repeated_injections() {
-    // The user-selected Plan reminder is toggled onto the live runtime by
-    // prefix (LiveCli::set_plan_selected → apply_session_system_reminders), and
-    // that same path re-runs after a runtime replacement and on every turn.
+    // A reminder is put on the live runtime by its prefix, again on every turn.
     // Because it replaces by prefix, repeated injections must never accumulate:
-    // there is always at most one reminder for the prefix. This mirrors the
-    // real plan-reminder mechanism (a distinct prefix + body) without depending
-    // on the CLI crate.
+    // there is always at most one reminder for the prefix.
     const PREFIX: &str = "[zo:plan-mode]";
     let body = format!("{PREFIX} the session is read-only; the user selected Plan.");
 
     let mut runtime = recall_hint_runtime(Session::new());
 
-    // Repeated enable (set_plan_selected(true), runtime replacement re-apply,
-    // and per-turn re-injection all funnel through this call).
+    // Every turn's injection goes through this call.
     for _ in 0..5 {
         runtime.replace_transient_system_reminder_by_prefix(PREFIX, Some(&body));
     }

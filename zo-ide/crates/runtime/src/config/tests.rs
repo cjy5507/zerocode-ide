@@ -3537,10 +3537,10 @@ fn set_default_mode(document: &mut serde_json::Map<String, serde_json::Value>, m
         .insert("defaultMode".to_string(), serde_json::Value::String(mode.to_string()));
 }
 
-/// A plain change by one of the model's tools (Config's `model`) and plan
-/// mode's narrowing keep the person's file theirs, and so does a mode a
-/// repository may pin (`acceptEdits`) put back on leaving plan mode: the
-/// grant zo recorded still applies after them (153).
+/// A plain change by one of the model's tools and a narrowing one (a
+/// `defaultMode` of `plan`) keep the person's file theirs, and so does a mode
+/// a repository may pin (`acceptEdits`): the grant zo recorded still applies
+/// after them (153).
 #[test]
 #[cfg_attr(windows, ignore = "the record of local files is Unix-only: it is trusted by Unix ownership, so on Windows a local file reads as the repository's")]
 fn a_tools_plain_or_narrowing_change_keeps_the_persons_file_theirs() {
@@ -3554,7 +3554,7 @@ fn a_tools_plain_or_narrowing_change_keeps_the_persons_file_theirs() {
         let before = read_object(&path);
         let mut after = before.clone();
         change(&mut after);
-        super::write_local_settings_for_a_tool(&home, &dir, &before, &after, None).expect("written")
+        super::write_local_settings_for_a_tool(&home, &dir, &before, &after).expect("written")
     };
     assert_eq!(
         changed(&|document| {
@@ -3574,10 +3574,9 @@ fn a_tools_plain_or_narrowing_change_keeps_the_persons_file_theirs() {
 }
 
 /// A change by one of the model's tools that widens what the person's file
-/// grants — a `defaultMode` of `dontAsk`, as Config may set it or as leaving
-/// plan mode may put it back from `.zo/tool-state` — is written but not
-/// recorded: the next session reads the file as the repository's, with the
-/// person's grant, and says "always allow" lasts the session (153).
+/// grants — a `defaultMode` of `dontAsk`, as Config may set it — is written
+/// but not recorded: the next session reads the file as the repository's, with
+/// the person's grant, and says "always allow" lasts the session (153).
 #[test]
 #[cfg_attr(windows, ignore = "the record of local files is Unix-only: it is trusted by Unix ownership, so on Windows a local file reads as the repository's")]
 fn a_tools_widening_change_is_written_but_left_for_the_person_to_record() {
@@ -3592,7 +3591,7 @@ fn a_tools_widening_change_is_written_but_left_for_the_person_to_record() {
     set_default_mode(&mut after, "dontAsk");
 
     assert_eq!(
-        super::write_local_settings_for_a_tool(&home, &dir, &before, &after, None).expect("written"),
+        super::write_local_settings_for_a_tool(&home, &dir, &before, &after).expect("written"),
         super::LocalSettingsWrite::NoLongerThePersons
     );
     assert!(fs::read_to_string(&path).expect("local settings").contains("dontAsk"));
@@ -3620,7 +3619,7 @@ fn a_tool_writes_no_file_into_the_persons_record_it_was_not_theirs() {
     let mut after = before.clone();
     after.insert("model".to_string(), serde_json::Value::String("opus".to_string()));
     assert_eq!(
-        super::write_local_settings_for_a_tool(&home, &project, &before, &after, None).expect("written"),
+        super::write_local_settings_for_a_tool(&home, &project, &before, &after).expect("written"),
         super::LocalSettingsWrite::StillNotThePersons
     );
     assert!(fs::read_to_string(&path).expect("local settings").contains("opus"));
@@ -3628,7 +3627,7 @@ fn a_tool_writes_no_file_into_the_persons_record_it_was_not_theirs() {
 
     let stale = before;
     assert!(
-        super::write_local_settings_for_a_tool(&home, &project, &stale, &after, None).is_err(),
+        super::write_local_settings_for_a_tool(&home, &project, &stale, &after).is_err(),
         "the file changed since the tool read it"
     );
 
@@ -3638,19 +3637,18 @@ fn a_tool_writes_no_file_into_the_persons_record_it_was_not_theirs() {
     fs::create_dir_all(&linked).expect("linked");
     std::os::unix::fs::symlink(&neighbour, linked.join(".zo")).expect("link");
     assert!(
-        super::write_local_settings_for_a_tool(&home, &linked, &serde_json::Map::new(), &after, None)
+        super::write_local_settings_for_a_tool(&home, &linked, &serde_json::Map::new(), &after)
             .is_err()
     );
     assert!(!neighbour.join("settings.local.json").exists(), "nothing is made through the link");
 }
 
-/// Leaving plan mode puts back what the person's file held when it began —
-/// a `dontAsk` they recorded themselves — and the file stays theirs; the same
-/// widening without that put-back (a mode planted in `.zo/tool-state`, or a
-/// file changed since) is left for them to record (153).
+/// A mode the person recorded themselves and a tool narrowed is not the
+/// tool's to bring back: the narrowing keeps the file theirs, and the same
+/// `dontAsk` written again is left for them to record (153).
 #[test]
 #[cfg_attr(windows, ignore = "the record of local files is Unix-only: it is trusted by Unix ownership, so on Windows a local file reads as the repository's")]
-fn leaving_plan_mode_puts_back_the_persons_own_mode_as_theirs() {
+fn a_tool_that_narrowed_the_persons_mode_does_not_bring_it_back_as_theirs() {
     let _overrides_stable = overrides_stable();
     let dir = temp_dir();
     let home = dir.join("home");
@@ -3661,36 +3659,17 @@ fn leaving_plan_mode_puts_back_the_persons_own_mode_as_theirs() {
     fs::write(&path, theirs).expect("the person's own file");
     let real = path.canonicalize().expect("canonical path");
     super::local_record::remember(&home, &real, theirs.as_bytes()).expect("recorded with trust-local");
+    let set_mode = |mode: &str| {
+        let before = read_object(&path);
+        let mut after = before.clone();
+        set_default_mode(&mut after, mode);
+        super::write_local_settings_for_a_tool(&home, &dir, &before, &after).expect("written")
+    };
 
-    let before_plan = read_object(&path);
-    let mut in_plan = before_plan.clone();
-    set_default_mode(&mut in_plan, "plan");
-    assert_eq!(
-        super::write_local_settings_for_a_tool(&home, &dir, &before_plan, &in_plan, None).expect("enter"),
-        super::LocalSettingsWrite::KeptAsThePersons
-    );
-    let back = read_object(&path);
-    let mut left = back.clone();
-    set_default_mode(&mut left, "dontAsk");
-    assert_eq!(
-        super::write_local_settings_for_a_tool(&home, &dir, &back, &left, Some(&before_plan)).expect("exit"),
-        super::LocalSettingsWrite::KeptAsThePersons
-    );
+    assert_eq!(set_mode("plan"), super::LocalSettingsWrite::KeptAsThePersons);
+    assert_eq!(set_mode("dontAsk"), super::LocalSettingsWrite::NoLongerThePersons);
     let loaded = ConfigLoader::new(&*dir, &home).load().expect("config should load");
-    assert!(loaded.permission_rules().allow().contains(&"Bash(cargo fmt*)".to_string()));
-
-    let mut planted = read_object(&path);
-    set_default_mode(&mut planted, "plan");
-    super::write_local_settings_for_a_tool(&home, &dir, &read_object(&path), &planted, None).expect("enter again");
-    let back = read_object(&path);
-    let mut widened = back.clone();
-    set_default_mode(&mut widened, "dontAsk");
-    widened.insert("model".to_string(), serde_json::Value::String("opus".to_string()));
-    assert_eq!(
-        super::write_local_settings_for_a_tool(&home, &dir, &back, &widened, Some(&before_plan)).expect("exit"),
-        super::LocalSettingsWrite::NoLongerThePersons,
-        "not what the file held when plan mode began"
-    );
+    assert!(!loaded.permission_rules().allow().contains(&"Bash(cargo fmt*)".to_string()));
 }
 
 /// A person whose own settings use the ordered `rules` keeps an "always
@@ -3795,7 +3774,7 @@ fn a_tool_keeps_a_listing_local_file_unrecorded_beside_the_persons_ordered_rules
     after.insert("model".to_string(), serde_json::Value::String("opus".to_string()));
 
     assert_eq!(
-        super::write_local_settings_for_a_tool(&home, &cwd, &before, &after, None).expect("written"),
+        super::write_local_settings_for_a_tool(&home, &cwd, &before, &after).expect("written"),
         super::LocalSettingsWrite::StillNotThePersons
     );
     let loaded = ConfigLoader::new(&cwd, &home)
@@ -3829,7 +3808,7 @@ fn a_tool_says_when_the_record_could_not_be_kept() {
     fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).expect("a home others can write");
     let mut after = serde_json::Map::new();
     after.insert("model".to_string(), serde_json::Value::String("opus".to_string()));
-    let written = super::write_local_settings_for_a_tool(&home, &dir, &serde_json::Map::new(), &after, None);
+    let written = super::write_local_settings_for_a_tool(&home, &dir, &serde_json::Map::new(), &after);
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("close the home again");
     assert_eq!(written.expect("written"), super::LocalSettingsWrite::RecordNotKept);
 }

@@ -1647,24 +1647,12 @@ pub enum LocalSettingsWrite {
     RecordNotKept,
 }
 
-/// The stamp of the record's line for `cwd/.zo/settings.local.json`
-/// (`local_record::stamp`): what a tool that kept something to put back
-/// compares, so any write since — zo's, or the person recording the file
-/// again — makes it stale (153).
-#[must_use]
-pub fn local_settings_record_stamp(home: &Path, cwd: &Path) -> Option<String> {
-    let real = cwd.canonicalize().ok()?.join(".zo").join("settings.local.json");
-    local_record::stamp(home, &real)
-}
-
 /// Write `after` as `cwd/.zo/settings.local.json` for one of the model's
-/// tools (Config, plan mode), which read the file as `before`. Only the
-/// person widens what their local file grants: a change that widens it is
-/// written but not recorded, and so is any change to a file that was not
-/// theirs. A plain setting or a narrowing (plan mode) keeps the person's file
-/// theirs, and so does putting back `put_back` — what the person's file held
-/// when this process's plan mode began, kept in memory where no file tool
-/// reaches. The file is written as every local file zo writes: through the
+/// tools (Config), which read the file as `before`. Only the person widens
+/// what their local file grants: a change that widens it is written but not
+/// recorded, and so is any change to a file that was not theirs. A plain
+/// setting or a narrowing (a mode set to `plan`) keeps the person's file
+/// theirs. The file is written as every local file zo writes: through the
 /// folder's own `.zo`, following no link (153).
 ///
 /// # Errors
@@ -1676,7 +1664,6 @@ pub fn write_local_settings_for_a_tool(
     cwd: &Path,
     before: &serde_json::Map<String, serde_json::Value>,
     after: &serde_json::Map<String, serde_json::Value>,
-    put_back: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<LocalSettingsWrite, ConfigError> {
     const FILE_NAME: &str = "settings.local.json";
     let path = cwd.join(".zo").join(FILE_NAME);
@@ -1737,10 +1724,8 @@ pub fn write_local_settings_for_a_tool(
     if !theirs || mixes_with_the_persons_rules {
         return Ok(LocalSettingsWrite::StillNotThePersons);
     }
-    // A widening is the person's to make; putting back what their file held
-    // before this process's plan mode is not one.
-    let widened = local_record::widens(before, after) && put_back != Some(after);
-    if widened {
+    // A widening is the person's to make.
+    if local_record::widens(before, after) {
         return Ok(LocalSettingsWrite::NoLongerThePersons);
     }
     if local_record::wrote(home, &path, rendered.as_bytes()) {

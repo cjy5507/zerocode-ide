@@ -371,7 +371,7 @@ impl PendingTool {
     fn stays_a_step(&self) -> bool {
         self.presentation != ToolPresentation::TransientOnSuccess
             && self.result_name != ASK_USER_QUESTION_TOOL
-            && self.result_name != PLAN_SUBMISSION_TOOL
+            && !submits_a_plan(&self.result_name)
     }
 }
 
@@ -1766,11 +1766,14 @@ fn question_rows(question: &view::Question, answers: Option<&[String]>) -> Vec<(
     question.call.rows()
 }
 
-/// The plan-submission tool whose result gets its own screen.
+/// Whether `name` is the plan-submission tool, whose result gets its own
+/// screen, under its own name or Claude Code's.
 ///
 /// `ExitPlanModeV2` never restores write permission — approval is a separate
 /// human action (`/plan off`). See `tools/src/plan_mode_v2.rs`.
-const PLAN_SUBMISSION_TOOL: &str = "ExitPlanModeV2";
+fn submits_a_plan(name: &str) -> bool {
+    core_types::tool_names::canonical_tool_name(name) == core_types::tool_names::PLAN_SUBMISSION
+}
 
 /// Pull the plan body and its saved path out of an `ExitPlanModeV2` result.
 ///
@@ -2272,9 +2275,6 @@ impl Ui {
     /// whole switch did.
     fn apply_live_permission_mode(&mut self, mode: PermissionMode) -> bool {
         self.permission_mode = mode;
-        // The person set the mode themselves: what plan mode kept to put back
-        // on leaving it is no longer theirs to have restored (153).
-        tools::forget_plan_mode_put_backs();
         write_permission_cell(self.permission_cell.as_deref(), mode)
     }
 
@@ -6624,7 +6624,7 @@ impl Ui {
                 if !is_error
                     && announced
                         .as_ref()
-                        .is_some_and(|pending| pending.result_name == PLAN_SUBMISSION_TOOL)
+                        .is_some_and(|pending| submits_a_plan(&pending.result_name))
                 {
                     if let Some((plan, plan_path)) = parse_submitted_plan(&body) {
                         let width = self.width();
@@ -21355,7 +21355,8 @@ mod tests {
     }
 
     /// Plan submission left the wire in t-2903 (its seat went to `Agent`), so
-    /// a strict provider reaches `ExitPlanModeV2` through `CapabilityInvoke`.
+    /// a strict provider reaches `ExitPlanModeV2` through `CapabilityInvoke`,
+    /// and a model may call it by Claude Code's name, `ExitPlanMode`.
     /// The plan screen keys on the EFFECTIVE name: matched on the wire name it
     /// would fall back to the ordinary tool cell, and the human asked to
     /// approve the plan would see one JSON `message` line instead of the plan.
@@ -21373,6 +21374,16 @@ mod tests {
                 "plan-wrapped",
                 "CapabilityInvoke",
                 json!({ "name": "ExitPlanModeV2", "input": { "plan": "## Do the thing" } }),
+            ),
+            (
+                "plan-direct-claude-code",
+                "ExitPlanMode",
+                json!({ "plan": "## Do the thing" }),
+            ),
+            (
+                "plan-wrapped-claude-code",
+                "CapabilityInvoke",
+                json!({ "name": "ExitPlanMode", "input": { "plan": "## Do the thing" } }),
             ),
         ] {
             let preview = preview_tool_input(name, &input);
@@ -21405,8 +21416,8 @@ mod tests {
         let frame = finish_tool_frame(&mut ui);
         assert_eq!(
             frame.matches("Proposed Plan").count(),
-            2,
-            "both the direct and the wrapped submission must take the plan screen: {frame:?}"
+            4,
+            "a submission takes the plan screen under either name, direct or wrapped: {frame:?}"
         );
     }
 

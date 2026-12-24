@@ -311,10 +311,10 @@ impl ToolExecutor for CliToolExecutor {
         // `CapabilityInvoke` is an address, not a privilege: unwrap it here, at
         // the very top, and re-enter this same function with the inner name.
         // Every gate below — the deny list, `--allowedTools`, the turn
-        // allow-list, MCP routing, the registry's permission enforcer, the plan
-        // gate, the audit ledger — then sees the tool the model actually asked
-        // for, exactly as if it had named it directly. Nothing is re-checked
-        // here, which is the only way this stays correct as those gates change.
+        // allow-list, MCP routing, the registry's permission enforcer — then
+        // sees the tool the model actually asked for, exactly as if it had
+        // named it directly. Nothing is re-checked here, which is the only way
+        // this stays correct as those gates change.
         if tool_name == tools::capability::CAPABILITY_INVOKE {
             let value = parse_tool_input_json(tool_name, input)?;
             let call = tools::capability::unwrap_capability_invoke(&value).map_err(ToolError::new)?;

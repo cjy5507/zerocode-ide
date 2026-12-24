@@ -428,26 +428,6 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::WorkspaceWrite,
         },
         ToolSpec {
-            name: "EnterPlanMode",
-            description: "Enable a worktree-local planning mode override and remember the previous local setting for ExitPlanMode.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::WorkspaceWrite,
-        },
-        ToolSpec {
-            name: "ExitPlanMode",
-            description: "Clear the worktree-local settings override created by EnterPlanMode (settings-file management; needs write access). NOT the plan-submission tool: while in read-only plan mode, present your plan with ExitPlanModeV2 (deferred; call it by name or via CapabilityInvoke) instead — plan mode is lifted only by the user.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::WorkspaceWrite,
-        },
-        ToolSpec {
             name: "StructuredOutput",
             description: "Return structured output in the requested format.",
             input_schema: json!({

@@ -16,15 +16,15 @@ use super::smart_router::{
 };
 use super::{
     from_value, maybe_enforce_permission_check, run_agent, run_ask_user_question,
-    run_config, run_enter_plan_mode, run_exit_plan_mode, run_jev, run_list_agents,
+    run_config, run_jev, run_list_agents,
     run_memory_write, run_push_notification,
     run_notebook_edit, run_remote_trigger, run_retrieve_tool_output,
     run_schedule_wakeup, run_send_message, run_send_to_user, run_session_recall,
     run_skill_distill, run_skill_review, run_sleep, run_spawn_multi_agent,
     run_stop_agent,
     run_structured_output, run_tool_search,
-    AgentInput, AskUserQuestionInput, ConfigInput, EnterPlanModeInput,
-    ExitPlanModeInput, JevInput, MemoryWriteInput, NotebookEditInput, RemoteTriggerInput,
+    AgentInput, AskUserQuestionInput, ConfigInput,
+    JevInput, MemoryWriteInput, NotebookEditInput, RemoteTriggerInput,
     ListAgentsInput, PushNotificationInput, RetrieveToolOutputInput, ScheduleWakeupInput, SendMessageInput, SendToUserInput,
     SessionRecallInput,
     SkillDistillInput, SkillInput, SkillLoadInput, SkillReviewInput, SkillSearchInput,
@@ -534,30 +534,6 @@ pub(crate) fn dispatch(
         "Config" => Some(
             maybe_enforce_permission_check(enforcer, name, input)
                 .and_then(|()| from_value::<ConfigInput>(input).and_then(run_config)),
-        ),
-        "EnterPlanMode" => Some(
-            maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
-                from_value::<EnterPlanModeInput>(input).and_then(run_enter_plan_mode)
-            }),
-        ),
-        "ExitPlanMode" => Some(
-            maybe_enforce_permission_check(enforcer, name, input)
-                .map_err(|error| match error {
-                    // Models trained on the CC-style tool of the same name call
-                    // this to submit a plan; in read-only plan mode that denial
-                    // is a dead end without a pointer to the real submission
-                    // tool, costing a wasted round-trip per turn.
-                    ToolError::PermissionDenied { tool, reason } => {
-                        ToolError::PermissionDenied {
-                            tool,
-                            reason: format!(
-                                "{reason} · To submit a plan for approval while in plan mode, call ExitPlanModeV2 (by name, or CapabilityInvoke({{name: \"ExitPlanModeV2\", input: {{plan}}}})) — plan mode is lifted only by the user."
-                            ),
-                        }
-                    }
-                    other => other,
-                })
-                .and_then(|()| from_value::<ExitPlanModeInput>(input).and_then(run_exit_plan_mode)),
         ),
         "StructuredOutput" => {
             Some(from_value::<StructuredOutputInput>(input).and_then(run_structured_output))

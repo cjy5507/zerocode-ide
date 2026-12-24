@@ -290,14 +290,6 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     // 2.1.318's `AskUserQuestion`, codex-cli 0.166.0's `request_user_input`
     // (`tests/fixtures/wire-tools/`) — and a deferred question costs a
     // `ToolSearch` turn at the moment a person waits on it.
-    // A worktree-local SETTINGS pair, not the in-turn plan flow: the user
-    // enters plan mode with Shift+Tab or `/plan`, and the model submits a plan
-    // with `ExitPlanModeV2` (deferred below since t-2903, still reachable by
-    // name and through `CapabilityInvoke`). Deferring them also removed the
-    // last thing that moved the wire mid-session — both were dropped from the
-    // advertisement whenever plan mode was selected.
-    "EnterPlanMode",
-    "ExitPlanMode",
     // ── t-2903: `Agent` back on the wire, `ExitPlanModeV2` off it ──────────
     //
     // Axis K of `docs/analysis/zo-agent-parity-20260906.md`: with every
@@ -333,8 +325,8 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     //
     // Plan submission loses nothing: `execute` resolves the name whether or
     // not it is advertised, `CapabilityInvoke` carries it for strict
-    // providers, the manifest hook names it, the `ExitPlanMode` denial points
-    // at it, and the TUI's plan screen reads the effective name. Reversible in
+    // providers, the manifest hook names it, Claude Code's `ExitPlanMode` runs
+    // it, and the TUI's plan screen reads the effective name. Reversible in
     // one word: `ZO_WIRE_TOOLS=ExitPlanModeV2`.
     "ExitPlanModeV2",
     // task_tools: cross-session task ledger — TodoWrite stays.
@@ -403,14 +395,12 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     //   send_to_user          165   pushes a file/message to the person
     //   read_image             70   reads an image file
     //
-    // None of them is pinned to the wire by a contract (checked against
-    // `selecting_plan_does_not_move_the_wire`, which is why `ExitPlanModeV2`
-    // is NOT here, and against the wire assertions in this file). Every place
-    // that names them names them in TEXT the model is already reading — a
-    // truncation notice, a compaction continuation, a prompt section — and
-    // `execute` resolves any registered spec by name whether or not it was
-    // advertised, so a blind call still runs; a name no tool has gets the
-    // nearest ones from `unknown_tool_error`.
+    // None of them is pinned to the wire by a contract (checked against the
+    // wire assertions in this file). Every place that names them names them in
+    // TEXT the model is already reading — a truncation notice, a compaction
+    // continuation, a prompt section — and `execute` resolves any registered
+    // spec by name whether or not it was advertised, so a blind call still
+    // runs; a name no tool has gets the nearest ones from `unknown_tool_error`.
     //
     // `retrieve_tool_output` and `session_recall` carry manifest hooks below,
     // because they are the two whose name alone does not say what they undo.
@@ -1414,7 +1404,7 @@ impl GlobalToolRegistry {
         self.execute_result_inner(name, input, false)
     }
 
-    // The linear order of toggle, plan-mode, builtin, and plugin gates is
+    // The linear order of toggle, builtin, and plugin gates is
     // security-significant.
     fn execute_result_inner(&self, name: &str, input: &Value, host_raw: bool) -> Result<runtime::ToolExecutionResult, ToolError> {
         // Accept PascalCase (`Read`, `Write`, ...) and short forms (`read`)
@@ -1433,28 +1423,6 @@ impl GlobalToolRegistry {
         }
         if self.is_tool_disabled(canonical_ref) {
             return Err(disabled_tool_error(canonical_ref));
-        }
-        // Authoritative plan gate. When the user has explicitly selected Plan the
-        // toggle tools are dropped from advertisement (`builtin_tool_specs`), but a
-        // stale or in-flight tool call the model already emitted can still arrive.
-        // Intercept it here — ahead of the generic `WorkspaceWrite` dispatch — so
-        // the deterministic write denial cannot recur turn after turn:
-        //   * `EnterPlanMode`: already in Plan, so treat as an idempotent no-op
-        //     success. No file is written and no permission mode is touched.
-        //   * legacy `ExitPlanMode`: the model must not be able to restore write
-        //     access. Fail with a clear user-controlled-mode message; the user
-        //     leaves Plan only via Shift+Tab or `/plan off`. Settings are untouched.
-        // `ExitPlanModeV2` is intentionally excluded — it stays runnable (by
-        // name or through `CapabilityInvoke`; it left the wire in t-2903) so
-        // the model can submit a plan for approval.
-        if self.context.plan_selected() && is_plan_reentry_tool(canonical_ref) {
-            if canonical_ref == "EnterPlanMode" {
-                return Ok(PLAN_ALREADY_ACTIVE_MESSAGE.to_owned().into());
-            }
-            return Err(ToolError::PermissionDenied {
-                tool: canonical_ref.to_owned(),
-                reason: PLAN_EXIT_USER_CONTROLLED_MESSAGE.to_owned(),
-            });
         }
         if canonical_ref == "ToolSearch" {
             return self.execute_tool_search(input).map(runtime::ToolExecutionResult::from);
@@ -1565,14 +1533,6 @@ impl GlobalToolRegistry {
     }
 
     fn builtin_tool_specs(&self) -> Vec<ToolSpec> {
-        // While the user has explicitly selected Plan the session is read-only,
-        // so advertising the write-gated plan-toggle tools (`EnterPlanMode` /
-        // legacy `ExitPlanMode`) only lets the model re-request a mode it is
-        // already in and hit the deterministic WorkspaceWrite denial every turn.
-        // Drive their visibility from the authoritative plan flag, not a prompt
-        // hint. `ExitPlanModeV2` (ReadOnly plan submission) is deferred like
-        // everything else that is not the coding core, and stays reachable.
-        let plan_selected = self.context.plan_selected();
         let imagegen_available = self
             .context
             .active_model()
@@ -1581,7 +1541,6 @@ impl GlobalToolRegistry {
             .iter()
             .filter(|spec| spec.name != "imagegen" || imagegen_available)
             .filter(|spec| !self.is_tool_disabled(spec.name))
-            .filter(|spec| !plan_selected || !is_plan_reentry_tool(spec.name))
             // Only a session built with an advisor model offers `Advisor`; a
             // call by name still runs, and answers that advice is off.
             .filter(|spec| spec.name != core_types::tool_names::ADVISOR || self.context.advisor_offered())
@@ -1682,29 +1641,6 @@ fn closest_tool_names(name: &str, candidates: &[String]) -> Vec<String> {
 pub fn is_hidden_legacy_alias(name: &str) -> bool {
     matches!(name, "SendUserMessage" | "Brief")
 }
-
-/// The write-gated plan-*toggle* tools. While the user has explicitly selected
-/// Plan the session is already read-only Plan, so these only let the model
-/// re-request the mode it is in — `EnterPlanMode` re-enters, legacy
-/// `ExitPlanMode` would try to leave. Both are dropped from the wire and
-/// handled specially in [`GlobalToolRegistry::execute`] under an active plan.
-/// `ExitPlanModeV2` (the read-only plan-submission tool) is deliberately not
-/// listed: it stays reachable so the model can present a plan for approval.
-fn is_plan_reentry_tool(name: &str) -> bool {
-    matches!(name, "EnterPlanMode" | "ExitPlanMode")
-}
-
-/// Returned for a stale `EnterPlanMode` call while the user has already selected
-/// Plan: an idempotent no-op success so the model observes the mode it asked for
-/// without triggering the write path.
-const PLAN_ALREADY_ACTIVE_MESSAGE: &str =
-    "Plan mode is already active (selected by the user). No change was made.";
-
-/// Denial reason for a stale legacy `ExitPlanMode` call under user-selected
-/// Plan: the model cannot restore write access; only the user leaves Plan.
-const PLAN_EXIT_USER_CONTROLLED_MESSAGE: &str =
-    "Plan mode is controlled by the user and cannot be exited by a tool call. \
-The user leaves plan mode with Shift+Tab or `/plan off`.";
 
 #[cfg(test)]
 mod tests {
@@ -2189,6 +2125,7 @@ mod tests {
             "Council",
             "CronRunDue",
             "DebugHypothesis",
+            "EnterPlanMode",
             "file_outline",
             "find_references",
             "find_symbol",
@@ -2763,145 +2700,6 @@ mod tests {
             .map(|def| def.name)
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["mcp_a".to_string(), "mcp_b".to_string()]);
-    }
-
-    fn wire_names(registry: &GlobalToolRegistry) -> BTreeSet<String> {
-        registry
-            .definitions(None)
-            .into_iter()
-            .map(|def| def.name)
-            .collect()
-    }
-
-    /// Selecting Plan no longer moves the wire at all.
-    ///
-    /// The write-gated toggle pair used to be advertised and then dropped when
-    /// the user selected Plan — a mid-session change to the tool block at the
-    /// head of the cached prefix, i.e. a re-billing of the whole conversation
-    /// for a keystroke. Both are deferred now (they are worktree SETTINGS, and
-    /// the user enters Plan with Shift+Tab). Plan submission, `ExitPlanModeV2`,
-    /// is deferred too since t-2903 (its seat went to `Agent`; the arithmetic
-    /// is at its entry in `DEFERRED_TOOL_NAMES_EXTRA`) — what a turn in Plan
-    /// needs is that it stays REACHABLE, by name and through
-    /// `CapabilityInvoke`, in both states, and that the wire is the same
-    /// bytes in both.
-    #[test]
-    fn selecting_plan_does_not_move_the_wire() {
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-        let reachable = |registry: &GlobalToolRegistry| {
-            let found = registry.search("select:ExitPlanModeV2", 1, None, None);
-            found
-                .schemas
-                .iter()
-                .any(|schema| schema.name == "ExitPlanModeV2")
-                && !matches!(
-                    registry.execute("ExitPlanModeV2", &json!({})),
-                    Err(crate::ToolError::NotFound(_))
-                )
-        };
-
-        let normal = wire_names(&registry);
-        assert!(!normal.contains("EnterPlanMode"));
-        assert!(!normal.contains("ExitPlanMode"));
-        assert!(
-            !normal.contains("ExitPlanModeV2"),
-            "plan submission is deferred; its wire seat belongs to `Agent`"
-        );
-        assert!(reachable(&registry), "plan submission reachable normally");
-
-        registry.context().set_plan_selected(true);
-        let planned = wire_names(&registry);
-        assert_eq!(
-            planned, normal,
-            "entering Plan must not rewrite the advertised tool block"
-        );
-        assert!(
-            reachable(&registry),
-            "ExitPlanModeV2 must remain reachable under Plan"
-        );
-
-        registry.context().set_plan_selected(false);
-        assert_eq!(
-            wire_names(&registry),
-            normal,
-            "exiting Plan restores the normal wire surface"
-        );
-    }
-
-    #[test]
-    fn stale_enter_plan_mode_is_idempotent_success_under_selected_plan() {
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-        registry.context().set_plan_selected(true);
-
-        // A stale/in-flight EnterPlanMode call still arrives even though it is
-        // off the wire. It must resolve as an idempotent already-active success,
-        // never the deterministic WorkspaceWrite denial, and must not write.
-        let output = registry
-            .execute("EnterPlanMode", &json!({}))
-            .expect("stale EnterPlanMode is a no-op success under selected Plan");
-        assert_eq!(output, super::PLAN_ALREADY_ACTIVE_MESSAGE);
-    }
-
-    #[test]
-    fn stale_legacy_exit_plan_mode_is_denied_as_user_controlled_under_plan() {
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-        registry.context().set_plan_selected(true);
-
-        // The model must not be able to restore write access by calling the
-        // legacy exit tool; it fails with a clear user-controlled-mode message.
-        let error = registry
-            .execute("ExitPlanMode", &json!({}))
-            .expect_err("legacy ExitPlanMode is denied under user-selected Plan");
-        match error {
-            crate::ToolError::PermissionDenied { tool, reason } => {
-                assert_eq!(tool, "ExitPlanMode");
-                assert_eq!(reason, super::PLAN_EXIT_USER_CONTROLLED_MESSAGE);
-            }
-            other => panic!("expected PermissionDenied, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tool_search_cannot_re_advertise_plan_reentry_tools_under_selected_plan() {
-        let registry = crate::tests::builtin_registry_outside_cwd_windows();
-
-        // ToolSearch surfaces builtins via `searchable_tool_specs`, which is
-        // built from `builtin_tool_specs`. Confirm the plan filter carries
-        // through so an exact-name search cannot re-advertise the write-gated
-        // toggle tools under Plan and reopen the WorkspaceWrite path. This is a
-        // pure spec inspection — it never executes a tool against the repo.
-        let searchable_names = |reg: &GlobalToolRegistry| -> BTreeSet<String> {
-            reg.searchable_tool_specs()
-                .into_iter()
-                .map(|spec| spec.name)
-                .collect()
-        };
-
-        let normal = searchable_names(&registry);
-        assert!(normal.contains("EnterPlanMode"));
-        assert!(normal.contains("ExitPlanMode"));
-
-        registry.context().set_plan_selected(true);
-        let planned = searchable_names(&registry);
-        assert!(
-            !planned.contains("EnterPlanMode"),
-            "ToolSearch must not surface EnterPlanMode under user-selected Plan"
-        );
-        assert!(
-            !planned.contains("ExitPlanMode"),
-            "ToolSearch must not surface legacy ExitPlanMode under user-selected Plan"
-        );
-        assert!(
-            planned.contains("ExitPlanModeV2"),
-            "ExitPlanModeV2 stays searchable under Plan"
-        );
-
-        registry.context().set_plan_selected(false);
-        assert_eq!(
-            searchable_names(&registry),
-            normal,
-            "exiting Plan restores the searchable surface exactly"
-        );
     }
 
     #[test]

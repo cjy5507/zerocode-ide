@@ -11,14 +11,6 @@ pub struct ConfigInput {
     pub value: Option<ConfigValue>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct EnterPlanModeInput {}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ExitPlanModeInput {}
-
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum ConfigValue {
@@ -42,33 +34,6 @@ pub struct ConfigOutput {
     /// person's by zo's record (153).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlanModeState {
-    #[serde(rename = "hadLocalOverride")]
-    pub(crate) had_local_override: bool,
-    #[serde(rename = "previousLocalMode")]
-    pub(crate) previous_local_mode: Option<Value>,
-}
-
-#[derive(Debug, Serialize)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct PlanModeOutput {
-    pub(crate) success: bool,
-    pub(crate) operation: String,
-    pub(crate) changed: bool,
-    pub(crate) active: bool,
-    pub(crate) managed: bool,
-    pub(crate) message: String,
-    #[serde(rename = "settingsPath")]
-    pub(crate) settings_path: String,
-    #[serde(rename = "statePath")]
-    pub(crate) state_path: String,
-    #[serde(rename = "previousLocalMode")]
-    pub(crate) previous_local_mode: Option<Value>,
-    #[serde(rename = "currentLocalMode")]
-    pub(crate) current_local_mode: Option<Value>,
 }
 
 // --- Config helpers ---
@@ -142,12 +107,7 @@ pub fn execute_config(input: ConfigInput) -> Result<ConfigOutput, String> {
                 write_json_object(&path, &document)?;
                 None
             }
-            ConfigScope::Settings => {
-                // What plan mode kept to put back was the file before this
-                // write; it is not the person's to put back after it.
-                forget_put_back(&path);
-                note_on(write_local_settings(&before, &document, None)?)
-            }
+            ConfigScope::Settings => note_on(write_local_settings(&before, &document)?),
         };
         Ok(ConfigOutput {
             success: true,
@@ -171,189 +131,6 @@ pub fn execute_config(input: ConfigInput) -> Result<ConfigOutput, String> {
             note: None,
         })
     }
-}
-
-const PERMISSION_DEFAULT_MODE_PATH: &[&str] = &["permissions", "defaultMode"];
-
-pub fn execute_enter_plan_mode(_input: EnterPlanModeInput) -> Result<PlanModeOutput, String> {
-    let settings_path = config_file_for_scope(ConfigScope::Settings)?;
-    let state_path = plan_mode_state_file()?;
-    let before = read_json_object(&settings_path)?;
-    let mut document = before.clone();
-    let current_local_mode = get_nested_value(&document, PERMISSION_DEFAULT_MODE_PATH).cloned();
-    let current_is_plan =
-        matches!(current_local_mode.as_ref(), Some(Value::String(value)) if value == "plan");
-
-    if let Some(state) = read_plan_mode_state(&state_path)? {
-        if current_is_plan {
-            return Ok(PlanModeOutput {
-                success: true,
-                operation: String::from("enter"),
-                changed: false,
-                active: true,
-                managed: true,
-                message: String::from("Plan mode override is already active for this worktree."),
-                settings_path: settings_path.display().to_string(),
-                state_path: state_path.display().to_string(),
-                previous_local_mode: state.previous_local_mode,
-                current_local_mode,
-            });
-        }
-        clear_plan_mode_state(&state_path)?;
-    }
-
-    if current_is_plan {
-        return Ok(PlanModeOutput {
-            success: true,
-            operation: String::from("enter"),
-            changed: false,
-            active: true,
-            managed: false,
-            message: String::from(
-                "Worktree-local plan mode is already enabled outside EnterPlanMode; leaving it unchanged.",
-            ),
-            settings_path: settings_path.display().to_string(),
-            state_path: state_path.display().to_string(),
-            previous_local_mode: None,
-            current_local_mode,
-        });
-    }
-
-    let state = PlanModeState {
-        had_local_override: current_local_mode.is_some(),
-        previous_local_mode: current_local_mode,
-    };
-    write_plan_mode_state(&state_path, &state)?;
-    set_nested_value(
-        &mut document,
-        PERMISSION_DEFAULT_MODE_PATH,
-        Value::String(String::from("plan")),
-    );
-    let written = match write_local_settings(&before, &document, None) {
-        Ok(written) => written,
-        Err(error) => {
-            // No override was made, so none is left to undo.
-            let _ = clear_plan_mode_state(&state_path);
-            return Err(error);
-        }
-    };
-    // Kept with the record's stamp of this very write: a write since — zo's,
-    // or the person recording the file again — makes it stale.
-    let stamp = if written == runtime::LocalSettingsWrite::KeptAsThePersons {
-        local_settings_stamp()
-    } else {
-        None
-    };
-    let mut put_back = PUT_BACK_ON_LEAVING_PLAN_MODE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(stamp) = stamp {
-        put_back.insert(settings_path.clone(), (before.clone(), stamp));
-    } else {
-        put_back.remove(&settings_path);
-    }
-    drop(put_back);
-
-    Ok(PlanModeOutput {
-        success: true,
-        operation: String::from("enter"),
-        changed: true,
-        active: true,
-        managed: true,
-        message: String::from("Enabled worktree-local plan mode override."),
-        settings_path: settings_path.display().to_string(),
-        state_path: state_path.display().to_string(),
-        previous_local_mode: state.previous_local_mode,
-        current_local_mode: get_nested_value(&document, PERMISSION_DEFAULT_MODE_PATH).cloned(),
-    })
-}
-
-pub fn execute_exit_plan_mode(_input: ExitPlanModeInput) -> Result<PlanModeOutput, String> {
-    let settings_path = config_file_for_scope(ConfigScope::Settings)?;
-    let state_path = plan_mode_state_file()?;
-    // Taken by every exit, so none outlives the plan mode it was kept for, and
-    // used only while the record still holds the line EnterPlanMode's write
-    // left: a write since makes it stale.
-    let put_back = PUT_BACK_ON_LEAVING_PLAN_MODE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&settings_path)
-        .and_then(|(document, stamp)| (local_settings_stamp() == Some(stamp)).then_some(document));
-    let before = read_json_object(&settings_path)?;
-    let mut document = before.clone();
-    let current_local_mode = get_nested_value(&document, PERMISSION_DEFAULT_MODE_PATH).cloned();
-    let current_is_plan =
-        matches!(current_local_mode.as_ref(), Some(Value::String(value)) if value == "plan");
-
-    let Some(state) = read_plan_mode_state(&state_path)? else {
-        return Ok(PlanModeOutput {
-            success: true,
-            operation: String::from("exit"),
-            changed: false,
-            active: current_is_plan,
-            managed: false,
-            message: String::from("No EnterPlanMode override is active for this worktree."),
-            settings_path: settings_path.display().to_string(),
-            state_path: state_path.display().to_string(),
-            previous_local_mode: None,
-            current_local_mode,
-        });
-    };
-
-    if !current_is_plan {
-        clear_plan_mode_state(&state_path)?;
-        return Ok(PlanModeOutput {
-            success: true,
-            operation: String::from("exit"),
-            changed: false,
-            active: false,
-            managed: false,
-            message: String::from(
-                "Cleared stale EnterPlanMode state because plan mode was already changed outside the tool.",
-            ),
-            settings_path: settings_path.display().to_string(),
-            state_path: state_path.display().to_string(),
-            previous_local_mode: state.previous_local_mode,
-            current_local_mode,
-        });
-    }
-
-    if state.had_local_override {
-        if let Some(previous_local_mode) = state.previous_local_mode.clone() {
-            set_nested_value(
-                &mut document,
-                PERMISSION_DEFAULT_MODE_PATH,
-                previous_local_mode,
-            );
-        } else {
-            remove_nested_value(&mut document, PERMISSION_DEFAULT_MODE_PATH);
-        }
-    } else {
-        remove_nested_value(&mut document, PERMISSION_DEFAULT_MODE_PATH);
-    }
-    // The mode put back comes from `.zo/tool-state`, which the model's file
-    // tools can write: one that widens what the file grants is written but not
-    // recorded as the person's — unless the file comes back to exactly what
-    // the person's file held when this process's plan mode began, kept in
-    // memory (`PUT_BACK_ON_LEAVING_PLAN_MODE`).
-    let note = note_on(write_local_settings(&before, &document, put_back.as_ref())?);
-    clear_plan_mode_state(&state_path)?;
-
-    Ok(PlanModeOutput {
-        success: true,
-        operation: String::from("exit"),
-        changed: true,
-        active: false,
-        managed: false,
-        message: note.map_or_else(
-            || String::from("Restored the prior worktree-local plan mode setting."),
-            |note| format!("Restored the prior worktree-local plan mode setting. {note}"),
-        ),
-        settings_path: settings_path.display().to_string(),
-        state_path: state_path.display().to_string(),
-        previous_local_mode: state.previous_local_mode,
-        current_local_mode: get_nested_value(&document, PERMISSION_DEFAULT_MODE_PATH).cloned(),
-    })
 }
 
 // --- Config setting registry ---
@@ -461,17 +238,14 @@ pub(crate) fn config_file_for_scope(scope: ConfigScope) -> Result<PathBuf, Strin
 
 /// Write the folder's `.zo/settings.local.json` as a model tool changed it
 /// (`before` → `after`). The file stays the person's only where it was theirs
-/// and the change grants nothing new — or the file comes back to `put_back`,
-/// what it held when this process's plan mode began; a wider
-/// `permissions.defaultMode` is written but left for the person to record
-/// (153). Never through a link.
+/// and the change grants nothing new; a wider `permissions.defaultMode` is
+/// written but left for the person to record (153). Never through a link.
 fn write_local_settings(
     before: &serde_json::Map<String, Value>,
     after: &serde_json::Map<String, Value>,
-    put_back: Option<&serde_json::Map<String, Value>>,
 ) -> Result<runtime::LocalSettingsWrite, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    runtime::write_local_settings_for_a_tool(&config_home_dir(), &cwd, before, after, put_back)
+    runtime::write_local_settings_for_a_tool(&config_home_dir(), &cwd, before, after)
         .map_err(|error| error.to_string())
 }
 
@@ -492,40 +266,6 @@ fn note_on(written: runtime::LocalSettingsWrite) -> Option<String> {
         runtime::LocalSettingsWrite::KeptAsThePersons
         | runtime::LocalSettingsWrite::StillNotThePersons => None,
     }
-}
-
-/// The record's stamp of the folder's local settings, as it stands now.
-fn local_settings_stamp() -> Option<String> {
-    let cwd = std::env::current_dir().ok()?;
-    runtime::local_settings_record_stamp(&config_home_dir(), &cwd)
-}
-
-/// The person's own local settings as `EnterPlanMode` found them, by the
-/// settings path, with the record's stamp of `EnterPlanMode`'s write, for
-/// `ExitPlanMode` to put back as theirs. Held in this process, where no file
-/// tool reaches — `.zo/tool-state` is not (153).
-static PUT_BACK_ON_LEAVING_PLAN_MODE: std::sync::Mutex<PutBacks> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// What plan mode keeps, by the settings path: the person's document, and the
-/// record's stamp of `EnterPlanMode`'s write.
-type PutBacks = std::collections::BTreeMap<PathBuf, (serde_json::Map<String, Value>, String)>;
-
-fn forget_put_back(settings_path: &Path) {
-    PUT_BACK_ON_LEAVING_PLAN_MODE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(settings_path);
-}
-
-/// Forget everything plan mode kept to put back: the person changed the
-/// session's mode themselves (`/plan off`, Shift+Tab), so what plan mode
-/// would restore is no longer theirs to have restored (153).
-pub fn forget_plan_mode_put_backs() {
-    PUT_BACK_ON_LEAVING_PLAN_MODE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
 }
 
 pub(crate) fn config_home_dir() -> PathBuf {
@@ -630,75 +370,6 @@ pub(crate) fn set_nested_value(
     set_nested_value(map, rest, new_value);
 }
 
-pub(crate) fn remove_nested_value(
-    root: &mut serde_json::Map<String, Value>,
-    path: &[&str],
-) -> bool {
-    let Some((first, rest)) = path.split_first() else {
-        return false;
-    };
-    if rest.is_empty() {
-        return root.remove(*first).is_some();
-    }
-
-    let mut should_remove_parent = false;
-    let removed = root.get_mut(*first).is_some_and(|entry| {
-        entry.as_object_mut().is_some_and(|map| {
-            let removed = remove_nested_value(map, rest);
-            should_remove_parent = removed && map.is_empty();
-            removed
-        })
-    });
-
-    if should_remove_parent {
-        root.remove(*first);
-    }
-
-    removed
-}
-
-pub(crate) fn plan_mode_state_file() -> Result<PathBuf, String> {
-    Ok(config_file_for_scope(ConfigScope::Settings)?
-        .parent()
-        .ok_or_else(|| String::from("settings.local.json has no parent directory"))?
-        .join("tool-state")
-        .join("plan-mode.json"))
-}
-
-pub(crate) fn read_plan_mode_state(path: &Path) -> Result<Option<PlanModeState>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(contents) => {
-            if contents.trim().is_empty() {
-                return Ok(None);
-            }
-            serde_json::from_str(&contents)
-                .map(Some)
-                .map_err(|error| error.to_string())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn write_plan_mode_state(path: &Path, state: &PlanModeState) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    std::fs::write(
-        path,
-        serde_json::to_string_pretty(state).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())
-}
-
-fn clear_plan_mode_state(path: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
 /// Markdown body for a persisted plan artifact: a title (the optional summary,
 /// else `"Plan"`) followed by the plan text. Pure so it is unit-testable
 /// without touching the filesystem.
@@ -731,8 +402,7 @@ const PLAN_ARTIFACT_RETENTION: usize = 20;
 
 /// Persist a submitted plan as an editable artifact under `.zo/plans/`, so a
 /// human can review (and edit) it before approving — the plan-approval gate
-/// never lets the model self-approve. Returns the written path. Mirrors
-/// [`write_plan_mode_state`]'s create-dir-then-write idiom.
+/// never lets the model self-approve. Returns the written path.
 pub(crate) fn write_plan_artifact(plan: &str, summary: Option<&str>) -> Result<PathBuf, String> {
     let dir = config_file_for_scope(ConfigScope::Settings)?
         .parent()

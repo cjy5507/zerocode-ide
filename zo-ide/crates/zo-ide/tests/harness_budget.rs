@@ -322,8 +322,6 @@ fn every_tool_taken_off_the_wire_is_still_reachable_by_name() {
         "SpawnMultiAgent",
         "ListAgents",
         "PushNotification",
-        "EnterPlanMode",
-        "ExitPlanMode",
         "ExitPlanModeV2",
         "Workflow",
         "session_recall",

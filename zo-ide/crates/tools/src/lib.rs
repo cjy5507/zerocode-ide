@@ -139,8 +139,7 @@ pub use misc_tools::ToolSearchOutput;
 pub use misc_tools::{
     agent_message_source_id,
     agent_worker_is_live, background_completion_matches_session, clear_background_agent,
-    background_agent_count, background_agent_ids_snapshot, execute_config, execute_enter_plan_mode,
-    execute_exit_plan_mode, forget_plan_mode_put_backs, is_background_agent,
+    background_agent_count, background_agent_ids_snapshot, execute_config, is_background_agent,
     runs_on_the_helper_model,
     mark_background_agent,
     background_task_completion, notify_background_task_completion,
@@ -148,7 +147,7 @@ pub use misc_tools::{
     register_agent_completion_channel,
     reap_orphaned_agents, stop_agent_for_session, wait_for_agent_completions, AgentCompletion,
     AgentStopOutcome, StopReason,
-    ConfigInput, ConfigOutput, ConfigValue, EnterPlanModeInput, ExitPlanModeInput, PlanModeOutput,
+    ConfigInput, ConfigOutput, ConfigValue,
     AGENT_MESSAGE_STATUS, AGENT_STALLED_STATUS, AGENT_STARVED_STATUS, provider_error_class_from_completion,
     provider_error_class_metadata,
 };
