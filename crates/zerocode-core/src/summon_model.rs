@@ -202,7 +202,8 @@ pub struct ModelOption {
 
 /// Every live model of `lineup` with the efforts it accepts — each of
 /// `ladder`'s for a model that names none; `quota` reads a model's gauge the
-/// way the quota gate does.
+/// way the quota gate does. A model of the person's own connections is left
+/// out: no rank, price or effort is known of it to choose it by.
 #[must_use]
 pub fn options(
     agent: &str,
@@ -216,7 +217,7 @@ pub fn options(
     lineup
         .models
         .iter()
-        .filter(|model| !model.folded())
+        .filter(|model| !model.folded() && !model.connection)
         .map(|model| {
             let (spent, window) = quota(&model.id).unzip();
             ModelOption {

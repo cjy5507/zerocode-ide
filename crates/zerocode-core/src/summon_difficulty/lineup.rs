@@ -670,9 +670,7 @@ pub struct Row {
     /// stands, and this says where the model would bring it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort_clamped: Option<Clamp>,
-    /// What else the lineup offers here, for a challenger's turn to try. A
-    /// model of the person's own connections is none: nothing says what it
-    /// can do (one may only read pictures), and it runs where they write it.
+    /// What else the lineup offers here, for a challenger's turn to try.
     pub candidates: Vec<Candidate>,
     /// What runs here once the person's row is cleared — the agent's own
     /// default ([`Source::Agent`]), else the lineup's pair; `None` when there
@@ -877,7 +875,6 @@ fn build(
         } = picked;
         let candidates = lineup.map_or_else(Vec::new, |held| {
             offered(held, difficulty)
-                .filter(|candidate| !candidate.connection)
                 .filter(|candidate| {
                     model
                         .as_deref()
@@ -1072,14 +1069,17 @@ pub fn check_written(
 }
 
 /// The live models `lineup` offers at `difficulty`, the ones whose rung it
-/// is first.
+/// is first. A model of the person's own connections is none: the list says
+/// nothing of what it can do (one may only read pictures) or what it costs,
+/// so it runs where they write it.
 fn offered<'a>(
     lineup: &'a Lineup,
     difficulty: &'a str,
 ) -> impl Iterator<Item = &'a LiveModel> + 'a {
     let rung = Rung::of(difficulty);
     let exact = move |model: &&LiveModel| rung.is_some_and(|rung| model.rungs.contains(&rung));
-    let at = move |model: &&LiveModel| model.difficulties().contains(difficulty);
+    let at =
+        move |model: &&LiveModel| !model.connection && model.difficulties().contains(difficulty);
     lineup
         .models
         .iter()
@@ -1827,24 +1827,43 @@ mod tests {
         assert_eq!(all.standing("model-none"), Standing::Missing);
     }
 
-    /// A challenger's turn gives a candidate real work, so a connection's
-    /// model is none, and still runs where the person wrote it.
+    /// Nothing ranks a connection's model, so no row, no challenger's turn and
+    /// no question takes one by itself; it runs where the person wrote it.
     #[test]
-    fn a_connections_model_is_no_candidate_and_runs_where_it_is_written() {
-        let catalog = json!({
+    fn a_connections_model_runs_only_where_it_is_written() {
+        let connections =
+            json!([{"name": "custom-a", "models": ["custom-a/model-x"], "usable": true}]);
+        let all = Lineup::from_catalog_all(&json!({
             "models": [
                 {"provider": "claude", "id": "model-a", "band": "rest", "rungs": ["easy"]},
                 {"provider": "claude", "id": "model-b", "band": "rest", "rungs": []},
             ],
-            "customProviders": [{"name": "custom-a", "models": ["custom-a/model-x"], "usable": true}],
-        });
-        let all = Lineup::from_catalog_all(&catalog).unwrap();
+            "customProviders": connections,
+        }))
+        .unwrap();
         let read = rows(&Value::Null, "zo", Some(&all), None, NOW).unwrap();
         assert_eq!(offered(&read, "model-b"), [LOW]);
         assert!(offered(&read, "custom-a/model-x").is_empty(), "{read:?}");
+        let asked = crate::summon_model::options(
+            "zo",
+            &all,
+            None,
+            &BTreeMap::new(),
+            &["high"],
+            |_| None,
+            NOW,
+        );
+        let ids: Vec<&str> = asked.iter().map(|option| option.id.as_str()).collect();
+        assert_eq!(ids, ["model-a", "model-b"]);
         let written = settings(json!({"zo": {LOW: {"model": "custom-a/model-x"}}}));
         let read = rows(&written, "zo", Some(&all), None, NOW).unwrap();
         assert_eq!(row(&read, LOW).model.as_deref(), Some("custom-a/model-x"));
+        let alone = Lineup::from_catalog_all(&json!({"customProviders": connections})).unwrap();
+        let read = rows(&Value::Null, "zo", Some(&alone), None, NOW).unwrap();
+        assert!(
+            read.is_empty(),
+            "the command line's own model runs: {read:?}"
+        );
     }
 
     /// A row may leave either field to the lineup (the settings screen's
