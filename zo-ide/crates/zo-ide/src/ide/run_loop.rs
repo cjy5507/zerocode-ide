@@ -627,6 +627,12 @@ async fn run_frontend(
     let options = render_options(flags, &session);
     let input_source = options.input;
     let mut renderer = Renderer::new(std::io::stdout(), options);
+    if flags.json {
+        // Ahead of every notice below: a reader finds the name on the first
+        // line, however the run goes on. Not through `status()`, which asks
+        // the provider for the account's usage on the side.
+        renderer.session(&session.handle.id, &session.cwd.to_string_lossy(), &session.model, session.resumed());
+    }
     // What the catalog layer learned before there was a renderer to say it
     // on — an alias that moved, a settings pin. Once each.
     for text in crate::runtime_support::drain_catalog_notices() {

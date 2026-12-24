@@ -270,6 +270,27 @@ async fn a_pipe_left_open_beside_a_prompt_is_said() {
     assert!(service.request_bodies().await.join("\n").contains(r"review this\n\n<stdin>\nlate text\n</stdin>"));
 }
 
+/// The first `--json` line names the conversation, so the program that started
+/// the run can resume it; `usage` says what its total is made of.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_json_run_names_its_session_first_and_splits_its_usage() {
+    let f = Fixture::new(); let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+    let mut args = OPTIONS.to_vec(); args.extend(["--json", "first question"]);
+    let result = f.run(&args, "", Some(&service)).await; success(&result);
+    let lines = events(&result);
+    assert_eq!((&lines[0]["type"], &lines[0]["resumed"], &lines[0]["model"]), (&json!("session"), &json!(false), &json!("claude-sonnet-4-6")), "{lines:#?}");
+    assert_eq!(Path::new(lines[0]["cwd"].as_str().unwrap()).canonicalize().unwrap(), f.cwd);
+    let usage = lines.iter().rfind(|event| event["type"] == "usage").expect("a usage line");
+    let parts = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].map(|name| usage[name].as_u64().unwrap());
+    assert_eq!(parts.iter().sum::<u64>(), usage["total_tokens"].as_u64().unwrap(), "{usage}");
+
+    let id = lines[0]["id"].as_str().unwrap();
+    let mut args = OPTIONS.to_vec(); args.extend(["--json", "--resume", id, "second question"]);
+    let result = f.run(&args, "", Some(&service)).await; success(&result);
+    let again = events(&result);
+    assert_eq!((&again[0]["id"], &again[0]["resumed"]), (&json!(id), &json!(true)), "{again:#?}");
+}
+
 #[tokio::test(flavor="multi_thread", worker_threads=2)]
 async fn schema_validates_final_file_and_reports_mismatch_as_failure() {
     let f = Fixture::new(); let schema = f.cwd.join("schema.json"); let output = f.cwd.join("answer.json");

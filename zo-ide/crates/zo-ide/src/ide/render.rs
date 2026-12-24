@@ -96,13 +96,14 @@ const IDLE_MARKER: &str = "❯ ";
 /// `tests::the_json_vocabulary_matches_what_the_emitter_can_say` 가 방출부
 /// 원문과 이 목록을 맞대 본다 — 한쪽에만 있는 이름이 있으면 빨개진다.
 ///
+/// * `session` — 첫 줄: 이 대화의 `id`(`--resume` 에 그대로 쓴다)·폴더·모델.
 /// * `user` — 사람이 보낸 프롬프트.
 /// * `assistant_delta` / `assistant` — 흘러가는 조각과 완성된 답. 둘 다 낸다.
 /// * `reasoning` — `--show-thinking` 일 때만.
 /// * `tool_call` / `tool_result` — `id` 로 이어진다. 본문은 접지 않은 원문.
 /// * `agent_result` — 하위 에이전트 한 판의 보고.
 /// * `system` / `notice` / `card` — 호스트가 내는 알림.
-/// * `usage` — 누적 토큰.
+/// * `usage` — 누적 토큰: 합계와 그 네 몫(입력·출력·캐시 쓰기·캐시 읽기).
 /// * `stream_phase` — 모델 요청의 자리: 보냈고 아직 첫 이벤트가 없다
 ///   (`request_sent`), 또는 재시도를 기다린다(`retrying`). 자동화가 "멈췄나"를
 ///   묻지 않게 하는 신호다.
@@ -112,6 +113,7 @@ const IDLE_MARKER: &str = "❯ ";
 /// * `permission_request` / `question` — 턴이 사람을 기다리는 자리.
 /// * `loop` — one bounded headless-loop iteration and its controller outcome.
 pub const JSON_EVENT_TYPES: &[&str] = &[
+    "session",
     "user",
     "assistant_delta",
     "assistant",
@@ -397,6 +399,14 @@ impl<W: Write> Renderer<W> {
         self.emit(&block);
     }
 
+    /// The banner of a `--json` run, one line: which conversation this is, so
+    /// the program that started it can resume it.
+    pub fn session(&mut self, id: &str, cwd: &str, model: &str, resumed: bool) {
+        self.json_line(&serde_json::json!({
+            "type": "session", "id": id, "cwd": cwd, "model": model, "resumed": resumed
+        }));
+    }
+
     /// 블록 하나를 소비한다. 사람의 답이 필요한 블록이면 그걸 파킹해서
     /// 돌려주고, 그 외에는 항상 `None` 이다. **절대 블로킹하지 않는다.**
     pub fn push(&mut self, block: RenderBlock) -> Option<PendingPrompt> {
@@ -543,7 +553,14 @@ impl<W: Write> Renderer<W> {
             RenderBlock::Usage { cumulative, .. } => {
                 let total = cumulative.total_tokens_u64();
                 self.usage_total = Some(total);
-                self.json_line(&serde_json::json!({"type": "usage", "total_tokens": total}));
+                self.json_line(&serde_json::json!({
+                    "type": "usage",
+                    "total_tokens": total,
+                    "input_tokens": cumulative.input_tokens,
+                    "output_tokens": cumulative.output_tokens,
+                    "cache_creation_input_tokens": cumulative.cache_creation_input_tokens,
+                    "cache_read_input_tokens": cumulative.cache_read_input_tokens,
+                }));
             }
             // 승인과 질문은 **줄을 내고도 프롬프트를 돌려준다**. 자동화가
             // 무엇에 막혔는지 봐야 하고, 호출자는 여전히 그 요청을 처리해야

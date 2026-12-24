@@ -620,7 +620,7 @@ class Bench(unittest.TestCase):
 
     def test_the_fake_zo_speaks_render_rs(self):
         render = (REPO / "zo-ide/crates/zo-ide/src/ide/render.rs").read_text()
-        self.assertIn('"type": "usage", "total_tokens"', render)
+        self.assertRegex(render, r'"type": "usage",\s*"total_tokens": total')
         self.assertRegex(render, r'"type": "tool_call",\s*"id": tool_call_id\.0,\s*"name": name')
         self.assertIn('"type": "wire_model", "model"', render)
 

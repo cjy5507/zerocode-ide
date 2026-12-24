@@ -91,7 +91,8 @@ zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [-
                      transcript even on a terminal (same bytes as a pipe)
   --json             emit one JSON object per line instead of prose — the
                      contract another program drives a long run with. Implies
-                     --plain; nothing is folded, summarized or coloured
+                     --plain; nothing is folded, summarized or coloured. The
+                     first line names the session, for --resume
   --last-message     write the final assistant message to this file (also with
                      --json), so a caller reads one answer without parsing
   --prompt-file      read one UTF-8 prompt from a file, or - for all stdin;
