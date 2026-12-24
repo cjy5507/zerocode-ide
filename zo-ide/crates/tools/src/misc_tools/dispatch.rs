@@ -31,6 +31,8 @@ use super::{
     StructuredOutputInput, ToolContext, ToolError,
     ToolSearchInput, MAIN_CONVERSATION_TARGET,
 };
+use crate::context::disabled_tool_error;
+use crate::dispatch::enforce_permission_check;
 
 /// Owning `tool_use` id the runtime dispatcher smuggles into Spawn-family
 /// execution input (`spawn_tool_execution_input` in `runtime::conversation`),
@@ -446,8 +448,8 @@ pub(crate) fn dispatch(
 /// Host servicing for kernel-side `zo.spawn`/`zo.result`, backed by THIS
 /// dispatcher. Carrying the same `ctx`/`enforcer` the REPL call ran under is
 /// the whole security story: a kernel spawn IS an `Agent` tool call with
-/// `background: true` — permission-checked, routed, capped, and
-/// manifest-tracked identically — never a private side door.
+/// `background: true` — permission-checked ([`refused_in_a_cell`]), routed,
+/// capped, and manifest-tracked identically — never a private side door.
 pub(crate) struct DispatchKernelBridge<'a> {
     pub(crate) ctx: &'a ToolContext,
     pub(crate) enforcer: Option<&'a PermissionEnforcer>,
@@ -468,7 +470,7 @@ fn kernel_bridge_call(
     match op {
         "spawn" => kernel_bridge_spawn(ctx, enforcer, args),
         "result" => kernel_bridge_result(&ctx.registry(), args),
-        "skill" => kernel_bridge_skill(args),
+        "skill" => kernel_bridge_skill(ctx, args),
         "history" => kernel_bridge_history(ctx, args),
         other => serde_json::json!({
             "error": format!(
@@ -476,6 +478,15 @@ fn kernel_bridge_call(
             )
         }),
     }
+}
+
+/// Why a cell may not make this call of `tool`: the tool is turned off, or a rule
+/// refuses the call. The conversation judged the `REPL` call, not what its code does.
+fn refused_in_a_cell(ctx: &ToolContext, tool: &str, input: &Value) -> Option<ToolError> {
+    if ctx.is_tool_disabled(tool) {
+        return Some(disabled_tool_error(tool));
+    }
+    enforce_permission_check(&PermissionEnforcer::new(ctx.handed_on().rules()), tool, input).err()
 }
 
 /// `zo.history(...)`: the session's own persisted transcript as data. Reads
@@ -609,7 +620,7 @@ fn message_text(message: &Value) -> String {
 /// directory. Goes through [`super::skill_tools::execute_skill`] — the same
 /// loader the `Skill` tool uses — so the proposed-state review gate holds
 /// identically for kernel code.
-fn kernel_bridge_skill(args: &Value) -> Value {
+fn kernel_bridge_skill(ctx: &ToolContext, args: &Value) -> Value {
     let Some(name) = args
         .get("name")
         .and_then(Value::as_str)
@@ -617,6 +628,9 @@ fn kernel_bridge_skill(args: &Value) -> Value {
     else {
         return serde_json::json!({"error": "zo.skill requires a skill name"});
     };
+    if let Some(error) = refused_in_a_cell(ctx, "Skill", &serde_json::json!({ "skill": name })) {
+        return serde_json::json!({"error": format!("zo.skill failed: {error}")});
+    }
     match super::skill_tools::execute_skill(super::skill_tools::SkillInput {
         skill: name.to_string(),
         args: None,
@@ -667,13 +681,17 @@ fn kernel_bridge_spawn(
             }
         }
     }
+    let agent_input = Value::Object(agent_input);
+    if let Some(error) = refused_in_a_cell(ctx, "Agent", &agent_input) {
+        return serde_json::json!({"error": format!("zo.spawn failed: {error}")});
+    }
     // Detach at spawn, on every host: the kernel gets a handle back
     // immediately and collects the report itself in a LATER cell via
     // `zo.result`, so a cell never blocks for agent-length time inside its own
     // exec deadline.
     let mut collects = ctx.clone();
     collects.background_agent_default = std::sync::Arc::new(std::sync::Mutex::new(true));
-    match dispatch(&collects, enforcer, "Agent", &Value::Object(agent_input)) {
+    match dispatch(&collects, enforcer, "Agent", &agent_input) {
         Some(Ok(text)) => {
             let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
             serde_json::json!({"result": parsed})
@@ -789,9 +807,32 @@ mod kernel_bridge_tests {
         );
     }
 
+    /// What a Python cell calls is held to the rules and the toggles that hold for the
+    /// tool: neither the skill nor the helper is reached.
+    #[test]
+    fn a_cell_calls_nothing_that_is_refused_or_turned_off() {
+        let rules = |rule: &str| {
+            let rules = runtime::RuntimePermissionRuleConfig::new(Vec::new(), vec![rule.to_string()], Vec::new());
+            crate::HandedOn { permission_rules: vec![(std::path::PathBuf::from("."), rules)], ..Default::default() }
+        };
+        let off = |tool: &str| crate::HandedOn { disabled_tools: [tool.to_string()].into(), ..Default::default() };
+        let helper = json!({ "prompt": "look at a.rs", "subagent_type": "Explore" });
+        let skill = json!({ "name": "deploy" });
+        for (op, args, handed_on, why) in [
+            ("spawn", &helper, rules("Agent(Explore)"), "Agent(Explore)"),
+            ("spawn", &helper, off("Agent"), "tool-toggles.json"),
+            ("skill", &skill, rules("Skill(deploy)"), "Skill(deploy)"),
+            ("skill", &skill, off("Skill"), "tool-toggles.json"),
+        ] {
+            let answer = kernel_bridge_call(&ToolContext::new().with_handed_on(handed_on), None, op, args);
+            let error = answer["error"].as_str().unwrap_or_default();
+            assert!(error.contains(why), "{op}, {why}: {answer}");
+        }
+    }
+
     #[test]
     fn bridge_skill_op_validates_and_reports_loader_errors() {
-        let missing_name = kernel_bridge_skill(&serde_json::json!({}));
+        let missing_name = kernel_bridge_skill(&ToolContext::new(), &serde_json::json!({}));
         assert!(
             missing_name
                 .get("error")
@@ -801,7 +842,7 @@ mod kernel_bridge_tests {
         );
         // A name no catalog can resolve surfaces the loader's own error —
         // the bridge adds transport, never a second resolution path.
-        let unknown = kernel_bridge_skill(&serde_json::json!({
+        let unknown = kernel_bridge_skill(&ToolContext::new(), &serde_json::json!({
             "name": format!("zo-test-nonexistent-skill-{}", std::process::id()),
         }));
         assert!(

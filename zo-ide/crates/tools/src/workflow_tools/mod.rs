@@ -416,6 +416,9 @@ pub(crate) fn run_workflow(
     // Verification-command runner for `repeat.until = "command_green"`: runs the
     // command in the main working tree. Declared before `opts` so it outlives
     // the borrow; harmless (never invoked) unless a phase declares command_green.
+    // The main conversation has judged the `Workflow` call, not the commands in it.
+    let rules = PermissionEnforcer::new(handed_on.rules());
+    let permission_enforcer = permission_enforcer.or(Some(&rules));
     let check = |command: &str| {
         run_check_command(command, parent_permission_mode, permission_enforcer)
     };
@@ -1178,6 +1181,9 @@ fn apply_smart_model_to_workflow_agent(
 
 impl AgentBackend for LiveBackend {
     fn spawn(&mut self, mut input: AgentInput) -> Result<String, ToolError> {
+        // The helper of a step is held to the rules about `Agent`, as every helper is.
+        let helper = json!({ "subagent_type": input.subagent_type });
+        crate::dispatch::enforce_permission_check(&PermissionEnforcer::new(self.handed_on.rules()), "Agent", &helper)?;
         input.parent_session_id.clone_from(&self.parent_session_id);
         input.registry.clone_from(&self.registry);
         input.parent_permission_mode = self.parent_permission_mode;
@@ -1929,6 +1935,28 @@ mod tests {
             parent_session_id: None, registry: Some(registry), tool_call_id: None,
             mcp_passthrough: None, handed_on: crate::HandedOn::default(),
             parent_permission_mode: Some(PermissionMode::ReadOnly),
+        }
+    }
+
+    /// `Agent` rules hold for the helper of a step. No step of a refused type starts,
+    /// and none the person wants to be asked about: nobody can be asked in a workflow.
+    #[test]
+    fn a_step_starts_no_helper_the_rules_refuse() {
+        let rule = || vec!["Agent(Explore)".to_string()];
+        for (word, rules) in [
+            ("deny", runtime::RuntimePermissionRuleConfig::new(Vec::new(), rule(), Vec::new())),
+            ("ask", runtime::RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), rule())),
+        ] {
+            let mut backend = readonly_backend(crate::misc_tools::AgentRegistry::unowned_from_cwd());
+            backend.handed_on.permission_rules = vec![(std::path::PathBuf::from("."), rules)];
+            let step = json!({ "description": "look", "prompt": "look at a.rs", "subagent_type": "Explore" });
+            let refused = backend.spawn(serde_json::from_value(step).expect("a step"));
+            let Err(ToolError::PermissionDenied { tool, reason }) = refused else {
+                panic!("{word}: {refused:?}");
+            };
+            assert_eq!(tool, "Agent");
+            assert!(reason.contains("Agent(Explore)"), "{word}: {reason}");
+            assert!(backend.attempts.is_empty(), "{word}");
         }
     }
 

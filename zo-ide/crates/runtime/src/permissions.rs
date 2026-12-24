@@ -1438,7 +1438,7 @@ fn permission_audit_reason(reason: String, mode_audit: ModeAudit) -> String {
         audit.push_str(" To allow explicitly, remove or change the matching permission deny rule.");
     } else if reason.contains("ask rule") {
         // Said only where nobody can be asked: a prompter shows the question itself.
-        audit.push_str(" The rule asks for a person, and nobody can be asked here. A helper leaves the call to the main conversation and says so.");
+        audit.push_str(" The rule asks for a person, and nobody can be asked here. A helper leaves the call to the main conversation and says so, which makes it by itself, not from inside another tool.");
     } else if let Some(base) = phase_clamp_base {
         // The restriction is the PLAN/VERIFY phase, which runs read-only
         // whatever the session's mode: steer the model back to finishing the
