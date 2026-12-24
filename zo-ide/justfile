@@ -4,13 +4,7 @@
 # the host window that adjusts its own palette.
 unexport TERM_PROGRAM
 
-default: check
-
-check:
-    cargo check --workspace
-
-fmt:
-    cargo fmt --all --check
+default: verify
 
 fmt-check:
     cargo fmt -p zo-ide --check
@@ -41,11 +35,6 @@ test:
 [env("ZO_DISABLE_KEYCHAIN", "1")]
 e2e:
     cargo test -p zo-ide --test e2e_hermetic --test portable_workflow_acceptance --no-fail-fast -- --test-threads=1
-
-# 병렬 플레이크 자 — 런타임 스위트를 두 번 연속 돌린다. 한 번 초록은 운일 수
-# 있고, 두 번 연속 초록이 아니면 env 경주가 남아 있다는 뜻이다(r45).
-test-twice:
-    cargo test -p runtime --lib && cargo test -p runtime --lib
 
 # Offline harness loop: check the wire, timers, rendered rows, model profiles
 # and recovery across real CLI restarts. Session replay stays opt-in; compare
@@ -122,8 +111,6 @@ stray-zo:
     cargo test --workspace --test stray_dot_zo
 
 verify: fmt-check doc clippy test stray-zo win-check-if-available
-
-gate: fmt clippy test
 
 # Windows 교차 검증 — `cfg(not(unix))` 코드는 여기서만 컴파일된다.
 #
