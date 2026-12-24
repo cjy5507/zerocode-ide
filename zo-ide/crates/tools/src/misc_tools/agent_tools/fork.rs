@@ -19,6 +19,7 @@ use std::path::Path;
 
 use core_types::session::{ContentBlock, ConversationMessage, Session};
 
+use super::super::advisor::active_batch_start;
 use super::subagent_profile::{fork_brief, FORK_SIBLING_RESULT};
 
 /// The `subagent_type` word. Not a harness of its own: a fork runs the
@@ -72,7 +73,11 @@ pub(super) fn write_fork_transcript(
     })?;
     let mut forked = parent_session.fork(Some(agent_id.to_string()));
     let mut brief_in_transcript = false;
-    for (id, name) in pending_tool_uses(&forked.messages) {
+    // An older call without a result was interrupted. The fork's own requests
+    // seal it where it stands, as the parent's do; an answer at the end would
+    // hide it from that seal.
+    let active = active_batch_start(&forked.messages);
+    for (id, name) in pending_tool_uses(&forked.messages[active..]) {
         let own = own_call.is_some_and(|call| call == id);
         brief_in_transcript |= own;
         let text = if own {
@@ -103,10 +108,9 @@ pub(super) fn fork_prompt(prompt: &str, forked: ForkedTranscript) -> String {
     }
 }
 
-/// The `tool_use` blocks no `tool_result` answers, in order: the parent's
-/// batch still running when the fork was taken, the fork's own `Agent` call
-/// among them. A transcript with every call answered yields nothing.
-/// `Advisor` answers them the same way before it sends the conversation on.
+/// The `tool_use` blocks in `messages` that no `tool_result` there answers, in
+/// order. Given the batch still running, as a fork and `Advisor` give it, these
+/// are the calls that wait for a result, the one that asks among them.
 pub(crate) fn pending_tool_uses(messages: &[ConversationMessage]) -> Vec<(String, String)> {
     let answered: BTreeSet<&str> = messages
         .iter()
@@ -223,6 +227,54 @@ mod tests {
             Session::load_from_path(&parent_path).expect("parent reloads").messages,
             parent.messages
         );
+    }
+
+    /// A call the person interrupted long before the fork is no pending call: it
+    /// gets no late answer in the copy, so the fork's requests seal it in place.
+    #[test]
+    fn a_call_interrupted_before_the_fork_is_sealed_where_it_stands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent_path = dir.path().join("parent.jsonl");
+        let call = |id: &str, name: &str| {
+            ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+                id: id.to_string(),
+                name: name.to_string(),
+                input: "{}".to_string(),
+            }])
+        };
+        let mut parent = Session::new().with_persistence_path(parent_path.clone());
+        for message in [
+            ConversationMessage::user_text("run the tests"),
+            call("toolu_old", "bash"),
+            ConversationMessage::user_text("never mind, fork instead"),
+            call("toolu_fork", "Agent"),
+        ] {
+            parent.push_message(message).expect("parent message");
+        }
+        let child_path = dir.path().join("agent-4.session.jsonl");
+        write_fork_transcript(&parent_path, &child_path, "agent-4", Some("toolu_fork"))
+            .expect("fork the transcript");
+
+        let child = Session::load_from_path(&child_path).expect("the fork copy loads");
+        let sent = child.tool_consistent_messages();
+        let answer_after = |id: &str| {
+            let call = sent
+                .iter()
+                .position(|message| {
+                    message.blocks.iter().any(
+                        |block| matches!(block, ContentBlock::ToolUse { id: used, .. } if used == id),
+                    )
+                })
+                .expect("the call is in the copy");
+            match sent.get(call + 1).map(|message| message.blocks.as_slice()) {
+                Some([ContentBlock::ToolResult { tool_use_id, output, .. }]) if tool_use_id == id => {
+                    output.clone()
+                }
+                other => panic!("{id} has no result directly after it: {other:?}"),
+            }
+        };
+        assert_ne!(answer_after("toolu_old"), FORK_SIBLING_RESULT);
+        assert!(answer_after("toolu_fork").starts_with("[fork] You are a fork"));
     }
 
     /// Without the fork's own call id the brief cannot ride a tool result,

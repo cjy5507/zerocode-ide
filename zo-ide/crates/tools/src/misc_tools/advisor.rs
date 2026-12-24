@@ -467,7 +467,7 @@ fn current_turn_start(messages: &[ConversationMessage]) -> usize {
 /// interrupted history whose orphan `tool_use` blocks are sealed in place.
 /// Contiguous trailing `Assistant` messages with no intervening message stay
 /// together as the active batch.
-fn active_batch_start(messages: &[ConversationMessage]) -> usize {
+pub(super) fn active_batch_start(messages: &[ConversationMessage]) -> usize {
     let turn_start = current_turn_start(messages);
     let Some(rel_last_assistant) = messages[turn_start..]
         .iter()
