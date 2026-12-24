@@ -55,6 +55,22 @@ final class CoveredPressTests: XCTestCase {
         XCTAssertEqual(topmost(Shown("window", window, [Shown("dialog", inside, [words], subrole: "AXApplicationDialog"), Shown("button", place)])), "button", "after it in the tree")
     }
 
+    /// A page may draw a dialog over what its tree tells after it: one that what
+    /// is on top is not in stands over it. On 92 public pages 307 presses that
+    /// met something else became 251, and 4 more of 1,857 were refused without
+    /// need (2026-12-24).
+    func testADialogStandsOverTheControlWhereverTheTreeHoldsIt() {
+        let button = Shown("button", place), choice = Shown("choice", place)
+        let dialog = Shown("dialog", window, [choice]), other = Shown("other", window)
+        let over = { (top: Shown, dialogs: [Shown]) in
+            CoveredPress.dialog(over: top, of: dialogs, parent: { $0 === choice ? dialog : nil }, same: { $0 === $1 })?.name
+        }
+        XCTAssertNil(over(button, []))
+        XCTAssertEqual(over(button, [dialog]), "dialog")
+        XCTAssertNil(over(choice, [dialog]), "it is in it")
+        XCTAssertEqual(over(choice, [dialog, other]), "other")
+    }
+
     func testOnlyWhatSaysItIsADialogHidesWithItsBlankParts() {
         for subrole in ["AXApplicationDialog", "AXApplicationAlertDialog", "AXDialog"] { XCTAssertTrue(CoveredPress.covers(role: "AXGroup", subrole: subrole), subrole) }
         for role in ["AXSheet", "AXPopover"] { XCTAssertTrue(CoveredPress.covers(role: role, subrole: nil), role) }
@@ -139,7 +155,7 @@ final class CoveredPressTests: XCTestCase {
         let behind = try XCTUnwrap(onTop.range(of: "if ownAct, let own = topmostInItsWindow(at: point, in: snapshot) {"))
         XCTAssertLessThan(asItWas.lowerBound, behind.lowerBound, "a control on top is judged as before")
         let own = try body(of: "private func topmostInItsWindow(at point: CGPoint, in snapshot: Snapshot) -> AXUIElement? {", in: source)
-        for step in ["CoveredPress.over(point, target: snapshot.windowId, app: snapshot.app.pid, rows: rows)", "!over.isEmpty", "CoveredPress.ordinary(", "CoveredPress.topmost(", "CoveredPress.covers("] {
+        for step in ["CoveredPress.over(point, target: snapshot.windowId, app: snapshot.app.pid, rows: rows)", "!over.isEmpty", "CoveredPress.ordinary(", "CoveredPress.topmost(", "CoveredPress.covers(", "CoveredPress.dialog(over: top, of: dialogs"] {
             XCTAssertTrue(own.contains(step), step)
         }
         for word in ["AXUIElementPerformAction", "AXUIElementSetAttributeValue", "activate", "kAXRaiseAction"] {

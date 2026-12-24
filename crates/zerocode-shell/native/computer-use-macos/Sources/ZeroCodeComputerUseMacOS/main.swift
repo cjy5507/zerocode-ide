@@ -3061,12 +3061,18 @@ final class Provider {
         }
         guard Set(over).isSubset(of: ordinary) else { return nil }
         let deadline = MenuShortcut.Deadline(now: { ProcessInfo.processInfo.systemUptime })
-        return CoveredPress.topmost(
+        let covers = { (element: AXUIElement) in
+            CoveredPress.covers(role: stringAttribute(element, kAXRoleAttribute as String), subrole: stringAttribute(element, kAXSubroleAttribute as String))
+        }
+        guard let top = CoveredPress.topmost(
             in: snapshot.axWindow,
             holds: { stands($0, at: point, deadline: deadline) },
             children: { childrenAnswered($0, deadline: deadline) },
-            covers: { CoveredPress.covers(role: stringAttribute($0, kAXRoleAttribute as String), subrole: stringAttribute($0, kAXSubroleAttribute as String)) }
-        )
+            covers: covers
+        ) else { return nil }
+        let there = CGPoint(x: point.x - snapshot.windowBounds.minX, y: point.y - snapshot.windowBounds.minY)
+        let dialogs = snapshot.elements.values.filter { $0.localFrame?.contains(there) == true && covers($0.element) }.map(\.element)
+        return CoveredPress.dialog(over: top, of: dialogs, parent: { copyElement($0, kAXParentAttribute as String) }, same: { CFEqual($0, $1) }) ?? top
     }
 
     /// The window of the app's own that stands over a control, when what is on

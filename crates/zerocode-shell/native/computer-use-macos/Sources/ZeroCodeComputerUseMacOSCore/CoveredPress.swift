@@ -39,6 +39,15 @@ public enum CoveredPress {
             || ["AXApplicationDialog", "AXApplicationAlertDialog", "AXDialog"].contains(subrole ?? "")
     }
 
+    /// The one of a window's `dialogs` at a point that what is on top there is
+    /// not in: a page may draw a dialog over what its tree tells after it, and
+    /// the tree does not say so.
+    public static func dialog<Node>(
+        over top: Node, of dialogs: [Node], parent: (Node) -> Node?, same: (Node, Node) -> Bool
+    ) -> Node? {
+        dialogs.first { !MarkPin.reaches(top, $0, within: deepest, parent: parent, same: same) }
+    }
+
     /// What stands at a point inside one window, down its own tree: of an
     /// element's children that hold the point, the last with something deeper
     /// there, else the last. It is how Chromium answers for a point its page
