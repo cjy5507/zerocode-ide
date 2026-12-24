@@ -160,8 +160,8 @@ pub(crate) fn supported_config_setting(setting: &str) -> Option<ConfigSettingSpe
             options: Some(&["auto", "light", "dark"]),
         },
         // Free-form (no `options`): custom styles live in
-        // `.zo/output-styles/*.md`, so the valid set is open-ended —
-        // `/output-style` validates against the resolvable styles instead.
+        // `.zo/output-styles/*.md`, so the valid set is open-ended. A name no
+        // style has leaves the stock prompt.
         // Scope Settings (= `.zo/settings.local.json`): Claude Code parity,
         // the style choice is per-project.
         "outputStyle" => ConfigSettingSpec {

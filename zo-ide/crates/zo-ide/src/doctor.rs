@@ -1,7 +1,7 @@
 //! `zo --doctor` — a small, secret-safe environment diagnosis.
 //!
 //! Doctor is deliberately a read-only command. It reports credential presence
-//! and expiry metadata, model alias resolution, MCP configuration loading, and
+//! and expiry metadata, model alias resolution, settings and MCP loading, and
 //! the hook reporter environment without opening a session, refreshing OAuth,
 //! spawning an MCP process, or printing a token.
 
@@ -86,7 +86,7 @@ pub fn diagnose(cwd: &Path) -> DoctorReport {
             inspect_codex_auth(),
             model_finding,
             config_finding.unwrap_or_else(|| Finding {
-                label: "MCP config".to_string(),
+                label: "Settings".to_string(),
                 status: Status::Pass,
                 value: "no settings files found".to_string(),
             }),
@@ -266,7 +266,7 @@ fn inspect_config(cwd: &Path) -> (Option<runtime::RuntimeConfig>, Option<Finding
             (
                 Some(config),
                 Some(Finding {
-                    label: "MCP config".to_string(),
+                    label: "Settings".to_string(),
                     status: Status::Pass,
                     value: format!("{loaded_count}/{discovered} settings file(s) parsed"),
                 }),
@@ -275,7 +275,7 @@ fn inspect_config(cwd: &Path) -> (Option<runtime::RuntimeConfig>, Option<Finding
         Err(_) => (
             None,
             Some(Finding {
-                label: "MCP config".to_string(),
+                label: "Settings".to_string(),
                 status: Status::Fail,
                 value: "settings file could not be parsed".to_string(),
             }),
@@ -551,7 +551,7 @@ fn short_duration(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        credential_finding, expiry_finding, inspect_second_brain, short_duration, Status,
+        credential_finding, expiry_finding, inspect_config, inspect_second_brain, short_duration, Status,
     };
 
     /// Redirect every home the config loader consults at once. `ZO_CONFIG_HOME`
@@ -599,6 +599,16 @@ mod tests {
         runtime::ConfigLoader::default_for(root.join("workspace"))
             .load()
             .expect("settings should load")
+    }
+
+    #[test]
+    fn a_broken_settings_file_is_reported_as_the_settings() {
+        with_temp_home("broken-settings", |root| {
+            std::fs::write(root.join("zo-global/settings.json"), "{unfinished").expect("settings");
+            let (_, finding) = inspect_config(&root.join("workspace"));
+            let finding = finding.expect("a settings row");
+            assert_eq!((finding.label.as_str(), finding.status), ("Settings", Status::Fail));
+        });
     }
 
     #[test]

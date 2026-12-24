@@ -99,7 +99,8 @@ pub(crate) fn workspace_scope_guard(command: &str) -> Option<BashCommandOutput> 
 fn blocked_output(violation: &WorkspaceScopeViolation) -> BashCommandOutput {
     let stderr = format!(
         "workspace-scope guard blocked `{}` in the shared working tree: {}. {}. \
-         (guard is opt-in via {WORKSPACE_GUARD_ENV}; unset it or set {WORKSPACE_GUARD_ENV}=0 to disable.)",
+         (opt-in guard: {WORKSPACE_GUARD_ENV}=1 or the setting workspaceGuard.enabled turns it on; \
+         {WORKSPACE_GUARD_ENV}=0 turns it off over either.)",
         violation.kind, violation.risk, violation.suggestion
     );
     BashCommandOutput {
@@ -240,6 +241,7 @@ mod tests {
         assert!(output.stdout.is_empty());
         assert!(output.stderr.contains("git add <path>"));
         assert!(output.stderr.contains("ZO_WORKSPACE_GUARD"));
+        assert!(output.stderr.contains("workspaceGuard.enabled"));
         assert_eq!(
             output.return_code_interpretation.as_deref(),
             Some("preflight_blocked:workspace_scope"),

@@ -138,7 +138,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Report, String> {
         // deliberately makes no connection or login claim.
         ConfigLoader::default_for(&cwd).load().map_err(|error| error.to_string())?;
         let report = crate::doctor::diagnose(&cwd);
-        let findings: Vec<_> = report.findings.into_iter().filter(|row| row.label.contains("MCP")).collect();
+        let findings: Vec<_> = report.findings.into_iter().filter(|row| matches!(row.label.as_str(), "Settings" | "MCP")).collect();
         if let Some(failed) = findings.iter().find(|row| row.status == crate::doctor::Status::Fail) { return Err(failed.value.clone()); }
         let text = if request.json {
             serde_json::json!({"scope":"configuration", "connection_tested":false,"findings":findings.iter().map(|row|serde_json::json!({"label":row.label,"status":format!("{:?}",row.status),"detail":row.value})).collect::<Vec<_>>()}).to_string()

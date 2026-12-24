@@ -2006,8 +2006,8 @@ pub fn load_system_prompt(
     )
 }
 
-/// [`load_system_prompt`] plus the configured `outputStyle` (settings key or
-/// `/output-style`), resolved via [`output_style::resolve`].
+/// [`load_system_prompt`] plus the configured `outputStyle` setting, resolved
+/// via [`output_style::resolve`].
 pub fn load_system_prompt_for_main(
     cwd: impl Into<PathBuf>,
     current_date: impl Into<String>,
