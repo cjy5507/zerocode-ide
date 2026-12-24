@@ -6479,9 +6479,10 @@ function dropTab(id, { closed = false, nativeClosed = false } = {}) {
     // neighbour (next first, then previous).
     const group = folded ? focusedPane : leaf;
     // A tab on its way out (`closeTabRun`) is not brought forward: shown, a sleeping one would wake its agent only to end it.
-    const siblings = paneTabs(group);
-    const staying = siblings.filter((tab) => !closeChecks.has(tab.id));
-    setActiveTab(pickNextActiveTab(staying.length > 0 ? staying : siblings.filter((tab) => !tab.asleep), group, id));
+    const held = paneTabs(group);
+    const staying = held.filter((tab) => !closeChecks.has(tab.id));
+    const siblings = staying.length > 0 ? staying : held.filter((tab) => !tab.asleep);
+    setActiveTab(pickNextActiveTab(siblings, group, id));
   } else if (folded) {
     renderTabs();
     updateStage();

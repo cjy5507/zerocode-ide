@@ -6268,9 +6268,9 @@ mod browser_dispatch_outcome_tests {
         let operation = workspaces
             .begin_at(label, Some("term-1"), verb, revision)
             .unwrap();
+        // A look holds none: only a change is its actor's to settle.
         let actor = workspaces
             .begin_actor_target(Some("term-1"), verb, Some(label))
-            .unwrap()
             .unwrap();
         let mut dispatched = Dispatch::Uncertain;
         let answer = answer(&mut dispatched);
@@ -6280,7 +6280,9 @@ mod browser_dispatch_outcome_tests {
         if let Some(operation) = operation {
             operation.settle(dispatched);
         }
-        actor.settle(dispatched);
+        if let Some(actor) = actor {
+            actor.settle(dispatched);
+        }
         (answer, dispatched)
     }
 

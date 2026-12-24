@@ -1210,7 +1210,8 @@ const ACTIONS = [
       // outcome is reached by asking the pane first. With one pane left there
       // is nothing to close but the tab, and the chord means what it always
       // meant.
-      if (closeTabPicks() || closeActivePane()) return;
+      if (closeTabPicks()) return;
+      if (closeActivePane()) return;
       const active = currentTab();
       if (active) closeTab(active.id);
     },

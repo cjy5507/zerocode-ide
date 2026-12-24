@@ -1157,20 +1157,23 @@ async function closeTabRun(list) {
   const started = handNow();
   const road = closeRoadNow();
   const holds = new Map();
-  const going = list.filter((tab) => {
+  const going = [];
+  for (const tab of list) {
     // Every bulk close walks around the pins — Orca's own filters
     // (`closeOtherTabs`/`closeTabsToRight`, I18nProvider:58085): "close the
     // others" means the ones nobody nailed down.
-    if (tab.pinned || closeChecks.has(tab.id)) return false;
-    if (tab.kind !== "term") return true;
-    const held = tabHoldings(tab);
-    if (road.synthetic && holdsSeat(held)) {
-      refuseSyntheticClose(tab, road, held);
-      return false;
+    if (tab.pinned) continue;
+    if (closeChecks.has(tab.id)) continue;
+    if (tab.kind === "term") {
+      const held = tabHoldings(tab);
+      if (road.synthetic && holdsSeat(held)) {
+        refuseSyntheticClose(tab, road, held);
+        continue;
+      }
+      holds.set(tab, held);
     }
-    holds.set(tab, held);
-    return true;
-  });
+    going.push(tab);
+  }
   if (going.length === 1 && holds.size === 1) {
     closeTab(going[0].id, started);
     return;

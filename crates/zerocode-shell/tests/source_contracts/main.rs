@@ -8694,7 +8694,8 @@ mod tests {
             "the strip does not answer the middle button:\n{painting}"
         );
         assert!(
-            painting.contains("closeTab(id)"),
+            painting.contains("closeTabOrPicks(id)")
+                && block_after(window, "function closeTabOrPicks(id) {").contains("closeTab(id)"),
             "middle-click takes a shortcut around the close path, which is \
              where unsaved work is asked about and a shell is ended:\n{painting}"
         );
@@ -30295,7 +30296,7 @@ mod tests {
         let strip = block_after(window, "function buildTabNode(tab, group) {");
         assert!(
             strip.contains("tab.pinned\n      ? '<span class=\"tab-pin\"")
-                && strip.contains("if (owner()?.pinned) return;\n    closeTab(id);"),
+                && strip.contains("if (owner()?.pinned) return;\n    closeTabOrPicks(id);"),
             "a pinned tab still offers its casual closes on the strip"
         );
 
