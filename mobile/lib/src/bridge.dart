@@ -91,9 +91,6 @@ class PhoneBridge {
   /// worst), with room for the envelope around it.
   static const maxMessage = maxRequestBody + maxPhotoBase64 + maxAssistantTextWire + 1024;
 
-  /// The largest body excluding an optional photo, in UTF-8 bytes.
-  static const maxBody = maxRequestBody;
-
   static const _maxId = 9007199254740991;
 
   final Send _send;
@@ -134,8 +131,8 @@ class PhoneBridge {
   /// Only a standalone page can return to the start screen.
   void Function()? onHome;
 
-  /// Hears whether the person went to the assistant or to the PC's work.
-  void Function(bool atAssistant)? onPlace;
+  /// Hears the tab the person went to: `assistant`, `list` or `settings`.
+  void Function(String tab)? onPlace;
   bool _panelOpen = false;
 
   bool get isClosed => _closed;
@@ -186,9 +183,9 @@ class PhoneBridge {
     }
     if (known && method == 'DEVICE' && path == 'place' && onPlace != null) {
       final tab = body is Map && body.length == 1 ? body['tab'] : null;
-      final heard = tab == 'assistant' || tab == 'list';
+      final heard = const {'assistant', 'list', 'settings'}.contains(tab);
       _answer(id, heard ? 204 : 0, null);
-      if (heard) onPlace!(tab == 'assistant');
+      if (heard) onPlace!(tab as String);
       return;
     }
     // These panels are local. Only the native app can retrieve saved code.

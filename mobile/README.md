@@ -16,7 +16,8 @@ When entering text, selecting a message or using a sheet, use its controls
 instead. Switching tabs keeps the draft and reading position and stops
 live voice capture. Swipe back before letting go to stay where you are.
 Tap outside an unedited sheet to close it. Reduce Motion keeps the gestures
-and skips the sliding animation.
+and skips the sliding animation. Beside a PC, **Work** and **Settings** show
+which PC is connected at the top; a conversation gets that room.
 
 ## Pair and review work
 
@@ -191,6 +192,7 @@ same guest can refer to the last exchange.
   permissions will not help. The publisher must configure the signed build.
   With the app's Google login, phone reads appear in a temporary panel. Dismiss
   it or send the next message to clear it. Gemini receives the action status.
+  The web pages and places it looks up are public and do reach Gemini.
   Your messages, explicit attachments and choices still go to Gemini. Saved
   notes and reopened history stay local. For calls, pick a contact and check
   the number on the confirmation card. Automatic photo sharing, custom MCP
@@ -332,6 +334,9 @@ the same chat. The review itself needs no separate background model call.
 ### Voice and phone actions
 
 The microphone dictates editable words. Review them and press **Send**.
+The answer comes in writing, and the phone reads its first paragraph aloud.
+Tap **Read aloud** under an answer to hear all of it.
+
 The waveform starts **Live voice**, which sends a completed utterance,
 reads the reply in pieces and listens again. Stop, typing, an approval
 request or leaving the conversation interrupts the loop. Interim captions
@@ -377,6 +382,28 @@ files or deletes anything. The figures are displayed locally, not included
 in model requests, read-aloud text or saved conversations. The model gets
 only the result of the action, not the measurements.
 
+### Web search
+
+With **Phone access** on, the assistant can search the web and read public
+pages, with any sign-in and no API key. The phone sends the search terms to
+[Exa](https://exa.ai/privacy-policy), or to
+[Parallel](https://parallel.ai/privacy-policy) when Exa is busy or out of
+reach. Both may use the terms to improve their services. The assistant is
+told to leave names, contacts and plans out of a search. The phone reads the
+pages itself. Exa reads a page that a search found and the phone cannot, such
+as a PDF or one that a script writes: it gets the address of that page. If
+neither service answers, the assistant says that the search did not work. It
+doesn't report that as "no results".
+
+### Places on a map
+
+On an iPhone with iOS 18 or later and **Phone access** on, the assistant can
+look for places with Apple Maps. The places an answer names stand on a map
+under it. Tap a pin or a row for Apple's own card, with directions and what
+Apple knows of the place. Tap the phone button to call. The phone asks before
+it calls. Apple Maps gives the assistant no opening hours, prices or reviews,
+so it looks for those on the web. An answer from a team has no map.
+
 ### Open an answer link or a stock chart
 
 Tap an HTTPS link in an answer and check the destination before opening it.
@@ -399,6 +426,7 @@ and Android without a PC.
 
 Scroll to the result, choose **Review visible text** and remove any private
 details. **Add to draft** appends the text so you can edit it before sending.
+The button at the top leads from a link you followed back to the first page.
 Closing the search discards the preview.
 
 When the assistant asks to search, check the site and query on its card.
@@ -420,9 +448,13 @@ the highlighted control before approving a button press, selection or
 other input. Touch the page to take over. Keep sign-in, private forms
 and payments under your own control.
 
-This works inside the selected site without a PC. A result in chat quotes
-new text seen on the page after a tap. If the outcome is unclear, check
-the site before trying again to avoid submitting a request twice.
+This works without a PC. A site may send a phone on to other addresses, and
+a link to another site shows that site's name before you approve it. The
+title always names the site you are on. The AI reads nothing on another
+site until you tap **Start** there. A result in chat quotes new text seen on
+the page after a tap, and every ending leaves a link to the page you opened.
+If the outcome is unclear, check the site before trying again to avoid
+submitting a request twice.
 
 ### Optional screen control through a PC
 
@@ -439,6 +471,12 @@ code** and **Save & Run**. Close the preview to return to the list. The
 phone opens the saved revision in a separate view. The preview has no
 assistant bridge, and its sandbox allows local scripts while blocking
 external resources. Saving code from chat never starts it automatically.
+
+**Delete** in this sheet asks once more. The phone keeps up to 24 mini-apps,
+40 skills, 24 routines and 16 MCP servers. When a list is full, delete one
+first: the app never drops a kept one by itself. Routines have no list here:
+the assistant shows and deletes them when asked, and a one-time routine
+leaves by itself after it has rung.
 
 ### Bring content from another app
 
@@ -668,9 +706,9 @@ reaches the same PC, the same certificate and the same pairing:
 
 The app tries `direct`, then `tailnet`, then `relay`. A direct or tailnet
 route that was offline goes last for 30 seconds, so the next request does
-not wait on it again. A stop tries the route of the last answer first and
-then the others in that order, so it does not wait on a route that may
-still be offline. Every route ends in TLS at the PC with the pinned
+not wait on it again. A write tries the route of the last answer first and
+then the others in that order, so nobody who pressed waits on a route that
+may still be offline. Every route ends in TLS at the PC with the pinned
 certificate, the name `phone.zeroide.invalid`, and the same Host and Origin.
 A route that shows another certificate stops the request, and the app tries
 no other route. Only a route that took no byte gives way to the next one. A
@@ -881,9 +919,20 @@ simulator needs a signed application identity for Keychain access.
   WebView denies camera, microphone and location requests. Navigation away
   from the page is blocked. An unexpected page load stops the session's
   bridge. Confirmed answer links open outside this WebView.
-- A catalog search opens a separate WebView with no app bridge. Navigation
-  stays on the selected HTTPS origin. Reading an excerpt requires a tap,
-  excludes input fields, and opens an editable native preview.
+- A catalog search or a page task opens a separate WebView with no app
+  bridge. It opens public HTTPS addresses only, and its title names the site
+  that is showing. A page cannot start another app. An iPhone still hands a
+  pressed link to another site to that site's app, when one is installed and
+  claims the address. Reading an excerpt requires a tap, excludes input fields,
+  and opens an editable native preview.
+- A web search sends its terms to Exa or Parallel over HTTPS, without a key
+  or an account. No other part of the conversation goes with them. Exa also
+  gets the address of a page that a search found and the phone cannot read. It
+  never gets an address from the conversation.
+- A place search sends its words, and the spot to look around, to Apple Maps.
+- A saved conversation keeps the links under its answers. Of a place on a map
+  it keeps only Apple's identifier. The phone asks Apple Maps for the rest
+  each time it draws the map after a restart.
 - WebView debugging is on in debug builds only.
 - A record the app cannot parse is erased. A store that fails to answer
   keeps the record, and the start screen offers "Try again" and "Forget this

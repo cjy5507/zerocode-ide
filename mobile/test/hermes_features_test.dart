@@ -10,6 +10,7 @@ import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/mcp_client.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
+import 'package:zeroide_mobile/src/store.dart' show ListFullError;
 
 import 'assistant_tools_test.dart' show FakePhone, lastToolResult, phoneService;
 import 'direct_assistant_test.dart' show FakeDevice, FakeProvider, chatCall, chatText, post, secret, settled;
@@ -67,6 +68,9 @@ void main() {
     });
 
     test('extracts HTML title and readable text, strips script/style/nav/footer, and truncates at 12000 chars', () async {
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const korean = [0xB0, 0xA1]; // 가 in EUC-KR, and no UTF-8.
+      var moves = 0;
       handler = (request) async {
         if (request.uri.path == '/article') {
           request.response.statusCode = 200;
@@ -86,6 +90,17 @@ void main() {
                 <h1>Main Heading</h1>
                 <p>Hello &quot;world&quot; &#39;test&#39;&nbsp;&lt;ok&gt;!</p>
                 <ul><li>First item</li><li>Second item</li></ul>
+                <table>
+                  <tr><th>Model</th>
+                      <th>Screen</th><th>Battery</th></tr>
+                  <tr>
+                    <td>One</td>
+                    <td></td>
+                    <td>
+                      146,000
+                    </td>
+                  </tr>
+                </table>
                 <footer>Copyright 2026</footer>
               </body>
             </html>
@@ -100,9 +115,33 @@ void main() {
           await request.response.close();
           return;
         }
-        if (request.uri.path == '/redirect') {
+        if (request.uri.path == '/built') {
+          request.response.headers.contentType = ContentType.html;
+          request.response.write('<body><script>${'x' * 1200 * 1024}</script><p>Open until 9 pm</p></body>');
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path.startsWith('/drawn')) {
+          final title = '<title>A shop &amp; more</title>';
+          request.response.headers.contentType = ContentType.html;
+          request.response.write('${request.uri.path == '/drawn' ? '<head>$title</head>' : title}<body><script>draw()</script></body>');
+          await request.response.close();
+          return;
+        }
+        if ({'/redirect': '/article', '/away': 'http://localhost:${request.requestedUri.port}/article', '/loop': '/loop', '/lost': ''}
+            [request.uri.path] case final to?) {
+          moves++;
           request.response.statusCode = 302;
-          request.response.headers.set('location', localUri('/article').toString());
+          if (to.isNotEmpty) request.response.headers.set('location', to);
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path.startsWith('/old')) {
+          request.response.headers.set('content-type', request.uri.path == '/old' ? 'text/html; charset=EUC-KR' : 'text/html');
+          request.response
+            ..write('<html><head><title>x</title><meta http-equiv="Content-Type" content="text/html; charset=euc-kr">')
+            ..write('<meta name="description" content="a > b"></head><body><p>')
+            ..add(korean);
           await request.response.close();
           return;
         }
@@ -110,7 +149,16 @@ void main() {
         await request.response.close();
       };
 
-      final http = SafeHttp(allowFetch: (uri) => uri.host == '127.0.0.1');
+      const phone = MethodChannel('test/decode');
+      final asked = <Object?>[];
+      messenger.setMockMethodCallHandler(phone, (call) async {
+        final args = call.arguments as Map;
+        asked.add(args['charset']);
+        final bytes = args['bytes'] as Uint8List;
+        expect(bytes.sublist(bytes.length - korean.length), korean);
+        return '<head><meta name="description" content="a > b"></head><p>케이블카\u00a0\u00a0\u00a0요금</p>';
+      });
+      final http = SafeHttp(allowFetch: (uri) => uri.host == '127.0.0.1', native: const AssistantNative(phone));
 
       final raw = await http.fetchPage(localUri('/article'));
       expect(raw, isNotNull);
@@ -121,7 +169,9 @@ void main() {
       final text = parsed['text'] as String;
       expect(text, contains('Main Heading'));
       expect(text, contains('Hello "world" \'test\' <ok>!'));
-      expect(text, contains('First item'));
+      expect(text, contains('First item\n\nSecond item'));
+      expect(text, contains('| Model | Screen | Battery\n'));
+      expect(text, contains('| One | | 146,000'), reason: 'a price keeps its column, empty ones too');
       expect(text, isNot(contains('secret-script')));
       expect(text, isNot(contains('color: red')));
       expect(text, isNot(contains('NavLink')));
@@ -132,13 +182,30 @@ void main() {
       final longParsed = jsonDecode(longRaw!) as Map<String, dynamic>;
       expect(longParsed['truncated'], isTrue);
       expect((longParsed['text'] as String).length, SafeHttp.maxFetchChars);
+      final built = jsonDecode((await http.fetchPage(localUri('/built')))!) as Map<String, dynamic>;
+      expect(built['text'], 'Open until 9 pm', reason: 'what a site builder makes is mostly scripts');
+      for (final path in ['/drawn', '/drawn-no-head']) {
+        expect(await http.fetchPage(localUri(path)), isNull, reason: 'its title alone is not the page');
+      }
 
-      expect(await http.fetchPage(localUri('/redirect')), isNull);
+      expect(await http.fetchPage(localUri('/redirect')), raw, reason: 'read, and named, where it is now');
+      expect(await http.fetchPage(localUri('/away')), isNull, reason: 'the guard looks at the new address too');
+      moves = 0;
+      expect(await http.fetchPage(localUri('/loop')), isNull);
+      expect(moves, 4);
+      expect(await http.fetchPage(localUri('/lost')), isNull);
+      expect(moves, 5, reason: 'it names no new address, so nothing is asked again');
+
+      for (final path in ['/old', '/old-meta']) {
+        final old = jsonDecode((await http.fetchPage(localUri(path)))!) as Map<String, dynamic>;
+        expect(old['text'], '케이블카 요금', reason: path);
+      }
+      expect(asked, ['windows-949', 'windows-949'], reason: 'UTF-8 never asks the phone');
     });
   });
 
-  group('AssistantMemoryStore patch/frozenSummary and AssistantThreadStore.search', () {
-    test('patch updates note in place and frozenSummary formats newest-first within maxChars', () async {
+  group('AssistantMemoryStore patch/summary and AssistantThreadStore.search', () {
+    test('patch updates note in place and the summary goes newest-first, whole notes only', () async {
       var tick = 1000;
       final vault = FakeVault();
       final store = AssistantMemoryStore(vault, clock: () => DateTime.fromMillisecondsSinceEpoch(tick += 100));
@@ -150,18 +217,17 @@ void main() {
       expect(patched, isNotNull);
       expect(patched!.id, first.id);
       expect(patched.text, 'Prefers black coffee');
-      expect(patched.savedAtMs, greaterThan(first.at));
+      expect(patched.at, greaterThan(first.at));
 
       expect(await store.patch('missing-id', 'Ignored'), isNull);
 
-      final summary = await store.frozenSummary();
+      final summary = store.summary();
       expect(summary, contains(first.id));
       expect(summary, contains('Prefers black coffee'));
       expect(summary, contains(second.id));
       expect(summary.indexOf(first.id), lessThan(summary.indexOf(second.id)));
 
-      final capped = await store.frozenSummary(maxChars: 35);
-      expect(capped.length, lessThanOrEqualTo(35));
+      expect(store.summary(maxChars: summary.length - 1), summary.split('\n').first);
     });
 
     test('AssistantThreadStore.search matches tokens case-insensitively and caps excerpts at 240 chars', () async {
@@ -197,7 +263,7 @@ void main() {
   });
 
   group('AssistantSkillStore and AssistantRoutineStore', () {
-    test('skill CRUD, slug validation, and frozenIndex', () async {
+    test('skill CRUD, slug validation, and its index', () async {
       final vault = FakeVault();
       final store = AssistantSkillStore(vault, clock: () => DateTime(2026, 12, 18, 8));
       expect(AssistantSkill.normalizeSlug('Morning-Brief_1'), 'morning-brief_1');
@@ -225,11 +291,11 @@ void main() {
       final loaded = await store.load();
       expect(loaded, hasLength(1));
       expect((await store.get('morning-brief'))!.name, 'Morning Brief v2');
-      expect(await store.frozenIndex(), '- /morning-brief: Morning summary trigger');
+      expect(AssistantSkillStore.indexFor(await store.load()), '- /morning-brief: Morning summary trigger');
 
       expect(await store.delete('morning-brief'), isTrue);
       expect(await store.load(), isEmpty);
-      expect(await store.frozenIndex(), '');
+      expect(AssistantSkillStore.indexFor(await store.load()), '');
     });
 
     test('routine CRUD and validation', () async {
@@ -251,6 +317,22 @@ void main() {
       expect(await store.load(), hasLength(1));
       expect(await store.delete('r1'), isTrue);
       expect(await store.load(), isEmpty);
+    });
+
+    test('a one-time routine that has rung makes room for the next', () async {
+      var now = DateTime(2026, 12, 18, 8);
+      final store = AssistantRoutineStore(FakeVault(), clock: () => now);
+      Future<void> set(String id, String schedule) => store.save(
+        AssistantRoutine(id: id, title: id, prompt: id, schedule: schedule, hour: 9, minute: 0, createdAtMs: 0),
+      );
+      await set('every', 'daily');
+      for (var i = 1; i < AssistantRoutineStore.maxRoutines; i++) {
+        await set('r$i', 'once');
+      }
+      await expectLater(set('more', 'once'), throwsA(isA<ListFullError>()));
+      now = now.add(const Duration(days: 3));
+      await set('more', 'once');
+      expect([for (final one in await store.load()) one.id], ['every', 'more']);
     });
   });
 
@@ -428,6 +510,11 @@ void main() {
       final done = await settled(direct);
       expect(done['status'], 'idle');
       expect(lastToolResult(provider), 'The person chose: Morning');
+
+      // A choice a line may hold a comma, as an amount does.
+      provider.replies.add(chatCall('c2', 'clarify', {'question': 'How much?', 'options': '10,000원\n20,000원\n\n30,000원'}));
+      await post(direct, {'action': 'send', 'text': 'pick a present'});
+      expect(((await settled(direct))['pendingAction'] as Map)['options'], ['10,000원', '20,000원', '30,000원']);
     });
 
     test('MCP allowAlways + mode=always skips confirmation on second call and clears on newThread and setAutomation(false)', () async {
@@ -561,7 +648,25 @@ void main() {
 
     test('new tools (skill_save/read/list/delete, memory_patch, session_search, routine_*) run through DirectAssistantService', () async {
       final vault = FakeVault();
-      final direct = await phoneService(provider, vault: vault, grantAccess: true);
+      // The phone rings by itself, also for a routine the app has forgotten.
+      final rings = {'rforgotten'};
+      var answer = 'refused';
+      const native = MethodChannel('test/assistant_native');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(native, (call) async {
+        if (call.method == 'keepRoutines') rings.retainAll((call.arguments as Map)['ids'] as List);
+        if (call.method != 'scheduleAlert') return null;
+        if (answer == 'scheduled') rings.add((call.arguments as Map)['id'] as String);
+        return answer;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(native, null));
+      final direct = await phoneService(
+        provider,
+        vault: vault,
+        phone: FakePhone(platform: TargetPlatform.iOS),
+        grantAccess: true,
+      );
+      expect(rings, isEmpty);
 
       // skill_save (tier 1 auto-install) -> skill_list -> skill_read -> skill_delete (asks)
       provider.replies
@@ -609,22 +714,28 @@ void main() {
       expect(toolByWire('reminder_complete')!.checkAvailable(const ToolSession(platform: TargetPlatform.iOS)), isTrue);
       expect(toolByWire('reminder_complete')!.checkAvailable(const ToolSession(platform: TargetPlatform.android)), isFalse);
 
-      provider.replies
-        ..add(chatCall('rs', 'routine_schedule', {
+      for (final list in [false, true]) {
+        provider.replies.add(chatCall('rs', 'routine_schedule', {
           'title': 'Evening Review',
           'prompt': 'Summarize today',
           'schedule': 'daily',
           'hour': 20,
           'minute': 15,
-        }))
-        ..add(chatCall('rl', 'routine_list', {}))
-        ..add(chatText('Routine listed.'));
-      await post(direct, {'action': 'send', 'text': 'schedule evening review'});
-      final askRoutine = await settled(direct);
-      await post(direct, {'action': 'confirmTool', 'actionId': (askRoutine['pendingAction'] as Map)['actionId']});
-      await settled(direct);
+        }));
+        if (list) provider.replies.add(chatCall('rl', 'routine_list', {}));
+        provider.replies.add(chatText('Routine listed.'));
+        await post(direct, {'action': 'send', 'text': 'schedule evening review'});
+        final askRoutine = await settled(direct);
+        await post(direct, {'action': 'confirmTool', 'actionId': (askRoutine['pendingAction'] as Map)['actionId']});
+        await settled(direct);
+        if (list) continue;
+        expect(lastToolResult(provider), contains('could not do this'));
+        expect(await AssistantRoutineStore(vault).load(), isEmpty, reason: 'nothing would ring');
+        answer = 'scheduled';
+      }
       expect(lastToolResult(provider), contains('Evening Review'));
       final routineId = (await AssistantRoutineStore(vault).load()).single.id;
+      expect(rings, {routineId});
 
       provider.replies
         ..add(chatCall('rd', 'routine_delete', {'id': routineId}))
@@ -637,7 +748,30 @@ void main() {
       await post(direct, {'action': 'confirmTool', 'actionId': (askSd['pendingAction'] as Map)['actionId']});
       await settled(direct);
       expect(await AssistantRoutineStore(vault).load(), isEmpty);
+      expect(rings, isEmpty);
       expect(await AssistantSkillStore(vault).load(), isEmpty);
+
+      // A full list takes no other: the person isn't asked, nothing kept goes.
+      final kept = AssistantRoutineStore(vault);
+      for (var i = 0; i < AssistantRoutineStore.maxRoutines; i++) {
+        await kept.save(
+          AssistantRoutine(id: 'r$i', title: 'Kept', prompt: 'Kept', schedule: 'daily', hour: 9, minute: 0, createdAtMs: i + 1),
+        );
+      }
+      provider.replies
+        ..add(chatCall('more', 'routine_schedule', {
+          'title': 'One more',
+          'prompt': 'One more',
+          'schedule': 'daily',
+          'hour': 20,
+          'minute': 15,
+        }))
+        ..add(chatText('It is full.'));
+      await post(direct, {'action': 'send', 'text': 'and one more'});
+      expect((await settled(direct))['status'], 'idle');
+      expect(lastToolResult(provider), contains('at most 24'));
+      expect([for (final one in await kept.load()) one.id], contains('r0'));
+      expect(rings, isEmpty);
     });
   });
 }

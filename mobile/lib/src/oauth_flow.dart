@@ -549,7 +549,6 @@ class OAuthEndpoints {
   const OAuthEndpoints({
     this.openRouterAuth = 'https://openrouter.ai/auth',
     this.openRouterKeys = 'https://openrouter.ai/api/v1/auth/keys',
-    this.googleAuth = 'https://accounts.google.com/o/oauth2/v2/auth',
     this.googleToken = 'https://oauth2.googleapis.com/token',
     this.googleRevoke = 'https://oauth2.googleapis.com/revoke',
     this.openAiIssuer = 'https://auth.openai.com',
@@ -560,7 +559,6 @@ class OAuthEndpoints {
 
   final String openRouterAuth;
   final String openRouterKeys;
-  final String googleAuth;
   final String googleToken;
   final String googleRevoke;
   final String openAiIssuer;
@@ -860,75 +858,21 @@ class OAuthFlows {
     return OAuthCredential(provider: DirectProvider.openRouter, accessToken: key);
   }
 
-  /// Only the native phone SDK or a caller's own OAuth registration can
-  /// request access to the Gemini API. Neither uses the PC's login.
-  Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
-    final own = clientId.trim();
-    final ownSecret = clientSecret.trim();
-    if (own.isEmpty && ownSecret.isNotEmpty) throw const OAuthError('no-client');
-    if (own.isEmpty && await _nativeGoogle.resolveConfigured()) {
-      final signedIn = await _nativeGoogle.signIn(const [googleGeminiScope]);
-      final project = googleProject.trim();
-      return OAuthCredential(
-        provider: DirectProvider.googleGemini,
-        accessToken: signedIn.accessToken,
-        expiresAtMs: _nowMs() + nativeGoogleTokenLifetime.inMilliseconds,
-        scopes: const [googleGeminiScope],
-        accountId: signedIn.account.id,
-        accountEmail: signedIn.account.email,
-        project: project.isEmpty ? null : project,
-        nativeGoogle: true,
-      );
-    }
-    if (own.isEmpty) throw const OAuthError('no-client');
-    const scopes = [googleGeminiScope];
-    final pkce = PkcePair.generate(_random);
-    final state = randomToken(16, _random);
-    final (code, redirect) = await _loopback(
-      port: 0,
-      host: '127.0.0.1',
-      path: '/callback',
-      state: state,
-      page: (redirect) => Uri.parse(endpoints.googleAuth).replace(
-        queryParameters: {
-          'response_type': 'code',
-          'client_id': own,
-          'redirect_uri': redirect,
-          'scope': scopes.join(' '),
-          'state': state,
-          'code_challenge': pkce.challenge,
-          'code_challenge_method': 'S256',
-          // A refresh token, also on a repeat sign-in.
-          'access_type': 'offline',
-          'prompt': 'consent',
-        },
-      ),
+  /// Signs in with the phone's own Google SDK, never with the PC's login.
+  Future<OAuthCredential> google() async {
+    if (!await _nativeGoogle.resolveConfigured()) throw const OAuthError('no-client');
+    final signedIn = await _nativeGoogle.signIn(const [googleGeminiScope]);
+    final project = googleProject.trim();
+    return OAuthCredential(
+      provider: DirectProvider.googleGemini,
+      accessToken: signedIn.accessToken,
+      expiresAtMs: _nowMs() + nativeGoogleTokenLifetime.inMilliseconds,
+      scopes: const [googleGeminiScope],
+      accountId: signedIn.account.id,
+      accountEmail: signedIn.account.email,
+      project: project.isEmpty ? null : project,
+      nativeGoogle: true,
     );
-    final (status, value) = await _send(
-      Uri.parse(endpoints.googleToken),
-      form: {
-        'grant_type': 'authorization_code',
-        'code': code,
-        'redirect_uri': redirect,
-        'client_id': own,
-        if (ownSecret.isNotEmpty) 'client_secret': ownSecret,
-        'code_verifier': pkce.verifier,
-      },
-    );
-    final signedIn = _googleCredential(
-      status,
-      value,
-      OAuthCredential(
-        provider: DirectProvider.googleGemini,
-        accessToken: '',
-        clientId: own,
-        clientSecret: ownSecret.isEmpty ? null : ownSecret,
-        scopes: scopes,
-      ),
-    );
-    // A login that cannot be renewed is refused, as ZeroCode refuses it.
-    if (signedIn.refreshToken == null) throw OAuthError('http', status);
-    return signedIn;
   }
 
   Future<OAuthCredential> refreshGoogle(OAuthCredential current) async {
@@ -942,6 +886,7 @@ class OAuthFlows {
       );
       return current.copyWith(accessToken: token, expiresAtMs: _nowMs() + nativeGoogleTokenLifetime.inMilliseconds);
     }
+    // A login saved when the phone still took a client id of one's own.
     final secret = current.clientSecret ?? '';
     final (status, value) = await _send(
       Uri.parse(endpoints.googleToken),
@@ -952,28 +897,23 @@ class OAuthFlows {
         'grant_type': 'refresh_token',
       },
     );
-    return _googleCredential(status, value, current);
-  }
-
-  /// Google omits the refresh token and the scope when they do not change,
-  /// so [before]'s are kept.
-  OAuthCredential _googleCredential(int status, Object? value, OAuthCredential before) {
     final body = value is Map ? value : const {};
     if (status != 200) throw OAuthError(_spent(body) ? 'invalid_grant' : 'http', status);
     final access = body['access_token'];
     if (access is! String || access.isEmpty) throw OAuthError('http', status);
     final seconds = body['expires_in'] is int ? body['expires_in'] as int : 3600;
+    // Google omits the refresh token and the scope when they do not change.
     final credential = OAuthCredential(
       provider: DirectProvider.googleGemini,
       accessToken: access,
-      refreshToken: body['refresh_token'] is String ? body['refresh_token'] as String : before.refreshToken,
+      refreshToken: body['refresh_token'] is String ? body['refresh_token'] as String : current.refreshToken,
       expiresAtMs: _nowMs() + seconds * 1000,
-      clientId: before.clientId,
-      clientSecret: before.clientSecret,
-      scopes: body['scope'] is String ? (body['scope'] as String).split(' ') : before.scopes,
-      model: before.model,
-      effort: before.effort,
-      project: before.project,
+      clientId: current.clientId,
+      clientSecret: current.clientSecret,
+      scopes: body['scope'] is String ? (body['scope'] as String).split(' ') : current.scopes,
+      model: current.model,
+      effort: current.effort,
+      project: current.project,
     );
     if (!credential.supportsGeminiApi) throw const OAuthError('retired');
     return credential;
@@ -1087,23 +1027,20 @@ class OAuthFlows {
     } catch (_) {}
   }
 
-  /// One POST with a form or JSON body, or a GET; never a token in an error.
+  /// One POST with a form or JSON body; never a token in an error.
   Future<(int, Object?)> _send(
     Uri uri, {
     Map<String, String>? form,
     Object? json,
     Map<String, String> headers = const {},
-    bool get = false,
   }) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     try {
-      final request = await (get ? client.getUrl(uri) : client.postUrl(uri));
+      final request = await client.postUrl(uri);
       // A redirect never carries a code or a token to another host.
       request.followRedirects = false;
       headers.forEach(request.headers.set);
-      if (get) {
-        // No body.
-      } else if (form != null) {
+      if (form != null) {
         request.headers.contentType = ContentType('application', 'x-www-form-urlencoded', charset: 'utf-8');
         request.write(Uri(queryParameters: form).query);
       } else {

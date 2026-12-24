@@ -532,14 +532,24 @@ void main() {
     await post(direct, {'action': 'setAutomation', 'on': true});
     direct.pageOpen = () => true;
     direct.device = (_, _) async => (status: 200, value: null);
+    await say(direct, 'The blue lamp broke', 'Noted.');
+    now = now.add(const Duration(minutes: 1));
     provider.replies.add(chatCall('find', 'session_search', {'query': 'blue'}));
     await say(direct, 'What was blue?', 'The bicycle.');
     final results = [
       for (final message in provider.asked.last.body['messages'] as List)
         if (message['role'] == 'tool') message['content'] as String,
     ].join();
-    expect(results, contains('bicycle'));
+    expect(results, contains('The blue bicycle needs a tyre"'), reason: 'the line that says it, not the last one');
+    expect(results, contains('The blue lamp broke"'));
+    expect(results, isNot(contains('What was blue')), reason: 'the question holds the words it looks for');
     expect(results, isNot(contains('passport')));
+
+    // Also when that question gave a new conversation its title.
+    await post(direct, {'action': 'newThread'});
+    provider.replies.add(chatCall('again', 'session_search', {'query': 'blue'}));
+    await say(direct, 'Anything blue left?', 'No.');
+    expect((provider.asked.last.body['messages'] as List).last['content'], isNot(contains('Anything blue')));
   });
 
   group('a question no answer came to', () {

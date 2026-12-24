@@ -11,6 +11,7 @@ import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
+import 'package:zeroide_mobile/src/store.dart' show ListFullError;
 
 import 'assistant_tools_test.dart' show FakePhone, lastToolResult, phoneService;
 import 'direct_assistant_test.dart' show FakeDevice, FakeProvider, chatCall, chatText, post, secret, settled;
@@ -80,7 +81,7 @@ void main() {
   });
 
   group('AssistantMiniApp and AssistantMiniAppStore', () {
-    test('validates slug, enforces 128 KiB HTML limit, supports CRUD, caps at 24 apps, and builds 1-line frozenSummary', () async {
+    test('validates slug, enforces 128 KiB HTML limit, supports CRUD, and caps at 24 apps', () async {
       expect(AssistantMiniApp.normalizeSlug('Tip-Calc_1'), 'tip-calc_1');
       expect(AssistantMiniApp.normalizeSlug('a' * 32), 'a' * 32);
       expect(AssistantMiniApp.normalizeSlug(''), isNull);
@@ -128,12 +129,6 @@ void main() {
       expect([for (final a in listed) a.slug], ['pomo-timer', 'tip-calc']);
       expect((await store.read('tip-calc'))!.name, '팁 계산기 v2');
 
-      final summary = await store.frozenSummary();
-      expect(summary.contains('\n'), isFalse);
-      expect(summary, contains('pomo-timer (포모도로: 25분 집중 타이머)'));
-      expect(summary, contains('tip-calc (팁 계산기 v2: 인원별 정산 포함)'));
-      expect((await store.frozenSummary(maxChars: 24)).length, lessThanOrEqualTo(24));
-
       // Exact 128 KiB (131072 UTF-8 bytes) succeeds; 131073 bytes fails.
       final exact128KiB = 'x' * AssistantMiniApp.maxHtmlBytes;
       final bigSaved = await store.save(
@@ -169,20 +164,21 @@ void main() {
       expect(await store.delete('max-size'), isFalse);
       expect(await store.read('max-size'), isNull);
 
-      // Cap at 24 mini-apps (evicts oldest).
-      for (var i = 1; i <= 26; i++) {
-        await store.save(
-          slug: 'app-$i',
-          name: 'App $i',
-          description: 'Desc $i',
-          html: '<div>$i</div>',
-        );
+      // Full at 24: a new one is refused, and nothing kept goes away for it.
+      Future<AssistantMiniApp> add(String slug) =>
+          store.save(slug: slug, name: 'App', description: 'Desc', html: '<div>1</div>');
+      for (var i = 3; i <= AssistantMiniAppStore.maxApps; i++) {
+        await add('app-$i');
       }
+      await expectLater(
+        add('one-more'),
+        throwsA(isA<ListFullError>().having((error) => error.most, 'most', AssistantMiniAppStore.maxApps)),
+      );
+      await add('app-3');
       final bounded = await store.load();
       expect(bounded, hasLength(AssistantMiniAppStore.maxApps));
-      expect(await store.read('tip-calc'), isNull);
-      expect(await store.read('pomo-timer'), isNull);
-      expect(await store.read('app-26'), isNotNull);
+      expect(await store.read('tip-calc'), isNotNull);
+      expect(await store.read('one-more'), isNull);
     });
   });
 
@@ -292,16 +288,17 @@ void main() {
       expect(done['status'], 'idle');
       expect(done.containsKey('pendingAction'), isFalse);
 
-      final systemPrompt = ((provider.asked.last.body['messages'] as List).first as Map)['content'] as String;
-      expect(systemPrompt, contains('skill_install'));
-      expect(systemPrompt, contains('miniapp_save'));
-      expect(systemPrompt, contains('도구 · 연결 → 미니앱'));
+      String system() => ((provider.asked.last.body['messages'] as List).first as Map)['content'] as String;
+      expect(system(), contains('skill_install'));
+      expect(system(), contains('miniapp_save'));
+      expect(system(), contains('right in Tools & Connections → Mini-Apps.'));
+      // The ids it would replace, as they stand at each request.
+      expect(system(), contains('Saved mini-apps by slug (miniapp_save on one of these replaces it): counter-app (탭 카운터).'));
 
       final readJson = jsonDecode(lastToolResult(provider)) as Map<String, dynamic>;
       expect(readJson['slug'], 'counter-app');
       expect(readJson['name'], '탭 카운터');
       expect(readJson['html'], appHtml);
-      expect(direct.describe()['miniAppCount'], 1);
 
       // miniapp_delete is tier 2 confirm: true with ToolCard(slug).
       provider.replies
@@ -318,7 +315,7 @@ void main() {
       final afterDelete = await settled(direct);
       expect(afterDelete['status'], 'idle');
       expect(await AssistantMiniAppStore(vault).list(), isEmpty);
-      expect(direct.describe()['miniAppCount'], 0);
+      expect(system(), isNot(contains('counter-app')));
     });
 
     test('standalone PhoneBridge serves /api/assistant/skills and /api/assistant/miniapps 100% locally without a paired PC', () async {
@@ -464,6 +461,20 @@ void main() {
       expect(mDelBody['deleted'], isTrue);
       expect(mDelBody['apps'], isEmpty);
       expect(service.savedMiniApp('canvas-pad', revision), isNull);
+
+      // 9) A full list says so, with how many it takes.
+      Future<(int, Map<String, dynamic>)> another(int i) => callBridge(
+        10 + i,
+        'POST',
+        '/api/assistant/miniapps',
+        {'slug': 'app-$i', 'name': 'App', 'description': 'App', 'html': '<p>$i</p>'},
+      );
+      for (var i = 1; i <= AssistantMiniAppStore.maxApps; i++) {
+        expect((await another(i)).$1, 200);
+      }
+      final (fullStatus, fullBody) = await another(0);
+      expect(fullStatus, 409);
+      expect(fullBody, {'error': 'full', 'most': AssistantMiniAppStore.maxApps});
       expect(rig.links, isEmpty, reason: '100% standalone: zero PC connections opened');
     });
   });

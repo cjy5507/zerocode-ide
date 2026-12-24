@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 
@@ -10,6 +11,7 @@ import 'bridge.dart';
 import 'device_actions.dart' show dialNumber;
 import 'mcp_client.dart';
 import 'proactive_alerts.dart';
+import 'store.dart' show ListFullError;
 
 /// The three calm sections of the phone's access sheet, in their order.
 enum ToolGroup {
@@ -114,18 +116,19 @@ class ToolUnavailableError implements Exception {
   String toString() => detail;
 }
 
-/// What a tool says back to the model, with an optional photo it saw and
-/// optional local-only storage figures kept on this phone's screen.
-typedef ToolOutput = ({String text, String? photo, Map<String, int>? storage});
+/// What a tool says back to the model, with an optional photo it saw,
+/// optional local-only storage figures kept on this phone's screen, and the
+/// places it found, each name by its identifier, for the map under the answer.
+typedef ToolOutput = ({String text, String? photo, Map<String, int>? storage, Map<String, String>? places});
 
-ToolOutput say(String text, {String? photo, Map<String, int>? storage}) =>
-    (text: text, photo: photo, storage: storage);
+ToolOutput say(String text, {String? photo, Map<String, int>? storage, Map<String, String>? places}) =>
+    (text: text, photo: photo, storage: storage, places: places);
 
 /// What the person sees on a confirmation card before the tool runs: the
 /// exact target, a name beside it, the detail it carries, and what the run
 /// needs that the card fixed (a picked folder, a launch address).
 class ToolCard {
-  const ToolCard(this.target, {this.name, this.detail = '', this.data, this.targetIsKey = false});
+  const ToolCard(this.target, {this.name, this.detail = '', this.data, this.targetIsKey = false, this.goal});
 
   /// What it reaches, exactly; empty when it reaches no one.
   final String target;
@@ -135,11 +138,14 @@ class ToolCard {
   final String? name;
   final String detail;
   final Object? data;
+
+  /// What would be done on the page it opens.
+  final String? goal;
 }
 
 /// What a tool reaches while it runs. The service builds one per run.
 abstract class ToolRuntime {
-  Future<String?> browse(Uri start);
+  Future<PageExcerpt?> browse(Uri start);
 
   /// The page's own phone actions, one at a time, retried while busy.
   Future<Reply> device(DeviceAction action, Map<String, dynamic> body);
@@ -185,9 +191,6 @@ abstract class ToolRuntime {
 
   /// Where in the conversations a notification set now is asked for.
   AlertOrigin? get alertOrigin => null;
-
-  /// The person's opted-in mail check; null when there is none.
-  GmailSync? get mail;
 
   /// The public web, bounded.
   SafeHttp get web;
@@ -271,13 +274,11 @@ typedef ToolPrepare = Future<ToolCard?> Function(Map<String, dynamic> args, Tool
 class ToolSession {
   const ToolSession({
     this.platform = TargetPlatform.android,
-    this.mailConnected = false,
     this.imapConnected = false,
     this.memory = false,
     this.learnStyle = false,
     this.recallNotes = true,
     this.noteCards = true,
-    this.enabled = const {},
     this.automation,
     this.mcpTools = const [],
     this.pcAvailable = false,
@@ -287,7 +288,6 @@ class ToolSession {
   });
 
   final TargetPlatform platform;
-  final bool mailConnected;
   final bool imapConnected;
   final bool memory;
   final bool learnStyle;
@@ -298,9 +298,8 @@ class ToolSession {
 
   /// Explicit phone access grant: true only after the person allows phone
   /// access on this phone, false when declined or revoked, null before any
-  /// choice. Earlier per-tool entries never grant access by themselves.
+  /// choice.
   final bool? automation;
-  final Map<String, bool> enabled;
   final List<ToolSpec> mcpTools;
   final bool pcAvailable;
   final bool phoneCuAvailable;
@@ -309,15 +308,7 @@ class ToolSession {
 
   bool get ios => platform == TargetPlatform.iOS;
 
-  bool isOn(ToolSpec spec) =>
-      automation == true &&
-      (enabled[spec.wire] ?? true) &&
-      (spec.needs == null || _needOn(spec.needs!));
-
-  bool _needOn(String wire) {
-    final need = toolByWire(wire);
-    return need != null && isOn(need);
-  }
+  bool get granted => automation == true;
 
   /// Usable now on this phone, whatever the grant switch says.
   bool isAvailable(ToolSpec spec) {
@@ -337,19 +328,22 @@ class ToolSession {
 
   /// What the model is offered in this conversation.
   List<ToolSpec> offered() => [
-    for (final spec in assistantTools)
-      if (isOn(spec) && isAvailable(spec)) spec,
-    if (automation == true)
-      for (final spec in mcpTools)
-        if (isOn(spec) && isAvailable(spec)) spec,
+    if (granted)
+      for (final spec in assistantTools.followedBy(mcpTools))
+        if (isAvailable(spec)) spec,
   ];
 }
 
 bool _always(ToolSession _) => true;
 bool _iosOnly(ToolSession session) => session.ios;
+
+/// Apple's maps name their places for an app from iOS 18 on. A version that
+/// cannot be read counts as new enough: the search itself says so if it is not.
+bool _appleMaps(ToolSession session) => session.ios && _iosVersion >= 18;
+final _iosVersion =
+    int.tryParse(RegExp(r'\d+').stringMatch(Platform.isIOS ? Platform.operatingSystemVersion : '') ?? '') ?? 18;
 bool _mobileOnly(ToolSession session) =>
     session.platform == TargetPlatform.iOS || session.platform == TargetPlatform.android;
-bool _mailbox(ToolSession session) => session.mailConnected;
 bool _imap(ToolSession session) => session.imapConnected;
 bool _notes(ToolSession session) => session.memory;
 bool _noteCards(ToolSession session) => session.memory && session.noteCards;
@@ -612,8 +606,6 @@ class ToolSpec {
 
   Map<String, dynamic> get anthropic => {'name': wire, 'description': description, 'input_schema': schema};
 
-  Map<String, dynamic> get gemini => geminiDeclaration(localResults: false);
-
   Map<String, dynamic> geminiDeclaration({required bool localResults}) {
     if (localResults && deviceAction == DeviceAction.dial) {
       return {
@@ -638,7 +630,7 @@ class ToolSpec {
     'label': labelKey,
     'progress': ?progressKey,
     if (draftIcon != null) ...{'draft': draftKey, 'icon': draftIcon},
-    'on': session.isOn(this),
+    'on': session.granted,
     'available': session.isAvailable(this),
   };
 }
@@ -660,6 +652,10 @@ List<Map<String, Object?>> permissionGroups(ToolSession session) => [
 /* ---- how the rows run ------------------------------------------------------ */
 
 const _closed = 'The person closed it without choosing anything.';
+
+/// What these bring is public, nothing of the person's or their phone's. A
+/// model reads it even where the phone keeps its own results to itself.
+const publicTools = {'web_search', 'web_fetch', 'place_search'};
 
 /// A tool that runs on one of the page's phone actions.
 ToolRun _onDevice(
@@ -720,6 +716,32 @@ DateTime _future(Map<String, dynamic> args, String field, ToolRuntime rt, {bool 
   return at;
 }
 
+/// The event the model drafts, as the phone's own sheet takes it. A date
+/// alone is a whole day, and a time with no end lasts an hour.
+Map<String, dynamic> _eventDraft(Map<String, dynamic> args) {
+  DateTime? at(String field) {
+    final raw = args[field] as String?;
+    if (raw == null) return null;
+    return DateTime.tryParse(raw) ?? (throw ToolInputError('$field must be an ISO 8601 local date and time, or a date alone.'));
+  }
+
+  final start = at('start'), end = at('end');
+  if (end != null && (start == null || end.isBefore(start))) {
+    throw const ToolInputError('end needs a start, and must not come before it.');
+  }
+  final allDay = start != null && (args['start'] as String).length <= 10;
+  return {
+    'title': args['title'],
+    if (start != null) ...{
+      'start': start.millisecondsSinceEpoch,
+      'end': (end ?? (allDay ? start : start.add(const Duration(hours: 1)))).millisecondsSinceEpoch,
+      'allDay': allDay,
+    },
+    'place': ?args['place'],
+    'notes': ?args['notes'],
+  };
+}
+
 Future<ToolCard> _reminderCard(Map<String, dynamic> args, ToolRuntime rt) async {
   final due = args['due'] == null ? null : _future(args, 'due', rt);
   return ToolCard(args['title'] as String, detail: due?.toIso8601String() ?? '', data: due);
@@ -742,22 +764,17 @@ Future<ToolOutput> _alert(Map<String, dynamic> args, ToolRuntime rt, ToolCard? c
     card!.data! as DateTime,
     origin: rt.alertOrigin,
   );
-  return switch (result) {
-    AlertResult.scheduled => say('Scheduled the notification.'),
-    AlertResult.full => throw const ToolUnavailableError(
-      'Not scheduled: ${AssistantNative.maxAlerts} notifications already wait on this phone.',
-    ),
-    AlertResult.refused => throw const ToolUnavailableError(),
-  };
+  _mustRing(result);
+  return say('Scheduled the notification.');
 }
 
-Future<ToolOutput> _mail(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
-  final mail = rt.mail;
-  if (mail == null) throw const ToolUnavailableError();
-  final list = await mail.recent();
-  if (list.isEmpty) return say('No new unread mail since the last check.');
-  return say(jsonEncode([for (final one in list) one.toJson()]));
-}
+void _mustRing(AlertResult result) => switch (result) {
+  AlertResult.scheduled => null,
+  AlertResult.full => throw const ToolUnavailableError(
+    'Not scheduled: ${AssistantNative.maxAlerts} notifications already wait on this phone.',
+  ),
+  AlertResult.refused => throw const ToolUnavailableError(),
+};
 
 Future<ToolOutput> _emailList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
   final list = await rt.emailList();
@@ -851,6 +868,15 @@ Future<ToolOutput> _share(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _
   return say('Opened the share sheet for the person.');
 }
 
+/// The person may leave the page to their AI from its card. Said there, this is
+/// what it works on: their last words can be no more than "again".
+const _goal = ToolParam(
+  'goal',
+  'What the person wants done on that page, if anything.',
+  required: false,
+  maxLength: 200,
+);
+
 Future<ToolCard> _appCard(Map<String, dynamic> args, ToolRuntime rt) async {
   final app = appById(args['app'] as String)!;
   if (app.id == 'shortcuts' && rt.phone.platform != TargetPlatform.iOS) {
@@ -865,20 +891,27 @@ Future<ToolCard> _appCard(Map<String, dynamic> args, ToolRuntime rt) async {
     targetIsKey: true,
     detail: query ?? '',
     data: app.launch(query),
+    goal: args['goal'] as String?,
   );
 }
 
 Future<ToolCard> _searchCard(Map<String, dynamic> args, ToolRuntime rt) async {
   final card = await _appCard(args, rt);
   final target = (card.data! as AppLaunch).web!;
-  return ToolCard(card.target, targetIsKey: true, detail: '${target.host} · ${card.detail}', data: target);
+  return ToolCard(
+    card.target,
+    targetIsKey: true,
+    detail: '${target.host} · ${card.detail}',
+    data: target,
+    goal: card.goal,
+  );
 }
 
 Future<ToolOutput> _browse(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
   final uri = card!.data! as Uri;
   final excerpt = await rt.browse(uri);
   if (excerpt == null) return say('No page text was shared. Do not assume a result or open another page.');
-  return say(jsonEncode({'source': uri.host, 'untrustedPageText': excerpt}));
+  return say(jsonEncode({'source': excerpt.host, 'untrustedPageText': excerpt.text}));
 }
 
 Future<ToolCard> _mapsCard(Map<String, dynamic> args, ToolRuntime rt) async {
@@ -891,13 +924,64 @@ Future<ToolCard> _urlCard(Map<String, dynamic> args, ToolRuntime rt) async {
   if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
     throw const ToolInputError('url must be one https address.');
   }
-  return ToolCard(uri.toString(), data: AppLaunch(uri));
+  return ToolCard(uri.toString(), data: AppLaunch(uri), goal: args['goal'] as String?);
 }
 
 Future<ToolOutput> _search(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
-  final answer = await rt.web.lookup(args['query'] as String);
-  return say(answer ?? 'No live search results were found for this query.');
+  final found = await rt.web.lookup(args['query'] as String);
+  if (found == null) {
+    throw const ToolUnavailableError(
+      'The web search did not work just now. That does not mean there is nothing to find. Try once more in '
+      'other words, and if that fails too, tell the person the search did not work.',
+    );
+  }
+  return say(found);
 }
+
+Future<ToolOutput> _places(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final asked = args['near'] as String;
+  final found = await rt.phone.native.findPlaces(args['query'] as String, asked);
+  if (found == null) {
+    throw const ToolUnavailableError(
+      'Apple Maps did not answer. That does not mean there is no such place. Look for it on the web instead.',
+    );
+  }
+  final (:near, :places) = found;
+  if (near.isEmpty) {
+    throw ToolInputError('The map has no "$asked". Name a station or a landmark close to it.', plain: true);
+  }
+  if (places.isEmpty) {
+    return say(
+      'Nothing by those words within about 5 km of $near. Try one shorter, everyday word for the kind of place, '
+      'in the local language, or look on the web.',
+    );
+  }
+  // A place and its own car park go by one name: an answer means the place.
+  places.removeWhere(
+    (one) => one['kind'] == 'Parking' && places.any((two) => two['name'] == one['name'] && two['kind'] != 'Parking'),
+  );
+  // Of two branches by one name, the farther one says how far it is.
+  int far(Map<String, Object> place) => place['distance_m'] as int? ?? 0;
+  for (final one in places) {
+    if (places.any((two) => two['name'] == one['name'] && far(two) < far(one))) {
+      one['name'] = '${one['name']} (${far(one)} m)';
+    }
+  }
+  return say(
+    jsonEncode({
+      'near': near,
+      if (places.every((place) => far(place) > _walk))
+        'note':
+            'None is within walking distance. By a name, this may be another branch. For a kind of place, one '
+            'shorter, everyday word may find nearer ones.',
+      'places': [for (final place in places) {...place}..remove('id')],
+    }),
+    places: {for (final place in places) place['id']! as String: place['name']! as String},
+  );
+}
+
+/// How far, in metres, the first and nearest look around a spot reaches.
+const _walk = 1500;
 
 ToolOutput _location(Object? value, ToolRuntime _) => say('Approximate location: $value');
 
@@ -970,11 +1054,13 @@ Future<ToolOutput> _forget(Map<String, dynamic> _, ToolRuntime rt, ToolCard? car
 }
 
 Future<ToolOutput> _webFetch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
-  final uri = Uri.tryParse(args['url'] as String);
+  var uri = Uri.tryParse(args['url'] as String);
+  // Searches still find pages by their old address. Only the https one is read.
+  if (uri?.scheme == 'http') uri = uri!.replace(scheme: 'https');
   if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.port != 443) {
     throw const ToolInputError('url must be a public https address.');
   }
-  final page = await rt.web.fetchPage(uri);
+  final page = await rt.web.readPage(uri);
   if (page == null) throw const ToolUnavailableError('Could not fetch that web page.');
   return say(page);
 }
@@ -1106,6 +1192,9 @@ Future<ToolOutput> _skillDelete(Map<String, dynamic> _, ToolRuntime rt, ToolCard
 
 Future<ToolCard> _routineScheduleCard(Map<String, dynamic> args, ToolRuntime rt) async {
   final store = _routinesOf(rt);
+  if ((await store.load()).length >= AssistantRoutineStore.maxRoutines) {
+    throw const ListFullError(AssistantRoutineStore.maxRoutines);
+  }
   final schedule = (args['schedule'] as String).trim().toLowerCase();
   final hour = args['hour'] as int;
   final minute = args['minute'] as int;
@@ -1121,7 +1210,8 @@ Future<ToolCard> _routineScheduleCard(Map<String, dynamic> args, ToolRuntime rt)
     hour: hour,
     minute: minute,
     weekday: weekday,
-    createdAtMs: rt.now().millisecondsSinceEpoch,
+    // The store writes the time it is saved: the card may wait for its answer.
+    createdAtMs: 0,
   );
   if (routine == null) throw const ToolInputError('invalid routine title, prompt, or schedule.');
   final hh = routine.hour.toString().padLeft(2, '0');
@@ -1145,12 +1235,10 @@ DateTime _nextRoutineOccurrence(AssistantRoutine routine, DateTime now) {
 }
 
 Future<ToolOutput> _routineSchedule(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
-  final store = _routinesOf(rt);
-  final routine = await store.save(card!.data! as AssistantRoutine);
-  final nextAt = _nextRoutineOccurrence(routine, rt.now());
-  final alertResult = await rt.phone.native.scheduleAlert(
+  final routine = card!.data! as AssistantRoutine;
+  final result = await rt.phone.native.scheduleAlert(
     routine.title,
-    nextAt,
+    _nextRoutineOccurrence(routine, rt.now()),
     id: routine.id,
     body: routine.prompt,
     repeat: routine.schedule == 'once' ? null : routine.schedule,
@@ -1159,14 +1247,14 @@ Future<ToolOutput> _routineSchedule(Map<String, dynamic> _, ToolRuntime rt, Tool
     weekday: routine.weekday,
     origin: rt.alertOrigin,
   );
-  if (alertResult == AlertResult.full) {
-    await store.delete(routine.id);
-    throw const ToolUnavailableError(
-      'Not scheduled: ${AssistantNative.maxAlerts} notifications already wait on this phone.',
-    );
-  }
+  _mustRing(result);
+  await _routinesOf(rt).save(routine);
+  await _ringOnlyListed(rt);
   return say('Scheduled routine "${routine.title}" (${routine.id}).');
 }
+
+Future<void> _ringOnlyListed(ToolRuntime rt) async =>
+    rt.phone.native.keepRoutines([for (final one in await _routinesOf(rt).load()) one.id]);
 
 Future<ToolOutput> _routineList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
   final list = await _routinesOf(rt).load();
@@ -1183,6 +1271,7 @@ Future<ToolCard> _routineDeleteCard(Map<String, dynamic> args, ToolRuntime rt) a
 
 Future<ToolOutput> _routineDelete(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
   await _routinesOf(rt).delete(card!.data! as String);
+  await _ringOnlyListed(rt);
   return say('Deleted routine ${card.data}.');
 }
 
@@ -1201,7 +1290,8 @@ Future<ToolOutput> _reminderComplete(Map<String, dynamic> _, ToolRuntime rt, Too
 Future<ToolCard> _clarifyCard(Map<String, dynamic> args, ToolRuntime _) async {
   final seen = <String>{};
   final options = <String>[];
-  for (final raw in (args['options'] as String).split(',')) {
+  final asked = args['options'] as String;
+  for (final raw in asked.split(asked.contains('\n') ? '\n' : ',')) {
     final trimmed = raw.trim();
     if (trimmed.isNotEmpty && seen.add(trimmed)) {
       options.add(trimmed);
@@ -1209,7 +1299,7 @@ Future<ToolCard> _clarifyCard(Map<String, dynamic> args, ToolRuntime _) async {
     }
   }
   if (options.length < 2) {
-    throw const ToolInputError('options must contain 2 to 4 comma-separated choices.');
+    throw const ToolInputError('options must contain 2 to 4 choices, one on each line.');
   }
   return ToolCard(args['question'] as String, data: options);
 }
@@ -1368,29 +1458,6 @@ Future<ToolOutput> _startPcTask(Map<String, dynamic> args, ToolRuntime rt, ToolC
   ),
 );
 
-final _cuLineBreakOrControl = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029]+');
-final _cuHiddenChars = RegExp(
-  r'[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]',
-);
-final _cuSpaces = RegExp(r'\s+');
-
-/// Strips line breaks, control characters, and hidden/bidi markers from a
-/// mobile Computer-Use instruction into a clean single line for `instruction.rs`.
-String cleanSingleLineCuInstruction(String raw) {
-  final cleaned = raw
-      .replaceAll(_cuHiddenChars, '')
-      .replaceAll(_cuLineBreakOrControl, ' ')
-      .replaceAll(_cuSpaces, ' ')
-      .trim();
-  if (cleaned.isEmpty) {
-    throw const ToolInputError('instruction must contain printable text.');
-  }
-  if (cleaned.startsWith('/') || cleaned.startsWith('!')) {
-    throw const ToolInputError('instruction must not start with "/" or "!".');
-  }
-  return cleaned.length <= 1000 ? cleaned : cleaned.substring(0, 1000).trimRight();
-}
-
 const allowedPhoneScreenActKinds = {
   'press',
   'click',
@@ -1548,12 +1615,25 @@ final assistantTools = <ToolSpec>[
     tier: 2,
     deviceAction: DeviceAction.addEvent,
     progressKey: 'tool.addEvent',
-    description: 'Opens a new calendar event for the person to review and save. Nothing is saved without them.',
-    params: const [ToolParam('title', 'The event title.')],
+    description:
+        'Opens a new calendar event for the person to review and save. Nothing is saved without them. '
+        'Fill in all you know: what you leave out, they have to type.',
+    params: const [
+      ToolParam('title', 'The event title.'),
+      ToolParam(
+        'start',
+        'Local start in ISO 8601 (2026-12-30T12:00), or a date alone when it takes all day.',
+        required: false,
+        maxLength: 40,
+      ),
+      ToolParam('end', 'Local end in the same form. An hour after the start when left out.', required: false, maxLength: 40),
+      ToolParam('place', 'Name and address of where it is.', required: false, maxLength: 200),
+      ToolParam('notes', 'What they will want at hand then, such as a phone number.', required: false),
+    ],
     run: _onDevice(
       DeviceAction.addEvent,
       (_, _) => say('Opened the new event for the person to review and save.'),
-      body: (args) => {'title': args['title']},
+      body: _eventDraft,
     ),
   ),
   const ToolSpec(
@@ -1593,14 +1673,6 @@ final assistantTools = <ToolSpec>[
     ],
     prepare: _alertCard,
     run: _alert,
-  ),
-  const ToolSpec(
-    wire: 'mail_recent',
-    group: ToolGroup.schedule,
-    tier: 1,
-    checkAvailable: _mailbox,
-    description: 'Summarizes unread mail that arrived since the last check: sender, subject and date only, never the text.',
-    run: _mail,
   ),
   // Conversations and apps.
   const ToolSpec(
@@ -1711,6 +1783,7 @@ final assistantTools = <ToolSpec>[
     params: [
       ToolParam('app', 'Search provider.', choices: searchableApps),
       const ToolParam('query', 'Search terms, without private information.', maxLength: appQueryLimit),
+      _goal,
     ],
     prepare: _searchCard,
     run: _browse,
@@ -1726,6 +1799,7 @@ final assistantTools = <ToolSpec>[
     params: [
       ToolParam('app', 'App ID. Shortcuts requires iOS.', choices: [for (final app in appCatalog) app.id]),
       ToolParam('query', 'Only for ${searchableApps.join(", ")}.', required: false, maxLength: appQueryLimit),
+      _goal,
     ],
     prepare: _appCard,
     run: _launch,
@@ -1747,7 +1821,7 @@ final assistantTools = <ToolSpec>[
     tier: 2,
     confirm: true,
     description: "Opens one https web address in the phone's browser after the person confirms it.",
-    params: [ToolParam('url', 'The https address.', maxLength: 2000)],
+    params: [ToolParam('url', 'The https address.', maxLength: 2000), _goal],
     prepare: _urlCard,
     run: _launch,
   ),
@@ -1756,9 +1830,40 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.comms,
     tier: 1,
     description:
-        'Searches the live web and latest news headlines for a query, returning web result snippets, recent news items with dates, and source links.',
-    params: [ToolParam('query', 'A few words to look up.', maxLength: 200)],
+        'Searches the live web. Returns up to six pages with their title, link, date and the passages that match. '
+        "An outside search service sees the query: leave the person's name, contacts, plans and other private "
+        'details out of it. A town or neighbourhood to search in is fine.',
+    params: [
+      ToolParam('query', 'What to find, in the language its pages are written in. One thing at a time.', maxLength: 200),
+    ],
     run: _search,
+  ),
+  const ToolSpec(
+    wire: 'place_search',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _appleMaps,
+    description:
+        'Finds real places around a spot with Apple Maps: name, kind, address, straight-line distance, phone and website. '
+        'Use it whenever the person looks for somewhere to go. It knows no opening hours, prices or reviews: '
+        'look those up on the web before you recommend one. The places found for this question that your answer '
+        'calls by these exact names are shown under it on a map, with their address and buttons to call and to '
+        'get there, so leave those out.',
+    params: [
+      ToolParam(
+        'query',
+        'The shortest everyday word for the kind of place, in the language spoken there (중식 and not 중식당, 약국, '
+        'sushi), or a name.',
+        maxLength: 80,
+      ),
+      ToolParam(
+        'near',
+        'A station or landmark (홍대입구역 and not 홍대), an address, or "latitude, longitude". The result says where '
+        'the map found it: ask again if that is another town.',
+        maxLength: 120,
+      ),
+    ],
+    run: _places,
   ),
   // The device and notes.
   ToolSpec(
@@ -1909,8 +2014,10 @@ final assistantTools = <ToolSpec>[
     wire: 'web_fetch',
     group: ToolGroup.comms,
     tier: 1,
-    description: 'Fetches and extracts readable plain text and title from a public https web page URL.',
-    params: [ToolParam('url', 'Public https URL to read.', maxLength: 500)],
+    description:
+        'Reads one public web page, or a PDF that a search found: its title and plain text. Use it when the '
+        'passages of a search leave out what the answer needs, such as opening hours or prices.',
+    params: [ToolParam('url', 'Address of the page.', maxLength: 500)],
     run: _webFetch,
   ),
   const ToolSpec(
@@ -2047,11 +2154,12 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.schedule,
     tier: 2,
     confirm: true,
-    checkAvailable: _mobileOnly,
-    description: 'Schedules a one-time, daily, or weekly assistant routine with a local notification after confirmation.',
+    checkAvailable: _iosOnly,
+    description:
+        'Schedules a notification that comes once, daily or weekly, after confirmation. You do not run when it comes: pressing it opens this conversation.',
     params: [
       ToolParam('title', 'Short routine title.', maxLength: 80),
-      ToolParam('prompt', 'What the assistant should do when the routine runs.', maxLength: 400),
+      ToolParam('prompt', 'What the notification says to the person.', maxLength: 400),
       ToolParam('schedule', 'daily, weekly, or once.', maxLength: 16, choices: ['daily', 'weekly', 'once']),
       ToolParam('hour', 'Hour of day 0-23.', type: 'integer', min: 0, max: 23),
       ToolParam('minute', 'Minute 0-59.', type: 'integer', min: 0, max: 59),
@@ -2071,6 +2179,7 @@ final assistantTools = <ToolSpec>[
     wire: 'routine_list',
     group: ToolGroup.schedule,
     tier: 1,
+    checkAvailable: _iosOnly,
     description: 'Lists saved scheduled routines on this phone with their ids, schedules, and times.',
     params: [],
     run: _routineList,
@@ -2080,6 +2189,7 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.schedule,
     tier: 2,
     confirm: true,
+    checkAvailable: _iosOnly,
     description: 'Deletes one scheduled routine by its id after the person confirms it.',
     params: [ToolParam('id', 'Routine id from routine_list.', maxLength: 64)],
     prepare: _routineDeleteCard,
@@ -2106,7 +2216,7 @@ final assistantTools = <ToolSpec>[
     description: 'Asks the person one short clarifying question with 2 to 4 tap options and waits for their choice.',
     params: [
       ToolParam('question', 'Short question to ask the person.', maxLength: 240),
-      ToolParam('options', 'Comma-separated 2 to 4 concise tap choices.', maxLength: 320),
+      ToolParam('options', '2 to 4 concise tap choices, one on each line.', maxLength: 320),
     ],
     prepare: _clarifyCard,
     run: _clarifyUnreachable,

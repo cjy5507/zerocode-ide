@@ -193,9 +193,9 @@ class AssistantSkillStore {
         if (one.slug != validated.slug) one,
       validated,
     ];
+    if (next.length > maxSkills) throw const ListFullError(maxSkills);
     next.sort((a, b) => a.updatedAtMs.compareTo(b.updatedAtMs));
-    final bounded = next.sublist(max(0, next.length - maxSkills));
-    await _write(bounded);
+    await _write(next);
     return validated;
   });
 
@@ -212,21 +212,13 @@ class AssistantSkillStore {
     return true;
   });
 
-  Future<String> frozenIndex({int maxChars = 1200}) async => indexFor(await load(), maxChars: maxChars);
-
-  static String indexFor(List<AssistantSkill> skills, {int maxChars = 1200}) {
-    if (skills.isEmpty || maxChars <= 0) return '';
+  static String indexFor(List<AssistantSkill> skills) {
+    const maxChars = 1200;
     final buffer = StringBuffer();
     for (final skill in skills.reversed) {
       final line = '- /${skill.slug}: ${skill.trigger}';
       final needed = (buffer.isEmpty ? 0 : 1) + line.length;
-      if (buffer.length + needed > maxChars) {
-        if (buffer.isEmpty) {
-          final take = maxChars <= 1 ? maxChars : maxChars - 1;
-          return maxChars <= 1 ? line.substring(0, take) : '${line.substring(0, take)}…';
-        }
-        break;
-      }
+      if (buffer.length + needed > maxChars) break;
       if (buffer.isNotEmpty) buffer.write('\n');
       buffer.write(line);
     }
@@ -282,7 +274,7 @@ const List<StarterSkill> mobileStarterSkills = [
     category: 'local',
     steps:
         '1. Call location_approx to read current coordinates.\n'
-        '2. Run web_search (or connected Exa MCP search) for nearby open places matching the request.\n'
+        '2. Run place_search around it, or web_search where that is not offered, for places matching the request.\n'
         '3. Summarize the top 3 places in 1-2 seconds with approximate distance, hours, and one-line highlight.\n'
         '4. Offer maps_navigate, app_open, or url_open for quick map navigation without slow screen automation unless explicitly requested.',
   ),
@@ -293,7 +285,7 @@ const List<StarterSkill> mobileStarterSkills = [
     category: 'daily',
     steps:
         '1. Check today\'s schedule with calendar_list_today and open tasks with reminder_list when available.\n'
-        '2. If mailbox tools are connected, check recent unread headers via email_list or mail_recent.\n'
+        '2. If mailbox tools are connected, check recent unread headers via email_list.\n'
         '3. Fetch top headlines for today via web_search.\n'
         '4. Deliver a crisp, natural spoken-friendly morning briefing in 4-5 short points.',
   ),
@@ -335,7 +327,7 @@ const List<StarterSkill> mobileStarterSkills = [
     steps:
         '1. Design a clean, touch-friendly, mobile-responsive single-file HTML/CSS/JS document.\n'
         '2. Use 100% inline CSS and inline JS only — zero external CDN scripts, stylesheets, or external fonts so it runs offline inside the strict CSP sandbox.\n'
-        '3. Save the complete HTML document with miniapp_save and tell the person they can run and edit it anytime in 도구 · 연결 → 미니앱.',
+        '3. Save the complete HTML document with miniapp_save and tell the person where they can run and edit it anytime.',
   ),
 ];
 
@@ -593,14 +585,17 @@ class AssistantRoutineStore {
 
   String nextId() => 'r${_random.nextInt(1 << 32).toRadixString(36)}';
 
+  /// The routines that still ring. One set to ring once does so within a day
+  /// of being saved, so after two it is over and leaves its place.
   Future<List<AssistantRoutine>> load() async {
     final record = _decodeJson(await _vault.read(key));
     if (record is! Map || record['v'] != 1 || record['routines'] is! List) {
       return const <AssistantRoutine>[];
     }
+    final over = _clock().subtract(const Duration(days: 2)).millisecondsSinceEpoch;
     return [
       for (final one in record['routines'] as List) ?AssistantRoutine.fromJson(one),
-    ];
+    ].where((one) => one.schedule != 'once' || one.createdAtMs > over).toList();
   }
 
   Future<void> _write(List<AssistantRoutine> routines) async {
@@ -639,9 +634,9 @@ class AssistantRoutineStore {
         if (one.id != validated.id) one,
       validated,
     ];
+    if (next.length > maxRoutines) throw const ListFullError(maxRoutines);
     next.sort((a, b) => a.createdAtMs.compareTo(b.createdAtMs));
-    final bounded = next.sublist(max(0, next.length - maxRoutines));
-    await _write(bounded);
+    await _write(next);
     return validated;
   });
 

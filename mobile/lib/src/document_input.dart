@@ -40,7 +40,7 @@ Future<Map<String, String>?> pickDocument(BuildContext context) async {
   }
 }
 
-/// Preserve line and column boundaries in the existing single-line composer.
+/// The file's own words and lines.
 String documentDraft(Uint8List bytes) {
   final text = utf8.decode(bytes).trim();
   if (text.isEmpty ||
@@ -48,9 +48,7 @@ String documentDraft(Uint8List bytes) {
       RegExp(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]').hasMatch(text)) {
     throw const FormatException();
   }
-  final draft = text.replaceAll(RegExp(r'[\n\r\u2028\u2029]+'), ' / ').replaceAll('\t', ' | ');
-  if (utf8.encode(draft).length > maxAssistantTextBytes) throw const FormatException();
-  return draft;
+  return text.replaceAll(RegExp(r'\r\n?|[\u2028\u2029]'), '\n');
 }
 
 class _DraftPreview extends StatefulWidget {
