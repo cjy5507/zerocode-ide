@@ -397,6 +397,10 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
         // the test. Cleared once, here, so hermeticity is a property of the lock
         // rather than something each test has to remember.
         std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+        // Nor the model list a zo hands what it starts, the build line's jobs
+        // among them: a test reads the shipped rows unless it declares its own.
+        std::env::remove_var(api::MODEL_CONTEXT_WINDOWS_ENV);
+        std::env::remove_var(api::MODEL_EFFORT_CEILINGS_ENV);
         std::sync::Mutex::new(())
     })
     .lock()

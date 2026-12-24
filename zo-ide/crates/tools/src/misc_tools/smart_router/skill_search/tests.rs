@@ -1108,7 +1108,11 @@ fn a_skill_a_turn_loads_with_any_of_its_tools_is_the_turns_first_load() {
 #[test]
 fn a_search_does_not_write_its_own_mark() {
     let (_root, _env, cwd, ctx) = turn_beside_two_skills();
-    let marks = || super::super::jev_summary::read_rows(&skill_search_path(&cwd));
+    // The search's own request is a row of the same file.
+    let marks = || {
+        let rows = super::super::jev_summary::read_rows(&skill_search_path(&cwd));
+        rows.into_iter().filter(summary::grades_a_request).collect::<Vec<_>>()
+    };
     let answer = ["zq-docx".to_string()];
     note_search_answer(&cwd, &answer, &answer, 1, SkillRequestName { task: 1, catalog: 2, at: 3 });
     crate::execute_tool(&ctx, "skill_search", &json!({"task":"zqword"})).expect("a search");

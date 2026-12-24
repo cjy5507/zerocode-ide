@@ -505,22 +505,19 @@ fn replay_entry<'a>(message: &'a InputMessage, key: &str, value: &Value) -> Opti
 /// the place of an item and the `phase` of a message count.
 ///
 /// The ablation arm looks the items up and then drops them, so a decline counts
-/// a replay suppressed and not a block visited.
+/// a replay suppressed and not a block visited. Returns whether any item went
+/// back, for the caller to count.
 fn append_text_and_reasoning(
     input: &mut Vec<Value>,
     text: &mut String,
     entry: Option<&Value>,
     feature: telemetry::HarnessFeature,
-) {
+) -> bool {
     let mut items = entry
         .and_then(|entry| entry["items"].as_array())
         .map_or(&[][..], Vec::as_slice);
-    if !items.is_empty() {
-        if telemetry::attest_ablated(feature) {
-            items = &[];
-        } else {
-            telemetry::attest_fired(feature);
-        }
+    if !items.is_empty() && telemetry::attest_ablated(feature) {
+        items = &[];
     }
     let before_text = match entry {
         Some(entry) if entry.get(TURN_FINAL_REPLAY_KEY).is_none() => entry[BEFORE_TEXT_REPLAY_KEY]
@@ -543,6 +540,7 @@ fn append_text_and_reasoning(
         input.push(message);
     }
     input.extend_from_slice(after);
+    !items.is_empty()
 }
 
 /// Translate one assistant message into `message` items (text) and
@@ -574,12 +572,14 @@ fn append_assistant_input_items(input: &mut Vec<Value>, message: &InputMessage) 
                 else {
                     unreachable!("tool use block must project to tool use ledger view");
                 };
-                append_text_and_reasoning(
+                if append_text_and_reasoning(
                     input,
                     &mut text,
                     replay_entry(message, "call_id", &json!(id)),
                     telemetry::HarnessFeature::ReasoningReplayCall,
-                );
+                ) {
+                    telemetry::attest_fired(telemetry::HarnessFeature::ReasoningReplayCall);
+                }
                 input.push(json!({
                     "type": "function_call",
                     "call_id": id,
@@ -599,13 +599,15 @@ fn append_assistant_input_items(input: &mut Vec<Value>, message: &InputMessage) 
     }
     // Only with a text: a reasoning item is legal in `input` when the item it
     // preceded follows it, and here that item is the text.
-    if !text.is_empty() {
-        append_text_and_reasoning(
+    if !text.is_empty()
+        && append_text_and_reasoning(
             input,
             &mut text,
             replay_entry(message, TURN_FINAL_REPLAY_KEY, &json!(true)),
             telemetry::HarnessFeature::ReasoningReplayTurnFinal,
-        );
+        )
+    {
+        telemetry::attest_fired(telemetry::HarnessFeature::ReasoningReplayTurnFinal);
     }
 }
 

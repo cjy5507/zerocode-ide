@@ -217,31 +217,24 @@ pub fn listing(root: &Path, files: &[String]) -> String {
 }
 
 /// The first comment line among a file's leading [`ABOUT_SCAN_LINES`], or
-/// nothing once code starts.
+/// nothing once code starts. A `#!` line, which names a script's interpreter
+/// or sets a Rust file's attributes, says nothing of the file.
 fn first_comment_line(path: &Path) -> String {
     let Ok(file) = File::open(path) else {
         return String::new();
     };
-    for line in BufReader::new(file)
+    BufReader::new(file)
         .lines()
         .take(ABOUT_SCAN_LINES)
         .map_while(Result::ok)
-    {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if ["///", "//!", "//", "#", "/*", "*", "<!--"]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
-        {
-            return line.to_string();
-        }
-        if !line.starts_with("#![") {
-            return String::new();
-        }
-    }
-    String::new()
+        .map(|line| line.trim().to_string())
+        .find(|line| !line.is_empty() && !line.starts_with("#!"))
+        .filter(|line| {
+            ["//", "#", "/*", "*", "<!--"]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .unwrap_or_default()
 }
 
 /// The command's script: the window's bridge door, carrying the folder the

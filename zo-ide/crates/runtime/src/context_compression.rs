@@ -2619,7 +2619,9 @@ mod tests {
             let raw = serde_json::to_string_pretty(&obj).unwrap();
             let out = compress_tool_output(&raw, "edit_file", None);
             assert!(out.was_compressed, "case {key}");
-            assert!(!out.content.contains("as sent"), "case {key}");
+            // No line of the edit is folded into a mark. The words of the mark
+            // will not do here: the formatter's own notice says "as sent" too.
+            assert!(!out.content.contains("+⟨"), "case {key}");
             assert!(
                 out.content.contains("+    let first_value = compute_one();\n"),
                 "case {key}"

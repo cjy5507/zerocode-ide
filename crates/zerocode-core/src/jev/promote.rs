@@ -1162,8 +1162,7 @@ pub const SEAT_RECORDING: &str = "seat_recording";
 /// How often the seat's marks agreed with its judgment, over the window's
 /// marks: each mark is one comparison ([`crate::jev::summary::AGREED`]).
 ///
-/// Where the mark is a second reader's answer
-/// ([`crate::jev::AgreementKind::Comparison`]) it is not evidence of being
+/// Where the mark is a second reader's answer it is not evidence of being
 /// right: two readers saying the same thing says nothing about whether either
 /// is. It is evidence of something narrower and enough to act on — that acting
 /// on the judgment in the reader's place changes little.

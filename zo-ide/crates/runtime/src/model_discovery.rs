@@ -3777,6 +3777,7 @@ mod tests {
     /// and no family, so it borrows nothing from `gpt-5.5`.
     #[test]
     fn a_release_of_a_family_no_alias_names_borrows_from_the_familys_row() {
+        let _env = crate::test_env_lock();
         let catalog = catalog(vec![model("anthropic", "claude-mythos-5-2", 20_261_109), model("openai", "gpt-6", 0)]);
         let value = overlay_value(&catalog, UpdatePolicy::Auto);
         let rows = value["models"].as_array().unwrap();

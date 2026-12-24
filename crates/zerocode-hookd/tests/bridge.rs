@@ -2258,10 +2258,7 @@ async fn a_brief_is_asked_once_a_turn_and_only_where_a_turn_start_takes_context(
             .expect("the prompt hook"),
     )
     .await;
-    assert!(
-        started.to_string().contains("verify or ignore"),
-        "{started}"
-    );
+    assert!(started.to_string().contains(BRIEF), "{started}");
     assert_eq!(brief.asked().len(), 1);
 }
 

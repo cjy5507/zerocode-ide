@@ -1161,7 +1161,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 23);
+    assert_eq!(JEV_USES.len(), 22);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
