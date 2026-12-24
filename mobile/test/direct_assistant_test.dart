@@ -751,6 +751,7 @@ void main() {
     expect(identity['device_id'], hasLength(64));
     expect(identity['session_id'], request.headers['x-claude-code-session-id']);
     expect(request.body.containsKey('fallbacks'), isFalse);
+    expect(request.body.containsKey('cache_control'), isFalse);
   });
 
   test('the newest Claude models hand a refused request on, and one that has no other is not asked to', () async {
@@ -782,6 +783,7 @@ void main() {
       final request = provider.asked.last;
       expect(request.body['model'], model);
       expect(request.body['fallbacks'], hands ? 'default' : null, reason: model);
+      expect(request.body.containsKey('cache_control'), isFalse, reason: 'nothing asks this again');
       expect(request.headers['anthropic-beta'], hands ? 'server-side-fallback-2026-07-01' : null, reason: model);
     }
   });
@@ -898,6 +900,14 @@ void main() {
     expect(first.headers.containsKey('authorization'), isFalse);
     expect(first.headers['anthropic-beta'], 'server-side-fallback-2026-07-01');
     expect(first.body['fallbacks'], 'default');
+    // What the next request repeats is read back: nothing ahead of it moved.
+    final second = provider.asked.last;
+    for (final request in [first, second]) {
+      expect(request.body['cache_control'], {'type': 'ephemeral'});
+    }
+    expect(second.body['system'], first.body['system']);
+    expect(second.body['tools'], first.body['tools']);
+    expect(second.body['messages'], containsAllInOrder(first.body['messages'] as List));
     expect(first.headers['anthropic-version'], '2023-06-01');
     expect(first.body['model'], 'claude-opus-5-5');
     expect(first.body.containsKey('tool_choice'), isFalse);

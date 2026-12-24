@@ -415,6 +415,9 @@ class DirectLlmClient {
               ),
             },
           if (anthropicFallback) 'fallbacks': 'default',
+          // A question that may use tools goes out again with what they found:
+          // what stood ahead of that is then read back at a fraction of its price.
+          if (!credential.isOAuth && tools.isNotEmpty) 'cache_control': {'type': 'ephemeral'},
         },
         _AnthropicReader(onText),
       ),
