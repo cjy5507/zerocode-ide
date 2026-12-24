@@ -3419,6 +3419,101 @@ fn a_fan_out_lets_go_when_the_turn_waiting_on_it_stops() {
     }
 }
 
+/// Where no host brings a background result back (a headless run), an `Agent`
+/// call that asks to run in the background waits for its helper all the same. A
+/// helper started with `zo.spawn` stays detached there: the kernel reads its
+/// report itself. The provider is a local port that never answers, so a helper
+/// ends only when the test stops it.
+#[test]
+fn a_background_agent_call_waits_where_no_host_brings_its_result_back() {
+    use crate::repl_kernel::KernelBridge as _;
+    use crate::tests::Var;
+    let env = env_lock();
+    let _store = super::agent_tools::lock_completion_store_for_tests();
+    let home = crate::tests::ConfigHome::empty(&env);
+    std::fs::write(home.path().join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#)
+        .expect("settings");
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let base_url = format!("http://{}", silent.local_addr().expect("its address"));
+    let _isolated = [
+        Var::set(&env, "HOME", home.path()),
+        Var::set(&env, core_types::paths::ZO_HOME_ENV, home.path()),
+        Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
+        Var::set(&env, "ANTHROPIC_API_KEY", "test-key"),
+        Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
+        Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
+        Var::set(&env, runtime::subagent_panes::MODE_ENV, "inline"),
+        Var::set(&env, "ZO_AGENT_STORE", home.path().join("agents")),
+    ];
+    let registry = crate::AgentRegistry::unowned_from_cwd();
+    let context = ToolContext::new();
+    let spawned = super::dispatch::DispatchKernelBridge { ctx: &context, enforcer: None }
+        .call("spawn", &serde_json::json!({"prompt": "look at a.rs"}));
+    let stop = |id: &str| {
+        let _ = super::cancel_and_salvage_agent(&registry, id, "the test is over");
+        super::clear_background_agent(id);
+    };
+    if let Some(id) = spawned["result"]["agentId"].as_str() {
+        stop(id);
+    }
+    assert_eq!(spawned["result"]["status"], "running", "{spawned}");
+
+    let call = std::thread::spawn(move || {
+        super::dispatch::dispatch(
+            &context,
+            None,
+            "Agent",
+            &serde_json::json!({"description": "b", "prompt": "look at b.rs", "background": true}),
+        )
+        .expect("the arm")
+        .map_err(|error| error.to_string())
+    });
+    while !call.is_finished() {
+        for path in registry.manifest_paths() {
+            stop(path.file_stem().and_then(|stem| stem.to_str()).expect("an agent id"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let answer = call.join().expect("the call ends").expect("the call answers");
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect("json");
+    assert_ne!(answer["status"], "running", "the call left before its helper ended: {answer}");
+}
+
+/// A helper that goes on by itself where no host brings its result back: the
+/// call promises no message and says where the result will be.
+#[test]
+fn a_helper_nobody_reports_for_is_told_with_the_file_it_writes_to() {
+    use crate::tests::Var;
+    let env = env_lock();
+    let _store = super::agent_tools::lock_completion_store_for_tests();
+    super::agent_tools::clear_agent_completion_channel_for_tests();
+    let root = tempfile::tempdir().expect("a store");
+    let _agents = Var::set(&env, "ZO_AGENT_STORE", root.path());
+    let input: super::AgentInput = serde_json::from_value(serde_json::json!({
+        "description": "slow", "prompt": "take long", "background": false,
+    }))
+    .expect("agent input");
+    let manifest = super::agent_tools::execute_agent_with_spawn(input, |_job| Ok(()))
+        .expect("spawn the helper");
+    let still_running = super::AgentCompletion {
+        agent_id: manifest.agent_id.clone(),
+        name: String::new(),
+        status: "still_running".to_string(),
+        result: None,
+        structured: None,
+        error: None,
+        run: HelperRun::default(),
+    };
+    let response = super::finish_blocking_agent_call(&manifest, Some(still_running), None)
+        .expect("render the response");
+    super::clear_background_agent(&manifest.agent_id);
+    let response: serde_json::Value = serde_json::from_str(&response).expect("json");
+    let note = response["note"].as_str().expect("a note");
+    assert!(!note.contains("you will be notified"), "{note}");
+    assert!(note.contains("outputFile"), "{note}");
+    assert!(response["outputFile"].is_string(), "{response}");
+}
+
 /// The tool layer's own guards, ahead of the store: a stop that cannot name an
 /// agent, cannot say why, or cannot prove which session is asking never reaches
 /// [`super::agent_tools::stop_agent_for_session`] at all. The ownership checks

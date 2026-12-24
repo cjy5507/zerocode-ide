@@ -314,12 +314,13 @@ pub(crate) fn dispatch(
                     // publishes one, so a fork from anywhere else is refused
                     // by the spawn with the reason.
                     inp.fork_source = forking.then(|| ctx.fork_source()).flatten();
-                    // An omitted `background` defers to the host: detached in
-                    // the interactive main session (its REPL re-injects the
-                    // completion), blocking anywhere the result would be lost.
-                    if inp.background.is_none() {
-                        inp.background = Some(ctx.background_agent_default());
-                    }
+                    // Detached in the interactive main session (its REPL
+                    // re-injects the completion) unless the call says
+                    // otherwise. Anywhere else the call blocks even when it
+                    // asks to detach: nothing there would bring the result.
+                    inp.background = Some(
+                        ctx.background_agent_default() && inp.background.unwrap_or(true),
+                    );
                     run_agent(
                         inp,
                         parent.as_deref(),
@@ -694,11 +695,13 @@ fn kernel_bridge_spawn(
             }
         }
     }
-    // Detach at spawn: the kernel gets a handle back immediately and collects
-    // the report in a LATER cell via `zo.result`, so a cell never blocks for
-    // agent-length time inside its own exec deadline.
-    agent_input.insert("background".to_string(), Value::Bool(true));
-    match dispatch(ctx, enforcer, "Agent", &Value::Object(agent_input)) {
+    // Detach at spawn, on every host: the kernel gets a handle back
+    // immediately and collects the report itself in a LATER cell via
+    // `zo.result`, so a cell never blocks for agent-length time inside its own
+    // exec deadline.
+    let mut collects = ctx.clone();
+    collects.background_agent_default = std::sync::Arc::new(std::sync::Mutex::new(true));
+    match dispatch(&collects, enforcer, "Agent", &Value::Object(agent_input)) {
         Some(Ok(text)) => {
             let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
             serde_json::json!({"result": parsed})

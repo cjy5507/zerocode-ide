@@ -130,7 +130,7 @@ pub use self::completion::{
     provider_error_class_metadata,
 };
 pub(crate) use self::completion::{BackgroundTaskSession, background_task_session_id, wait_for_next_agent_completions};
-pub(crate) use self::completion::{hand_agent_to_background, MainMessageReceipt};
+pub(crate) use self::completion::{hand_agent_to_background, host_brings_results_back, MainMessageReceipt};
 #[cfg(test)]
 pub(crate) use self::completion::{
     clear_agent_completion_channel_for_tests,
@@ -206,9 +206,9 @@ pub(crate) struct AgentInput {
     ///
     /// `None` (field omitted) defers to the HOST default
     /// ([`crate::ToolContext::background_agent_default`]): background in the
-    /// interactive main session — whose REPL re-injects completions — and
-    /// blocking everywhere a detached result would be lost (sub-agents,
-    /// headless, workflow/fan-out internals, which always set it explicitly).
+    /// interactive main session, whose REPL re-injects completions. Where that
+    /// default is off (sub-agents, headless) a detached result would be lost,
+    /// so the dispatcher blocks even on `true`.
     #[serde(default)]
     pub background: Option<bool>,
     /// Set by the workflow engine so its sub-agents use the higher

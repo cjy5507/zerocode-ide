@@ -440,7 +440,7 @@ pub struct ToolContext {
     /// agent-completion channel and re-injects a detached agent's result as a
     /// fresh turn. Sub-agent executors (fresh [`ToolContext::new`]) and
     /// headless runs have no such consumer — a detached agent's result would
-    /// be silently lost there — so they keep the blocking default.
+    /// be silently lost there — so they block, also on an explicit `true`.
     /// `Arc<Mutex<…>>` like the other cells so every registry clone (including
     /// the concurrent-dispatch closure) sees the value the CLI set at boot.
     pub background_agent_default: Arc<Mutex<bool>>,

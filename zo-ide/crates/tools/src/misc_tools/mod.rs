@@ -802,6 +802,11 @@ const BACKGROUND_AGENT_NOTE: &str = "Agent is running in the background; you wil
     {to, message}, its name as `to`. If it stops being worth its remaining cost, end \
     it with StopAgent and this agentId rather than leaving it running unwatched.";
 
+/// [`BACKGROUND_AGENT_NOTE`] where no host brings the result back.
+const UNDELIVERED_AGENT_NOTE: &str = "Agent is running in the background, and no message will bring \
+    you its result: it writes it to `outputFile`, under the last `## Result`. Read it there before \
+    you finish.";
+
 /// Why an agent the model did not start in the background goes on there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockingHandoff {
@@ -816,13 +821,18 @@ fn running_background_agent_result(
     handoff: Option<BlockingHandoff>,
 ) -> Result<String, ToolError> {
     agent_tools::hand_agent_to_background(&manifest.agent_id);
+    let running = if agent_tools::host_brings_results_back() {
+        BACKGROUND_AGENT_NOTE
+    } else {
+        UNDELIVERED_AGENT_NOTE
+    };
     let note = match handoff {
-        None => BACKGROUND_AGENT_NOTE.to_string(),
+        None => running.to_string(),
         Some(BlockingHandoff::WaitTimedOut) => format!(
-            "{BACKGROUND_AGENT_NOTE} The blocking wait timed out, but the agent keeps running."
+            "{running} The blocking wait timed out, but the agent keeps running."
         ),
         Some(BlockingHandoff::TurnStopped) => format!(
-            "{BACKGROUND_AGENT_NOTE} The turn that was waiting for it stopped, but the agent keeps running."
+            "{running} The turn that was waiting for it stopped, but the agent keeps running."
         ),
     };
     let mut result = json!({
@@ -3017,6 +3027,14 @@ pub(crate) fn run_send_message(
                 .last_receipt
                 .as_ref()
                 .map_or(SteerReceipt::Queued, |record| record.receipt);
+            let info = if agent_tools::host_brings_results_back() {
+                "Agent resumed in the background with its prior context intact; its \
+                 reply will be delivered to you in a later message. Do NOT poll its \
+                 output file."
+                    .to_string()
+            } else {
+                format!("{UNDELIVERED_AGENT_NOTE} outputFile: {}", resumed.manifest.output_file)
+            };
             to_pretty_json(json!({
                 "to": input.to,
                 "agentId": resumed.manifest.agent_id,
@@ -3024,9 +3042,7 @@ pub(crate) fn run_send_message(
                 "mode": "resume",
                 "delivered": true,
                 "sentAt": epoch_seconds_now(),
-                "info": "Agent resumed in the background with its prior context intact; its \
-                         reply will be delivered to you in a later message. Do NOT poll its \
-                         output file.",
+                "info": info,
                 "receipt": receipt.as_str(),
                 "execution": resumed.manifest.lifecycle.execution,
                 "harness": resumed.harness.as_str(),
