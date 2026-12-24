@@ -44,5 +44,7 @@ chmod +x gate.sh
 ./gate_check.sh green >/dev/null 2>&1
 [ $? -ne 0 ] || { echo "FAIL: the verdict is read from the argument, not from the gate"; fails=$((fails + 1)); }
 
-[ "$fails" -eq 0 ] && echo "PASS"
-exit "$fails"
+# 1 is a wrong answer, however many checks failed; any other exit is the
+# judge's own error (`run_tasks.py`, `judge`).
+[ "$fails" -eq 0 ] || exit 1
+echo "PASS"

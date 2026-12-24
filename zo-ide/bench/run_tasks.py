@@ -48,9 +48,6 @@ ABLATE_PROMPT_ENV = "ZO_ABLATE_PROMPT"
 ANSWER_CHECK_ENV = "ZO_BENCH_ANSWER_CHECK"
 ANSWER_CHECK_PATH = Path(__file__).with_name("answer_check.py")
 JUDGE_TIMEOUT = 120
-LEGACY_MULTI_FAIL_TASK_ID = "17"
-LEGACY_MULTI_FAIL_TASK_SLUG = "pipe-exit-code"
-LEGACY_MULTI_FAIL_MAX = 7
 # The window plants its vault into every pane; a bench run is not a pane's
 # session and must not recall the developer's notes — nor write to them, which
 # a session told of a vault does. The variable is set to zo's own "off" word
@@ -362,39 +359,6 @@ def _judge_env(checker_path):
     return env
 
 
-def _is_legacy_task_17(task_path):
-    meta_path = task_path / "meta.json"
-    hidden_dir = task_path / "hidden"
-    verify_sh = hidden_dir / "verify.sh"
-    try:
-        _check_optional_entry(meta_path, task_path, "task meta.json")
-        _check_optional_entry(hidden_dir, task_path, "task hidden directory")
-        if hidden_dir.is_dir():
-            _check_optional_entry(verify_sh, task_path, "task hidden/verify.sh")
-    except ValueError:
-        return False
-    if not meta_path.is_file() or not verify_sh.is_file():
-        return False
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return (
-        isinstance(meta, dict)
-        and meta.get("id") == LEGACY_MULTI_FAIL_TASK_ID
-        and meta.get("slug") == LEGACY_MULTI_FAIL_TASK_SLUG
-    )
-
-
-def _is_legacy_check_failure_count(task_path, returncode, stdout, stderr):
-    if not _is_legacy_task_17(task_path):
-        return False
-    if not (2 <= returncode <= LEGACY_MULTI_FAIL_MAX) or stderr:
-        return False
-    fail_lines = sum(1 for line in stdout.splitlines() if line.startswith("FAIL: "))
-    return fail_lines == returncode
-
-
 def judge(task, work, answer, timeout=None):
     """The task's own `check.sh` when it has one; otherwise its hidden
     verifier on a copy of the tree, so a model cannot pass by editing what
@@ -449,8 +413,6 @@ def judge(task, work, answer, timeout=None):
     if done.returncode == 0:
         return True, verdict
     if done.returncode == 1:
-        return False, verdict
-    if _is_legacy_check_failure_count(task_path, done.returncode, stdout, stderr):
         return False, verdict
     detail = f": {verdict}" if verdict else ""
     raise JudgeError(

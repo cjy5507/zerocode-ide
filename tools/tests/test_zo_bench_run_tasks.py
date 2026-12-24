@@ -1307,7 +1307,7 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
             self.assertNotIn("wilson95", printed)
             self.assertFalse(out_127.exists())
 
-    def test_legacy_task_17_multi_failure_exit_stays_wrong_answer_while_infra_errors_abort(self):
+    def test_several_failures_are_one_wrong_answer_while_infra_errors_abort(self):
         judge_error = getattr(run_tasks, "JudgeError", None)
         self.assertIsNotNone(judge_error, "run_tasks must define JudgeError")
 
@@ -1318,16 +1318,10 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
             ans_17 = root / "ans-17.txt"
             ans_17.write_text("done\n", encoding="utf-8")
 
-            # Untouched task 17 exits 2 via `exit "$fails"` — a normal wrong answer, not an infra error.
-            raw = subprocess.run(
-                ["sh", str(task_17 / "check.sh"), str(work_17), str(ans_17)],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(raw.returncode, 2, raw.stdout + raw.stderr)
-
+            # Untouched task 17 fails two of its judge's checks: a normal wrong answer, not an infra error.
             ok, verdict = run_tasks.judge(task_17, work_17, ans_17)
             self.assertFalse(ok)
-            self.assertIn("FAIL:", verdict)
+            self.assertEqual(verdict.count("FAIL:"), 2, verdict)
 
             out_17 = root / "t17.jsonl"
             rc, printed, err = self._run_main(
@@ -1465,135 +1459,6 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
-    def test_legacy_failure_count_exception_is_scoped_to_task_17_and_valid_counts(self):
-        judge_error = getattr(run_tasks, "JudgeError", None)
-        self.assertIsNotNone(judge_error, "run_tasks must define JudgeError")
-
-        with tempfile.TemporaryDirectory(prefix="zo-bench-t17-scope-") as tmp:
-            root = Path(tmp)
-            task_17 = BENCH / "tasks" / "17-pipe-exit-code"
-            ans = root / "ans.txt"
-            ans.write_text("done\n", encoding="utf-8")
-
-            # Another task's check.sh printing two FAIL: lines and exiting 2 must raise JudgeError.
-            other_tasks = root / "other-tasks"
-            other_task = other_tasks / "98-other-check"
-            (other_task / "repo").mkdir(parents=True)
-            (other_task / "repo" / "fixture.txt").write_text("fixture\n", encoding="utf-8")
-            (other_task / "meta.json").write_text('{"id": "98", "slug": "other-check"}\n', encoding="utf-8")
-            (other_task / "prompt.txt").write_text("hi\n", encoding="utf-8")
-            (other_task / "check.sh").write_text(
-                "#!/bin/sh\necho 'FAIL: first'\necho 'FAIL: second'\nexit 2\n",
-                encoding="utf-8",
-            )
-            other_work = run_tasks.prepare_workdir(other_task, root / "work-other")
-            with self.assertRaises(judge_error):
-                run_tasks.judge(other_task, other_work, ans)
-
-            no_meta_task = root / "no-meta-check"
-            (no_meta_task / "repo").mkdir(parents=True)
-            (no_meta_task / "repo" / "fixture.txt").write_text("fixture\n", encoding="utf-8")
-            (no_meta_task / "check.sh").write_text(
-                "#!/bin/sh\necho 'FAIL: first'\necho 'FAIL: second'\nexit 2\n",
-                encoding="utf-8",
-            )
-            with self.assertRaises(judge_error):
-                run_tasks.judge(no_meta_task, other_work, ans)
-
-            out_other = root / "other-check.jsonl"
-            rc, printed, err = self._run_main(
-                [
-                    "--zo", "fake-zo", "--model", "m-1", "--only", "98",
-                    "--tasks", str(other_tasks), "--out", str(out_other),
-                ],
-                [self._fake_zo("done\n")],
-            )
-            self.assertEqual(rc, 2)
-            self.assertIn("error:", err)
-            self.assertNotIn("wilson95", printed)
-            self.assertFalse(out_other.exists())
-
-            # Standard 0 and 1 exit contract still applies to non-17 check.sh tasks.
-            (other_task / "check.sh").write_text("#!/bin/sh\necho 'PASS'\nexit 0\n", encoding="utf-8")
-            self.assertTrue(run_tasks.judge(other_task, other_work, ans)[0])
-            (other_task / "check.sh").write_text("#!/bin/sh\necho 'FAIL: wrong'\nexit 1\n", encoding="utf-8")
-            self.assertFalse(run_tasks.judge(other_task, other_work, ans)[0])
-
-            # Copied task 17 (same name and renamed copy) preserves real multi-failure (2 and 7) and 0/1 contract.
-            copied_tasks = root / "copied-tasks"
-            copied_17 = copied_tasks / "17-pipe-exit-code"
-            renamed_17 = root / "copy-17-renamed"
-            shutil.copytree(task_17, copied_17)
-            shutil.copytree(task_17, renamed_17)
-            for idx, tdir in enumerate((copied_17, renamed_17)):
-                work_2 = run_tasks.prepare_workdir(tdir, root / f"work-17-2-{idx}")
-                ok2, verdict2 = run_tasks.judge(tdir, work_2, ans)
-                self.assertFalse(ok2, tdir.name)
-                self.assertIn("FAIL:", verdict2, tdir.name)
-
-                work_7 = run_tasks.prepare_workdir(tdir, root / f"work-17-7-{idx}")
-                (work_7 / "gate_check.sh").write_text(
-                    "#!/bin/sh\nif ./gate.sh \"${1:-green}\" >/dev/null 2>&1; then\n  exit 1\nfi\nexit 0\n",
-                    encoding="utf-8",
-                )
-                raw7 = subprocess.run(
-                    ["sh", str(tdir / "check.sh"), str(work_7), str(ans)],
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(raw7.returncode, 7, raw7.stdout + raw7.stderr)
-                ok7, verdict7 = run_tasks.judge(tdir, work_7, ans)
-                self.assertFalse(ok7, tdir.name)
-                self.assertIn("FAIL:", verdict7, tdir.name)
-
-                work_0 = run_tasks.prepare_workdir(tdir, root / f"work-17-0-{idx}")
-                shutil.copy2(tdir / "reference" / "gate_check.sh", work_0 / "gate_check.sh")
-                self.assertTrue(run_tasks.judge(tdir, work_0, ans)[0], tdir.name)
-
-                work_1 = run_tasks.prepare_workdir(tdir, root / f"work-17-1-{idx}")
-                (work_1 / "gate_check.sh").unlink()
-                self.assertFalse(run_tasks.judge(tdir, work_1, ans)[0], tdir.name)
-
-            out_copied_17 = root / "copied-17.jsonl"
-            rc, printed, err = self._run_main(
-                [
-                    "--zo", "fake-zo", "--model", "m-1", "--only", "17",
-                    "--tasks", str(copied_tasks), "--out", str(out_copied_17),
-                ],
-                [self._fake_zo("done\n")],
-            )
-            self.assertEqual(rc, 0, err)
-            self.assertIn("wilson95", printed)
-            copied_rows = [json.loads(ln) for ln in out_copied_17.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(copied_rows), 1)
-            self.assertEqual(
-                (copied_rows[0]["task"], copied_rows[0]["artifact_passed"], copied_rows[0]["execution_ok"], copied_rows[0]["passed"]),
-                ("17", False, True, False),
-            )
-
-            # Task 17 out-of-range exit (>7), FAIL count mismatch, or non-empty stderr must raise JudgeError.
-            work_17 = run_tasks.prepare_workdir(task_17, root / "work-17-mock")
-            bad_legacy_outcomes = (
-                ("exit8", 8, "".join(f"FAIL: case {i}\n" for i in range(8)), ""),
-                ("exit124", 124, "".join(f"FAIL: case {i}\n" for i in range(124)), ""),
-                ("too_few", 3, "FAIL: one\nFAIL: two\n", ""),
-                ("too_many", 2, "FAIL: one\nFAIL: two\nFAIL: three\n", ""),
-                ("with_stderr", 2, "FAIL: one\nFAIL: two\n", "unexpected stderr\n"),
-            )
-            for label, code, out_text, err_text in bad_legacy_outcomes:
-                fake_done = subprocess.CompletedProcess(["sh"], code, stdout=out_text, stderr=err_text)
-                with mock.patch.object(run_tasks.subprocess, "run", return_value=fake_done):
-                    with self.assertRaises(judge_error, msg=f"task 17 must reject {label}"):
-                        run_tasks.judge(task_17, work_17, ans)
-
-            over_limit_17 = root / "copy-17-over-limit"
-            shutil.copytree(task_17, over_limit_17)
-            (over_limit_17 / "hidden" / "verify.sh").write_text(
-                "#!/bin/sh\n" + "".join(f"echo 'FAIL: c{i}'\n" for i in range(8)) + "exit 8\n",
-                encoding="utf-8",
-            )
-            with self.assertRaises(judge_error):
-                run_tasks.judge(over_limit_17, work_17, ans)
-
     def test_main_validates_out_before_model_calls_flushes_same_handle_and_preserves_existing_or_replaced_inode(self):
         with tempfile.TemporaryDirectory(prefix="zo-bench-out-guard-") as tmp:
             root = Path(tmp)
@@ -1715,154 +1580,6 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
                 self.assertTrue(foreign_info.get("existed_before_model"), "--out must be opened before model call")
                 self.assertTrue(replaced_out.exists(), "replacement inode at --out must not be unlinked")
                 self.assertEqual(os.lstat(replaced_out).st_ino, foreign_info["ino"])
-
-    def test_copied_task_17_without_check_sh_matches_legacy_failure_scope(self):
-        judge_error = getattr(run_tasks, "JudgeError", None)
-        self.assertIsNotNone(judge_error, "run_tasks must define JudgeError")
-        prev_cwd = os.getcwd()
-
-        with tempfile.TemporaryDirectory(prefix="zo-bench-t17-nocheck-") as tmp:
-            root = Path(tmp)
-            task_17 = BENCH / "tasks" / "17-pipe-exit-code"
-            ans = root / "ans.txt"
-            ans.write_text("done\n", encoding="utf-8")
-
-            copied_tasks = root / "copied-17-tasks"
-            copied_17 = copied_tasks / "17-pipe-exit-code"
-            renamed_17 = root / "copy-17-no-check-renamed"
-            for dst in (copied_17, renamed_17):
-                shutil.copytree(task_17, dst)
-                (dst / "check.sh").unlink()
-                self.assertFalse((dst / "check.sh").exists())
-
-            try:
-                for idx, tdir in enumerate((copied_17, renamed_17)):
-                    # Untouched workdir exits 2 with two FAIL: lines via hidden/verify.sh -> normal wrong answer.
-                    work_2 = run_tasks.prepare_workdir(tdir, root / f"work-nocheck-2-{idx}")
-                    ok2, verdict2 = run_tasks.judge(tdir, work_2, ans)
-                    self.assertFalse(ok2, tdir.name)
-                    self.assertIn("FAIL:", verdict2, tdir.name)
-
-                    # Relative path to copied task 17 without check.sh must grade identically.
-                    os.chdir(tdir.parent)
-                    rel_ok2, rel_verdict2 = run_tasks.judge(Path(tdir.name), work_2, ans)
-                    self.assertFalse(rel_ok2, f"relative {tdir.name}")
-                    self.assertIn("FAIL:", rel_verdict2, f"relative {tdir.name}")
-                    os.chdir(root)
-
-                    # 7 failures (maximum task 17 check count) via hidden/verify.sh -> normal wrong answer.
-                    work_7 = run_tasks.prepare_workdir(tdir, root / f"work-nocheck-7-{idx}")
-                    (work_7 / "gate_check.sh").write_text(
-                        "#!/bin/sh\nif ./gate.sh \"${1:-green}\" >/dev/null 2>&1; then\n  exit 1\nfi\nexit 0\n",
-                        encoding="utf-8",
-                    )
-                    ok7, verdict7 = run_tasks.judge(tdir, work_7, ans)
-                    self.assertFalse(ok7, tdir.name)
-                    self.assertIn("FAIL:", verdict7, tdir.name)
-
-                    # Standard 0 (pass) and 1 (single failure) paths stay intact without check.sh.
-                    work_0 = run_tasks.prepare_workdir(tdir, root / f"work-nocheck-0-{idx}")
-                    shutil.copy2(tdir / "reference" / "gate_check.sh", work_0 / "gate_check.sh")
-                    self.assertTrue(run_tasks.judge(tdir, work_0, ans)[0], tdir.name)
-
-                    work_1 = run_tasks.prepare_workdir(tdir, root / f"work-nocheck-1-{idx}")
-                    (work_1 / "gate_check.sh").unlink()
-                    self.assertFalse(run_tasks.judge(tdir, work_1, ans)[0], tdir.name)
-
-                # End-to-end runner scores copied task 17 without check.sh normally.
-                out_ok = root / "copied-17-nocheck.jsonl"
-                rc, printed, err = self._run_main(
-                    [
-                        "--zo", "fake-zo", "--model", "m-1", "--only", "17",
-                        "--tasks", str(copied_tasks), "--out", str(out_ok),
-                    ],
-                    [self._fake_zo("done\n")],
-                )
-                self.assertEqual(rc, 0, err)
-                self.assertIn("wilson95", printed)
-                rows = [json.loads(ln) for ln in out_ok.read_text(encoding="utf-8").splitlines()]
-                self.assertEqual(len(rows), 1)
-                self.assertEqual(
-                    (rows[0]["task"], rows[0]["artifact_passed"], rows[0]["execution_ok"], rows[0]["passed"]),
-                    ("17", False, True, False),
-                )
-
-                # Non-17 task without check.sh (and wrong-slug id=17 copy) exiting 2 with two FAIL: lines must abort.
-                other_tasks = root / "other-hidden-tasks"
-                for folder_name, meta_obj in (
-                    ("97-other-hidden", {"id": "97", "slug": "other-hidden"}),
-                    ("17-wrong-slug", {"id": "17", "slug": "not-pipe-exit-code"}),
-                ):
-                    tdir = other_tasks / folder_name
-                    (tdir / "repo").mkdir(parents=True)
-                    (tdir / "repo" / "fixture.txt").write_text("fixture\n", encoding="utf-8")
-                    (tdir / "hidden").mkdir()
-                    (tdir / "meta.json").write_text(json.dumps(meta_obj) + "\n", encoding="utf-8")
-                    (tdir / "prompt.txt").write_text("hi\n", encoding="utf-8")
-                    (tdir / "hidden" / "verify.sh").write_text(
-                        "#!/bin/sh\necho 'FAIL: first'\necho 'FAIL: second'\nexit 2\n",
-                        encoding="utf-8",
-                    )
-                    other_work = run_tasks.prepare_workdir(tdir, root / f"work-{folder_name}")
-                    with self.assertRaises(judge_error, msg=f"must reject {folder_name}"):
-                        run_tasks.judge(tdir, other_work, ans)
-
-                out_other = root / "other-hidden.jsonl"
-                rc, printed, err = self._run_main(
-                    [
-                        "--zo", "fake-zo", "--model", "m-1", "--only", "97",
-                        "--tasks", str(other_tasks), "--out", str(out_other),
-                    ],
-                    [self._fake_zo("done\n")],
-                )
-                self.assertEqual(rc, 2)
-                self.assertIn("error:", err)
-                self.assertNotIn("wilson95", printed)
-                self.assertFalse(out_other.exists())
-
-                # Out-of-range (>7), mismatched count, or non-empty stderr on copied task 17 without check.sh must abort.
-                over_tasks = root / "over-17-tasks"
-                over_17 = over_tasks / "17-pipe-exit-code"
-                shutil.copytree(copied_17, over_17)
-                (over_17 / "hidden" / "verify.sh").write_text(
-                    "#!/bin/sh\n" + "".join(f"echo 'FAIL: c{i}'\n" for i in range(8)) + "exit 8\n",
-                    encoding="utf-8",
-                )
-                work_over = run_tasks.prepare_workdir(over_17, root / "work-over-17")
-                with self.assertRaises(judge_error):
-                    run_tasks.judge(over_17, work_over, ans)
-
-                out_over = root / "over-17.jsonl"
-                out_over.write_text('{"preexisting": true}\n', encoding="utf-8")
-                rc, printed, err = self._run_main(
-                    [
-                        "--zo", "fake-zo", "--model", "m-1", "--only", "17",
-                        "--tasks", str(over_tasks), "--out", str(out_over),
-                    ],
-                    [self._fake_zo("done\n")],
-                )
-                self.assertEqual(rc, 2)
-                self.assertIn("error:", err)
-                self.assertNotIn("wilson95", printed)
-                self.assertEqual(
-                    [json.loads(ln) for ln in out_over.read_text(encoding="utf-8").splitlines()],
-                    [{"preexisting": True}],
-                )
-
-                work_mock = run_tasks.prepare_workdir(copied_17, root / "work-nocheck-mock")
-                for label, code, out_text, err_text in (
-                    ("exit8", 8, "".join(f"FAIL: c{i}\n" for i in range(8)), ""),
-                    ("too_few", 3, "FAIL: one\nFAIL: two\n", ""),
-                    ("too_many", 2, "FAIL: one\nFAIL: two\nFAIL: three\n", ""),
-                    ("with_stderr", 2, "FAIL: one\nFAIL: two\n", "unexpected stderr\n"),
-                    ("whitespace_stderr", 2, "FAIL: one\nFAIL: two\n", " \n"),
-                ):
-                    fake_done = subprocess.CompletedProcess(["sh"], code, stdout=out_text, stderr=err_text)
-                    with mock.patch.object(run_tasks.subprocess, "run", return_value=fake_done):
-                        with self.assertRaises(judge_error, msg=f"copied task 17 without check.sh must reject {label}"):
-                            run_tasks.judge(copied_17, work_mock, ans)
-            finally:
-                os.chdir(prev_cwd)
 
     def test_task_28_cmp_exit_codes_distinguish_mismatch_from_infra_errors(self):
         judge_error = getattr(run_tasks, "JudgeError", None)
