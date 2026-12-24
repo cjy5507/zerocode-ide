@@ -141,7 +141,7 @@ pub(crate) use self::manifest::{
 };
 pub(crate) use self::provider_client::{
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
-    goes_the_sessions_way, push_output_block,
+    claude_login_read_again, goes_the_sessions_way, push_output_block, renew_claude_login,
 };
 pub(crate) use self::rate_limit::{
     rate_limit_headroom_low, shared_agent_runtime, workflow_concurrency_limit,

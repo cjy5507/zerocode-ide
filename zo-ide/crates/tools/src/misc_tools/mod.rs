@@ -63,6 +63,7 @@ pub(crate) use agent_tools::{
     agent_usage_cost_for_attempt, AgentUsageCost, wait_for_next_agent_completions,
     agent_worker_generation_is_live, cancel_and_salvage_agent_attempt,
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
+    claude_login_read_again, renew_claude_login,
     goes_the_sessions_way, agent_permission_policy, allowed_tools_for_subagent, apply_helper_model_to_agent_input,
     custom_agent_declares_model, inspection_shell_for_subagent, cancel_and_salvage_agent,
     execute_agent_with_parent_model_and_hooks, execute_agent_with_spawn,

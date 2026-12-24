@@ -674,31 +674,7 @@ impl ProviderRuntimeClient {
     /// could not refresh on its behalf. Returns whether a fresh credential was
     /// installed and the failed call should be retried.
     async fn try_recover_unauthorized(&mut self) -> bool {
-        let ProviderClient::Anthropic(client) = &self.client else {
-            return false;
-        };
-        // Only an OAuth bearer can be refreshed; an env-pinned API key that
-        // 401s is simply a bad key — re-resolving would hand the same key back
-        // and burn a doomed retry.
-        let Some(stale) = client.auth().bearer_token().map(str::to_string) else {
-            return false;
-        };
-        // The resolve chain does blocking keychain + token-endpoint round
-        // trips; hop off the async task so they cannot stall the shared agent
-        // runtime's cooperative scheduling.
-        let fresh = tokio::task::spawn_blocking(move || {
-            api::refresh_claude_auth_after_unauthorized(Some(&stale))
-        })
-        .await
-        .ok()
-        .flatten();
-        match (fresh, &mut self.client) {
-            (Some(fresh), ProviderClient::Anthropic(client)) => {
-                client.set_auth(fresh);
-                true
-            }
-            _ => false,
-        }
+        renew_claude_login(&mut self.client, claude_login_read_again).await
     }
 
     /// A request refused for its Claude login (t-11045): one recovery — a
@@ -735,19 +711,7 @@ impl ProviderRuntimeClient {
             refused.as_deref(),
             self.cancel_flag(),
             api::CLAUDE_LOGIN_LOOK_EVERY,
-            || {
-                let stale = refused.clone();
-                async move {
-                    // The shared recovery: a login the parent already found
-                    // is adopted; otherwise the stores are read again.
-                    tokio::task::spawn_blocking(move || {
-                        api::refresh_claude_auth_after_unauthorized(stale.as_deref())
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                }
-            },
+            || claude_login_read_again(refused.clone()),
         )
         .await;
         match (found, &mut self.client) {
@@ -759,6 +723,44 @@ impl ProviderRuntimeClient {
             (None, _) => LoginRecovery::Cancelled,
         }
     }
+}
+
+/// Put the Claude login `renewed` finds on `client`, which was refused with
+/// the one it has. Only an OAuth bearer can be renewed; an env-pinned API key
+/// that 401s is simply a bad key — re-resolving would hand the same key back
+/// and burn a doomed retry. Returns whether the refused call is worth sending
+/// again.
+pub(crate) async fn renew_claude_login<F>(
+    client: &mut ProviderClient,
+    renewed: impl FnOnce(Option<String>) -> F,
+) -> bool
+where
+    F: std::future::Future<Output = Option<api::AuthSource>>,
+{
+    let ProviderClient::Anthropic(client) = client else {
+        return false;
+    };
+    let Some(refused) = client.auth().bearer_token().map(str::to_string) else {
+        return false;
+    };
+    let Some(fresh) = renewed(Some(refused)).await else {
+        return false;
+    };
+    client.set_auth(fresh);
+    true
+}
+
+/// A Claude login other than `refused`, by the shared recovery: one another
+/// agent already renewed is adopted, otherwise the stores are read again. That
+/// does blocking keychain + token-endpoint round trips; hop off the async task
+/// so they cannot stall the shared agent runtime's cooperative scheduling.
+pub(crate) async fn claude_login_read_again(refused: Option<String>) -> Option<api::AuthSource> {
+    tokio::task::spawn_blocking(move || {
+        api::refresh_claude_auth_after_unauthorized(refused.as_deref())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// What a request refused for its Claude login comes to (t-11045).
