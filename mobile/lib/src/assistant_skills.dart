@@ -333,7 +333,7 @@ const List<StarterSkill> mobileStarterSkills = [
     steps:
         '1. Design a clean, touch-friendly, mobile-responsive single-file HTML/CSS/JS document.\n'
         '2. Use 100% inline CSS and inline JS only — zero external CDN scripts, stylesheets, or external fonts so it runs offline inside the strict CSP sandbox.\n'
-        '3. Save the complete HTML document with miniapp_save and tell the person they can run and edit it anytime in 도구 · 연결 → 미니앱.',
+        '3. Save the complete HTML document with miniapp_save and tell the person where they can run and edit it anytime.',
   ),
 ];
 

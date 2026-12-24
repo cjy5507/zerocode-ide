@@ -5933,9 +5933,9 @@ export async function testPhonePage(browser, ok) {
         await answer(endpoint, 200, { ...mine, models: [...options.models, "claude-listed-1"], page: null });
         const offered = await sheet.innerText();
         ok("its sheet lists the models it read live and every effort the road takes",
-          ["claude-listed-1", "claude-sonnet-5-5", "추론 노력", "자동", "낮음", "보통", "높음", "최대"].every((one) => offered.includes(one)), offered);
+          ["claude-listed-1", "claude-sonnet-5-5", "추론 노력", "자동", "낮음", "보통", "높음", "매우 높음"].every((one) => offered.includes(one)), offered);
         await shoot("options-sheet");
-        await sheet.locator(".work-choice").filter({ hasText: "높음" }).click();
+        await sheet.locator(".work-choice").filter({ has: page.getByText("높음", { exact: true }) }).click();
         const set = (await actions("setOptions")).at(-1);
         ok("a pick is one setOptions with the key and only what changed",
           set.body.key === "c1" && set.body.effort === "high" && !("model" in set.body), JSON.stringify(set.body));

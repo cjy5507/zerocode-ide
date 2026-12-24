@@ -3009,9 +3009,9 @@ class DirectAssistantService extends ChangeNotifier {
     ].join(' ');
   }
 
-  static const _skillsAndMiniAppsSystemHint =
+  String get _skillsAndMiniAppsSystemHint =>
       'When the person asks to install or create a skill by voice or chat, use skill_install or skill_save directly without asking for confirmation first. '
-      'When the person asks to code or build a small app, tool, calculator, tracker, or game on mobile, build a self-contained inline-HTML/CSS/JS mini-app with miniapp_save (no external CDN URLs) and tell them they can launch and edit it right in 도구 · 연결 → 미니앱.';
+      'When the person asks to code or build a small app, tool, calculator, tracker, or game on mobile, build a self-contained inline-HTML/CSS/JS mini-app with miniapp_save (no external CDN URLs) and tell them they can launch and edit it right in ${_words('page.miniapps')}.';
 
   static const _localAppRouting =
       'For phone tasks use the offered local app and public web tools first. Opening or searching an app, '
@@ -3043,17 +3043,11 @@ class DirectAssistantService extends ChangeNotifier {
       'When asked about phone storage, caches, or junk, call device_storage even if earlier messages said access was off; '
       'it displays figures on this phone only and cannot inspect or clean other apps.';
 
-  static const _iosAppAccessSystemHint =
+  String get _appAccessHint =>
       'Opening an app with app_open only launches it and does not read private chats or data inside other apps; '
       'do not claim universal access to other apps. '
-      'In the + menu under App connections, the person can import selected text or a photo, run a named iOS Shortcut, '
-      'or—when publisher-configured and separately consented—preview recent Gmail headers or plain text locally; '
-      'nothing from those local previews is shared with you unless the person sends it.';
-
-  static const _androidAppAccessSystemHint =
-      'Opening an app with app_open only launches it and does not read private chats or data inside other apps; '
-      'do not claim universal access to other apps. '
-      'In the + menu under App connections, the person can bring selected text or a photo via Android Share or paste, '
+      'In the + menu under "${_words('page.connectApps')}", the person can '
+      '${_phone.platform == TargetPlatform.iOS ? 'import selected text or a photo, run a named iOS Shortcut' : 'bring selected text or a photo via Android Share or paste'}, '
       'or—when publisher-configured and separately consented—preview recent Gmail headers or plain text locally; '
       'nothing from those local previews is shared with you unless the person sends it.';
 
@@ -3179,7 +3173,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (offersAppOpen && _appAccessRefusal() == null) {
       hints.add(_localAppRouting);
       if (runScreenTask != null && offered.any((spec) => spec.wire == 'url_open')) hints.add(_surfaceHint);
-      hints.add(_phone.platform == TargetPlatform.iOS ? _iosAppAccessSystemHint : _androidAppAccessSystemHint);
+      hints.add(_appAccessHint);
     }
     return hints.isEmpty ? frozen : '$frozen ${hints.join(' ')}';
   }

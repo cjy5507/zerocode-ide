@@ -956,7 +956,7 @@ void main() {
       await settled(ios);
       final beforeGrant = _systemOf(provider.asked.last);
       expect(beforeGrant, isNot(contains('app_open')));
-      expect(beforeGrant, isNot(contains('App connections')));
+      expect(beforeGrant, isNot(contains('Connect apps')));
       expect(beforeGrant, isNot(contains('device_storage')));
 
       // 2. Grant mid-thread on iOS while gmail='off': frozen prefix preserved byte-for-byte, storage + iOS hint appended.
@@ -970,7 +970,7 @@ void main() {
       expect(iosOffPrompt, contains('app_open'));
       expect(iosOffPrompt, contains('does not read private chats'));
       expect(iosOffPrompt, contains('do not claim universal access'));
-      expect(iosOffPrompt, contains('App connections'));
+      expect(iosOffPrompt, contains('Connect apps'));
       expect(iosOffPrompt, contains('iOS Shortcut'));
       expect(iosOffPrompt, isNot(contains('Android Share')));
       expect(iosOffPrompt, contains('publisher-configured'));
@@ -994,7 +994,7 @@ void main() {
       await settled(ios);
       final afterRevoke = _systemOf(provider.asked.last);
       expect(afterRevoke, beforeGrant);
-      expect(afterRevoke, isNot(contains('App connections')));
+      expect(afterRevoke, isNot(contains('Connect apps')));
       expect(afterRevoke, isNot(contains('app_open')));
 
       // 5. Android active page mentions Android Share (not iOS Shortcut) and also does not trace unconfigured vs connected.
@@ -1021,7 +1021,7 @@ void main() {
       await post(desktop, {'action': 'send', 'text': 'apps?'});
       await settled(desktop);
       final desktopPrompt = _systemOf(provider.asked.last);
-      expect(desktopPrompt, isNot(contains('App connections')));
+      expect(desktopPrompt, isNot(contains('Connect apps')));
       expect(desktopPrompt, isNot(contains('iOS Shortcut')));
       expect(desktopPrompt, isNot(contains('Android Share')));
     });

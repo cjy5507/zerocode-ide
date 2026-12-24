@@ -297,7 +297,7 @@ void main() {
       final systemPrompt = ((provider.asked.last.body['messages'] as List).first as Map)['content'] as String;
       expect(systemPrompt, contains('skill_install'));
       expect(systemPrompt, contains('miniapp_save'));
-      expect(systemPrompt, contains('도구 · 연결 → 미니앱'));
+      expect(systemPrompt, contains('right in Tools & Connections → Mini-Apps.'));
 
       final readJson = jsonDecode(lastToolResult(provider)) as Map<String, dynamic>;
       expect(readJson['slug'], 'counter-app');
