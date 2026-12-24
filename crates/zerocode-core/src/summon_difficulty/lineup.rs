@@ -759,8 +759,9 @@ fn effort_on(model: Option<&LiveModel>, wanted: String) -> (String, Option<Clamp
 /// Every difficulty `agent` has a row at, read against today's lineup — and
 /// with no lineup read, only the rows the person wrote and the agent's own
 /// default: no model of ours stands in for the list (t-125871). A lineup
-/// that offers nothing at a difficulty still has its row, which names no
-/// model, so the person has a cell to write one in.
+/// that holds a model and offers none at a difficulty still has that row,
+/// which names no model, so the person has a cell to write one in; one of
+/// folded models alone (zo holds no login for the provider) has none.
 ///
 /// # Errors
 /// A person's row that cannot launch ([`super::written_launchable`]).
@@ -867,7 +868,9 @@ fn build(
             }
             None => match auto.clone() {
                 Some(auto) => auto,
-                None if lineup.is_some() => written_pick(&Written::default(), None, lineup),
+                None if lineup.is_some_and(|held| held.models.iter().any(|m| !m.folded())) => {
+                    written_pick(&Written::default(), None, lineup)
+                }
                 None => continue,
             },
         };
@@ -1715,18 +1718,9 @@ mod tests {
         let today = lineup(&[old, gone]);
         let rows = read(&Value::Null, Some(&today), None);
         assert!(
-            rows.iter()
-                .all(|row| row.model.as_deref() != Some("model-old")),
-            "a superseded model is nobody's default: {rows:?}"
+            rows.is_empty(),
+            "folded models are nobody's default and nobody's choice: {rows:?}"
         );
-        for row in &rows {
-            assert!(
-                row.candidates
-                    .iter()
-                    .all(|c| c.model != "model-old" && c.model != "model-d"),
-                "folded models are nobody's choice: {row:?}"
-            );
-        }
         // Without any lineup there is no row nobody wrote: no model of ours
         // stands in for the list, and the agent's CLI runs its default.
         assert!(read(&Value::Null, None, None).is_empty());
