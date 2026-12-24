@@ -416,6 +416,227 @@ fn a_persons_row_keeps_its_model_and_the_pair_is_only_recorded() {
     );
 }
 
+/// A window whose judge names no model, so the ladder's own rows run.
+fn unsure() -> Assigned {
+    let mut launcher = Assigned::answering(recorded(), ("model-b", "max"));
+    launcher.model =
+        serde_json::json!({"outcome": "answered", "chosen": "abstain", "applied": false});
+    launcher
+}
+
+/// A worker of `agent` on `model`, carrying a task of its own, and its pane.
+fn seat_on(bench: &mut Bench, agent: &str, model: &str) -> (String, String) {
+    let task = bench.json("task-create --spec ordinary-work")["taskId"]
+        .as_str()
+        .expect("a task")
+        .to_string();
+    bench.seat(&format!(
+        "worker-start --agent {agent} --model {model} --task {task}"
+    ))
+}
+
+/// A bench whose worker of `agent` on `model` had a turn fail with `error`,
+/// told at 9_100: the worker with it.
+fn failed_on(agent: &str, model: &str, error: &str) -> (Bench, String) {
+    let mut bench = Bench::new();
+    bench.json("run-create --name assign");
+    let (worker, pane) = seat_on(&mut bench, agent, model);
+    bench
+        .ledger
+        .worker_turn_failed(("team-1", &pane), 9_000, error, 9_100)
+        .expect("the failed turn is told");
+    (bench, worker)
+}
+
+/// [`failed_on`] with the provider refusing the account.
+fn refused_on(agent: &str, model: &str) -> (Bench, String) {
+    failed_on(agent, model, "api returned 403 Forbidden")
+}
+
+const OPEN: &str = "worker-start --agent claude --prompt translate-labels";
+
+/// What `line` answers under `launcher` on `bench`, at `at`.
+fn reply_at(bench: &mut Bench, launcher: &Assigned, line: &str, at: i64) -> serde_json::Value {
+    let planned = planned_on(&mut bench.ledger, &mut bench.team, launcher, line, at);
+    assert_eq!(planned.reply.exit_code, 0, "{}", planned.reply.stderr);
+    serde_json::from_str(&planned.reply.stdout).unwrap()
+}
+
+/// The model that ran, where it came from, and the models said to be refused.
+fn ran(reply: &serde_json::Value) -> serde_json::Value {
+    let from = &reply["dials"]["modelFrom"];
+    serde_json::json!([reply["model"], from, reply["refusedModels"]])
+}
+
+/// Easy work whose model is refused now goes to the next harder row's model,
+/// and back to its own once a worker on it writes a letter, or once the
+/// refusal is older than the longest wall.
+#[test]
+fn a_refused_model_gives_way_to_the_next_row_until_it_answers_again() {
+    let launcher = unsure();
+    let passed_over = serde_json::json!(["model-a", "next-row", ["model-b"]]);
+    let ladder = serde_json::json!(["model-b", "lineup", null]);
+
+    let (mut bench, worker) = refused_on("claude", "model-b");
+    let at = |bench: &mut Bench, now: i64| ran(&reply_at(bench, &launcher, OPEN, now));
+    assert_eq!(at(&mut bench, 9_200), passed_over);
+    // The window tells its coordinator that the pane went silent, and the
+    // attempt is given up: the refusal is still the newest word about the
+    // model.
+    let silent = 9_100 + QUIET_GRACE_MS;
+    let stalled = [(worker.clone(), 9_000)];
+    assert_eq!(bench.ledger.workers_stalled(&stalled, silent), 1);
+    assert_eq!(at(&mut bench, silent + 1), passed_over);
+    bench.clock = silent + 2;
+    bench.json(&format!("worker-stop --worker {worker} --reason refused"));
+    assert_eq!(at(&mut bench, silent + 9), passed_over);
+    let lifted = wall_stands_until(9_100, None);
+    assert_eq!(at(&mut bench, lifted - 1), passed_over);
+    assert_eq!(at(&mut bench, lifted), ladder);
+
+    let (mut bench, _) = refused_on("claude", "model-b");
+    bench.clock = 9_400;
+    let (_, pane) = seat_on(&mut bench, "claude", "model-b");
+    // A worker that only started has not shown that the model answers.
+    assert_eq!(at(&mut bench, 9_500), passed_over);
+    bench.clock = 9_600;
+    bench.json_at(&pane, "send --type status --body reading");
+    assert_eq!(at(&mut bench, 9_700), ladder);
+    // Nor does its letter outlive the provider's next refusal.
+    let failed = ("team-1", pane.as_str());
+    let error = "last status: 429 Too Many Requests";
+    let told = bench.ledger.worker_turn_failed(failed, 9_800, error, 9_900);
+    assert!(told.is_some());
+    assert_eq!(at(&mut bench, 9_950), passed_over);
+}
+
+/// A model named by its alias is the release the list holds: refused under one
+/// name, it is passed over under the other.
+#[test]
+fn a_model_refused_under_its_alias_is_refused_under_its_id() {
+    let mut launcher = unsure();
+    let alias = ("b".to_string(), "model-b".to_string());
+    launcher.lineup.aliases.insert(alias.0, alias.1);
+    let (mut bench, _) = refused_on("claude", "b");
+    let reply = reply_at(&mut bench, &launcher, OPEN, 9_200);
+    assert_eq!(
+        ran(&reply),
+        serde_json::json!(["model-a", "next-row", ["model-b"]]),
+        "{reply}"
+    );
+}
+
+/// Which failed turns are the provider refusing the account or the model: the
+/// errors Codex and zo ended a turn on here, their ids and hosts left out.
+#[test]
+fn a_dropped_connection_refuses_no_model_and_a_plan_does() {
+    for (error, refused) in [
+        ("api returned 401 Unauthorized", true),
+        ("api returned 402 Payment Required", true),
+        ("api returned 404 Not Found", true),
+        ("last status: 429 Too Many Requests", true),
+        ("You've hit your usage limit.", true),
+        (
+            "Antigravity could not complete the request. Check the selected account and model in agy.",
+            true,
+        ),
+        (
+            "stream disconnected before completion: websocket closed by server",
+            false,
+        ),
+        ("prompt is too long: 214290 tokens", false),
+        ("api returned 500 Internal Server Error", false),
+        ("render block receiver dropped — turn cancelled", false),
+    ] {
+        let (mut bench, _) = failed_on("claude", "model-b", error);
+        let reply = reply_at(&mut bench, &unsure(), OPEN, 9_200);
+        let model = if refused { "model-a" } else { "model-b" };
+        assert_eq!(reply["model"], model, "{error}: {reply}");
+    }
+}
+
+/// A silence, a coordinator's stop and another agent's failure are no refusal
+/// of the model.
+#[test]
+fn a_silence_and_a_stop_refuse_no_model() {
+    let mut stopped = Bench::new();
+    stopped.json("run-create --name assign");
+    let (worker, pane) = seat_on(&mut stopped, "claude", "model-b");
+    assert!(
+        stopped
+            .ledger
+            .worker_fell_silent(("team-1", &pane), 9_000, false, 9_100)
+            .is_some()
+    );
+    stopped.clock = 9_200;
+    stopped.json(&format!("worker-stop --worker {worker} --reason done"));
+    let (other, _) = refused_on("codex", "model-b");
+    for mut bench in [stopped, other] {
+        let reply = reply_at(&mut bench, &unsure(), OPEN, 9_300);
+        assert_eq!(
+            ran(&reply),
+            serde_json::json!(["model-b", "lineup", null]),
+            "{reply}"
+        );
+    }
+}
+
+/// A refused model is neither offered to the judge nor tried on a
+/// challenger's turn, and the judge is then asked on that turn.
+#[test]
+fn a_refused_model_is_not_asked_about_and_not_tried() {
+    let offers = |launcher: &Assigned, model: &str| {
+        let asked = launcher.asked.borrow();
+        let ask = asked[0].model.as_ref().expect("the pair is asked");
+        ask.offered().iter().any(|(offered, _)| offered == model)
+    };
+    let (mut bench, _) = refused_on("claude", "model-c");
+    let launcher = Assigned::answering(recorded(), ("model-b", "max"));
+    reply_at(&mut bench, &launcher, OPEN, 9_200);
+    assert!(offers(&launcher, "model-b") && !offers(&launcher, "model-c"));
+
+    // A challenger's turn with nothing on record tries the easy row's
+    // candidate, model-c.
+    let (mut bench, _) = refused_on("claude", "model-c");
+    for _ in 1..lineup::CHALLENGE_ONE_IN {
+        seat_on(&mut bench, "claude", "model-b");
+    }
+    let launcher = Assigned::answering(BTreeMap::new(), ("model-b", "max"));
+    let reply = reply_at(&mut bench, &launcher, OPEN, 9_200);
+    assert!(offers(&launcher, "model-b") && !offers(&launcher, "model-c"));
+    assert_eq!(
+        ran(&reply),
+        serde_json::json!(["model-b", "jev", ["model-c"]]),
+        "{reply}"
+    );
+}
+
+/// A named model, a person's row and the hardest row run as they stand, and
+/// the reply says that their model is refused.
+#[test]
+fn a_refused_model_still_runs_where_nothing_may_stand_in_for_it() {
+    let mut persons = Assigned::answering(recorded(), ("model-a", "max"));
+    persons.settings = serde_json::json!({crate::jev::SMART_SETTINGS_KEY: {PROFILES_SETTING: {
+        "claude": {LADDER[0].0: {"model": "model-b"}},
+    }}});
+    let mut hardest = unsure();
+    hardest.difficulty["chosen"] = LADDER[2].0.into();
+    let named = format!("{OPEN} --model model-b");
+    for (launcher, line, model, from) in [
+        (&persons, OPEN, "model-b", "person"),
+        (&persons, named.as_str(), "model-b", "request"),
+        (&hardest, OPEN, "model-a", "lineup"),
+    ] {
+        let (mut bench, _) = refused_on("claude", model);
+        let reply = reply_at(&mut bench, launcher, line, 9_200);
+        assert_eq!(
+            ran(&reply),
+            serde_json::json!([model, from, [model]]),
+            "{reply}"
+        );
+    }
+}
+
 /// A window like [`Assigned`] for any agent of the catalog: every agent's
 /// lineup is the same synthetic one, and every agent's command is its id.
 struct AnyAgent(Assigned);

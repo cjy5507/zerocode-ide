@@ -12962,6 +12962,47 @@ impl Ledger {
         Some(id)
     }
 
+    /// The models of `agent` that their provider refuses now, each by the name
+    /// `canonical` gives it: the newest word about the model here is a failed
+    /// turn whose error refuses it ([`turn_was_refused`]), and not a letter a
+    /// worker on it wrote. It says whether a model answers, never how well it
+    /// works: another failure, a silence, a coordinator's stop and a closed
+    /// terminal say nothing either way. Only zo and Codex name the error of a
+    /// failed turn, so no other agent's model is ever here. And a refusal ends
+    /// by itself, when a wall that names no reset would ([`wall_stands_until`]).
+    #[must_use]
+    pub fn refused_models(
+        &self,
+        agent: &str,
+        now_ms: i64,
+        canonical: impl Fn(&str) -> String,
+    ) -> std::collections::BTreeSet<String> {
+        let mut newest = std::collections::BTreeMap::<String, (i64, bool)>::new();
+        for run in &self.runs {
+            let recent = |told: &&Message| now_ms < wall_stands_until(told.created_ms, None);
+            for told in run.messages.iter().filter(recent) {
+                let refused = told.kind == MessageKind::TurnFailed;
+                let model = if refused {
+                    refusal_of(agent, &told.body)
+                } else {
+                    // A letter no seat wrote only wears the worker's address.
+                    let own = told.from.strip_prefix(WORKER_ADDRESS_PREFIX);
+                    own.filter(|_| told.author_seat.is_some())
+                        .and_then(|id| run.worker(id))
+                        .filter(|worker| worker.agent == agent)
+                        .and_then(|worker| worker.model.clone())
+                };
+                if let Some(model) = model {
+                    let word = (told.created_ms, refused);
+                    let last = newest.entry(canonical(&model)).or_insert(word);
+                    *last = word.max(*last);
+                }
+            }
+        }
+        newest.retain(|_, (_, refused)| *refused);
+        newest.into_keys().collect()
+    }
+
     /// Notify coordinators about workers the window has observed as stalled.
     ///
     /// The host supplies only worker ids and the first quiet stamp. The ledger
@@ -19764,6 +19805,9 @@ struct PairPlan {
     /// being one in so many.
     summonses: usize,
     asked: Option<crate::summon_model::ModelAsk>,
+    /// The agent's models that are refused now ([`Ledger::refused_models`]):
+    /// not asked about, not tried, and passed over on the ladder.
+    refused: std::collections::BTreeSet<String>,
 }
 
 impl PairPlan {
@@ -19775,7 +19819,8 @@ impl PairPlan {
     fn challenge_turn(&self) -> bool {
         self.facts.as_ref().is_some_and(|facts| {
             self.rows_ahead.iter().any(|row| {
-                crate::summon_model::challenger(row, &facts.records, self.summonses).is_some()
+                crate::summon_model::challenger(row, &facts.records, self.summonses)
+                    .is_some_and(|tried| !self.refused.contains(&tried.model))
             })
         })
     }
@@ -19852,6 +19897,12 @@ fn pair_plan(
             .flatten()
             .filter(|first| written.iter().all(|each| *each == Some(*first)))
     };
+    let refused = ledger.refused_models(agent, now_ms, |model| {
+        let lineup = facts.as_ref().map(|facts| &facts.lineup);
+        lineup
+            .map_or(model, |held| held.canonical(model))
+            .to_string()
+    });
     let asked = facts.as_ref().and_then(|facts| {
         let mut options = crate::summon_model::options(
             agent,
@@ -19866,6 +19917,7 @@ fn pair_plan(
             },
             now_ms,
         );
+        options.retain(|option| !refused.contains(&option.id));
         if let Some(bound) = request_effort {
             crate::summon_model::bind_effort(&mut options, |_| bound.to_string());
         } else if let Some(bound) = person_bound {
@@ -19888,6 +19940,7 @@ fn pair_plan(
         facts,
         summonses,
         asked,
+        refused,
     }
 }
 
@@ -20430,6 +20483,44 @@ fn kept_worker_model(
 /// failure — a provider's whole answer is not a notice.
 pub const TURN_FAILED_WORDS: usize = 200;
 
+/// The statuses a provider refuses an account or a model with, which the next
+/// request meets again: a login, a plan, a ban, a model it does not serve, and
+/// a quota or rate wall.
+const REFUSED_STATUSES: [&str; 5] = ["401", "402", "403", "404", "429"];
+
+/// The same refusals where the error says them in words: a provider's own two,
+/// and zo's three about an Antigravity account (zo-ide
+/// `api/src/providers/antigravity.rs`).
+const REFUSED_WORDS: [&str; 5] = [
+    "rate_limit",
+    "usage limit",
+    "TOS_VIOLATION",
+    "requires sign-in",
+    "Check the selected account and model",
+];
+
+/// Whether `error`, what a failed turn ended on, is its provider refusing the
+/// account or the model, and not a stumble — which most failed turns are: of
+/// the 144 Codex told here by 2026-12-24, 117 were a connection that dropped.
+/// A status counts as a whole word, so a token count or a request id that
+/// holds its digits is none.
+#[must_use]
+pub fn turn_was_refused(error: &str) -> bool {
+    error
+        .split(|one: char| !one.is_ascii_alphanumeric())
+        .any(|word| REFUSED_STATUSES.contains(&word))
+        || REFUSED_WORDS.iter().any(|said| error.contains(said))
+}
+
+/// The model a [`MessageKind::TurnFailed`] notice's `body` says `agent`'s
+/// provider refused; `None` for another agent's and for any other failure.
+fn refusal_of(agent: &str, body: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let model = body["model"].as_str()?;
+    let refused = body["agent"] == agent && turn_was_refused(body["error"].as_str()?);
+    refused.then(|| model.to_string())
+}
+
 /// Fixed `turn_failed` error prefix when a zo worker exhausted empty-answer
 /// retries without producing assistant content. Deliberately distinct from
 /// transient provider-error patterns so `--on-transient-error resume` never
@@ -20700,6 +20791,9 @@ const DIALS_FROM_REQUEST: &str = "request";
 /// `dials.modelFrom`: a challenger's turn tried a model with too little
 /// record here (`summon_model::challenger`).
 const DIALS_FROM_CHALLENGE: &str = "challenge";
+/// `dials.modelFrom`: the model of the difficulty's row is refused now
+/// (`refusedModels`), and the next harder row's ran in its place.
+const DIALS_FROM_NEXT_ROW: &str = "next-row";
 /// `dials.modelFrom`: no row, no lineup and no answer named a model, so the
 /// agent's own CLI launched with its default; `dials.why.effortRule`: nobody
 /// chose an effort, so none went on the command line (t-74181).
@@ -25494,10 +25588,11 @@ fn plan_inner(
             };
             let challenge_turn = plan.challenge_turn();
             let PairPlan {
+                rows_ahead,
                 facts,
                 summonses,
                 asked: model_asked,
-                ..
+                refused,
             } = plan;
             // One request, one wall: a late or broken reply leaves every
             // dial to its default. A summons that left the agent open asked
@@ -25550,6 +25645,7 @@ fn plan_inner(
                         .and_then(|row| {
                             crate::summon_model::challenger(row, &facts.records, summonses)
                         })
+                        .filter(|challenge| !refused.contains(&challenge.model))
                         .cloned();
                     (
                         model_asked.clone(),
@@ -25591,6 +25687,20 @@ fn plan_inner(
                 }
                 _ => None,
             };
+            // A row whose model is refused now gives way to the next harder
+            // row's that is not. Where there is none the row stands.
+            let model_pick = model_pick.or_else(|| {
+                let row = model_turn.as_ref().and(profile.as_ref())?;
+                row.model
+                    .as_ref()
+                    .filter(|model| refused.contains(*model))?;
+                rows_ahead
+                    .iter()
+                    .skip_while(|ahead| ahead.difficulty != row.difficulty)
+                    .filter_map(|ahead| ahead.model.clone())
+                    .find(|model| !refused.contains(model))
+                    .map(|model| (model, None, DIALS_FROM_NEXT_ROW))
+            });
             // What the reply says about the dials the coordinator left open:
             // the difficulty and who chose it, where the model came from, and
             // what else today's lineup offers at that difficulty (t-14437).
@@ -25683,8 +25793,12 @@ fn plan_inner(
                     // was not asked, did not answer, or its answer was only
                     // recorded — the evaluation reads it beside the pair. A
                     // challenger's turn is a pick of its own, and `modelFrom`
-                    // says so; it is not the seat going unasked.
-                    "modelUnjudged": (model.is_none() && model_pick.is_none()).then(|| seat_unjudged(
+                    // says so; it is not the seat going unasked. A harder
+                    // row's model in the place of a refused one is no pick.
+                    "modelUnjudged": (model.is_none() && matches!(
+                        model_pick,
+                        None | Some((_, _, DIALS_FROM_NEXT_ROW))
+                    )).then(|| seat_unjudged(
                         "model",
                         receipts.model.as_ref().and_then(|row| row["outcome"].as_str()),
                     )),
@@ -26146,6 +26260,10 @@ fn plan_inner(
                         "model": model,
                         "effort": effort,
                         "dials": dials,
+                        // The agent's models whose provider refuses them now,
+                        // said whichever one runs: a named model and the
+                        // person's row are launched as written.
+                        "refusedModels": (!refused.is_empty()).then_some(&refused),
                         "launchNotice": launch_notice,
                         // The disk's word on a `--worktree` cut: `null` when
                         // it had nothing to say, the arithmetic when live
