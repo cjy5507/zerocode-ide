@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 
 use limits::AutonomyLimits;
 use loops::LoopRegistry;
-use runner::AutonomyRunner;
 use runtime::{PermissionMode, ReadOnlyHold};
 
 use crate::goal::GoalController;
@@ -86,7 +85,6 @@ pub fn run_writes_note(allow_writes: bool, mode: PermissionMode) -> &'static str
 }
 
 pub struct Autonomy {
-    pub runner: AutonomyRunner,
     pub goal: GoalController,
     pub loops: LoopRegistry,
     pub limits: AutonomyLimits,
@@ -164,7 +162,6 @@ impl Autonomy {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         Self {
-            runner: AutonomyRunner,
             goal: GoalController::load(session_path, session_goal, resumed),
             loops: LoopRegistry::load(session_path, resumed, limits.clone()),
             limits,
