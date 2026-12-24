@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use core_types::tool_input::parse_tool_arguments;
+use core_types::tool_input::{parse_sent_json, parse_tool_arguments};
 use core_types::tool_names::{
     handler_call, input_from_wire, tool_key, wire_tool_name, CoreTool, APPLY_PATCH, CAPABILITY_INVOKE,
 };
@@ -1244,7 +1244,7 @@ fn files_patched<'a>(tool_name: &str, arguments: &Value, input: &'a str) -> Vec<
 /// read as the tool reads it: a lone helper, or JSON in a string, is the list.
 fn helpers_started<'a>(tool_name: &str, arguments: &Value, input: &'a str) -> Vec<Act<'a>> {
     let sent = arguments.get("agents");
-    let in_a_string = sent.and_then(Value::as_str).and_then(|text| parse_tool_arguments(text).ok());
+    let in_a_string = sent.and_then(Value::as_str).and_then(|text| parse_sent_json(text).ok());
     let helpers = match in_a_string.as_ref().or(sent) {
         Some(Value::Array(helpers)) => helpers.as_slice(),
         Some(helper @ Value::Object(_)) => std::slice::from_ref(helper),
@@ -1893,7 +1893,7 @@ fn fields_read_by(tool: &str) -> Option<&'static [&'static str]> {
 
 /// A call's arguments as its tool reads them: a slip the executor mends is
 /// mended, and each field stands under the name the tool has for it. `None` for
-/// text that is no JSON, which no tool runs.
+/// arguments no tool runs.
 fn arguments_as_read(tool_name: &str, input: &str) -> Option<Value> {
     let sent = parse_tool_arguments(input).ok()?;
     Some(input_from_wire(tool_name, &sent).unwrap_or(sent))

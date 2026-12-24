@@ -141,24 +141,22 @@ impl<'a> ToldCall<'a> {
     /// goes back into the wrapper the conversation holds, and what is judged
     /// and run next is the rewritten call.
     ///
-    /// The wrapper carries a tool's arguments, which are an object. A hook
-    /// that rewrote them to anything else — a string, `null`, words that are
-    /// not JSON — left no call to judge or run, and `null` would otherwise
-    /// read as "no arguments" and run the tool bare. That is the hook's
-    /// failure and is said as one, so the model does not take the refusal for
-    /// a slip of its own and send the same call again.
+    /// A tool's arguments are an object. A hook that rewrote them to anything
+    /// else — a string, `null`, words that are not JSON — left no call to
+    /// judge or run, and `null` would otherwise read as "no arguments" and run
+    /// the tool bare. That is the hook's failure and is said as one, so the
+    /// model does not take the refusal for a slip of its own and send the same
+    /// call again.
     pub(super) fn answered(&self, result: crate::hooks::HookRunResult) -> crate::hooks::HookRunResult {
-        if !self.carried {
-            return result;
-        }
         let Some(rewritten) = result.updated_input() else {
             return result;
         };
-        match core_types::tool_input::parse_tool_arguments(rewritten) {
-            Ok(arguments @ Value::Object(_)) => {
+        match core_types::tool_input::parse_sent_json(rewritten) {
+            Ok(arguments @ Value::Object(_)) if self.carried => {
                 let wrapper = core_types::tool_names::carrying(&self.name, arguments).to_string();
                 result.map_updated_input(|_| wrapper)
             }
+            Ok(Value::Object(_)) => result,
             _ => crate::hooks::HookRunResult::failed(format!(
                 "a PreToolUse hook rewrote the input of `{}` to something that is not a JSON object, \
                  so the call was not run",

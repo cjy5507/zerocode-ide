@@ -2472,7 +2472,7 @@ fn normalize_response(
 }
 
 fn parse_tool_arguments(arguments: &str) -> Value {
-    serde_json::from_str(arguments).unwrap_or_else(|_| json!({ "raw": arguments }))
+    core_types::tool_input::parse_tool_arguments(arguments).unwrap_or_else(|_| json!({ "raw": arguments }))
 }
 
 fn next_sse_frame(buffer: &mut Vec<u8>, scanned: &mut usize) -> Option<String> {

@@ -103,11 +103,6 @@ fn dispatch_concurrent_tool_result(
         }
     }
     crate::cli_tool_executor::check_turn_allowed_tools(turn_allowed_tools, tool_name)?;
-    let input = if tool_name == "TaskList" && input.trim().is_empty() {
-        "{}"
-    } else {
-        input
-    };
     let value = parse_tool_input_json(tool_name, input)?;
     if tool_registry.has_runtime_tool(tool_name) {
         // A pane child's parent answers first (t-2513 §2.1): its MCP tools

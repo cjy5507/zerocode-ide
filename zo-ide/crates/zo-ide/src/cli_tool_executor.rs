@@ -173,20 +173,12 @@ pub(crate) fn parse_tool_input_json(
     tool_name: &str,
     input: &str,
 ) -> Result<serde_json::Value, ToolError> {
-    // A no-argument tool (e.g. `TaskList`, which takes none) legitimately arrives
-    // with an empty or whitespace-only argument payload — the model emits no JSON
-    // body. `serde_json::from_str("")` then fails with "EOF while parsing a value
-    // at line 1 column 0", rejecting a perfectly valid call. Coerce an empty
-    // payload to an empty object so no-arg tools dispatch cleanly, matching CC's
-    // tolerance.
-    if input.trim().is_empty() {
-        return Ok(serde_json::Value::Object(serde_json::Map::new()));
-    }
     // Slips that keep the call's meaning (a fence, a stringified object, a raw
-    // newline, a trailing comma) are mended; a cut-off call is not.
+    // newline, a trailing comma) are mended, and no text is a call without
+    // arguments; a cut-off call is refused.
     core_types::tool_input::parse_tool_arguments(input).map_err(|error| {
         ToolError::not_run(format!(
-            "tool input for `{tool_name}` was not valid JSON, so the tool was not executed. \
+            "tool input for `{tool_name}` could not be read, so the tool was not executed. \
              Reissue the tool call with complete valid JSON arguments. Parser error: {error}. \
              Input preview: {}",
             preview_tool_input(input)
@@ -335,11 +327,6 @@ impl ToolExecutor for CliToolExecutor {
             )));
         }
         check_turn_allowed_tools(&self.turn_allowed_tools, tool_name)?;
-        let input = if tool_name == "TaskList" && input.trim().is_empty() {
-            "{}"
-        } else {
-            input
-        };
         let value = parse_tool_input_json(tool_name, input)?;
         if tool_name == "ToolSearch" {
             self.execute_search_tool(value).map(ToolExecutionResult::from)
@@ -510,24 +497,24 @@ mod tests {
         .expect_err("truncated JSON must not parse");
         let message = error.to_string();
 
-        assert!(message.contains("tool input for `bash` was not valid JSON"));
+        assert!(message.contains("tool input for `bash` could not be read"));
         assert!(message.contains("tool was not executed"));
         assert!(message.contains("Reissue the tool call with complete valid JSON arguments"));
         assert!(message.contains("EOF while parsing a string"));
     }
 
+    /// No text is a call without arguments, for a tool that takes none; words
+    /// that are not JSON and JSON that is no object are refused.
     #[test]
-    fn empty_arguments_coerce_to_empty_object_for_no_arg_tools() {
-        // A no-arg tool like `TaskList` arrives with an empty payload; that must
-        // dispatch as `{}`, not fail with "EOF while parsing a value".
+    fn a_call_is_an_object_or_no_text_at_all() {
         for payload in ["", "   ", "\n", "\t "] {
-            let value = parse_tool_input_json("TaskList", payload).unwrap_or_else(|error| {
-                panic!("empty args must coerce, got {error} for {payload:?}")
-            });
-            assert_eq!(value, serde_json::json!({}));
+            let value = parse_tool_input_json("TaskList", payload).expect("a call without arguments");
+            assert_eq!(value, serde_json::json!({}), "{payload:?}");
         }
-        // A non-empty but malformed payload still reports the error.
-        assert!(parse_tool_input_json("bash", "{not json").is_err());
+        for payload in ["{not json", r#"["ls"]"#] {
+            let error = parse_tool_input_json("bash", payload).expect_err(payload).to_string();
+            assert!(error.contains("the tool was not executed"), "{error}");
+        }
     }
     #[test]
     fn take_pending_images_does_not_wait_for_main_mcp_state_lock() {

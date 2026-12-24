@@ -137,16 +137,26 @@ pub(super) fn normalize_empty_assistant_stream(
     events
 }
 
-/// A core tool's call as its handler stores it: the model calls `Read` with
-/// `file_path`, the session keeps `read_file` with `path`, so the hooks, the
-/// permission rules, the compressor and a resumed session read one spelling
-/// whichever one a model used (`core_types::tool_names`, t-96186). The request
+/// Store each call as its tool reads it, so that the hooks, the permission
+/// rules, the compressor and a resumed session read what runs.
+///
+/// A slip in the arguments that the executor mends is mended here
+/// (`core_types::tool_input`). Only the executor read them so: a command with a
+/// raw line break in it ran, while a hook was handed no `command` and the next
+/// request showed the model its own call as a string of broken JSON.
+///
+/// A core tool's call is stored under its handler's names: the model calls
+/// `Read` with `file_path`, the session keeps `read_file` with `path`, whichever
+/// spelling a model used (`core_types::tool_names`, t-96186). The request
 /// builder shows the model its own call again under the wire names.
-fn store_calls_in_handler_spelling(blocks: &mut [ContentBlock]) {
+fn store_calls_as_read(blocks: &mut [ContentBlock]) {
     for block in blocks {
         let ContentBlock::ToolUse { name, input, .. } = block else {
             continue;
         };
+        if let Some(mended) = core_types::tool_input::mended_arguments(input) {
+            *input = mended;
+        }
         let Some((handler, respelled)) = core_types::tool_names::handler_call(name, input) else {
             continue;
         };
@@ -219,7 +229,7 @@ pub(super) fn build_assistant_message(events: Vec<AssistantEvent>) -> AssistantT
 
     flush_text_block(&mut text, &mut blocks);
     super::tool_call_salvage::salvage_leaked_tool_calls(&mut blocks);
-    store_calls_in_handler_spelling(&mut blocks);
+    store_calls_as_read(&mut blocks);
 
     let has_user_visible_content = blocks.iter().any(|block| match block {
         ContentBlock::Text { text } => !text.trim().is_empty(),

@@ -9,15 +9,44 @@
 
 use std::fmt::Write as _;
 
-use serde_json::Value;
+use serde::de::Error as _;
+use serde_json::{Map, Value};
 
-/// Parse a tool call's arguments, mending what the module docs list. The
-/// error is the strict parser's, so a refusal still names what was sent.
+/// Parse a tool call's arguments, which are one JSON object. No text, or
+/// `null`, is a call without arguments, as a tool that takes none is called.
+/// Any other value is refused: a tool would take an array as its fields in
+/// their order, and no permission rule would find the command in it.
+///
+/// # Errors
+/// That of [`parse_sent_json`], and one of its own for JSON that is no object.
+pub fn parse_tool_arguments(input: &str) -> Result<Value, serde_json::Error> {
+    if input.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    match parse_sent_json(input)? {
+        arguments @ Value::Object(_) => Ok(arguments),
+        Value::Null => Ok(Value::Object(Map::new())),
+        _ => Err(serde_json::Error::custom("a tool's arguments must be a JSON object")),
+    }
+}
+
+/// The text of a call's arguments as [`parse_tool_arguments`] reads them.
+/// `None` for a text that is the object already, and for one no tool runs.
+#[must_use]
+pub fn mended_arguments(input: &str) -> Option<String> {
+    if matches!(serde_json::from_str::<Value>(input), Ok(Value::Object(_))) {
+        return None;
+    }
+    parse_tool_arguments(input).ok().map(|arguments| arguments.to_string())
+}
+
+/// Parse JSON a model sent, mending what the module docs list. The error is
+/// the strict parser's, so a refusal still names what was sent.
 ///
 /// # Errors
 /// The strict parse error when the input is not JSON and mending would have
 /// to invent something to make it so.
-pub fn parse_tool_arguments(input: &str) -> Result<Value, serde_json::Error> {
+pub fn parse_sent_json(input: &str) -> Result<Value, serde_json::Error> {
     let strict = match serde_json::from_str::<Value>(input) {
         Ok(value) => return Ok(object_inside_string(value)),
         Err(error) => error,
@@ -122,7 +151,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::parse_tool_arguments;
+    use super::{mended_arguments, parse_sent_json, parse_tool_arguments};
     use serde_json::json;
 
     #[test]
@@ -141,9 +170,41 @@ mod tests {
 
     #[test]
     fn keeps_a_plain_string_a_string() {
-        let parsed = parse_tool_arguments(r#""just words""#).expect("a string");
+        let parsed = parse_sent_json(r#""just words""#).expect("a string");
 
         assert_eq!(parsed, json!("just words"));
+    }
+
+    #[test]
+    fn a_call_without_arguments_is_an_empty_object() {
+        for sent in ["", " \n", "null"] {
+            assert_eq!(parse_tool_arguments(sent).expect(sent), json!({}), "{sent:?}");
+        }
+    }
+
+    /// `["ls"]` would run `ls`: a tool takes an array as its fields in order.
+    #[test]
+    fn arguments_that_are_no_object_are_refused() {
+        for sent in [r#"["ls"]"#, r#""ls""#, "7", "true"] {
+            let refused = parse_tool_arguments(sent).expect_err(sent).to_string();
+
+            assert_eq!(refused, "a tool's arguments must be a JSON object", "{sent}");
+        }
+    }
+
+    /// Text that needs nothing is kept as it was sent, blanks and all.
+    #[test]
+    fn only_a_text_that_needs_it_is_written_anew() {
+        for (sent, stored) in [
+            (r#"{ "command": "ls" }"#, None),
+            ("{\"command\":\"a\nb\"}", Some(r#"{"command":"a\nb"}"#)),
+            (r#""{\"command\":\"ls\"}""#, Some(r#"{"command":"ls"}"#)),
+            ("", Some("{}")),
+            (r#"{"command":"rm -rf build"#, None),
+            (r#"["ls"]"#, None),
+        ] {
+            assert_eq!(mended_arguments(sent).as_deref(), stored, "{sent}");
+        }
     }
 
     #[test]

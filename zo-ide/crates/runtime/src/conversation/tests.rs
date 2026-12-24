@@ -24826,27 +24826,30 @@ fn a_hook_after_a_failed_call_is_told_of_the_call_the_wrapper_carried() {
         .is_denied());
 }
 
-/// A hook that rewrote a carried call's input to something that is not an
-/// object left no call: the result is the hook's failure — which refuses the
-/// call, in words that name the hook — and not a wrapper that would run the
-/// tool with no arguments. An object goes back into the wrapper, and a call
-/// by name is left as the hook wrote it.
+/// A hook that rewrote a call's input to something that is not an object left
+/// no call: the result is the hook's failure — which refuses the call, in words
+/// that name the hook — and not a call that would run the tool with no
+/// arguments. An object goes back into the wrapper of a carried call, and
+/// stands as the hook wrote it for a call by name.
 #[test]
-fn a_rewrite_of_a_carried_call_that_is_not_an_object_is_the_hooks_failure() {
+fn a_rewrite_of_a_call_that_is_not_an_object_is_the_hooks_failure() {
     use crate::hooks::HookRunResult;
     let wrapper = core_types::tool_names::carrying("Bash", serde_json::json!({ "command": "ls" })).to_string();
     let carried = super::tool::ToldCall::of(core_types::tool_names::CAPABILITY_INVOKE, &wrapper);
+    let by_name = super::tool::ToldCall::of("bash", r#"{"command":"ls"}"#);
     for not_an_object in ["null", r#""ls""#, "[1]", "7", "true", "not json at all"] {
-        let answered = carried.answered(HookRunResult::rewriting(not_an_object));
-        assert!(answered.is_failed(), "{not_an_object}");
-        assert_eq!(answered.updated_input(), None, "{not_an_object}: nothing is left to run");
-        assert_eq!(
-            answered.messages(),
-            ["a PreToolUse hook rewrote the input of `Bash` to something that is not a JSON object, so the call was not run"],
-            "{not_an_object}"
-        );
-        let refused = super::pre_hook_denial_outcome(&answered, &carried.name).expect("a refusal");
-        assert!(matches!(refused, PermissionOutcome::Deny { .. }), "{not_an_object}");
+        for told in [&carried, &by_name] {
+            let answered = told.answered(HookRunResult::rewriting(not_an_object));
+            assert!(answered.is_failed(), "{not_an_object}");
+            assert_eq!(answered.updated_input(), None, "{not_an_object}: nothing is left to run");
+            assert_eq!(
+                answered.messages(),
+                ["a PreToolUse hook rewrote the input of `Bash` to something that is not a JSON object, so the call was not run"],
+                "{not_an_object}"
+            );
+            let refused = super::pre_hook_denial_outcome(&answered, &told.name).expect("a refusal");
+            assert!(matches!(refused, PermissionOutcome::Deny { .. }), "{not_an_object}");
+        }
     }
     let rewrapped = carried.answered(HookRunResult::rewriting(r#"{"command":"git status"}"#));
     assert!(!rewrapped.is_failed());
@@ -24856,9 +24859,8 @@ fn a_rewrite_of_a_carried_call_that_is_not_an_object_is_the_hooks_failure() {
     );
     // Nothing was rewritten: the result is as it came.
     assert_eq!(carried.answered(HookRunResult::empty()), HookRunResult::empty());
-    // A call by name is the tool's own to read, whatever a hook wrote.
-    let by_name = super::tool::ToldCall::of("bash", r#"{"command":"ls"}"#);
-    assert_eq!(by_name.answered(HookRunResult::rewriting("null")).updated_input(), Some("null"));
+    let rewritten = r#"{"command":"git status"}"#;
+    assert_eq!(by_name.answered(HookRunResult::rewriting(rewritten)).updated_input(), Some(rewritten));
 }
 
 /// The guards beside a call read the call the wrapper carried: the command
