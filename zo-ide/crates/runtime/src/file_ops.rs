@@ -1155,6 +1155,13 @@ fn expand_glob_braces(pattern: &str) -> io::Result<Vec<String>> {
     Ok(expanded)
 }
 
+/// Where a file pattern starts from: what stands before its first wildcard, for
+/// each of its brace alternatives. None for one no search runs with.
+pub(crate) fn glob_roots(pattern: &str) -> Vec<PathBuf> {
+    let alternatives = expand_glob_braces(pattern).unwrap_or_default();
+    alternatives.iter().map(|pattern| glob_literal_root(pattern)).collect()
+}
+
 fn next_brace_group(pattern: &str) -> Option<(usize, usize, Vec<&str>)> {
     let mut offset = 0usize;
     while let Some(relative_open) = pattern[offset..].find('{') {

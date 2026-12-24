@@ -1132,6 +1132,24 @@ fn per_agent_permission_override_enforced_through_executor_policy() {
     assert!(enforcer.is_allowed("bash", r#"{"command":"git diff"}"#));
 }
 
+/// An agent whose file refuses to edit (`permission: edit_file=deny`) changes a
+/// file by no tool, and still reads.
+#[test]
+fn an_agent_refused_to_edit_changes_a_file_by_no_tool() {
+    let rules = RuntimePermissionRuleConfig::new(Vec::new(), vec!["edit_file".to_string()], Vec::new());
+    let enforcer = PermissionEnforcer::new(agent_permission_policy(PermissionMode::DangerFullAccess, Some(&rules)));
+    for (tool, input) in [
+        ("edit_file", json!({ "path": "a.rs" })),
+        ("write_file", json!({ "path": "a.rs" })),
+        ("MultiEdit", json!({ "path": "a.rs" })),
+        ("NotebookEdit", json!({ "notebook_path": "a.ipynb" })),
+        ("apply_patch", json!({ "input": "*** Begin Patch\n*** Add File: a.rs\n+x\n*** End Patch" })),
+    ] {
+        assert!(!enforcer.is_allowed(tool, &input.to_string()), "{tool}");
+    }
+    assert!(enforcer.is_allowed("read_file", r#"{"path":"a.rs"}"#));
+}
+
 /// A built-in sub-agent (no custom definition → both override fields `None`)
 /// must keep the historical policy: `DangerFullAccess`, zero rules.
 #[test]
