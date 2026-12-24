@@ -1,14 +1,19 @@
 //! The window's own record of how long it took to come up (t-20078).
 //!
 //! Every start writes one JSON file and one window-log line saying, in
-//! milliseconds since the process began, when each boot phase was reached.
+//! milliseconds since `main` began, when each boot phase was reached.
 //! Nothing but phase names and numbers goes in: no paths, no titles, no
 //! terminal text — the file is safe to attach to a report.
 //!
+//! Between two phases the backend also notes finer [`step`]s, under a name the
+//! code spells out: they say where a phase's time went and are part of no
+//! order (t-221555).
+//!
 //! The order of [`Phase::ORDER`] is the contract. A change that moves restore
-//! or ledger work in front of the first paint shows up as a `first_paint`
-//! number that grew, and as a test that goes red (`boot_timeline` tests plus
-//! the source contract on `ui/shell.js`).
+//! work in front of the first paint shows up as a `first_paint` number that
+//! grew, and as a test that goes red (`boot_timeline` tests plus the source
+//! contract on `ui/shell.js`). The ledger is opened behind the window
+//! (t-221555) and stands beside the chain, not in it: [`Phase::precedes`].
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -26,6 +31,7 @@ const LOG_TAG: &str = "boot-timeline";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
+    EngineLoaded,
     ChromiumReady,
     SettingsRead,
     LedgerReady,
@@ -36,6 +42,7 @@ pub(crate) enum Phase {
     StageRestored,
     LayoutsRead,
     PanesRestored,
+    FrontPaneReady,
     BrowserTabsRestored,
     FirstBrowserTab,
     TerminalsResumed,
@@ -45,7 +52,8 @@ impl Phase {
     /// The order a healthy boot reaches them in. Phases the window cannot
     /// reach in the same order (a restore that finds nothing to restore still
     /// reports) are still reported in this order.
-    pub(crate) const ORDER: [Phase; 13] = [
+    pub(crate) const ORDER: [Phase; 15] = [
+        Phase::EngineLoaded,
         Phase::SettingsRead,
         Phase::LedgerReady,
         Phase::WebviewCreated,
@@ -55,6 +63,7 @@ impl Phase {
         Phase::StageRestored,
         Phase::LayoutsRead,
         Phase::PanesRestored,
+        Phase::FrontPaneReady,
         Phase::BrowserTabsRestored,
         Phase::ChromiumReady,
         Phase::FirstBrowserTab,
@@ -63,22 +72,25 @@ impl Phase {
 
     /// The phases the page reports through `boot_phase`; the rest are the
     /// backend's own.
-    pub(crate) const FROM_PAGE: [Phase; 7] = [
+    pub(crate) const FROM_PAGE: [Phase; 8] = [
         Phase::PageScriptLoaded,
         Phase::FirstPaint,
         Phase::StageRestored,
         Phase::LayoutsRead,
         Phase::PanesRestored,
+        Phase::FrontPaneReady,
         Phase::BrowserTabsRestored,
         Phase::TerminalsResumed,
     ];
 
-    /// Where a phase stands in the chain. The browser tabs and the resumed
-    /// terminals both follow the panes and neither follows the other: the
-    /// resumes run behind the browser restore and finish whenever they do.
+    /// Where a phase stands in the chain. The front pane's own program, the
+    /// browser tabs and the resumed terminals all follow the panes and none
+    /// follows another: the wakes run behind the browser restore and finish
+    /// whenever they do.
     pub(crate) fn rank(self) -> usize {
         match self {
-            Phase::SettingsRead => 0,
+            Phase::EngineLoaded | Phase::SettingsRead => 0,
+            // Its place in the report; what it must follow is `precedes`'s.
             Phase::LedgerReady => 1,
             Phase::WebviewCreated => 2,
             Phase::RendererUp => 3,
@@ -89,21 +101,40 @@ impl Phase {
             Phase::PanesRestored => 8,
             // The engine starts with the first browser pane (low-spec 3): at
             // the boot that is the browser restore's, after the panes.
-            Phase::BrowserTabsRestored
+            Phase::FrontPaneReady
+            | Phase::BrowserTabsRestored
             | Phase::ChromiumReady
             | Phase::FirstBrowserTab
             | Phase::TerminalsResumed => 9,
         }
     }
 
+    /// Whether a healthy boot reaches this phase before `later`.
+    ///
+    /// The ledger is opened on a thread of its own once the settings are read,
+    /// and the stored layouts are the first thing that asks it: between the
+    /// two, the window comes up and paints on either side of it.
+    fn precedes(self, later: Phase) -> bool {
+        match (self, later) {
+            (Phase::LedgerReady, _) => later.rank() >= Phase::LayoutsRead.rank(),
+            (_, Phase::LedgerReady) => self.rank() == Phase::SettingsRead.rank(),
+            _ => self.rank() < later.rank(),
+        }
+    }
+
     /// A phase a healthy boot may never reach: no browser tab was stored, so
-    /// no browser pane opened and the engine never started (low-spec 3).
+    /// no browser pane opened and the engine never started (low-spec 3), and
+    /// only macOS loads the engine's library, before the settings.
     pub(crate) fn optional(self) -> bool {
-        matches!(self, Phase::FirstBrowserTab | Phase::ChromiumReady)
+        matches!(
+            self,
+            Phase::EngineLoaded | Phase::FirstBrowserTab | Phase::ChromiumReady
+        )
     }
 
     pub(crate) fn key(self) -> &'static str {
         match self {
+            Phase::EngineLoaded => "engine_loaded",
             Phase::ChromiumReady => "chromium_ready",
             Phase::SettingsRead => "settings_read",
             Phase::LedgerReady => "ledger_ready",
@@ -114,6 +145,7 @@ impl Phase {
             Phase::StageRestored => "stage_restored",
             Phase::LayoutsRead => "layouts_read",
             Phase::PanesRestored => "panes_restored",
+            Phase::FrontPaneReady => "front_pane_ready",
             Phase::BrowserTabsRestored => "browser_tabs_restored",
             Phase::FirstBrowserTab => "first_browser_tab",
             Phase::TerminalsResumed => "terminals_resumed",
@@ -132,6 +164,8 @@ impl Phase {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Timeline {
     reached: Vec<(Phase, u64)>,
+    /// The finer steps, in the order they were reached.
+    steps: Vec<(&'static str, u64)>,
 }
 
 impl Timeline {
@@ -152,6 +186,13 @@ impl Timeline {
             .map(|(_, at_ms)| *at_ms)
     }
 
+    /// The first report of a step wins, as a phase's does.
+    fn note_step(&mut self, name: &'static str, at_ms: u64) {
+        if self.steps.iter().all(|(held, _)| *held != name) {
+            self.steps.push((name, at_ms));
+        }
+    }
+
     pub(crate) fn complete(&self) -> bool {
         Phase::ORDER
             .iter()
@@ -170,7 +211,7 @@ impl Timeline {
                     return false;
                 };
                 Phase::ORDER.into_iter().any(|before| {
-                    before.rank() < phase.rank()
+                    before.precedes(*phase)
                         && self.at(before).is_some_and(|reached| reached > at_ms)
                 })
             })
@@ -189,9 +230,14 @@ impl Timeline {
         serde_json::json!({
             "version": TIMELINE_VERSION,
             "app_version": env!("CARGO_PKG_VERSION"),
-            "unit": "ms since process start",
+            "unit": "ms since main began",
             "complete": self.complete(),
             "phases": phases,
+            "steps": self
+                .steps
+                .iter()
+                .map(|(name, at_ms)| ((*name).to_string(), serde_json::Value::from(*at_ms)))
+                .collect::<serde_json::Map<_, _>>(),
         })
     }
 
@@ -209,6 +255,10 @@ impl Timeline {
         let early: Vec<&str> = self.out_of_order().into_iter().map(Phase::key).collect();
         if !early.is_empty() {
             line.push_str(&format!(" out_of_order={}", early.join(",")));
+        }
+        for (at, (name, at_ms)) in self.steps.iter().enumerate() {
+            line.push_str(if at == 0 { " | " } else { " " });
+            line.push_str(&format!("{name}={at_ms}"));
         }
         line
     }
@@ -229,8 +279,8 @@ fn recorder() -> &'static Recorder {
     })
 }
 
-/// The first line of `main`: the clock starts here, so every number is the
-/// time since the process began.
+/// The first line of `main`: the clock starts here, so what the system did
+/// before it is in no number.
 pub(crate) fn begin() {
     let _ = recorder();
 }
@@ -249,12 +299,29 @@ pub(crate) fn set_root(local_data_root: &Path) {
     }
 }
 
+/// Milliseconds since `main` began.
+fn now_ms(recorder: &Recorder) -> u64 {
+    u64::try_from(recorder.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Note a finer step inside a phase. Held in memory: the next [`mark`] writes
+/// it out with the phase it led to.
+pub(crate) fn step(name: &'static str) {
+    let recorder = recorder();
+    let at_ms = now_ms(recorder);
+    recorder
+        .timeline
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .note_step(name, at_ms);
+}
+
 /// Reach a phase now. Cheap and safe from any thread; the file is rewritten
 /// (a few hundred bytes) and the log line goes out once, when the last phase
 /// lands.
 pub(crate) fn mark(phase: Phase) {
     let recorder = recorder();
-    let at_ms = u64::try_from(recorder.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let at_ms = now_ms(recorder);
     let (fresh, snapshot) = {
         let mut held = recorder
             .timeline
@@ -332,6 +399,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "engine_loaded",
                 "settings_read",
                 "ledger_ready",
                 "webview_created",
@@ -341,6 +409,7 @@ mod tests {
                 "stage_restored",
                 "layouts_read",
                 "panes_restored",
+                "front_pane_ready",
                 "browser_tabs_restored",
                 "chromium_ready",
                 "first_browser_tab",
@@ -368,6 +437,50 @@ mod tests {
             .retain(|(held, _)| *held != Phase::BrowserTabsRestored);
         timeline.record(Phase::BrowserTabsRestored, resumed + 500);
         assert!(timeline.out_of_order().is_empty());
+    }
+
+    /// The ledger opens behind the window (t-221555): it may be ready before
+    /// the page exists or after the first paint, never after the layouts that
+    /// are read against it.
+    #[test]
+    fn the_ledger_may_open_on_either_side_of_the_first_paint_but_before_the_layouts() {
+        let with_ledger_at = |at_ms: u64| {
+            let mut timeline = full(0);
+            timeline
+                .reached
+                .retain(|(held, _)| *held != Phase::LedgerReady);
+            timeline.record(Phase::LedgerReady, at_ms);
+            timeline.out_of_order()
+        };
+        let whole = full(0);
+        let at = |phase| whole.at(phase).expect("reached");
+        assert!(with_ledger_at(at(Phase::SettingsRead) + 1).is_empty());
+        assert!(with_ledger_at(at(Phase::FirstPaint) + 1).is_empty());
+        assert!(with_ledger_at(at(Phase::LayoutsRead) - 1).is_empty());
+        assert!(with_ledger_at(at(Phase::LayoutsRead) + 1).contains(&Phase::LayoutsRead));
+        assert_eq!(
+            with_ledger_at(at(Phase::SettingsRead) - 1),
+            vec![Phase::LedgerReady]
+        );
+    }
+
+    /// The setup hook holds the main thread, and the page loads only when it
+    /// returns: the ledger's store — two seconds of it on a long-lived machine
+    /// — is not opened there, and the hooks still are, because an agent
+    /// started before them lives without them.
+    #[test]
+    fn the_setup_opens_the_hooks_itself_and_the_ledger_behind_the_window() {
+        let main = include_str!("main.rs");
+        let setup = &main[main.find(".setup(move |app| {").expect("setup")..];
+        let setup = &setup[..setup
+            .find(".build(tauri::generate_context!())")
+            .expect("build")];
+        assert!(setup.contains("orchestration::open_behind_the_window("));
+        assert!(
+            !setup.contains("orchestration::open("),
+            "the setup hook opens the ledger again: the page waits for it"
+        );
+        assert!(setup.contains("hooks::start(&local_data_root)"));
     }
 
     #[test]
@@ -406,11 +519,31 @@ mod tests {
         let top: Vec<_> = json.as_object().expect("object").keys().cloned().collect();
         for key in &top {
             assert!(
-                ["version", "app_version", "unit", "complete", "phases"].contains(&key.as_str()),
+                [
+                    "version",
+                    "app_version",
+                    "unit",
+                    "complete",
+                    "phases",
+                    "steps"
+                ]
+                .contains(&key.as_str()),
                 "unexpected key {key}"
             );
         }
         assert!(phases.values().all(serde_json::Value::is_number));
+    }
+
+    #[test]
+    fn a_step_is_kept_once_beside_the_phases_and_judges_no_order() {
+        let mut timeline = full(0);
+        let whole = timeline.log_line();
+        timeline.note_step("store_open", 3);
+        timeline.note_step("store_open", 900);
+        assert_eq!(timeline.to_json()["steps"]["store_open"], 3);
+        assert!(timeline.out_of_order().is_empty());
+        assert!(timeline.complete());
+        assert_eq!(timeline.log_line(), format!("{whole} | store_open=3"));
     }
 
     #[test]
@@ -459,9 +592,11 @@ mod tests {
         let paint = mark_at("await paintFirstFrame();", 0);
         let restore = mark_at("await restoreActiveWorktreeTab();", paint);
         let panes = mark_at("markBootPhase(\"panes_restored\");", restore);
+        let front = mark_at("markBootPhase(\"front_pane_ready\")", panes);
         let browsers = mark_at("markBootPhase(\"browser_tabs_restored\");", panes);
         let resumed = mark_at("markBootPhase(\"terminals_resumed\")", panes);
         assert!(paint < restore && restore < panes && panes < browsers && panes < resumed);
+        assert!(panes < front && front < browsers);
         // The restore's own steps are marked where they happen.
         let status = include_str!("../../../ui/shell-status.js");
         let term = include_str!("../../../ui/shell-term.js");

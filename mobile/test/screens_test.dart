@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
@@ -92,14 +91,13 @@ void expectSameBridge(WidgetTester tester, PhoneBridge bridge, String reason) {
   expect(bridge.isClosed, isFalse, reason: reason);
 }
 
-/// The route badge and the only toolbar action fit side by side.
-void expectBarFits(WidgetTester tester, String reason) {
-  final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
-  final badge = tester.getRect(find.byKey(const Key('route-badge')));
-  final action = tester.getRect(find.descendant(of: find.byType(AppBar), matching: find.byType(IconButton)));
-  expect(badge.left, greaterThanOrEqualTo(0), reason: reason);
-  expect(badge.right, lessThanOrEqualTo(action.left), reason: reason);
-  expect(action.right, lessThanOrEqualTo(screen.width), reason: reason);
+/// Opens one of the app's own sheets as the page does, in place within a
+/// second: a spinner on the screen under it never settles.
+Future<void> openPanel(WidgetTester tester, String name) async {
+  pageBridge(tester).receive('{"id":900,"method":"DEVICE","path":"$name"}');
+  await tester.pump();
+  await tester.pump(const Duration(seconds: 1));
+  expect(find.byType(BottomSheet), findsOneWidget, reason: name);
 }
 
 void main() {
@@ -107,7 +105,7 @@ void main() {
     final rig = Rig();
     await rig.controller.start();
     await pumpApp(tester, rig, locale: const Locale('ko'));
-    expect(find.text('PC와 연결하기'), findsOneWidget);
+    expect(find.text('QR 코드 스캔'), findsOneWidget);
     await tester.tap(find.text('QR 코드 스캔'));
     await tester.pump();
     expect(find.text('PC 화면의 QR 코드를 비추세요.'), findsOneWidget);
@@ -121,8 +119,9 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(find.byKey(const Key('fake-page')), findsOneWidget);
+    await openPanel(tester, 'computers');
     expect(find.text('연결 중'), findsOneWidget);
-    expect(find.byTooltip('이 PC 잊기'), findsOneWidget);
+    expect(find.text('이 PC 잊기'), findsOneWidget);
   });
 
   testWidgets('a refused pairing offers a new scan, and back from the camera returns to the start', (tester) async {
@@ -141,7 +140,7 @@ void main() {
     expect(find.byKey(const Key('fake-camera')), findsOneWidget);
     await tester.tap(find.byTooltip('Cancel'));
     await tester.pump();
-    expect(find.text('Connect to your PC'), findsOneWidget);
+    expect(find.text('Scan QR code'), findsOneWidget);
   });
 
   testWidgets('offline, the page keeps a visible way to forget the PC, and forgetting asks first', (tester) async {
@@ -153,7 +152,6 @@ void main() {
     rig.links.single.calls.single.answer.completeError(StateError('network down'));
     await tester.pump();
     await tester.pump();
-    expect(find.text('Offline'), findsOneWidget);
     expect(find.textContaining(const Words('en')('offline.help')), findsOneWidget);
     await tester.tap(find.widgetWithText(TextButton, 'Forget this PC'));
     await tester.pumpAndSettle();
@@ -161,13 +159,13 @@ void main() {
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(rig.vault.data, isNotEmpty);
-    await tester.tap(find.byTooltip('Forget this PC'));
+    await tester.tap(find.widgetWithText(TextButton, 'Forget this PC'));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(FilledButton, 'Forget'));
     await tester.pumpAndSettle();
     expect(rig.vault.data, isEmpty);
     expect(rig.links.single.closed, isTrue);
-    expect(find.text('Connect to your PC'), findsOneWidget);
+    expect(find.text('Scan QR code'), findsOneWidget);
   });
 
   testWidgets('a PC that does not prove itself says what to check, apart from offline, and keeps forget at hand', (
@@ -182,9 +180,8 @@ void main() {
     rig.links.single.calls.single.answer.completeError(const PhoneException('untrusted'));
     await tester.pump();
     await tester.pump();
-    expect(find.text('Not verified'), findsOneWidget);
+    expect((rig.controller.phase as Paired).route, PcRoute.untrusted);
     expect(find.textContaining("phone's date and time"), findsOneWidget);
-    expect(find.text('Offline'), findsNothing);
     expect(find.textContaining('keeps trying'), findsNothing);
     expect(find.widgetWithText(TextButton, 'Forget this PC'), findsOneWidget);
     expect(rig.vault.data, isNotEmpty, reason: 'nothing erased by itself');
@@ -195,7 +192,7 @@ void main() {
     rig.links.single.calls.last.answer.completeError(const PhoneException('unreachable'));
     await tester.pump();
     await tester.pump();
-    expect(find.text('Offline'), findsOneWidget);
+    expect((rig.controller.phase as Paired).route, PcRoute.offline);
     expect(find.textContaining("phone's date and time"), findsNothing);
     expectSameBridge(tester, bridge, 'offline');
   });
@@ -284,7 +281,6 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(seconds: 1));
         expect(tester.takeException(), isNull, reason: '$language $theme');
-        expectBarFits(tester, '$language $theme offline');
         expectSameBridge(tester, bridge, '$language $theme offline');
         bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
         expect(link.calls.map((call) => call.path), List.filled(2, '/api/panes'), reason: '$language $theme');
@@ -292,7 +288,6 @@ void main() {
         await tester.pump();
         await tester.pump();
         expect(tester.takeException(), isNull, reason: '$language $theme untrusted');
-        expectBarFits(tester, '$language $theme untrusted');
         expectSameBridge(tester, bridge, '$language $theme untrusted');
         bridge.receive('{"id":3,"method":"GET","path":"/api/panes"}');
         expect(link.calls.map((call) => call.path), List.filled(3, '/api/panes'), reason: '$language $theme');
@@ -300,9 +295,12 @@ void main() {
         link.calls.last.answer.complete((status: 200, value: {'panes': []}));
         await tester.pump();
         await tester.pump();
+        await openPanel(tester, 'computers');
         expect(find.text(Words(language)('route.tailnet')), findsOneWidget, reason: '$language $theme tailnet');
         expect(tester.takeException(), isNull, reason: '$language $theme tailnet');
-        expectBarFits(tester, '$language $theme tailnet');
+        Navigator.of(tester.element(find.byType(BottomSheet))).pop();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
         expectSameBridge(tester, bridge, '$language $theme tailnet');
         final background = Theme.of(tester.element(find.byType(Scaffold))).scaffoldBackgroundColor;
         expect(background, theme == ThemeMode.dark ? Palette.dark.abyss : Palette.light.abyss);
@@ -341,7 +339,6 @@ void main() {
         expect(tester.takeException(), isNull, reason: '$language $state');
         expect(find.text(words('paired.incompatible')), findsOneWidget, reason: '$language $state');
         expect(find.text(words('untrusted.help')), findsOneWidget, reason: '$language $state');
-        expectBarFits(tester, '$language $state');
         expectSameBridge(tester, bridge, '$language $state');
       }
 
@@ -375,7 +372,7 @@ void main() {
       link.route = 'tailnet';
       await ask('/api/status', (call) => call.answer.complete((status: 200, value: status())));
       expect(tester.takeException(), isNull, reason: '$language tailnet');
-      expect(find.text(words('route.tailnet')), findsOneWidget, reason: '$language tailnet');
+      expect((rig.controller.phase as Paired).route, PcRoute.tailnet, reason: '$language tailnet');
       expect(warnings, findsNothing, reason: '$language tailnet');
       expect(tester.getRect(page), rectMoreOrLessEquals(whole), reason: '$language tailnet');
       expectSameBridge(tester, bridge, '$language tailnet');
@@ -400,7 +397,7 @@ void main() {
       expect(rig.vault.data, isEmpty, reason: '$language forget');
       expect(link.closed, isTrue, reason: '$language forget');
       expect(bridge.isClosed, isTrue, reason: '$language forget');
-      expect(find.text(words('start.heading')), findsOneWidget, reason: '$language forget');
+      expect(find.text(words('start.scan')), findsOneWidget, reason: '$language forget');
     }
   });
 
@@ -419,7 +416,7 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(tester.takeException(), isNull, reason: language);
-      expect(find.text(words('route.offline')), findsOneWidget, reason: language);
+      expect((rig.controller.phase as Paired).route, PcRoute.offline, reason: language);
       final forget = tester.getRect(find.widgetWithText(TextButton, words('forget.action')));
       final shown = tester.getRect(page);
       expect(shown.top, moreOrLessEquals(forget.bottom), reason: language);
@@ -497,7 +494,7 @@ void main() {
     expect(first.isClosed, isTrue);
     expect(find.text('Approve this phone again on your PC'), findsOneWidget);
     expect(find.textContaining('mobile app link'), findsOneWidget);
-    expect(rig.vault.data[PairingStore.key], savedRecord());
+    expect(rig.vault.data[PairingStore.key], savedRecord(name: 'Desk'));
 
     link.calls[1].answer.complete((
       status: 200,
@@ -536,7 +533,7 @@ void main() {
     final second = pageBridge(tester);
     expect(second, isNot(same(first)));
     expect(second.isClosed, isFalse);
-    expect(find.text('Direct'), findsOneWidget);
+    expect((rig.controller.phase as Paired).route, PcRoute.direct);
     expect(replies(rig.scripts), [
       [1, 200, status()],
     ], reason: 'the page before heard nothing more');
@@ -547,7 +544,7 @@ void main() {
     );
     second.receive('{"id":1,"method":"POST","path":"/api/cu/stop","body":{}}');
     expect(link.calls.last.method, 'POST', reason: 'the new status opened writes');
-    expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'the same token, and no new QR code');
+    expect(rig.vault.data[PairingStore.key], savedRecord(name: 'Desk'), reason: 'the same token, and no new QR code');
   });
 
   testWidgets('waiting for the PC to approve the phone again fits 320 by 480 with large text, '
@@ -610,14 +607,13 @@ void main() {
         await tester.pumpAndSettle();
         expect(rig.vault.data, isEmpty, reason: reason);
         expect(link.closed, isTrue, reason: reason);
-        expect(find.text(words('start.heading')), findsOneWidget, reason: reason);
+        expect(find.text(words('start.scan')), findsOneWidget, reason: reason);
         await tester.pumpWidget(const SizedBox.shrink());
       }
     }
   });
 
-  // The badge's spinner never settles: a drawer or a sheet is in place
-  // within a second.
+  // A spinner never settles: a sheet is in place within a second.
   Future<void> slide(WidgetTester tester) async {
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
@@ -696,7 +692,7 @@ void main() {
       expect(board['panes'], isEmpty, reason: reason);
       expect((board['assistant'] as Map)['agent'], DirectProvider.openAiApi.id, reason: reason);
       expect([for (final each in rig.links) each.calls.length], [asked], reason: 'the PC is asked nothing: $reason');
-      expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'the PC stays paired: $reason');
+      expect(rig.vault.data[PairingStore.key], savedRecord(name: 'Desk'), reason: 'the PC stays paired: $reason');
 
       page.receive('{"id":5,"method":"DEVICE","path":"home"}');
       await tester.pump();
@@ -717,7 +713,7 @@ void main() {
     }
   });
 
-  testWidgets('a pressed notification closes the drawer and the sheets over the page it goes to', (tester) async {
+  testWidgets('a pressed notification closes the sheets over the page it goes to', (tester) async {
     const channel = MethodChannel('zeroide/assistant_native');
     final messenger = tester.binding.defaultBinaryMessenger;
     Object? tap;
@@ -727,12 +723,10 @@ void main() {
     await rig.controller.start();
     await pumpApp(tester, rig);
     final bridge = pageBridge(tester);
-    await tester.tap(find.byKey(const Key('route-badge')));
+    await openPanel(tester, 'accounts');
+    await tester.tap(find.byKey(const Key('direct-openAiApi')));
     await slide(tester);
-    expect(find.byKey(const Key('app-drawer')), findsOneWidget);
-    bridge.receive('{"id":1,"method":"DEVICE","path":"accounts"}');
-    await slide(tester);
-    expect(find.byType(BottomSheet), findsOneWidget);
+    expect(find.byType(BottomSheet), findsNWidgets(2));
 
     tap = const <String, Object>{};
     await messenger.handlePlatformMessage(
@@ -742,7 +736,6 @@ void main() {
     );
     await slide(tester);
     expect(find.byType(BottomSheet), findsNothing);
-    expect(find.byKey(const Key('app-drawer')), findsNothing);
     expectSameBridge(tester, bridge, 'the page stays');
     expect(rig.scripts.last, contains('window.zeroideAlert('));
   });
@@ -819,11 +812,9 @@ void main() {
       await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 568), textScale: 1.4);
       final bridge = pageBridge(tester);
       bridge.hasUnsentInput = () async => true;
-      final picker = find.byKey(const Key('pc-picker'));
-      expect(tester.getSize(picker).height, greaterThanOrEqualTo(44));
+      expect(find.text('Desk'), findsNothing, reason: 'only the page names the PC over its work');
+      await openPanel(tester, 'computers');
       expect(find.text('Desk'), findsOneWidget);
-      await tester.tap(picker);
-      await slide(tester);
       expect(find.text('Studio'), findsOneWidget);
       expect(find.byKey(const Key('add-computer')), findsOneWidget);
       expect(find.textContaining('192.0.2.'), findsNothing);
@@ -835,27 +826,41 @@ void main() {
       expectSameBridge(tester, bridge, 'cancel keeps the draft in the original page');
       expect(rig.links, hasLength(1));
       bridge.hasUnsentInput = () async => false;
-      await tester.tap(picker);
-      await slide(tester);
+      await openPanel(tester, 'computers');
       await tester.tap(find.text('Studio'));
       await slide(tester);
       expect(bridge.isClosed, isTrue);
       expect(rig.links.last.pc['cert'], 'MIIA');
-      expect(find.text('Studio'), findsOneWidget);
-      await tester.tap(picker);
-      await slide(tester);
+      String used() => rig.controller.computers.singleWhere((pc) => pc.selected).name;
+      expect(used(), 'Studio');
+      await openPanel(tester, 'computers');
       await tester.tap(find.byKey(const Key('add-computer')));
       await slide(tester);
       expect(rig.controller.phase, isA<Scanning>());
       await tester.tap(find.byIcon(Icons.close));
       await slide(tester);
-      expect(find.text('Studio'), findsOneWidget);
+      expect(used(), 'Studio');
       expect(tester.takeException(), isNull, reason: language);
       await tester.pumpWidget(const SizedBox.shrink());
     }
   });
 
-  testWidgets('PC reconnect help stays in the drawer while the phone assistant keeps its space', (tester) async {
+  testWidgets('the sheet of the PCs takes the name a PC gives while it is open', (tester) async {
+    const words = Words('en');
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    pageBridge(tester).receive('{"id":1,"method":"GET","path":"/api/status"}');
+    await openPanel(tester, 'computers');
+    expect(find.text(words('pc.link')), findsOneWidget);
+    rig.links.single.calls.single.answer.complete((status: 200, value: status()));
+    await slide(tester);
+    expect(find.text('Desk'), findsOneWidget);
+  });
+
+  testWidgets('PC reconnect help stays in the sheet of the PCs while the phone assistant keeps its space', (
+    tester,
+  ) async {
     final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
     await rig.controller.start();
     await pumpApp(tester, rig, locale: const Locale('ko'), size: const Size(320, 568));
@@ -873,89 +878,64 @@ void main() {
     expect(find.text(words('route.offline')), findsNothing);
     expect(tester.getRect(page), rectMoreOrLessEquals(before));
     expectSameBridge(tester, bridge, 'offline assistant');
-    await tester.tap(find.byIcon(Icons.menu));
-    await slide(tester);
-    final list = find.descendant(of: find.byKey(const Key('app-drawer')), matching: find.byType(Scrollable));
-    await tester.scrollUntilVisible(find.textContaining(words('offline.help')), 80, scrollable: list);
-    expect(find.textContaining(words('offline.help')), findsOneWidget);
-    expect(find.text(words('route.offline')), findsOneWidget);
+    await openPanel(tester, 'computers');
+    expect(find.textContaining('${words('route.offline')} · ${words('offline.help')}'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets(
-    'paired, the drawer opens from the edge or the badge at 320 by 480 in every language, and the bar still fits',
-    (tester) async {
-      for (final language in Words.languages) {
-        final words = Words(language);
-        final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
-        await rig.controller.start();
-        await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 480), textScale: 1.3);
-        expectBarFits(tester, language);
-        expect(find.byIcon(Icons.menu), findsOneWidget, reason: 'the badge visibly opens the drawer');
-        expect(find.byIcon(Icons.link_off), findsNothing, reason: 'forget belongs in the drawer');
-        await tester.dragFrom(const Offset(4, 240), const Offset(260, 0));
-        await slide(tester);
-        expect(find.byKey(const Key('app-drawer')), findsOneWidget, reason: language);
-        expect(tester.takeException(), isNull, reason: language);
-        final list = find.descendant(of: find.byKey(const Key('app-drawer')), matching: find.byType(Scrollable));
-        final more = find.byKey(const Key('direct-more-connections'));
-        await tester.scrollUntilVisible(more, 80, scrollable: list);
-        await tester.ensureVisible(more);
-        await tester.pump();
-        await tester.tap(more);
-        await tester.pump();
-        for (final provider in DirectProvider.values) {
-          final target = find.byKey(Key('direct-${provider.name}'));
-          if (target.evaluate().isEmpty) {
-            await tester.scrollUntilVisible(target, -80, scrollable: list);
-          } else {
-            await tester.ensureVisible(target);
-            await tester.pump();
-          }
+  testWidgets('the sheet of the PCs forgets the one in use, whatever became of it, in every language', (tester) async {
+    for (final (language, state) in [
+      ('ko', 'connecting'),
+      ('en', 'offline'),
+      ('ja', 'untrusted'),
+      ('zh', 'incompatible'),
+      ('es', 'direct'),
+    ]) {
+      final words = Words(language);
+      final reason = '$language $state';
+      final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 480), textScale: 1.3);
+      if (state != 'connecting') {
+        pageBridge(tester).receive('{"id":1,"method":"GET","path":"/api/status"}');
+        final answer = rig.links.single.calls.last.answer;
+        switch (state) {
+          case 'offline':
+            answer.completeError(StateError('offline'));
+          case 'untrusted':
+            answer.completeError(const PhoneException('untrusted'));
+          case 'incompatible':
+            answer.complete((status: 200, value: {...status(), 'appProtocol': 99}));
+          default:
+            rig.links.single.route = state;
+            answer.complete((status: 200, value: status()));
         }
-        final forget = find.widgetWithText(TextButton, words('forget.action'));
-        await tester.scrollUntilVisible(forget, 80, scrollable: list);
-        await tester.ensureVisible(forget);
         await tester.pump();
-        expect(tester.getRect(forget).right, lessThanOrEqualTo(320 * 0.82), reason: language);
-        Navigator.of(tester.element(find.byKey(const Key('app-drawer')))).pop();
-        await slide(tester);
-        expect(find.byKey(const Key('app-drawer')), findsNothing, reason: language);
-
-        await tester.tap(find.byKey(const Key('route-badge')));
-        await slide(tester);
-        expect(find.byKey(const Key('app-drawer')), findsOneWidget, reason: '$language badge');
-        await tester.tap(find.text(words('drawer.work')));
-        await slide(tester);
-        expect(find.byKey(const Key('app-drawer')), findsNothing, reason: language);
-        expect(rig.scripts.last, contains('zeroideShow("list")'));
-
-        await tester.tap(find.byKey(const Key('route-badge')));
-        await slide(tester);
-        await tester.tap(find.byKey(const Key('drawer-new')));
-        await slide(tester);
-        expect(find.byKey(const Key('app-drawer')), findsNothing, reason: '$language new task');
-        expect(rig.scripts.last, contains('zeroideShow("new")'));
-
-        await tester.tap(find.byKey(const Key('route-badge')));
-        await slide(tester);
-        // The misleading PC-agents-in-assistant card is gone; PC agents live under PC / Work.
-        expect(find.byKey(const Key('drawer-pc-linked')), findsNothing, reason: language);
-        await tester.scrollUntilVisible(find.text(words('drawer.aiAlone')), 80, scrollable: list);
-        await tester.scrollUntilVisible(find.byKey(const Key('drawer-pc-work')), 80, scrollable: list);
-        expect(find.byKey(const Key('drawer-pc-work')), findsOneWidget, reason: language);
-        await tester.scrollUntilVisible(find.byKey(const Key('direct-anthropicApi')), -80, scrollable: list);
         await tester.pump();
-        await tester.tap(find.byKey(const Key('direct-anthropicApi')));
-        await slide(tester);
-        expect(tester.takeException(), isNull, reason: '$language sheet');
-        expect(find.byKey(const Key('direct-key')), findsOneWidget);
-        await tester.pumpWidget(const SizedBox.shrink());
       }
-    },
-  );
+      final phase = rig.controller.phase as Paired;
+      expect(phase.incompatible, state == 'incompatible', reason: reason);
+      if (state != 'incompatible') expect(phase.route.name, state, reason: reason);
+      await openPanel(tester, 'computers');
+      expect(find.textContaining(words('route.${phase.route.name}')), findsOneWidget, reason: reason);
+      final forget = find.byKey(const Key('forget-computer'));
+      final list = find.descendant(of: find.byType(BottomSheet), matching: find.byType(Scrollable));
+      await tester.scrollUntilVisible(forget, 80, scrollable: list);
+      await tester.pump();
+      expect(tester.takeException(), isNull, reason: reason);
+      await tester.tap(forget);
+      await slide(tester);
+      expect(find.text(words('forget.title')), findsOneWidget, reason: reason);
+      expect(rig.vault.data[PairingStore.key], isNotNull, reason: 'it asks once more: $reason');
+      await tester.tap(find.widgetWithText(FilledButton, words('forget.confirm')));
+      await slide(tester);
+      expect(rig.controller.phase, isA<Start>(), reason: reason);
+      expect(rig.vault.data[PairingStore.key], isNull, reason: reason);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+  });
 
-  testWidgets('with the keyboard up the bar steps aside, paired or alone, and comes back as it was, the page kept', (
+  testWidgets('the page has the whole screen below the clock, on every tab and with the keyboard up, paired or alone', (
     tester,
   ) async {
     final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
@@ -968,33 +948,21 @@ void main() {
     final bridge = pageBridge(tester);
     final page = find.byKey(const Key('fake-page'));
     final rest = tester.getRect(page);
-    expectBarFits(tester, 'rest');
-
-    // A short inset is not a keyboard: the bar stays.
-    tester.view.viewInsets = const FakeViewPadding(bottom: 60);
-    await tester.pump();
-    expect(find.byKey(const Key('route-badge')), findsOneWidget);
-
-    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
-    await tester.pump();
-    expect(tester.takeException(), isNull);
-    expect(find.byKey(const Key('route-badge')), findsNothing);
-    expect(find.byIcon(Icons.link_off), findsNothing);
-    final typing = tester.getRect(page);
-    expect(typing.top, moreOrLessEquals(59), reason: 'below the status bar, not under it');
-    expect(
-      rest.top - typing.top,
-      moreOrLessEquals(kMinInteractiveDimension),
-      reason: 'the full toolbar goes to the page',
-    );
-    expect(typing.bottom, moreOrLessEquals(844 - 300));
-    expectSameBridge(tester, bridge, 'keyboard');
-
-    tester.view.resetViewInsets();
-    await tester.pump();
-    expectBarFits(tester, 'back');
-    expect(tester.getRect(page), rectMoreOrLessEquals(rest));
-    expectSameBridge(tester, bridge, 'back');
+    expect(rest.top, moreOrLessEquals(59));
+    expect(find.byType(IconButton), findsNothing);
+    var id = 0;
+    for (final tab in ['assistant', 'settings', 'list']) {
+      bridge.receive('{"id":${++id},"method":"DEVICE","path":"place","body":{"tab":"$tab"}}');
+      await tester.pump();
+      expect(tester.getRect(page), rectMoreOrLessEquals(rest), reason: tab);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pump();
+      expect(tester.getRect(page), rectMoreOrLessEquals(rest.topLeft & Size(rest.width, 844 - 300 - 59)), reason: tab);
+      tester.view.resetViewInsets();
+      await tester.pump();
+      expect(tester.takeException(), isNull, reason: tab);
+      expectSameBridge(tester, bridge, tab);
+    }
 
     final alone = Rig(direct: phoneAssistant);
     await alone.controller.start();
@@ -1009,7 +977,6 @@ void main() {
     expect(find.byType(AppBar), findsNothing);
     tester.view.viewInsets = const FakeViewPadding(bottom: 300);
     await tester.pump();
-    expect(find.byTooltip('Open menu'), findsNothing);
     expect(tester.getRect(page).top, moreOrLessEquals(59));
     tester.view.resetViewInsets();
     await tester.pump();
@@ -1043,10 +1010,7 @@ void main() {
     await direct.connect(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-test-fake-key'));
     await pumpApp(tester, rig, locale: const Locale('ko'));
     Future<void> open(DirectProvider provider) async {
-      if (find.byKey(const Key('app-drawer')).evaluate().isEmpty) {
-        await tester.tap(find.byKey(const Key('route-badge')));
-        await slide(tester);
-      }
+      if (find.byType(BottomSheet).evaluate().isEmpty) await openPanel(tester, 'accounts');
       await tester.ensureVisible(find.byKey(Key('direct-${provider.name}')));
       await tester.pump();
       await tester.tap(find.byKey(Key('direct-${provider.name}')));
@@ -1137,10 +1101,7 @@ void main() {
       await pumpApp(tester, rig, locale: const Locale('en'));
 
       Future<void> openOpenAi() async {
-        if (find.byKey(const Key('app-drawer')).evaluate().isEmpty) {
-          await tester.tap(find.byKey(const Key('route-badge')));
-          await slide(tester);
-        }
+        if (find.byType(BottomSheet).evaluate().isEmpty) await openPanel(tester, 'accounts');
         await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
         await tester.pump();
         await tester.tap(find.byKey(const Key('direct-openAiApi')));
@@ -1201,7 +1162,7 @@ void main() {
       await tester.pump();
       expect(find.text(words('direct.effort')), findsNothing);
 
-      // Pick gpt-codex-first + medium effort and save -> drawer summary stays synchronized.
+      // Pick gpt-codex-first + medium effort and save -> the list under it stays synchronized.
       await tester.tap(find.byKey(const Key('direct-model-gpt-codex-first')));
       await tester.pump();
       await tester.ensureVisible(find.byKey(const Key('direct-effort-medium')));
@@ -1281,10 +1242,7 @@ void main() {
       await pumpApp(tester, rig, locale: const Locale('en'), size: const Size(320, 480), textScale: 1.4);
 
       Future<void> openOpenAi() async {
-        if (find.byKey(const Key('app-drawer')).evaluate().isEmpty) {
-          await tester.tap(find.byKey(const Key('route-badge')));
-          await slide(tester);
-        }
+        if (find.byType(BottomSheet).evaluate().isEmpty) await openPanel(tester, 'accounts');
         await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
         await tester.pump();
         await tester.tap(find.byKey(const Key('direct-openAiApi')));
@@ -1378,7 +1336,7 @@ void main() {
     },
   );
 
-  testWidgets('the drawer names how each AI signs in, the Claude sheet says where a subscription goes, '
+  testWidgets('the accounts sheet names how each AI signs in, the Claude sheet says where a subscription goes, '
       'and OpenAI shows a device code only once the person turns it on', (tester) async {
     final words = Words('ko');
     final flows = _DeviceFlows();
@@ -1394,8 +1352,7 @@ void main() {
     addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
     await rig.controller.start();
     await pumpApp(tester, rig, locale: const Locale('ko'));
-    await tester.tap(find.byKey(const Key('route-badge')));
-    await slide(tester);
+    await openPanel(tester, 'accounts');
     await tester.ensureVisible(find.byKey(const Key('direct-more-connections')));
     await tester.tap(find.byKey(const Key('direct-more-connections')));
     await tester.pump();
@@ -1480,7 +1437,7 @@ void main() {
     final savedOpenAi = rig.controller.direct!.credentials[DirectProvider.openAiApi]!;
     expect(savedOpenAi.accessToken, 'at-from-device');
     expect(savedOpenAi.accountId, 'acc-device-1');
-    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.byType(DirectConnectSheet), findsNothing);
   });
 
   testWidgets('unconfigured Google shows an actionable notice with no broken button or desktop client fields, '
@@ -1493,8 +1450,7 @@ void main() {
     );
     await missingRig.controller.start();
     await pumpApp(tester, missingRig, locale: const Locale('en'));
-    await tester.tap(find.byKey(const Key('route-badge')));
-    await slide(tester);
+    await openPanel(tester, 'accounts');
     await tester.ensureVisible(find.byKey(const Key('direct-googleGemini')));
     await tester.pump();
     expect(
@@ -1531,7 +1487,7 @@ void main() {
     await tester.tap(find.byKey(const Key('direct-save-key')));
     await slide(tester);
     expect(missingRig.controller.direct!.credentials[DirectProvider.googleGemini]!.accessToken, 'gemini-api-key-test');
-    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.byType(DirectConnectSheet), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
 
     final readyFlows = _SignInFlows(configured: true);
@@ -1572,7 +1528,7 @@ void main() {
     expect(readyRig.controller.direct!.credentials[DirectProvider.googleGemini]!.project, 'proj-test-1');
     expect(readyRig.controller.direct!.agent, DirectProvider.googleGemini.id);
     expect(readyRig.controller.phase, isA<Standalone>());
-    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.byType(DirectConnectSheet), findsNothing);
     readyRig.controller.closeStandalone();
     await tester.pumpAndSettle();
     expect(find.descendant(
@@ -1588,8 +1544,7 @@ void main() {
     );
     await codexRig.controller.start();
     await pumpApp(tester, codexRig, locale: const Locale('en'));
-    await tester.tap(find.byKey(const Key('route-badge')));
-    await slide(tester);
+    await openPanel(tester, 'accounts');
     await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
     await tester.pump();
     await tester.tap(find.byKey(const Key('direct-openAiApi')));
@@ -1601,7 +1556,7 @@ void main() {
     await slide(tester);
     expect(tester.takeException(), isNull);
     expect(codexRig.controller.direct!.credentials[DirectProvider.openAiApi]!.accountId, 'acc-test-1');
-    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.byType(DirectConnectSheet), findsNothing);
   });
 
   testWidgets('Claude and Gemini sheets stay strictly native with or without OpenRouter credentials, '
@@ -1749,9 +1704,6 @@ void main() {
     final rig = Rig(saved: {PairingStore.key: savedRecord()});
     await rig.controller.start();
     await pumpApp(tester, rig);
-    await tester.dragFrom(const Offset(4, 400), const Offset(260, 0));
-    await slide(tester);
-    expect(find.byKey(const Key('app-drawer')), findsNothing);
     final fresh = Rig();
     await fresh.controller.start();
     await pumpApp(tester, fresh);
@@ -1946,6 +1898,23 @@ void main() {
     }
   });
 
+  testWidgets('a PC that removed this phone is told of first, and the accounts stay at hand below', (tester) async {
+    final words = Words('en');
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('en'), size: const Size(320, 568));
+    pageBridge(tester).receive('{"id":1,"method":"GET","path":"/api/status"}');
+    rig.links.single.calls.single.answer.complete((status: 401, value: {'error': 'pair-required'}));
+    await tester.pumpAndSettle();
+    expect(rig.controller.phase, isA<Start>().having((p) => p.notice, 'notice', Notice.removed));
+
+    final scan = find.text(words('start.scan')), account = find.byKey(const Key('direct-openAiApi'));
+    expect(find.text(words('notice.removed')).hitTestable(), findsOneWidget);
+    expect(scan.hitTestable(), findsOneWidget, reason: 'on a small phone, without a scroll');
+    expect(tester.getRect(account).top, greaterThan(tester.getRect(scan).bottom));
+    expect(find.byKey(const Key('start-direct')), findsNothing);
+  });
+
   testWidgets(
     'start screen with a storeBusy notice keeps Settings accessible alongside retry and forget without erasing PC data',
     (tester) async {
@@ -1961,6 +1930,8 @@ void main() {
       expect(find.text(words('common.retry')), findsOneWidget);
       expect(find.text(words('forget.action')), findsOneWidget);
       expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'PC pairing stays untouched');
+      expect(find.byType(DirectConnections), findsNothing, reason: 'accounts not read would look signed out');
+      expect(find.byKey(const Key('start-direct')), findsOneWidget);
 
       final settings = find.byKey(const Key('start-settings'));
       expect(settings, findsOneWidget);
@@ -1985,6 +1956,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(rig.vault.data[PairingStore.key], savedRecord());
 
+      await tester.ensureVisible(settings);
       await tester.tap(settings);
       await tester.pumpAndSettle();
       expect(rig.controller.phase, isA<Standalone>().having((p) => p.startInSettings, 'startInSettings', isTrue));
@@ -2234,18 +2206,8 @@ void main() {
     await tester.enterText(find.byKey(const Key('server-address')), 'https://llm.example.com/v1');
     await tester.pump();
 
-    nextError = const SocketException('Connection refused');
+    nextError = const ModelServerError('tls');
     await tester.ensureVisible(find.byKey(const Key('server-check')));
-    await tester.tap(find.byKey(const Key('server-check')));
-    await tester.pumpAndSettle();
-    expect(find.text(words('server.errorUnreachable')), findsOneWidget);
-
-    nextError = TimeoutException('timed out');
-    await tester.tap(find.byKey(const Key('server-check')));
-    await tester.pumpAndSettle();
-    expect(find.text(words('server.errorTimeout')), findsOneWidget);
-
-    nextError = const HandshakeException('bad cert');
     await tester.tap(find.byKey(const Key('server-check')));
     await tester.pumpAndSettle();
     expect(find.text(words('server.errorTls')), findsOneWidget);
@@ -2786,7 +2748,7 @@ class _SignInFlows extends OAuthFlows {
   Completer<OAuthCredential>? nextOpenRouter;
 
   @override
-  Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
+  Future<OAuthCredential> google() async {
     if (!googleConfigured) throw const OAuthError('no-client');
     googleCalls++;
     return const OAuthCredential(

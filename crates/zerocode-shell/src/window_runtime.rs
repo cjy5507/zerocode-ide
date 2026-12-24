@@ -191,6 +191,9 @@ pub(super) struct PaneAgent {
     /// slot. Other agents and older zo builds simply omit it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) autonomy: Option<zerocode_core::board::BoardCardAutonomy>,
+    /// Its screen stands on a choice no hook told of (`pane_runtime::sweep_choices`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) choice: bool,
 }
 
 /// The helpers running inside one pane's agent.

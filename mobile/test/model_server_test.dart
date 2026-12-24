@@ -610,6 +610,13 @@ void main() {
         );
         expect(target.seen, isEmpty, reason: 'redirected local mock must never receive a request or key');
       });
+
+      // A certificate this phone does not trust is told apart from no answer.
+      await expectLater(
+        modelServerModels(primary.baseUrl, 'test-https-bearer'),
+        throwsA(isA<ModelServerError>().having((e) => e.code, 'code', 'tls')),
+      );
+      expect(primary.seen, hasLength(2), reason: 'the key never leaves');
     });
 
     test('enforces bounded body size, timeout, and JSON format', () async {

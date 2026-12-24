@@ -48,9 +48,7 @@
   let session = 0;
   let listsAsked = 0;
   let listShown = 0;
-  /* What the rows on screen were drawn from, less the clock. */
-  let drawn = "";
-  /* The row a tapped notice points at, until the next list read in this
+  /* The agent a tapped notice points at, until the next list read in this
    * pairing is drawn. */
   let wanted = null;
   const drafts = new Map();
@@ -301,7 +299,6 @@
   function clearList() {
     work.reset();
     lastPanes = null;
-    drawn = "";
     drafts.clear();
     answered.clear();
     orders.clear();
@@ -310,9 +307,6 @@
     instructing = false;
     revoked = false;
     paintStop(false);
-    el("phone-groups").replaceChildren();
-    el("phone-updated").textContent = "";
-    show("phone-list-empty", false);
     say("phone-list-error", "");
   }
 
@@ -401,40 +395,6 @@
     return t("time.days", { n: Math.floor(hours / 24) });
   }
 
-  function rowSub(pane, nowMs) {
-    const words = [pane.agent];
-    if (pane.waiting) words.push(t(`wait.${pane.waiting}`));
-    const when = ago(pane.sinceMs, nowMs);
-    if (when) words.push(when);
-    return words.filter(Boolean).join(" · ");
-  }
-
-  function row(pane, nowMs, view) {
-    const item = document.createElement("li");
-    item.className = "phone-row";
-    item.dataset.group = pane.group;
-    item.dataset.paneId = pane.id;
-    const mark = document.createElement("span");
-    mark.className = "phone-dot";
-    mark.setAttribute("aria-hidden", "true");
-    const text = document.createElement("div");
-    text.className = "phone-row-text";
-    const title = document.createElement("p");
-    title.className = "phone-row-title";
-    title.id = `phone-title-${pane.id}`;
-    title.textContent = pane.task ? `${pane.name} · ${pane.task}` : pane.name;
-    const sub = document.createElement("p");
-    sub.className = "phone-row-sub";
-    sub.textContent = rowSub(pane, nowMs);
-    text.append(title, sub);
-    if (view.canAnswer && pane.group === "attention" && drafts.has(pane.id)) {
-      text.append(questionCard(pane));
-    }
-    if (orders.has(pane.id)) text.append(orderPart(pane, view.targets));
-    item.append(mark, text);
-    return item;
-  }
-
   function hasDraftAnswer(draft) {
     return draft.selections.some((sel) => sel.indices.length > 0 || sel.other.trim().length > 0);
   }
@@ -474,25 +434,9 @@
     }
   }
 
-  /* The row whose answer box holds the focus, while its question stands, or
-   * whose instruction holds it anywhere, while its key stands. */
-  function typingRow() {
-    const active = document.activeElement;
-    const order = active?.closest?.(".phone-order");
-    if (order) {
-      return orders.get(order.dataset.paneId)?.seat === order.dataset.seat ? order.closest(".phone-row") : null;
-    }
-    const card = active?.tagName === "INPUT" ? active.closest(".phone-answer") : null;
-    return card && drafts.get(card.dataset.paneId)?.questionId === card.dataset.questionId
-      ? card.closest(".phone-row")
-      : null;
-  }
-
   function questionCard(pane) {
     const draft = drafts.get(pane.id);
-    const card = questionForm(questionOf(pane), draft, () => submitAnswer(pane, draft));
-    card.dataset.paneId = pane.id;
-    return card;
+    return questionForm(questionOf(pane), draft, () => submitAnswer(pane, draft));
   }
 
   function questionForm(qView, draft, send) {
@@ -651,7 +595,7 @@
         return;
       }
       if (code === "read-only") {
-        draft.error = t("answer.readOnly");
+        draft.error = t(typeof lastPanes?.mobileAccess === "boolean" ? "work.pcGrant" : "answer.readOnly");
         await refresh();
         return;
       }
@@ -760,7 +704,6 @@
         const dropped = !!held && !held.sending && held.text.trim() !== "";
         orders.set(pane.id, {
           seat,
-          open: held?.open ?? false,
           target: pane.review ? "follow" : "",
           text: "",
           sending: false,
@@ -786,161 +729,6 @@
         draft.note = "gone";
       }
     }
-  }
-
-  function orderPart(pane, targets) {
-    const part = document.createElement("div");
-    part.className = "phone-order";
-    part.dataset.paneId = pane.id;
-    part.dataset.seat = orders.get(pane.id).seat;
-    const held = () => {
-      const draft = orders.get(pane.id);
-      return draft?.seat === part.dataset.seat ? draft : null;
-    };
-
-    const toggle = document.createElement("button");
-    toggle.type = "button";
-    toggle.className = "phone-button phone-order-toggle";
-    toggle.textContent = t("instruct.open");
-    toggle.setAttribute("aria-controls", `phone-order-${pane.id}`);
-    toggle.setAttribute("aria-describedby", `phone-title-${pane.id}`);
-    toggle.addEventListener("click", () => {
-      const draft = held();
-      if (!draft) return;
-      draft.open = !draft.open;
-      paintOrder(part);
-      remember();
-    });
-
-    const form = document.createElement("form");
-    form.className = "phone-order-form";
-    form.id = `phone-order-${pane.id}`;
-    form.noValidate = true;
-    form.addEventListener("submit", (event) => event.preventDefault());
-
-    const to = document.createElement("p");
-    to.className = "phone-order-to";
-    to.textContent = t("instruct.to", { who: [pane.agent, pane.name, pane.task].filter(Boolean).join(" · ") });
-
-    const where = document.createElement("fieldset");
-    where.className = "phone-order-targets";
-    const legend = document.createElement("legend");
-    legend.textContent = t("instruct.target");
-    const whereHelp = document.createElement("p");
-    whereHelp.className = "phone-note phone-order-where";
-    whereHelp.textContent = t("instruct.targetHelp");
-    where.append(legend, whereHelp);
-    where.addEventListener("change", (event) => {
-      const draft = held();
-      if (!draft || draft.sending || event.target?.type !== "radio") return;
-      draft.target = event.target.value;
-      if (draft.retry && draft.retry.target !== draft.target) draft.retry = null;
-      if (draft.note === "gone") draft.note = "";
-      paintOrder(part);
-      remember();
-    });
-
-    const label = document.createElement("label");
-    label.className = "phone-label";
-    label.htmlFor = `phone-order-text-${pane.id}`;
-    label.textContent = t("instruct.label");
-    // A box that wraps, so the whole sentence is read before it goes, and
-    // keeps a pasted line break for the check below to refuse, not hide.
-    const input = document.createElement("textarea");
-    input.rows = 3;
-    input.id = `phone-order-text-${pane.id}`;
-    input.className = "phone-order-text";
-    input.autocomplete = "off";
-    input.enterKeyHint = "send";
-    input.placeholder = t("instruct.placeholder");
-    input.value = orders.get(pane.id).text;
-    input.setAttribute("aria-describedby", `phone-order-problem-${pane.id}`);
-    input.addEventListener("input", () => {
-      const draft = held();
-      if (!draft || draft.sending) return;
-      draft.text = input.value;
-      if (draft.retry && draft.retry.text !== draft.text.trim()) draft.retry = null;
-      paintOrder(part);
-    });
-    input.addEventListener("keydown", (event) => {
-      // The Enter that closes a syllable still being composed sends nothing.
-      if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
-      event.preventDefault();
-      void sendOrder(pane.id, part.dataset.seat);
-    });
-
-    const problem = document.createElement("p");
-    problem.className = "phone-note phone-order-problem";
-    problem.id = `phone-order-problem-${pane.id}`;
-    problem.setAttribute("aria-live", "polite");
-    const help = document.createElement("p");
-    help.className = "phone-note";
-    help.textContent = t("instruct.help");
-    const send = document.createElement("button");
-    send.type = "button";
-    send.className = "phone-button phone-button--primary phone-order-send";
-    send.addEventListener("click", () => void sendOrder(pane.id, part.dataset.seat));
-    const note = document.createElement("p");
-    note.className = "phone-note phone-order-note";
-    note.setAttribute("role", "status");
-
-    form.append(to, where, label, input, problem, help, send, note);
-    part.append(toggle, form);
-    paintOrder(part, targets);
-    return part;
-  }
-
-  /* Draws a row's instruction from its draft, in place: the box being typed in
-   * keeps its node, its words and the syllable being composed. */
-  function paintOrder(part, targets = cuTargets(lastPanes)) {
-    const draft = orders.get(part.dataset.paneId);
-    if (!draft || draft.seat !== part.dataset.seat) return;
-    const form = part.querySelector(".phone-order-form");
-    part.querySelector(".phone-order-toggle").setAttribute("aria-expanded", String(draft.open));
-    form.hidden = !draft.open;
-    const where = form.querySelector(".phone-order-targets");
-    const choices = [{ id: "pc", label: t("instruct.pc") }, ...targets];
-    const listed = JSON.stringify(choices);
-    if (where.dataset.choices !== listed) {
-      where.dataset.choices = listed;
-      for (const tile of where.querySelectorAll(".phone-order-target")) tile.remove();
-      const help = where.querySelector(".phone-order-where");
-      for (const choice of choices) {
-        const tile = document.createElement("label");
-        tile.className = "phone-order-target";
-        const radio = document.createElement("input");
-        radio.type = "radio";
-        radio.name = `phone-order-target-${part.dataset.paneId}`;
-        radio.value = choice.id;
-        const words = document.createElement("span");
-        words.textContent = choice.label;
-        tile.append(radio, words);
-        where.insertBefore(tile, help);
-      }
-    }
-    for (const radio of where.querySelectorAll("input")) {
-      radio.checked = radio.value === draft.target;
-      radio.disabled = draft.sending;
-    }
-    const input = form.querySelector(".phone-order-text");
-    if (input.value !== draft.text) input.value = draft.text;
-    input.readOnly = draft.sending;
-    const text = draft.text.trim();
-    const fault = orderFault(text);
-    const problem = form.querySelector(".phone-order-problem");
-    problem.textContent = fault
-      ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length, limit: INSTRUCT_BYTES })
-      : text && !draft.target && draft.note !== "gone" ? t("instruct.pick") : "";
-    problem.hidden = !problem.textContent;
-    problem.dataset.tone = fault ? "error" : "";
-    const send = form.querySelector(".phone-order-send");
-    send.textContent = draft.sending ? t("instruct.sending") : t("instruct.send");
-    // Never `disabled`: a press in flight keeps its button, and the focus on it.
-    send.setAttribute("aria-disabled", String(draft.sending || !text || !!fault || !draft.target));
-    const note = form.querySelector(".phone-order-note");
-    note.textContent = draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) }) : "";
-    note.hidden = !draft.note;
-    note.dataset.tone = draft.note && draft.note !== "accepted" ? "error" : "";
   }
 
   /* One press sends one request, to the target chosen on screen, with the key
@@ -1027,7 +815,7 @@
   function paintStop(allowed) {
     show("phone-cu", allowed);
     const button = el("phone-cu-stop");
-    const words = stop.sending ? t("cu.stopping") : t(work.active() ? "work.stop" : "cu.stop");
+    const words = stop.sending ? t("cu.stopping") : t("work.stop");
     if (button.textContent !== words) button.textContent = words;
     button.setAttribute("aria-disabled", String(stop.sending));
     const noted = stop.note && stop.at !== stopSeen;
@@ -1081,127 +869,12 @@
     if (refused) await refresh();
   }
 
-  /* What the rows on screen are drawn from, less the clock, the words being
-   * typed and the key a seat carries: a key turned over draws nothing new. */
-  function picture(answer) {
-    return JSON.stringify([
-      answer.canAnswer === true,
-      Array.isArray(answer.panes) ? answer.panes : [],
-      [...drafts].map(([id, draft]) => [id, draft.questionId, draft.submitting, draft.error]),
-      cuTargets(answer),
-      [...orders].map(([id, order]) => [id, order.seat, order.open, order.target, order.sending, order.note, order.at]),
-    ], (name, value) => (name === "instructKey" ? undefined : value));
-  }
-
-  /* A row a press changed in place now is what a fresh draw of it would be. */
-  function remember() {
-    if (lastPanes) drawn = picture(lastPanes);
-  }
-
   function paintList(answer, fresh) {
     syncDrafts(answer);
     syncOrders(answer);
-    // The installed page owns its layout. The PC advertises capabilities
-    // independently, including while an update is waiting for a restart.
-    if (bridge || supportsWork(answer)) {
-      work.update(answer, fresh && wanted);
-      if (fresh) wanted = null;
-      paintStop(answer.canInstruct === true);
-      return;
-    }
-    if (work.active()) {
-      work.reset();
-      drawn = "";
-    }
-    const nowMs = answer.now || Date.now();
-    const view = { canAnswer: answer.canAnswer === true, targets: cuTargets(answer) };
-    const panes = Array.isArray(answer.panes) ? answer.panes : [];
-    // A list that only moved in time keeps its nodes, and the focus in them.
-    const shows = picture(answer);
-    if (shows === drawn) {
-      for (const item of el("phone-groups").querySelectorAll(".phone-row")) {
-        const pane = panes.find((one) => one.id === item.dataset.paneId);
-        if (pane) item.querySelector(".phone-row-sub").textContent = rowSub(pane, nowMs);
-      }
-    } else {
-      drawRows(panes, nowMs, view);
-      drawn = shows;
-    }
+    work.update(answer, fresh && wanted);
+    if (fresh) wanted = null;
     paintStop(answer.canInstruct === true);
-    const time = new Date(nowMs).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
-    el("phone-updated").textContent = t("list.updated", { time });
-    if (fresh && wanted) showWanted(panes);
-  }
-
-  function drawRows(panes, nowMs, view) {
-    const sections = [];
-    for (const group of ["attention", "working", "idle", "done"]) {
-      const members = panes
-        .filter((pane) => pane.group === group)
-        .sort((one, other) => (other.sinceMs || 0) - (one.sinceMs || 0));
-      if (!members.length) continue;
-      const section = document.createElement("section");
-      section.className = "phone-group";
-      section.dataset.group = group;
-      const head = document.createElement("h2");
-      head.className = "phone-group-head";
-      const label = document.createElement("span");
-      label.textContent = t(`group.${group}`);
-      const count = document.createElement("span");
-      count.className = "phone-count";
-      count.textContent = String(members.length);
-      head.append(label, count);
-      const list = document.createElement("ul");
-      list.className = "phone-rows";
-      list.append(...members.map((pane) => row(pane, nowMs, view)));
-      section.append(head, list);
-      sections.push(section);
-    }
-    const typing = typingRow();
-    if (typing) keepRow(typing, sections, view);
-    else el("phone-groups").replaceChildren(...sections);
-    show("phone-list-empty", sections.length === 0);
-  }
-
-  /* The row a person is typing an answer in stays the node it is — moving it
-   * would drop the focus and a Korean syllable still being composed — and the
-   * freshly drawn rows and groups are set around it. Its part being typed in
-   * stays too; its other parts are the fresh list's. */
-  function keepRow(kept, sections, view) {
-    const twin = sections.flatMap((section) => [...section.querySelectorAll(".phone-row")])
-      .find((item) => item.dataset.paneId === kept.dataset.paneId);
-    for (const part of [".phone-row-title", ".phone-row-sub"]) {
-      kept.querySelector(part).textContent = twin.querySelector(part).textContent;
-    }
-    kept.dataset.group = twin.dataset.group;
-    const active = document.activeElement;
-    const text = kept.querySelector(".phone-row-text");
-    for (const part of [".phone-answer", ".phone-order"]) {
-      const mine = text.querySelector(`:scope > ${part}`);
-      if (mine?.contains(active)) continue;
-      const theirs = twin.querySelector(`.phone-row-text > ${part}`);
-      if (mine && theirs) mine.replaceWith(theirs);
-      else if (mine) mine.remove();
-      else if (theirs) {
-        text.insertBefore(theirs, part === ".phone-answer" ? text.querySelector(":scope > .phone-order") : null);
-      }
-    }
-    const order = text.querySelector(":scope > .phone-order");
-    if (order?.contains(active)) paintOrder(order, view.targets);
-    const list = kept.parentElement;
-    const section = list.parentElement;
-    const neighbours = [...twin.parentElement.children];
-    const at = neighbours.indexOf(twin);
-    for (const item of [...list.children]) if (item !== kept) item.remove();
-    kept.before(...neighbours.slice(0, at));
-    kept.after(...neighbours.slice(at + 1));
-    const fresh = twin.closest(".phone-group");
-    section.dataset.group = fresh.dataset.group;
-    section.firstElementChild.replaceWith(fresh.firstElementChild);
-    const place = sections.indexOf(fresh);
-    for (const other of [...el("phone-groups").children]) if (other !== section) other.remove();
-    section.before(...sections.slice(0, place));
-    section.after(...sections.slice(place + 1));
   }
 
   /* Where a tapped notice points: `#pane=term-N&task=t-N`, the address the
@@ -1213,24 +886,6 @@
     if (!/^term-\d+$/.test(pane)) return false;
     wanted = { pane, task: /^t-\d+$/.test(task) ? task : "" };
     return true;
-  }
-
-  /* The notice's row is scrolled to and focused, once: the row holding its
-   * task, its own pane first, or — for a notice naming no task — its pane.
-   * With no such row the list stays as it is; nothing is pressed or sent. */
-  function showWanted(panes) {
-    const { pane, task } = wanted;
-    wanted = null;
-    const matches = panes.filter((one) => (task ? one.task === task : one.id === pane));
-    const found = matches.find((one) => one.id === pane) ?? matches[0];
-    const item = found
-      ? [...el("phone-groups").querySelectorAll(".phone-row")].find((one) => one.dataset.paneId === found.id)
-      : null;
-    if (!item) return;
-    item.tabIndex = -1;
-    item.addEventListener("blur", () => item.removeAttribute("tabindex"), { once: true });
-    item.scrollIntoView({ block: "center" });
-    item.focus({ preventScroll: true });
   }
 
   async function refresh() {
@@ -1303,6 +958,8 @@
 
   /* ---- boot ------------------------------------------------------------- */
 
+  // The phone's assistant started work on the PC.
+  if (bridge) self.zeroideRefresh = () => void refresh();
   // Native host switching asks only whether replacing this view needs
   // confirmation. No draft or address crosses the bridge.
   if (bridge) self.zeroideHasUnsentInput = () =>

@@ -450,6 +450,9 @@ pub(super) async fn hook_loop(
     app: AppHandle,
     mut events: tokio::sync::mpsc::UnboundedReceiver<zerocode_hookd::BridgeHook>,
 ) {
+    // What a report says of a worker is the ledger's to write down: reports
+    // stand in the queue until it is open.
+    crate::orchestration::ledger_opens().await;
     while let Some(envelope) = events.recv().await {
         let zerocode_hookd::BridgeHook {
             envelope,
@@ -2947,6 +2950,48 @@ pub(super) fn sweep_departed_agents(app: &AppHandle) {
     }
 }
 
+/// The panes at rest whose screen stands on a choice of their agent's own
+/// ([`crate::composer_empty::offers_a_choice`]). No hook tells of one, so such
+/// a pane read as one with nothing to ask: of the twenty the restart of
+/// 2026-12-24 brought back, the person could not tell which waited for them.
+///
+/// Said beside the pane's state and never as one. A pane whose STATE is a
+/// question takes its person's own send, and the Enter behind it would pick the
+/// row the choice stands on (`prompt_transaction::beside_a_choice`).
+pub(super) fn sweep_choices(app: &AppHandle) {
+    use zerocode_core::hook::HookState;
+
+    let state = app.state::<AppState>();
+    let spoken: HashSet<TermId> = state
+        .pane_states()
+        .iter()
+        .filter(|(_, held)| matches!(held.state, HookState::Working | HookState::NeedsAttention))
+        .map(|(term, _)| *term)
+        .collect();
+    let resting: Vec<(TermId, &'static str)> = state
+        .agent_terms()
+        .iter()
+        .filter(|(term, _)| !spoken.contains(term))
+        .map(|(term, agent)| (*term, *agent))
+        .collect();
+    let mut offering = Vec::new();
+    for (term, agent) in resting {
+        let held = state.terminals().handle(term);
+        if held.is_some_and(|held| {
+            crate::composer_empty::offers_a_choice(agent, lock_pty(&held).terminal().grid())
+        }) {
+            offering.push(term);
+        }
+    }
+    let standing = {
+        let mut choices = crate::composer_empty::choices();
+        choices.look(offering).then(|| choices.standing())
+    };
+    if let Some(standing) = standing {
+        let _ = app.emit("pane:choices", standing);
+    }
+}
+
 /// The event name an inferred answer lands under.
 ///
 /// Named for what was OBSERVED rather than borrowed from a vendor's
@@ -4610,6 +4655,8 @@ pub(super) fn pump_loop(app: &AppHandle) {
             // pane nobody launched one in. One gate, two questions, so the
             // kernel is asked about a pane once per turn of this clock.
             sweep_arrived_agents(app);
+            // And a choice an agent stands on, which it tells nobody of.
+            sweep_choices(app);
             // And a held end whose last piece of work ended with no event.
             settle_parked_dones(app);
         }

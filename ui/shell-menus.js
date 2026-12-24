@@ -750,10 +750,13 @@ function openTermMenu(x, y, term) {
 }
 
 document.addEventListener("contextmenu", (event) => {
-  const slot = event.target.closest?.("[data-term]");
+  const named = event.target.closest?.("[data-term]");
   const tab = currentTab();
-  if (!slot || tab?.kind !== "term") return;
+  if (!named || tab?.kind !== "term") return;
   event.preventDefault();
+  // A conversation's row names a terminal too, and the menu it opened closed the pane on the stage instead.
+  const slot = named.closest(".pane-slot[data-term]");
+  if (!slot) return;
   const term = Number(slot.dataset.term);
   // The clicked pane becomes the active one, so the pane verbs act on what
   // was pointed at — a menu acting on a different pane is a misfire.

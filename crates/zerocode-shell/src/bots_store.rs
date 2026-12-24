@@ -1720,6 +1720,26 @@ pub(crate) fn read_channel_page_with_line_cap(
     })
 }
 
+/// How far back a room is read for the last thing said in it. The window's own
+/// notes come one or two after a turn, so a page this short passes them.
+const LAST_SAID_LOOKBACK: usize = 20;
+
+/// The last thing said in a room, for its row in the window's list: somebody's
+/// words, or why a turn did not run. The window's own notes are passed over.
+pub(crate) fn last_said(config_root: &Path, channel_id: &str) -> Option<ChannelMessage> {
+    use zerocode_core::bots::ChannelMessageKind::{
+        DiscussionSkip, IdeWork, RoomResult, SystemHandoff, TurnStopped,
+    };
+    let page = read_channel_page(config_root, channel_id, None, LAST_SAID_LOOKBACK).ok()?;
+    page.messages.into_iter().rev().find(|msg| {
+        !msg.text.is_empty()
+            && !matches!(
+                msg.kind,
+                SystemHandoff | TurnStopped | DiscussionSkip | RoomResult | IdeWork
+            )
+    })
+}
+
 fn collect_lines_rev(
     buf: &[u8],
     buf_file_offset: u64,
@@ -1913,6 +1933,34 @@ mod tests {
 
         assert!(read_bot_docs(dir.path(), "../escape").is_err());
         assert!(channel_path(dir.path(), "../bad").is_err());
+    }
+
+    #[test]
+    fn a_rooms_last_said_line_passes_over_the_windows_own_notes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(last_said(dir.path(), "ch-main"), None);
+        for (seq, kind, text) in [
+            (1, ChannelMessageKind::Human, "언제 내나요"),
+            (2, ChannelMessageKind::Bot, "금요일에 냅니다"),
+            (3, ChannelMessageKind::DiscussionSkip, ""),
+            (4, ChannelMessageKind::RoomResult, "{}"),
+            (5, ChannelMessageKind::TurnStopped, ""),
+        ] {
+            let msg = ChannelMessage {
+                seq,
+                channel_id: "ch-main".to_string(),
+                sender_id: "bot-alpha".to_string(),
+                kind,
+                text: text.to_string(),
+                reply_to_seq: None,
+                created_at_ms: 1_700_000_000_000,
+                metrics: None,
+                attachments: None,
+            };
+            append_channel_message(dir.path(), &msg).expect("append");
+        }
+        let said = last_said(dir.path(), "ch-main").expect("a said line");
+        assert_eq!((said.seq, said.text.as_str()), (2, "금요일에 냅니다"));
     }
 
     #[test]

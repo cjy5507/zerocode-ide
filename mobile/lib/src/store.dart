@@ -11,6 +11,13 @@ abstract interface class Vault {
   Future<void> delete(String key);
 }
 
+/// A kept list holds [most] already. Nothing the person kept makes room for a
+/// new entry by itself.
+class ListFullError implements Exception {
+  const ListFullError(this.most);
+  final int most;
+}
+
 class SecureVault implements Vault {
   const SecureVault();
 
@@ -162,17 +169,11 @@ class PairingStore {
     await _replace({..._byId, pairing.id: value}, pairing.id, stillValid: stillValid);
   }
 
-  /// Only an authenticated status can supply a label. Keep single-PC
-  /// status polls write-free. Pairing another PC persists both labels.
+  /// Only an authenticated status can supply a label. Written when it changes.
   Future<void> rememberName(SavedPairing pairing, String label) async {
     final current = find(pairing.id);
     if (current == null || current.token != pairing.token || label.isEmpty || current.name == label) return;
-    final updated = {..._byId, current.id: current.named(label)};
-    if (updated.length > 1) {
-      await _replace(updated, _selected);
-    } else {
-      _byId = updated;
-    }
+    await _replace({..._byId, current.id: current.named(label)}, _selected);
   }
 
   Future<void> rememberPlace({required bool atAssistant}) {

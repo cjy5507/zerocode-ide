@@ -2674,11 +2674,24 @@ pub(crate) fn chromium_guest_scripts() -> Vec<String> {
     vec![browser_guest_script(BROWSER_RING_JS)]
 }
 
+/// Whether a page may open a window now. Chromium's own blocker is off, so its
+/// rule stands here: a person's press opens one, and in a tab its agent holds so
+/// does what the agent did there. A page that nobody pressed opens none.
+#[cfg(target_os = "macos")]
+fn opens_for_a_press(route: &PopupRoute, by_person: bool, opener: &str) -> bool {
+    by_person || (matches!(route, PopupRoute::Agent { .. }) && spend_press(opener))
+}
+
 /// The gate `on_before_popup` asks. The address walks the same `browsable` every
 /// other address does; about:blank is one of them already, and whatever the popup
 /// moves to next meets `on_before_browse` on its own handler.
 #[cfg(target_os = "macos")]
-pub(crate) fn admit_popup(app: &AppHandle, opener: &str, url: &str) -> Option<AdmittedPopup> {
+pub(crate) fn admit_popup(
+    app: &AppHandle,
+    opener: &str,
+    url: &str,
+    by_person: bool,
+) -> Option<AdmittedPopup> {
     let url = browsable(if url.is_empty() {
         BROWSER_BLANK_URL
     } else {
@@ -2689,6 +2702,9 @@ pub(crate) fn admit_popup(app: &AppHandle, opener: &str, url: &str) -> Option<Ad
     let workspaces = &state.shell_runtime().browser_workspaces;
     let snapshot = workspaces.snapshot(opener).ok()?;
     let route = popup_route(snapshot.as_ref(), state.browser_panes().contains(opener));
+    if !opens_for_a_press(&route, by_person, opener) {
+        return None;
+    }
     let owner = match route {
         PopupRoute::Person { .. } => None,
         PopupRoute::Agent { revision } => {
@@ -2878,6 +2894,7 @@ fn settle_agent_popup(
                 return;
             }
             note_new_tab(&popup.opener, &popup.label);
+            keep_awake(&queued, &popup.label);
             let term = owner.and_then(crate::hooks::term_of_pane_key);
             let _ = queued.emit_to(
                 "main",
@@ -4447,6 +4464,7 @@ pub(crate) async fn automate_press(
                 "writes": keys.writes.as_str(),
                 "press": keys,
                 "keysOnly": !crate::computer_use::confirm::enter_sends(),
+                "search": search_words(),
             });
             // As a press by selector (`press`): held on a walk.
             if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
@@ -4454,7 +4472,10 @@ pub(crate) async fn automate_press(
             }
             let reply = page_json(
                 &pane,
-                automation_script(&request, KEY_PRESS_BODY),
+                automation_script(
+                    &request,
+                    &format!("{BROWSER_MARK_HELPERS}\n{KEY_PRESS_BODY}"),
+                ),
                 BROWSER_CALLBACK_DEADLINE,
             )
             .await?;
@@ -4545,8 +4566,10 @@ if (request.writes !== "nothing" && secureField) {
 // a one-line field when the page leaves the key alone is done below: the form's
 // first submit button is pressed, or, with none and no other such field, the
 // form is sent. That button is read before the first key: on a walk, one that
-// says it pays is held as a press on it is (`zcHeldPress`). A recording's Enter
-// is its keys alone (`enter_sends`).
+// says it pays is held as a press on it is (`zcHeldPress`). A search field's own
+// button may say it submits ("Submit search"): asking a site to look sends
+// nothing of the person's away. A recording's Enter is its keys alone
+// (`enter_sends`).
 const press = request.press;
 const oneLine = (el) => String(el.tagName).toLowerCase() === "input"
   && /^(text|search|tel|url|email|password|date|month|week|time|datetime-local|number)$/.test(el.type);
@@ -4554,7 +4577,9 @@ const form = !request.keysOnly && press.key.key === "Enter" && !press.held.lengt
   ? target.form : null;
 const button = form && [...form.getRootNode().querySelectorAll("button, input")]
   .find((el) => el.form === form && /^(submit|image)$/.test(el.type));
-const heldPress = button && zcHeldPress(button, request.held);
+const looks = button && zcSearches(target, request.search)
+  && request.search.words.some((word) => `${zcNameOf(button)} ${zcSaid(button)}`.toLowerCase().includes(word));
+const heldPress = button && zcHeldPress(button, request.held && request.held.filter((row) => !looks || row.kind !== "commit"));
 if (heldPress) return heldPress;
 if (request.selector !== null) {
   target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -5472,7 +5497,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
     use zerocode_core::agent_browser::{
         BROWSER_FIELD_HEADINGS, BROWSER_FIELD_REGIONS, BROWSER_OBSERVED_CHROME,
         BROWSER_OBSERVED_CONTAINERS, BROWSER_OBSERVED_IMAGE_MIN_PX, BROWSER_OBSERVED_IMAGES,
-        BROWSER_OBSERVED_ROWS, BROWSER_SEARCH_NAMES, BROWSER_SEARCH_WORDS,
+        BROWSER_OBSERVED_ROWS,
     };
     use zerocode_core::screen_action::{OBSERVED_CHAR_CAP, Observe, snapshot};
     serde_json::json!({
@@ -5514,7 +5539,7 @@ pub(crate) fn marks_request() -> serde_json::Value {
         "field": {
             "regions": BROWSER_FIELD_REGIONS,
             "headings": BROWSER_FIELD_HEADINGS,
-            "search": { "names": BROWSER_SEARCH_NAMES, "words": BROWSER_SEARCH_WORDS },
+            "search": search_words(),
         },
         "wordCap": OBSERVED_CHAR_CAP,
         "valueCap": zerocode_core::type_value::asked().value_char_cap,
@@ -6341,6 +6366,12 @@ return zcEncode({ ok: true, value: { now: Date.now(), born, asked,
   arriving: zcArriving(watch.roots, watch, request.parseWait), still: Math.round(performance.now() - watch.last) } });
 "#;
 
+/// What a page calls a field that searches it (`zcSearches`).
+fn search_words() -> serde_json::Value {
+    use zerocode_core::agent_browser::{BROWSER_SEARCH_NAMES, BROWSER_SEARCH_WORDS};
+    serde_json::json!({ "names": BROWSER_SEARCH_NAMES, "words": BROWSER_SEARCH_WORDS })
+}
+
 /// An act as the wait counts it, by the wall clock: when it was sent, and when
 /// the last of it was done — the same, but for a `fill`, which writes in
 /// passes until it answers.
@@ -6380,6 +6411,8 @@ struct Acts {
     /// What the rest of a line (`a; b; c`) was written without having read, and
     /// when that line had its last answer: none yet to the command that runs.
     line: Option<(Unread, Option<tokio::time::Instant>)>,
+    /// When its agent last acted here, until a window has spent that act.
+    press: Option<tokio::time::Instant>,
 }
 
 impl Acts {
@@ -6410,6 +6443,89 @@ pub(crate) fn note_act(label: &str, act: Act, unread: Unread) {
 
 fn noted(label: &str) -> Option<Acts> {
     acts_on_tabs().get(label).copied()
+}
+
+/// How long an act lets its page open a window: what Chromium gives a person's
+/// press (`kActivationLifespan`), which is spent by the first window too.
+pub(crate) const BROWSER_PRESS_OPENS: Duration = Duration::from_secs(5);
+
+/// An agent is about to act on the tab's page.
+pub(crate) fn note_press(label: &str) {
+    acts_on_tabs().entry(label.to_string()).or_default().press = Some(tokio::time::Instant::now());
+}
+
+/// Take the window that the tab's last act is good for, if it still is for one.
+pub(crate) fn spend_press(label: &str) -> bool {
+    let press = acts_on_tabs()
+        .get_mut(label)
+        .and_then(|acts| acts.press.take());
+    press.is_some_and(|at| at.elapsed() < BROWSER_PRESS_OPENS)
+}
+
+/// How long an agent's tab stays awake after the last command on it: a page
+/// goes on with what a press began while its agent thinks.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const BROWSER_AWAKE: Duration = Duration::from_secs(60);
+
+/// The agents' tabs that are kept awake, each with when that ends.
+#[cfg(any(target_os = "macos", test))]
+fn awake_tabs()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, tokio::time::Instant>> {
+    static AWAKE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    AWAKE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The tab is to be awake from now for [`BROWSER_AWAKE`]. Whether nobody keeps
+/// it so yet, and the caller is to ([`awake_while`]).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn note_awake(label: &str) -> bool {
+    let until = tokio::time::Instant::now() + BROWSER_AWAKE;
+    awake_tabs().insert(label.to_string(), until).is_none()
+}
+
+/// An agent works on its tab: the page is to run as one a person looks at.
+///
+/// An agent's tab stands behind the person's. Chromium gives a page nobody sees
+/// the machine's lowest priority, its timers once a second and no frames: what
+/// a page does 50 ms after a press came a second late, and on a busy machine
+/// two pages left a press unanswered for five seconds (measured 2026-12-24).
+#[cfg(target_os = "macos")]
+pub(crate) fn keep_awake(app: &AppHandle, label: &str) {
+    if !note_awake(label) {
+        return;
+    }
+    let pane = BrowserPane::new(app, label.to_string());
+    let label = label.to_string();
+    tauri::async_runtime::spawn(async move {
+        awake_while(&label, |awake| pane.stay_awake(awake)).await;
+    });
+}
+
+/// Keep the tab awake until its time is over, by `wake`. A command that comes
+/// while the page is being let go wakes it again; a tab that is gone ends it.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) async fn awake_while(label: &str, wake: impl Fn(bool) -> Result<(), String>) {
+    let ends = || awake_tabs().get(label).copied();
+    while wake(true).is_ok() {
+        while let Some(until) = ends().filter(|until| *until > tokio::time::Instant::now()) {
+            tokio::time::sleep_until(until).await;
+        }
+        let _ = wake(false);
+        let mut tabs = awake_tabs();
+        if tabs
+            .get(label)
+            .is_none_or(|until| *until <= tokio::time::Instant::now())
+        {
+            tabs.remove(label);
+            return;
+        }
+    }
+    awake_tabs().remove(label);
 }
 
 /// The act that no look has waited out yet.
@@ -7229,7 +7345,10 @@ pub(crate) fn note_webview_error(state: State<'_, AppState>, text: String) {
 
 #[cfg(all(test, target_os = "macos"))]
 mod popup_tests {
-    use super::{PopupRoute, agent_popup_stays, popup_labels, popup_route, take_popup_label};
+    use super::{
+        BROWSER_PRESS_OPENS, PopupRoute, agent_popup_stays, note_press, opens_for_a_press,
+        popup_labels, popup_route, spend_press, take_popup_label,
+    };
     use crate::browser_workspace::{Mode, Snapshot};
 
     fn tab(mode: Mode, revision: u64) -> Snapshot {
@@ -7271,6 +7390,34 @@ mod popup_tests {
             PopupRoute::Refused
         );
         assert_eq!(popup_route(None, false), PopupRoute::Refused);
+    }
+
+    /// Chromium's own blocker is off, as it lets no press sent by script open a
+    /// window: its rule stands here, for a person's press and for an agent's.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_opens_one_window_for_one_press_and_none_by_itself() {
+        let (tab, held) = ("browser-one-press", PopupRoute::Agent { revision: 1 });
+        let persons = PopupRoute::Person { revision: None };
+        for route in [&held, &persons] {
+            assert!(!opens_for_a_press(route, false, tab), "nobody pressed");
+            assert!(opens_for_a_press(route, true, tab), "the person did");
+        }
+
+        note_press(tab);
+        assert!(
+            !opens_for_a_press(&persons, false, tab),
+            "a tab of the person's opens one for the person's press only"
+        );
+        assert!(opens_for_a_press(&held, false, tab));
+        assert!(!opens_for_a_press(&held, false, tab), "one for one press");
+
+        note_press(tab);
+        tokio::time::advance(BROWSER_PRESS_OPENS).await;
+        assert!(!opens_for_a_press(&held, false, tab), "long after it");
+
+        note_press(tab);
+        assert!(spend_press(tab), "taken back: it was not sent");
+        assert!(!opens_for_a_press(&held, false, tab));
     }
 
     #[test]

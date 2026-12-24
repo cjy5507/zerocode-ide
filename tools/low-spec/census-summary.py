@@ -18,9 +18,9 @@ import statistics
 import sys
 
 MIB = 1024 * 1024
-BOOT_PHASES = ["settings_read", "ledger_ready", "webview_created", "renderer_up", "page_script_loaded",
-               "first_paint", "chromium_ready", "stage_restored", "layouts_read", "panes_restored",
-               "browser_tabs_restored", "terminals_resumed"]
+BOOT_PHASES = ["engine_loaded", "settings_read", "ledger_ready", "webview_created", "renderer_up",
+               "page_script_loaded", "first_paint", "chromium_ready", "stage_restored", "layouts_read",
+               "panes_restored", "front_pane_ready", "browser_tabs_restored", "terminals_resumed"]
 
 
 def median(values):
@@ -57,7 +57,7 @@ def conditions_note(data, name):
 
 
 def boot(data):
-    out = ["## 시작 (boot) — 단계별 ms, 프로세스 시작부터", ""]
+    out = ["## 시작 (boot) — 단계별 ms, main 시작부터", ""]
     levels = [level for level in ("normal", "low") if os.path.isdir(os.path.join(data, f"boot-{level}"))]
     if not levels:
         return []

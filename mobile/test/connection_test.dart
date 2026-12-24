@@ -1036,7 +1036,7 @@ void main() {
       },
     );
 
-    test('a stop goes first by the route of the last answer, also once direct and tailnet may be tried '
+    test('a write goes first by the route of the last answer, also once direct and tailnet may be tried '
         'again, and the next read comes back to direct', () async {
       final net = Net();
       final directPc = await FakePc.start(pcCert);
@@ -1055,16 +1055,21 @@ void main() {
       expect(net.dials.skip(3), [relay], reason: 'a stop waits on no route back from its rest');
 
       net.routes[direct] = directPc.port;
-      final hangUp = await phone.request('POST', '/api/assistant', token: token, body: {'action': 'hangUp'});
-      expect(hangUp.status, 200);
-      expect(net.dials.skip(4), [relay], reason: 'hang-up uses the same urgent route as PC stop');
+      expect((await phone.request('POST', '/api/assistant', token: token, body: {'action': 'send'})).status, 200);
+      expect((await phone.request('POST', '/api/panes/answer', token: token)).status, 200);
+      expect(net.dials.skip(4), [relay, relay], reason: 'a question and an answer go the same way as a stop');
       expect((await phone.request('GET', '/api/panes', token: token)).status, 200);
       expect(phone.route, 'direct');
-      expect(net.dials.skip(5), [direct], reason: 'a read tries direct again in its turn');
+      expect(net.dials.skip(6), [direct], reason: 'a read tries direct again in its turn');
 
       expect(
         [for (final seen in relayPc.seen) seen.line],
-        ['GET /api/status HTTP/1.1', 'POST /api/cu/stop HTTP/1.1', 'POST /api/assistant HTTP/1.1'],
+        [
+          'GET /api/status HTTP/1.1',
+          'POST /api/cu/stop HTTP/1.1',
+          'POST /api/assistant HTTP/1.1',
+          'POST /api/panes/answer HTTP/1.1',
+        ],
       );
       expect(directPc.seen.single.line, 'GET /api/panes HTTP/1.1');
       for (final seen in [...relayPc.seen, ...directPc.seen]) {
@@ -1334,12 +1339,13 @@ void main() {
         bridge.receive('{"id":$id,"method":"GET","path":"/api/status"}');
         await until(() => app.scripts.length == id);
       }
-      expect(app.vault.writes, isEmpty, reason: 'a route the QR could not carry changes nothing');
+      final savedPc = (jsonDecode(saved) as Map<String, dynamic>)['pc'] as Map<String, dynamic>;
+      final kept = [for (final write in app.vault.writes) (jsonDecode(write) as Map<String, dynamic>)['pc']];
+      expect(kept, [savedPc], reason: 'its name is kept, a route the QR could not carry is not');
 
       directPc.body = statusWith({'direct': direct, 'tailnet': tailnet});
       bridge.receive('{"id":4,"method":"GET","path":"/api/status"}');
-      await until(() => app.scripts.length == 4 && app.vault.writes.isNotEmpty);
-      final savedPc = (jsonDecode(saved) as Map<String, dynamic>)['pc'] as Map<String, dynamic>;
+      await until(() => app.scripts.length == 4 && app.vault.writes.length == 2);
       final record = jsonDecode(app.vault.data[PairingStore.key]!) as Map<String, dynamic>;
       expect(record['pc'], {...savedPc, 'tailnet': tailnet}, reason: 'the same certificate, one route more');
       expect(record['token'], token);

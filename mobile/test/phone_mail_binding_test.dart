@@ -304,7 +304,7 @@ void main() {
       expect(granted['appPlatform'], 'ios');
       expect(granted['gmail'], 'off');
 
-      // Connect local Gmail preview: gmail='connected', no token/email/metadata in binding, legacy mail_recent still off.
+      // Connect local Gmail preview: gmail='connected', no token/email/metadata in binding.
       final connected = await post(direct, {'action': 'gmailConnect'});
       expect(connected['gmail'], 'connected');
       final desc = direct.describe();
@@ -313,7 +313,6 @@ void main() {
       expect(encodedDesc, isNot(contains('reader@example.test')));
       expect(encodedDesc, isNot(contains('ya-synth-gmail-token')));
       expect(encodedDesc, isNot(contains('acct-synth-1')));
-      expect(direct.tools.mailConnected, isFalse);
 
       // Revoke grant: appAccess disappears, appPlatform and gmail='connected' stay advertised for discovery/disconnect.
       final revoked = await post(direct, {'action': 'setAutomation', 'on': false});
@@ -342,7 +341,7 @@ void main() {
         expect(deselected.containsKey(key), isFalse, reason: 'unselected account hides $key');
       }
 
-      // Android exposes 'android' and 'unconfigured' when mail is unconfigured or null.
+      // Android exposes 'android', and no Gmail where mail is unconfigured or null.
       final unconfiguredSdk = _SyntheticGoogleSdk();
       final unconfiguredMail = makeMail(FakeVault(), unconfiguredSdk, configured: false, platform: TargetPlatform.android);
       final android = await _makeService(
@@ -354,30 +353,13 @@ void main() {
       addTearDown(android.dispose);
       expect(android.describe().containsKey('appAccess'), isFalse);
       expect(android.describe()['appPlatform'], 'android');
-      expect(android.describe()['gmail'], 'unconfigured');
+      expect(android.describe().containsKey('gmail'), isFalse);
       expect(unconfiguredSdk.calls, isEmpty);
 
       final noMail = await _makeService(provider, platform: TargetPlatform.android, mail: null, grantAccess: false);
       addTearDown(noMail.dispose);
       expect(noMail.describe()['appPlatform'], 'android');
-      expect(noMail.describe()['gmail'], 'unconfigured');
-
-      // Legacy mail.connect() stays isolated from previewConnected and never advertises gmail='connected'.
-      final legacyVault = FakeVault();
-      final legacySdk = _SyntheticGoogleSdk();
-      final legacyMail = makeMail(legacyVault, legacySdk, configured: true, platform: TargetPlatform.android);
-      await legacyMail.connect('legacy-token-only');
-      final legacyDirect = await _makeService(
-        provider,
-        platform: TargetPlatform.android,
-        vault: legacyVault,
-        mail: legacyMail,
-        grantAccess: true,
-      );
-      addTearDown(legacyDirect.dispose);
-      expect(legacyMail.connected, isTrue);
-      expect(legacyMail.previewConnected, isFalse);
-      expect(legacyDirect.describe()['gmail'], 'off');
+      expect(noMail.describe().containsKey('gmail'), isFalse);
 
       // Desktop platforms never advertise appAccess, appPlatform, or gmail.
       for (final desktop in [TargetPlatform.macOS, TargetPlatform.windows, TargetPlatform.linux]) {
@@ -934,12 +916,12 @@ void main() {
       expect(((decoded[1][2]! as Map)['messages'] as List).single['subject'], secretSubject);
       expect((decoded[2][2]! as Map)['text'], secretBody);
 
-      // Send a normal chat message afterwards: mail_recent is not offered and zero mail data leaks anywhere.
+      // Send a normal chat message afterwards: nothing that reads mail is offered and zero mail data leaks anywhere.
       provider.replies.add(chatText('Hello!'));
       await post(direct, {'action': 'send', 'text': 'hello'});
       final finished = await settled(direct);
 
-      expect(_offeredNames(provider), isNot(contains('mail_recent')));
+      expect(_offeredNames(provider).toSet().intersection({'email_list', 'email_read'}), isEmpty);
       expect(rig.links.single.calls, isEmpty);
       expect(deviceCalls, isEmpty);
 
@@ -952,8 +934,7 @@ void main() {
         expect(modelAndChat, isNot(contains(sensitive)), reason: 'must never leak $sensitive');
       }
 
-      // Persisted vault contains no mail content/headers/ids and never wrote legacy GmailSync.key.
-      expect(sharedVault.data.containsKey(GmailSync.key), isFalse);
+      // Persisted vault contains no mail content/headers/ids.
       final persisted = jsonEncode(sharedVault.data);
       for (final mailData in [secretSender, secretSubject, secretBody, secretId]) {
         expect(persisted, isNot(contains(mailData)), reason: 'vault must never persist $mailData');
@@ -975,7 +956,7 @@ void main() {
       await settled(ios);
       final beforeGrant = _systemOf(provider.asked.last);
       expect(beforeGrant, isNot(contains('app_open')));
-      expect(beforeGrant, isNot(contains('App connections')));
+      expect(beforeGrant, isNot(contains('Connect apps')));
       expect(beforeGrant, isNot(contains('device_storage')));
 
       // 2. Grant mid-thread on iOS while gmail='off': frozen prefix preserved byte-for-byte, storage + iOS hint appended.
@@ -989,12 +970,10 @@ void main() {
       expect(iosOffPrompt, contains('app_open'));
       expect(iosOffPrompt, contains('does not read private chats'));
       expect(iosOffPrompt, contains('do not claim universal access'));
-      expect(iosOffPrompt, contains('App connections'));
+      expect(iosOffPrompt, contains('Connect apps'));
       expect(iosOffPrompt, contains('iOS Shortcut'));
       expect(iosOffPrompt, isNot(contains('Android Share')));
-      expect(iosOffPrompt, contains('publisher-configured'));
-      expect(iosOffPrompt, contains('separately consented'));
-      expect(iosOffPrompt, contains('Gmail'));
+      expect(iosOffPrompt, contains('with a consent of its own, preview recent Gmail'));
       expect((await AssistantThreadStore(vault).load()).threads.single.system, beforeGrant);
 
       // 3. Connect local Gmail preview: system prompt stays byte-for-byte IDENTICAL (never traces mailbox state or email).
@@ -1013,10 +992,10 @@ void main() {
       await settled(ios);
       final afterRevoke = _systemOf(provider.asked.last);
       expect(afterRevoke, beforeGrant);
-      expect(afterRevoke, isNot(contains('App connections')));
+      expect(afterRevoke, isNot(contains('Connect apps')));
       expect(afterRevoke, isNot(contains('app_open')));
 
-      // 5. Android active page mentions Android Share (not iOS Shortcut) and also does not trace unconfigured vs connected.
+      // 5. Android active page mentions Android Share (not iOS Shortcut), and a build that cannot connect Gmail does not mention it.
       final android = await _makeService(
         provider,
         platform: TargetPlatform.android,
@@ -1030,6 +1009,7 @@ void main() {
       final androidPrompt = _systemOf(provider.asked.last);
       expect(androidPrompt, contains('Android Share'));
       expect(androidPrompt, isNot(contains('iOS Shortcut')));
+      expect(androidPrompt, isNot(contains('Gmail')));
       expect(androidPrompt, contains('does not read private chats'));
       expect(androidPrompt, contains('do not claim universal access'));
 
@@ -1040,7 +1020,7 @@ void main() {
       await post(desktop, {'action': 'send', 'text': 'apps?'});
       await settled(desktop);
       final desktopPrompt = _systemOf(provider.asked.last);
-      expect(desktopPrompt, isNot(contains('App connections')));
+      expect(desktopPrompt, isNot(contains('Connect apps')));
       expect(desktopPrompt, isNot(contains('iOS Shortcut')));
       expect(desktopPrompt, isNot(contains('Android Share')));
     });

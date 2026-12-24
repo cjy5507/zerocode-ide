@@ -49,6 +49,11 @@ String? validateAppInputText(Object? raw) {
   return text;
 }
 
+/// [raw] without the marks no one sees: a number copied from Contacts comes
+/// wrapped in them.
+String importedText(String raw) =>
+    raw.replaceAll(RegExp('[\u2028\u2029]'), '\n').replaceAll(_badAppTextControl, '').trim();
+
 /// Validates a base64 JPEG from another app using the shared JPEG checks.
 String? validateAppInputPhoto(Object? raw) {
   if (raw is! String || !isValidJpegBase64(raw)) return null;
@@ -63,7 +68,7 @@ ValidAppInput? validateAppInputPayload(Object? raw) {
   final rawPhoto = raw['photo'];
   if ((rawText != null) == (rawPhoto != null)) return null;
   if (rawText != null) {
-    final text = validateAppInputText(rawText);
+    final text = rawText is String ? validateAppInputText(importedText(rawText)) : null;
     return text == null ? null : (text: text, photo: null);
   }
   final photo = validateAppInputPhoto(rawPhoto);

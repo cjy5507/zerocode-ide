@@ -24,7 +24,10 @@ use std::process::ExitCode;
 use zerocode_core::pick::{PickKind, PickRequest, format_answer};
 
 fn main() -> ExitCode {
-    let request = match PickRequest::parse_argv(std::env::args_os().skip(1)) {
+    let Some(asked) = asked() else {
+        return ExitCode::SUCCESS;
+    };
+    let request = match asked {
         Ok(request) => request,
         Err(said) => {
             eprintln!("zerocode-pick: {said}");
@@ -53,6 +56,34 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+/// What this process is asked for. `None`: it got ready and nobody asked.
+fn asked() -> Option<Result<PickRequest, String>> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|word| word == zerocode_core::pick::READY_FLAG)
+    {
+        return get_ready();
+    }
+    Some(PickRequest::parse_argv(std::env::args_os().skip(1)))
+}
+
+/// The slow part of opening a panel, done before anybody asks for one. The
+/// first `NSOpenPanel` of a process starts macOS's panel service — 0.4 s of
+/// the half second a person used to wait (2026-12-24) — and the next one is
+/// up in a tenth of a second. So one is made here, never shown, and held to
+/// the end; an empty line on stdout says so, and this waits for the request on
+/// stdin. Nothing is on screen and this process is not activated: what the
+/// person types meanwhile goes on going where it went.
+#[cfg(target_os = "macos")]
+fn get_ready() -> Option<Result<PickRequest, String>> {
+    let mtm = objc2::MainThreadMarker::new()?;
+    app_without_a_dock_tile(mtm);
+    std::mem::forget(objc2_app_kit::NSOpenPanel::openPanel(mtm));
+    writeln!(std::io::stdout()).ok()?;
+    PickRequest::from_stdin(std::io::stdin().lock())
 }
 
 /// The panel, blocking this thread — which is the point. `Ok(empty)` is a
@@ -89,15 +120,41 @@ fn ask(request: &PickRequest) -> Result<Vec<u8>, String> {
 /// active and key, without a Dock tile that bounces for a file panel.
 #[cfg(target_os = "macos")]
 fn come_forward() {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-    let Some(mtm) = MainThreadMarker::new() else {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
         return;
     };
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let app = app_without_a_dock_tile(mtm);
     activate(&app);
     read_until_active(&app);
+}
+
+/// The policy alone is a moment late: the bundle's Info.plist speaks for every
+/// program in it, so this one checks in as a second ZeroCode and stands in the
+/// Dock for half a second (measured 2026-12-24). Getting ready would show that
+/// to a person who asked for nothing, so this process's copy of the plist says
+/// it first.
+#[cfg(target_os = "macos")]
+fn app_without_a_dock_tile(
+    mtm: objc2::MainThreadMarker,
+) -> objc2::rc::Retained<objc2_app_kit::NSApplication> {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_foundation::{NSBundle, NSMutableDictionary, NSNumber, ns_string};
+    if let Some(Ok(info)) = NSBundle::mainBundle()
+        .infoDictionary()
+        .map(|info| info.downcast::<NSMutableDictionary>())
+    {
+        // SAFETY: a string key and a number, which is what a plist holds.
+        unsafe {
+            info.setObject_forKey(
+                &NSNumber::new_bool(true),
+                ProtocolObject::from_ref(ns_string!("LSUIElement")),
+            );
+        }
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    app
 }
 
 /// How long to wait for the word that this process is the active application.

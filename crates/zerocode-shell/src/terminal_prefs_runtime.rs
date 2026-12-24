@@ -2,10 +2,8 @@ use super::*;
 
 /// Which task sources the person put away.
 ///
-/// Its own store rather than a third name in `SHORTCUTS`: those are the two
-/// rows above the project tree, and the strip that holds them disappears when
-/// BOTH are away. Filing a task source in with them would tie that rule to a
-/// thing that is not in the strip.
+/// Its own store rather than more names in `SHORTCUTS`: those are the marks on
+/// the sidebar's strip, and a task source is not one.
 ///
 /// Orca's `Jira 숨기기` sits in the empty state itself, beside `Jira 연결` —
 /// the two things you can do about a source that is not connected.
@@ -96,14 +94,22 @@ pub(super) fn stored_keybindings(legacy: &LegacySettings<'_>) -> BTreeMap<String
         .unwrap_or_default()
 }
 
-/// The two shortcut rows above the project tree, by name.
-///
-/// Orca's are settings — `showTasksButton !== false` and
-/// `showAutomationsButton !== false`, both on unless somebody turned them off
-/// (`App-BaqTRjaA.js:8683-8807`, docs/reverse/orca-ui-inventory.md 1-k) — and
-/// its row menu offers `Hide from sidebar`. So this is a stored preference
-/// here too, and the name is the row's own id in the markup.
-pub(super) const SHORTCUTS: &[&str] = &["tasks", "automations"];
+/// The marks on the sidebar's strip, by name: each one's id in the markup
+/// without its `nav-`. All stand until the person puts one away.
+pub(super) const SHORTCUTS: &[&str] = &[
+    "tasks",
+    "inbox",
+    "automations",
+    "vault",
+    "artifacts",
+    "skills",
+    "bots",
+    "knowledge",
+    "agents",
+    "jev",
+    "board",
+    "mobile",
+];
 
 /// Task sources whose backend is implemented and may be persisted.
 ///
@@ -111,7 +117,7 @@ pub(super) const SHORTCUTS: &[&str] = &["tasks", "automations"];
 /// commands.
 pub(super) const TASK_SOURCES: &[&str] = &["jira", "github", "gitlab", "linear"];
 
-/// Which shortcut rows the person put away.
+/// Which marks the person put away.
 ///
 /// In the boot report rather than in the window's own storage for the reason
 /// the theme is: a row that paints and then vanishes a frame later is a window

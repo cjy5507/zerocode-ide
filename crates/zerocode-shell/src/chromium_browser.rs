@@ -11,7 +11,7 @@ use base64::Engine as _;
 use cef::*;
 use serde_json::{Value, json};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ffi::CString,
     path::{Path, PathBuf},
@@ -76,6 +76,17 @@ const CEF_SWITCH_USE_MOCK_KEYCHAIN: &str = "use-mock-keychain";
 /// The trigger of the 2026-10-11 crash was not traced; the usage description
 /// covers any other road that reaches the adapter.
 ///
+/// `PMProcessPriorityPolicy` is off so that an agent's tab that is kept awake
+/// ([`BrowserPane::stay_awake`]) is let run as well. With it on, Chromium's
+/// performance manager sets the priority of every page's process by whether
+/// the tab is on the screen, over what the tab itself says
+/// (`RenderProcessHostImpl::SetPriorityOverride`): an awake page kept the
+/// lowest one, 4 (measured 2026-12-25), at which the same piece of work took
+/// 2.39 s instead of 0.42 s on a Mac with little to do (2026-12-24). Off,
+/// `RenderProcessHostImpl` goes by its own older rule: a page nobody sees and
+/// no agent works on stays at the lowest, one that is seen, awake or playing
+/// something does not.
+///
 /// `MacAppCodeSignClone` is deliberately NOT in this list (t-20243). At every
 /// start Chromium copies the whole app bundle into the per-user `X` folder
 /// (`<bundle id>.code_sign_clone`) and hard-links the running executable into
@@ -88,7 +99,17 @@ const CEF_SWITCH_USE_MOCK_KEYCHAIN: &str = "use-mock-keychain";
 /// copies nothing runs are swept instead, once the window has painted
 /// (`code_sign_clone::sweep_after_first_paint`).
 const CEF_SWITCH_DISABLE_FEATURES: &str = "disable-features";
-const CEF_DISABLED_FEATURES: &str = "HttpsUpgrades,HttpsFirstBalancedMode,WebBluetooth";
+const CEF_DISABLED_FEATURES: &str =
+    "HttpsUpgrades,HttpsFirstBalancedMode,WebBluetooth,PMProcessPriorityPolicy";
+/// Chromium's own popup blocker is off, and the window keeps its rule in
+/// [`crate::cmd::browser::admit_popup`]: one window for one press. The blocker
+/// stops a window that no person's press asked for before `on_before_popup`
+/// hears of it, and an agent's press is sent by script: every link that opens a
+/// tab did nothing under an agent's hand, and the press said it was sent
+/// (measured 2026-12-24, five kinds of link, none opened). Telling Chromium that
+/// the press is a person's (`userGesture`) would let the page at more than a
+/// window: the person's clipboard, a file panel, the whole screen.
+const CEF_SWITCH_DISABLE_POPUP_BLOCKING: &str = "disable-popup-blocking";
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static EXIT_PENDING: AtomicBool = AtomicBool::new(false);
 static LOADED: AtomicBool = AtomicBool::new(false);
@@ -144,6 +165,7 @@ pub(crate) fn install_application() -> Result<(), String> {
     }
     LOADED.store(true, Ordering::Release);
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    crate::boot_timeline::mark(crate::boot_timeline::Phase::EngineLoaded);
     Ok(())
 }
 
@@ -369,6 +391,8 @@ wrap_app! {
         ) {
             if let Some(command_line) = command_line {
                 command_line.append_switch(Some(&CefString::from(CEF_SWITCH_USE_MOCK_KEYCHAIN)));
+                command_line
+                    .append_switch(Some(&CefString::from(CEF_SWITCH_DISABLE_POPUP_BLOCKING)));
                 command_line.append_switch_with_value(
                     Some(&CefString::from(CEF_SWITCH_DISABLE_FEATURES)),
                     Some(&CefString::from(CEF_DISABLED_FEATURES)),
@@ -437,13 +461,26 @@ fn initialize(app: &AppHandle, root_cache: &Path) -> Result<(), String> {
         remote_debugging_port: 0,
         ..Default::default()
     };
-    if cef::initialize(
+    // The engine puts in a SIGCHLD handler that does nothing (measured
+    // 2026-12-24; `disable_signal_handlers` does not stop it). tokio puts its
+    // own in once, with its first child: after a folder panel and then this,
+    // some panels closed unheard, and the window took them for still standing
+    // for up to a quarter of an hour. So tokio's is given back — unless it was
+    // not in yet: it may go in while the engine starts, and that one stays.
+    // SAFETY: zeros are a valid `sigaction`, and the call only reads into it.
+    let mut on_child_end: libc::sigaction = unsafe { std::mem::zeroed() };
+    unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut on_child_end) };
+    let started = cef::initialize(
         Some(args.as_main_args()),
         Some(&settings),
         Some(&mut cef_app),
         std::ptr::null_mut(),
-    ) != 1
-    {
+    );
+    if on_child_end.sa_sigaction != libc::SIG_DFL {
+        // SAFETY: the handler read above, written back.
+        unsafe { libc::sigaction(libc::SIGCHLD, &on_child_end, std::ptr::null_mut()) };
+    }
+    if started != 1 {
         let _ = unload_library();
         scheduler.stop();
         return Err("CEF browser process initialization failed".to_string());
@@ -602,6 +639,31 @@ impl BrowserPane {
         let callback: EvalCallback = Box::new(callback);
         on_ui(&self.app, &self.label, move |pane| {
             pane.devtools(method, params, Pending::Json(callback))
+        })
+    }
+
+    /// Let the page run as one a person looks at, though its tab stands behind
+    /// the window — its timers, its frames, the priority of its process — or
+    /// let it go again. What Playwright asks of every page it drives; Chromium
+    /// counts such a tab as one being captured
+    /// (`EmulationHandler::SetFocusEmulationEnabled`). The priority follows only
+    /// while `PMProcessPriorityPolicy` is off ([`CEF_DISABLED_FEATURES`]).
+    ///
+    /// Chromium holds back what a page would play until somebody has looked at
+    /// it, and an awake page counts as looked at: until a person does, its
+    /// sound is off.
+    pub(crate) fn stay_awake(&self, awake: bool) -> Result<(), String> {
+        on_ui(&self.app, &self.label, move |pane| {
+            if !pane.seen.get()
+                && let Some(host) = pane.browser.host()
+            {
+                host.set_audio_muted(1);
+            }
+            pane.devtools(
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": awake }),
+                Pending::Eval(Box::new(|_| {})),
+            )
         })
     }
 
@@ -1205,6 +1267,8 @@ struct NativePane {
     /// The view the window stands over the pane while the person watches it
     /// (t-66513); it goes with the pane.
     shield: shield::Shield,
+    /// Whether anybody has looked at it yet ([`BrowserPane::stay_awake`]).
+    seen: Cell<bool>,
 }
 
 /// A Chromium pane's native moves for one placement (t-66513), in the order
@@ -1399,7 +1463,14 @@ impl NativePane {
     }
 
     fn set_hidden(&self, hidden: bool) -> Result<(), String> {
-        set_browser_hidden(&self.browser, hidden)
+        set_browser_hidden(&self.browser, hidden)?;
+        if !hidden
+            && !self.seen.replace(true)
+            && let Some(host) = self.browser.host()
+        {
+            host.set_audio_muted(0);
+        }
+        Ok(())
     }
 
     fn native_view(&self) -> Result<*mut objc2::runtime::AnyObject, String> {
@@ -1540,10 +1611,10 @@ fn sysctl<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
     (answered == 0 && size == std::mem::size_of::<T>()).then(|| unsafe { value.assume_init() })
 }
 
-/// The machine as a birth ends (t-169218): the one-minute load average, the
-/// kernel's memory pressure level (1 normal, 2 warn, 4 critical) and the swap
-/// in use. A value the machine does not give reads `-`.
-fn machine() -> String {
+/// The machine as a birth ends (t-169218), or as a hang is seen: the one-minute
+/// load average, the kernel's memory pressure level (1 normal, 2 warn, 4
+/// critical) and the swap in use. A value the machine does not give reads `-`.
+pub(crate) fn machine() -> String {
     let load =
         crate::orchestration::desk::load_average().map(|load| format!("{:.1}", load.one_minute));
     let pressure = sysctl::<libc::c_int>(c"kern.memorystatus_vm_pressure_level")
@@ -2008,6 +2079,7 @@ fn native_pane(
         pending,
         navigations,
         shield: shield::Shield::default(),
+        seen: Cell::new(false),
     })
 }
 
@@ -2647,7 +2719,7 @@ wrap_life_span_handler! {
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
-            _user_gesture: i32,
+            user_gesture: i32,
             _popup_features: Option<&PopupFeatures>,
             window_info: Option<&mut WindowInfo>,
             client: Option<&mut Option<Client>>,
@@ -2670,9 +2742,12 @@ wrap_life_span_handler! {
                 return 1;
             };
             let url = target_url.map(CefString::to_string).unwrap_or_default();
-            let Some(admitted) =
-                crate::cmd::browser::admit_popup(&self.inner.app, &self.inner.label, &url)
-            else {
+            let Some(admitted) = crate::cmd::browser::admit_popup(
+                &self.inner.app,
+                &self.inner.label,
+                &url,
+                user_gesture != 0,
+            ) else {
                 return 1;
             };
             let mut seat = WindowInfo::default().set_as_child(parent_view, &POPUP_BIRTH_SEAT);
@@ -3391,5 +3466,18 @@ mod tests {
                 "`{feature}` is not turned off in the engine's command line: {CEF_DISABLED_FEATURES}"
             );
         }
+    }
+
+    /// A tab that is kept awake is let run as fast as one that is seen: the
+    /// engine's performance manager, which goes by the screen alone, does not
+    /// set the priority of its process.
+    #[test]
+    fn the_engine_starts_without_the_policy_that_holds_an_awake_tab_at_the_lowest_priority() {
+        assert!(
+            CEF_DISABLED_FEATURES
+                .split(',')
+                .any(|feature| feature == "PMProcessPriorityPolicy"),
+            "an awake tab stays at the lowest priority: {CEF_DISABLED_FEATURES}"
+        );
     }
 }

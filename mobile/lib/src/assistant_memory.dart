@@ -2,9 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'answer_choices.dart' show answerRules;
 import 'oauth_flow.dart' show DirectProvider;
+import 'places.dart' show keptPlaces;
+import 'proactive_alerts.dart' show AlertOrigin;
 import 'protocol.dart' show maxAssistantTextBytes;
 import 'store.dart';
+import 'web_evidence.dart' show WebEvidence;
 
 /// A kept record as JSON; null when it is not JSON at all, so a damaged
 /// entry reads as an empty one.
@@ -73,8 +77,6 @@ class MemoryNote {
   /// The phone noted it by itself, and the person has not touched it since.
   final bool auto;
 
-  int get savedAtMs => at;
-
   Map<String, Object> toJson() => {'id': id, 'text': text, 'at': at, if (auto) 'auto': true};
 
   static MemoryNote? fromJson(Object? json) {
@@ -82,8 +84,6 @@ class MemoryNote {
     return MemoryNote(json['id'] as String, json['text'] as String, json['at'] as int, auto: json['auto'] == true);
   }
 }
-
-typedef AssistantNote = MemoryNote;
 
 /// What the phone would change in the notes by itself: [text] is a new note,
 /// or takes the place of [target], or is empty to drop it. The person said
@@ -414,12 +414,6 @@ class AssistantMemoryStore {
     return updated;
   });
 
-  /// Compact bulleted summary of saved notes newest-first, capped at [maxChars].
-  Future<String> frozenSummary({int maxChars = 2000}) async {
-    await load();
-    return summary(maxChars: maxChars);
-  }
-
   /// What the person wrote goes first, then what the phone noted, each
   /// newest first.
   List<MemoryNote> get _ranked => [
@@ -433,19 +427,13 @@ class AssistantMemoryStore {
   int get shared => sharedNotes.isEmpty ? 0 : '\n'.allMatches(sharedNotes).length + 1;
   List<MemoryNote> get told => _ranked.take(shared).toList();
 
+  /// The notes that fit in [maxChars], one to a line.
   String summary({int maxChars = 2000}) {
-    if (_notes.isEmpty || maxChars <= 0) return '';
     final buffer = StringBuffer();
     for (final note in _ranked) {
       final line = '- [${note.id}] ${note.text}';
       final needed = (buffer.isEmpty ? 0 : 1) + line.length;
-      if (buffer.length + needed > maxChars) {
-        if (buffer.isEmpty) {
-          final take = maxChars <= 1 ? maxChars : maxChars - 1;
-          return maxChars <= 1 ? line.substring(0, take) : '${line.substring(0, take)}…';
-        }
-        break;
-      }
+      if (buffer.length + needed > maxChars) break;
       if (buffer.isNotEmpty) buffer.write('\n');
       buffer.write(line);
     }
@@ -473,9 +461,11 @@ class AssistantMemoryStore {
   });
 }
 
-/// One conversation as the phone keeps it: text only, never a photo or a
-/// provider's own blocks. Its system words are fixed by its first message,
-/// so a later rename never changes what a provider cached for it.
+/// One conversation as the phone keeps it: its text, with the pages and the
+/// places an answer rests on, never a photo or a provider's own blocks. Its
+/// system words are fixed by its first message,
+/// so a later rename never changes what a provider cached for it. Only an
+/// update that changes how to answer writes them anew.
 class AssistantThread {
   AssistantThread({required this.id, required this.at, this.system, List<Map<String, Object?>>? log})
     : log = log ?? [];
@@ -547,7 +537,8 @@ class AssistantThread {
     for (final entry in log.reversed) {
       if (entry['text'] case final String text when entry['role'] == 'user' || entry['role'] == 'assistant') {
         final cut = _cutBytes(text, maxAssistantTextBytes);
-        bytes += cut.bytes;
+        final under = {'sources': ?entry['sources'], 'places': ?entry['places']};
+        bytes += cut.bytes + (under.isEmpty ? 0 : utf8.encode(jsonEncode(under)).length);
         if (kept.length == AssistantThreadStore.maxEntries || kept.isNotEmpty && bytes > AssistantThreadStore.maxThreadBytes) {
           break;
         }
@@ -562,6 +553,7 @@ class AssistantThread {
           if (entry['imported'] == true) 'imported': true,
           if (entry['photo'] == true) 'photo': true,
           if (entry['cut'] == true) 'cut': true,
+          ...under,
         });
       }
     }
@@ -582,16 +574,14 @@ class AssistantThread {
   static AssistantThread? fromJson(Object? json) {
     if (json is! Map || json['id'] is! String || json['at'] is! int) return null;
     final log = json['log'] is List ? json['log'] as List : const [];
-    // Pre-profile versions copied notes into a cached prompt. Rebuild
-    // that prefix so an edited or forgotten note cannot reappear on resume.
+    // Words from before an update of the app answer the old way, and the
+    // oldest hold notes the person may have deleted since. They go here, and
+    // the next message writes them anew.
     final system = json['system'];
     final thread = AssistantThread(
       id: json['id'] as String,
       at: json['at'] as int,
-      system: system is String &&
-              !system.contains('Saved personal notes about the person (frozen at session start):') &&
-              !system.contains('Saved reusable skills (call skill_read before running):')
-          ? system : null,
+      system: system is String && system.contains(answerRules) ? system : null,
       log: [
         for (final entry in log)
           if (entry is Map && entry['text'] is String && (entry['role'] == 'user' || entry['role'] == 'assistant'))
@@ -603,6 +593,8 @@ class AssistantThread {
               if (entry['imported'] == true) 'imported': true,
               if (entry['photo'] == true) 'photo': true,
               if (entry['cut'] == true) 'cut': true,
+              if (WebEvidence.kept(entry['sources']) case final sources when sources.isNotEmpty) 'sources': sources,
+              if (keptPlaces(entry['places']) case final places when places.isNotEmpty) 'places': places,
               if (entry['role'] == 'user' && entry['mentions'] is List)
                 'mentions': (entry['mentions'] as List).whereType<String>().take(DirectProvider.values.length).toList(),
             },
@@ -731,14 +723,11 @@ class TeamProfiles {
 
 /// The phone's conversations, team settings and preferences, apart from its sign-ins.
 class ThreadBook {
-  ThreadBook({List<AssistantThread>? threads, this.name = '', this.automation, Map<String, bool>? tools})
-    : threads = threads ?? [],
-      tools = tools ?? {};
+  ThreadBook({List<AssistantThread>? threads, this.name = '', this.automation}) : threads = threads ?? [];
 
   final List<AssistantThread> threads;
   String name;
   bool? automation;
-  final Map<String, bool> tools;
   // One saved roster per lead. Disabling it preserves the person's choices.
   final teams = <String, Map<String, dynamic>>{};
   TeamProfiles profiles = const TeamProfiles();
@@ -752,6 +741,11 @@ class ThreadBook {
   /// Whose login each provider had when it was signed out, as a hash.
   final left = <String, String>{};
 
+  /// When the question was sent that the phone first searched for, on the web
+  /// or on a map. The page says under it where the words go, once for all
+  /// conversations.
+  int? searched;
+
   /// What [kept] holds that this one, started without it, does not.
   void adopt(ThreadBook kept) {
     threads.addAll([
@@ -759,10 +753,8 @@ class ThreadBook {
         if (!threads.any((mine) => mine.id == one.id)) one,
     ]);
     if (name.isEmpty) name = kept.name;
-    if (automation == null) {
-      automation = kept.automation;
-      tools.addAll({...kept.tools, ...tools});
-    }
+    automation ??= kept.automation;
+    searched ??= kept.searched;
     if (profiles.isEmpty) profiles = kept.profiles;
     agent ??= kept.agent;
     for (final MapEntry(:key, :value) in kept.open.entries) {
@@ -785,7 +777,7 @@ class ThreadBook {
     if (teams.isNotEmpty) 'teams': teams,
     if (!profiles.isEmpty) 'teamProfiles': profiles.toJson(),
     'automation': ?automation,
-    if (tools.isNotEmpty) 'tools': tools,
+    'searched': ?searched,
     'threads': [
       for (final thread in threads)
         if (thread.log.isNotEmpty) thread.toJson(),
@@ -832,20 +824,16 @@ class AssistantThreadStore {
     }
     final record = _decode(text);
     if (record is! Map || record['v'] != 1) return ThreadBook();
-    final tools = record['tools'] is Map ? record['tools'] as Map : const {};
     final book = ThreadBook(
       automation: record['automation'] is bool ? record['automation'] as bool : null,
       name: record['name'] is String ? sanitizeAssistantName(record['name'] as String) : '',
-      tools: {
-        for (final MapEntry(:key, :value) in tools.entries)
-          if (key is String && value is bool) key: value,
-      },
       threads: [
         for (final one in record['threads'] is List ? record['threads'] as List : const []) ?AssistantThread.fromJson(one),
       ],
     );
     book.profiles = TeamProfiles.fromJson(record['teamProfiles']);
     if (record['agent'] case final String agent) book.agent = agent;
+    if (record['searched'] case final int at) book.searched = at;
     for (final (name, ids) in [('open', book.open), ('left', book.left)]) {
       if (record[name] case final Map kept) {
         for (final MapEntry(:key, :value) in kept.entries) {
@@ -909,10 +897,13 @@ class AssistantThreadStore {
 
   /// Searches saved threads by case-insensitive query tokens against thread
   /// titles and turn texts, returning up to [limit] hits with 240-char excerpts.
+  /// The question [asking], and all after it in its thread, is not looked at:
+  /// it holds the very words it looks for.
   Future<List<Map<String, String>>> search(
     String query, {
     int limit = 8,
     bool Function(AssistantThread thread)? where,
+    AlertOrigin? asking,
   }) async {
     final tokens = query
         .trim()
@@ -927,13 +918,14 @@ class AssistantThreadStore {
     for (final thread in sorted) {
       final title = thread.title;
       final titleLower = title.toLowerCase();
-      var threadMatched = false;
       for (final entry in thread.log.reversed) {
         final role = entry['role'];
         final text = entry['text'];
         if (role is! String || text is! String) continue;
+        if (thread.id == asking?.thread && (entry['at'] as int? ?? 0) >= (asking?.asked ?? 0)) continue;
         final textLower = text.toLowerCase();
-        if (tokens.every((tok) => textLower.contains(tok) || titleLower.contains(tok))) {
+        if (tokens.any(textLower.contains) &&
+            tokens.every((tok) => textLower.contains(tok) || titleLower.contains(tok))) {
           final atMs = entry['at'] is int && (entry['at'] as int) > 0 ? entry['at'] as int : thread.at;
           hits.add({
             'threadId': thread.id,
@@ -942,24 +934,9 @@ class AssistantThreadStore {
             'excerpt': _excerptAround(text, tokens, maxChars: 240),
             'at': DateTime.fromMillisecondsSinceEpoch(atMs).toIso8601String(),
           });
-          threadMatched = true;
           if (hits.length >= limit) return hits;
           break;
         }
-      }
-      if (!threadMatched && tokens.every(titleLower.contains) && thread.log.isNotEmpty) {
-        final first = thread.log.first;
-        final role = first['role'] as String? ?? 'user';
-        final text = first['text'] as String? ?? '';
-        final atMs = first['at'] is int && (first['at'] as int) > 0 ? first['at'] as int : thread.at;
-        hits.add({
-          'threadId': thread.id,
-          'title': title,
-          'role': role,
-          'excerpt': _excerptAround(text, tokens, maxChars: 240),
-          'at': DateTime.fromMillisecondsSinceEpoch(atMs).toIso8601String(),
-        });
-        if (hits.length >= limit) return hits;
       }
     }
     return hits;

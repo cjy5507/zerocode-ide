@@ -307,7 +307,9 @@ listen("notify:activate", async (event) => {
   if (typeof said?.worktree !== "string") return;
   const rang = performance.now();
   if (said.worktree !== activeWorktreePath
-    && !(await activateWorktree(said.worktree, { answering: "notify:activate" }))) {
+    && !(await activateWorktree(said.worktree, {
+      answering: "notify:activate", navigation: beginNavigation(said.term ?? null),
+    }))) {
     return;
   }
   // The person pressed a row or a tab while the checkout answered: their move
@@ -1806,7 +1808,31 @@ function paintUsageRoster(host) {
     host.appendChild(none);
     return;
   }
-  for (const provider of providers) host.appendChild(usageRosterRow(provider));
+  for (const provider of providers) {
+    const row = usageRosterRow(provider);
+    const accounts = usageAccounts(provider);
+    if (accounts) row.append(...panesOnOldAccount(accounts).map((pane) => oldAccountPaneRow(provider, pane)));
+    host.appendChild(row);
+  }
+}
+
+/* 옛 계정으로 도는 판 하나: 이름, 왜 아직 그 계정인지, 누르면 그 판으로. */
+function oldAccountPaneRow(provider, { term, stance }) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "usage-old-pane";
+  const name = document.createElement("span");
+  name.textContent = agentRowPrimary({ term, tab: tabOfTerm(term), agent: provider.id }, "");
+  const why = document.createElement("span");
+  why.textContent = t(PANE_STANCE_WORDS[stance].tip.key, PANE_STANCE_WORDS[stance].tip.word);
+  button.append(name, why);
+  button.addEventListener("click", () => {
+    setUsageOpen(false);
+    leavePagesForStage();
+    const tab = tabOfTerm(term);
+    void focusAgentPane(tab?.worktree ?? null, tab?.id ?? null, term, provider.id);
+  });
+  return button;
 }
 
 /* 팝오버의 발 밑 두 줄이 가는 곳. 원본과 같은 두 곳이다(`:326-343`): 숫자의
@@ -4069,15 +4095,26 @@ function noteUsageMayHaveMoved() {
  * repository is real work, and the panel re-reads itself when it opens. */
 const SCM_SETTLE_MS = 1_500;
 
+/* Whether files may have changed while the file tree was out of sight: it is read when it shows again. */
+let treeOwed = false;
+
 function refreshScmIfShowing() {
+  treeOwed = !fileTreeShowing();
   // The file tree wears the same answer (t-24298): its badges, numbers and
   // head go stale exactly like the panel's list, so either one on screen is
   // somebody looking.
   if (el("activity-scm").hidden && !fileTreeShowing()) return;
-  refreshScm().catch(() => {});
+  // The folders on screen are read after git: it does not name every file that
+  // came or went (a branch switched in a terminal is clean).
+  (fileTreeShowing() ? reloadBadges() : refreshScm()).catch(() => {});
   // The panel's own refresh asks where the branch stands; with only the tree
   // up, its head asks for that alone.
   if (el("activity-scm").hidden) void askUpstream();
+}
+
+/* Called where the tree can come back into sight: its tab, its column, the search list that stood in its place. */
+function payTree() {
+  if (treeOwed && fileTreeShowing()) refreshScmIfShowing();
 }
 
 function noteScmMayHaveChanged() {
@@ -4694,8 +4731,7 @@ listen("scm:notices", (event) => paintScmNotices(event.payload));
 el("sb-scm-notices").addEventListener("click", (event) => {
   const open = (row) => {
     if (row.root !== activeWorktreePath) selectWorktree(row.root);
-    setActivityItem("checks");
-    openRailSheet("aside");
+    revealActivity("checks");
   };
   if (scmStanding.length === 1) {
     open(scmStanding[0]);
@@ -5285,7 +5321,7 @@ function detachedHere() {
 /* 그 줄이 뭐라고 불리는가 — 터미널이 말한 제목, 없으면 에이전트 이름,
  * 그것도 없으면 셸 번호. 카드의 행이 쓰는 사다리와 같은 순서다. */
 function detachedRowLabel(term) {
-  const spoken = (termTitles.get(term) ?? "").trim();
+  const spoken = spokenTitleOf(term);
   if (spoken) return spoken;
   const agent = paneSessions.get(term)?.agent ?? paneAgents.get(term);
   if (agent) return agentName(agent);
@@ -5945,7 +5981,7 @@ function setActiveTab(id) {
   const owner = tabs.find((tab) => tab.id === id);
   // A restore is not a pick. Nor is the fallback tab selected when this
   // very gesture closes a document on the way to another workspace.
-  if (handNow() === "person" && latestNavigation?.hand !== handMoved) {
+  if (handNow() === "person" && !lettingGoOfAll && latestNavigation?.hand !== handMoved) {
     notePanePick(owner, owner?.kind === "term" ? activePaneOf(owner) : null);
   }
   if (owner) {
@@ -6056,12 +6092,19 @@ const restoredWorkspaces = new Set();
  * agent the ledger seated here, or one the person started here, is what was
  * running; a plain shell, or a stored conversation still asleep, is not. A
  * visit that raised the stored shell from before a restart and left the worker
- * that was running beside it off the stage is the case this answers (t-44057). */
+ * that was running beside it off the stage is the case this answers (t-44057).
+ *
+ * Of several: the one the press named, or the stage shows another conversation until the visit settles
+ * (547 ms in the middle of 128 presses, 2026-12-24); then the one that stood here last; then the first. */
 function livingAgentTabOf(worktree) {
-  return tabs.find((held) =>
+  const { term = null, tab = null } = latestNavigation ?? {};
+  const named = tabs.find((held) => held.id === tab) ?? (term === null ? null : tabOfTerm(term));
+  if (named?.worktree === worktree) return named;
+  const living = tabs.filter((held) =>
     held.kind === "term" && held.worktree === worktree && !held.asleep &&
     paneLeaves(held.layout).some((term) => paneAgents.has(term) || hookStates.has(term)),
-  ) ?? null;
+  );
+  return living.find((held) => held.id === activeTabByWorktree.get(worktree)) ?? living[0] ?? null;
 }
 
 /* What a visit leaves on the stage: the living agent of the checkout when it
@@ -6967,12 +7010,23 @@ async function letGoOf(tab) {
 /* Let go of every document, because what they were read from is about to
  * stop being what this window is looking at. Answers false if the person
  * said no to one of them — and then nothing has moved, because this runs
- * before the checkout does. */
+ * before the checkout does.
+ *
+ * `lettingGoOfAll` while it does: 「버리기」 answers this move, and the tab that
+ * takes the dropped one's place is no new pick (`setActiveTab`). Read as one, it
+ * superseded the move, and the person stayed where they were. */
+let lettingGoOfAll = false;
+
 async function letGoOfDocuments() {
-  for (const tab of tabs.filter(isDocument)) {
-    if (!(await letGoOf(tab))) return false;
+  lettingGoOfAll = true;
+  try {
+    for (const tab of tabs.filter(isDocument)) {
+      if (!(await letGoOf(tab))) return false;
+    }
+    return true;
+  } finally {
+    lettingGoOfAll = false;
   }
-  return true;
 }
 
 el("save-keep").addEventListener("click", () => answerLosing("save"));

@@ -7,23 +7,6 @@
   isolation: isolate;
 }
 .work-private:has(.work-house-screen) > [inert] { visibility: hidden; }
-.work-private:has(.work-chat-crew) + .work-nav {
-  width: 100%;
-  padding: var(--space-2) var(--work-gap);
-  margin: 0;
-  border: 0;
-  border-top: var(--work-keyline);
-  border-radius: 0;
-  background: var(--surface-abyss);
-}
-.work-private:has(.work-chat-crew) + .work-nav::before { display: none; }
-.work-private:has(.work-chat-crew) + .work-nav button {
-  flex-direction: column;
-  gap: var(--space-1);
-  font: var(--type-label-12);
-  --work-icon: var(--space-5);
-}
-.work-private:has(.work-chat-crew) + .work-nav button[aria-current] { color: var(--signal-ready-ink); }
 .work-private:has(.work-chat-crew) > .work-chat-head {
   padding-block: var(--space-2);
   margin-bottom: var(--space-1);
@@ -387,23 +370,10 @@
   font: var(--type-heading-16);
   letter-spacing: var(--tracking-heading-16);
 }
-.work-comparison-art {
+.work-comparison-bars {
   display: grid;
   gap: var(--space-2);
   grid-template-columns: minmax(0, 1fr);
-}
-.work-comparison-art.work-illustrated {
-  overflow: hidden;
-  border-radius: var(--radius);
-  background: radial-gradient(ellipse at 48% 76%,color-mix(in srgb,var(--signal-wait) 12%, transparent),transparent 60%),var(--surface-well);
-}
-.work-comparison-art.work-illustrated img {
-  margin: 0 auto;
-  display: block;
-  width: 100%;
-  max-height: 25svh;
-  aspect-ratio: 3/2;
-  object-fit: contain;
 }
 .work-comparison-controls {
   display: flex;
@@ -447,8 +417,8 @@
 .work-comparison-bar.work-selected { color: var(--signal-ready-ink); }
 .work-private .work-comparison-chip {
   flex: none;
-  width: 100%;
-  justify-content: space-between;
+  align-self: flex-start;
+  max-width: 100%;
   padding: var(--space-2) var(--space-3);
   background: var(--work-track);
   font: var(--type-label-13);
@@ -458,6 +428,77 @@
   max-height: 22svh;
   overflow-y: auto;
 }
+
+/* The places an answer names: Apple's picture with a numbered pin for each,
+   then a row for each. The picture's lower corners carry Apple's own marks,
+   which nothing may cover. */
+answer-places {
+  display: block;
+  margin-top: var(--space-3);
+  overflow: hidden;
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--work-bubble);
+  white-space: normal;
+}
+/* The pins are stacked among themselves alone, below what floats over the log. */
+.work-places-map { position: relative; isolation: isolate; aspect-ratio: 2; background: var(--work-track); }
+.work-places-map img { display: block; width: 100%; height: 100%; }
+.work-places-all {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: grid;
+  place-items: center;
+  --work-icon: 16px;
+}
+.work-places-all svg {
+  box-sizing: content-box;
+  padding: var(--space-2);
+  border-radius: var(--radius);
+  background: var(--work-glass);
+}
+.work-places-pin {
+  position: absolute;
+  width: var(--work-hit);
+  height: var(--work-hit);
+  display: grid;
+  place-items: center;
+  /* A press scales it with "transform", so this may not use the same one. */
+  translate: -50% -50%;
+}
+.work-places-number {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--space-5);
+  height: var(--space-5);
+  border-radius: var(--radius-pill);
+  background: var(--work-fill);
+  color: var(--work-on-fill);
+  font: var(--type-label-12);
+  font-weight: 600;
+}
+.work-places-pin .work-places-number { box-shadow: 0 0 0 2px var(--work-on-fill); }
+.work-places-row {
+  display: flex;
+  align-items: center;
+  min-height: 56px;
+  padding-inline-start: var(--space-3);
+  border-top: var(--work-keyline);
+}
+.work-places-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding-block: var(--space-2);
+  text-align: start;
+}
+.work-places-open :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-places-open strong { font: var(--type-heading-14); }
+.work-places-open small { color: var(--ink-mist); font: var(--type-label-12); }
 @media (prefers-reduced-motion: no-preference) {
   .work-comparison-controls button {
     transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);

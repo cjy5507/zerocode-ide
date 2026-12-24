@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/answer_choices.dart';
 import 'package:zeroide_mobile/src/app_catalog.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart';
 import 'package:zeroide_mobile/src/assistant_tools.dart';
@@ -12,8 +13,10 @@ import 'package:zeroide_mobile/src/device_actions.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
+import 'package:zeroide_mobile/src/web_search.dart';
 
-import 'direct_assistant_test.dart' show Asked, FakeDevice, FakeProvider, chatCall, chatText, post, readUntil, secret, settled;
+import 'direct_assistant_test.dart'
+    show Asked, FakeDevice, FakeProvider, chat, chatCall, chatText, post, readUntil, secret, settled;
 import 'fakes.dart';
 
 class _LockedPreferences extends FakeVault {
@@ -65,6 +68,7 @@ Future<DirectAssistantService> phoneService(
   FakeVault? vault,
   DateTime Function()? clock,
   bool grantAccess = false,
+  SafeHttp? web,
 }) async {
   final keep = vault ?? FakeVault();
   final direct = DirectAssistantService(
@@ -75,6 +79,7 @@ Future<DirectAssistantService> phoneService(
     memory: AssistantMemoryStore(keep),
     phone: phone ?? FakePhone(),
     clock: clock,
+    web: web,
   );
   await direct.load();
   await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret));
@@ -88,7 +93,28 @@ List<String> offeredNames(FakeProvider provider) => [
   for (final tool in provider.asked.last.body['tools'] as List? ?? const []) tool['function']['name'] as String,
 ];
 
+Set<String> offered(ToolSession session) => {for (final spec in session.offered()) spec.wire};
+
+String systemOf(Asked asked) => ((asked.body['messages'] as List).first as Map)['content'] as String;
+
 String lastToolResult(FakeProvider provider) => (provider.asked.last.body['messages'] as List).last['content'] as String;
+
+/// A page that comes when the test says so.
+class _HeldPage extends SafeHttp {
+  final page = Completer<String>();
+
+  @override
+  Future<String?> fetchPage(Uri uri, {Future<List<InternetAddress>> Function(String host)? lookupHost}) => page.future;
+}
+
+/// The phone's own look at a page that a script fills in.
+class _Frames extends SafeHttp {
+  _Frames(WebSearch search) : super(search: search);
+
+  @override
+  Future<String?> fetchPage(Uri uri, {Future<List<InternetAddress>> Function(String host)? lookupHost}) async =>
+      jsonEncode({'url': '$uri', 'title': '', 'text': uri.path == '/words' ? 'Words' : '{{Title}}', 'truncated': false});
+}
 
 void main() {
   // The binding answers every HTTP request with 400; these tests talk to
@@ -164,7 +190,7 @@ void main() {
       }
     });
 
-    test('the irreversible and the leaving tools ask on a card; phone_dial is tier 3 and nothing is on by default', () {
+    test('the irreversible and the leaving tools ask on a card; phone_dial is tier 3 and only the web is on by default', () {
       expect([toolByWire('phone_dial')!.askKey, toolByWire('phone_dial')!.askIcon], ['tool.ask', 'call']);
       Set<String> where(bool Function(ToolSpec spec) test) => {
         for (final spec in assistantTools)
@@ -178,7 +204,7 @@ void main() {
           'clipboard_write', 'memory_save', 'phone_dial',
         ]),
       );
-      expect(const ToolSession().offered(), isEmpty, reason: 'no tool is on before explicit phone access grant');
+      expect(offered(const ToolSession()), webTools, reason: 'nothing on the phone is on before its explicit grant');
     });
 
     test('each provider gets the one table in its own shape', () {
@@ -197,20 +223,19 @@ void main() {
       });
       expect(spec.responses['strict'], isFalse);
       expect(spec.anthropic, {'name': spec.wire, 'description': spec.description, 'input_schema': schema});
-      expect(spec.gemini['parameters'], schema);
-      expect(toolByWire('device_context')!.gemini.containsKey('parameters'), isFalse);
-      expect(toolByWire('device_storage')!.gemini.containsKey('parameters'), isFalse);
+      expect(spec.geminiDeclaration(localResults: false)['parameters'], schema);
+      for (final bare in ['device_context', 'device_storage']) {
+        expect(toolByWire(bare)!.geminiDeclaration(localResults: false).containsKey('parameters'), isFalse);
+      }
       expect(toolByWire('device_storage')!.tier, 1);
       expect(toolByWire('device_storage')!.group, ToolGroup.device);
       expect(toolByWire('device_storage')!.params, isEmpty);
       expect(toolByWire('app_open')!.schema['properties']['app']['enum'], [for (final app in appCatalog) app.id]);
     });
 
-    test('a conversation offers nothing until explicit phone grant, then offers usable phone rows: iOS rows on iOS, a dial after its pick', () {
-      Set<String> offered(ToolSession session) => {for (final spec in session.offered()) spec.wire};
-      expect(offered(const ToolSession()), isEmpty);
-      expect(offered(const ToolSession(automation: false)), isEmpty);
-      expect(offered(const ToolSession(memory: true, enabled: {'memory_save': true})), isEmpty);
+    test('a conversation offers only the public tools until explicit phone grant, then usable phone rows: iOS rows on iOS, a dial after its pick', () {
+      expect(offered(const ToolSession(platform: TargetPlatform.iOS)), publicTools);
+      expect(offered(const ToolSession(automation: false)), webTools);
 
       final granted = offered(const ToolSession(automation: true));
       expect(
@@ -226,7 +251,7 @@ void main() {
           'web_search',
         ]),
       );
-      for (final off in ['memory_save', 'mail_recent', 'email_list', 'email_read', 'reminder_create', 'pc_work_status', 'pc_task_create']) {
+      for (final off in ['memory_save', 'email_list', 'email_read', 'reminder_create', 'pc_work_status', 'pc_task_create']) {
         expect(granted, isNot(contains(off)));
       }
       expect(
@@ -244,8 +269,6 @@ void main() {
           reason: '$desktop',
         );
       }
-      expect(offered(const ToolSession(automation: true, enabled: {'contact_pick': false})), isNot(contains('phone_dial')));
-      expect(offered(const ToolSession(automation: true, enabled: {'memory_save': true})), isNot(contains('memory_save')), reason: 'no store');
       expect(offered(const ToolSession(automation: true, memory: true)), contains('memory_save'));
 
       final groups = permissionGroups(const ToolSession());
@@ -266,6 +289,7 @@ void main() {
       // phone_dial stays visible (available: true, on: false) in the access sheet before grant.
       final dialRow = rows.firstWhere((row) => row['wire'] == 'phone_dial') as Map<String, Object?>;
       expect([dialRow['on'], dialRow['available']], [false, true]);
+      expect({for (final row in rows.cast<Map<String, Object?>>()) if (row['on'] == true) row['wire']}, publicTools);
     });
 
     test('arguments are checked before anything runs, each fault named', () {
@@ -279,6 +303,41 @@ void main() {
   });
 
   group('the service runs the table', () {
+    test('an event draft opens with all the model knows of it, and a fault in its times is named', () async {
+      final direct = await phoneService(provider, grantAccess: true);
+      final device = FakeDevice((_, _) => (status: 200, value: null));
+      direct.device = device.call;
+      Future<void> draft(Map<String, dynamic> args) async {
+        provider.replies
+          ..add(chatCall('e1', 'calendar_create_draft', {'title': 'Lunch', ...args}))
+          ..add(chatText('Opened.'));
+        await post(direct, {'action': 'send', 'text': 'lunch on the 30th'});
+        await settled(direct);
+      }
+
+      int at(int day, [int hour = 0]) => DateTime(2026, 12, day, hour).millisecondsSinceEpoch;
+      await draft({'start': '2026-12-30T12:00', 'place': 'Garam', 'notes': '+1 202 555 0100'});
+      await draft({'start': '2026-12-30T12:00', 'end': '2026-12-30T14:00'});
+      await draft({'start': '2026-12-30'});
+      await draft({});
+      expect([for (final (action, body) in device.calls) if (action == DeviceAction.addEvent) body], [
+        {'title': 'Lunch', 'start': at(30, 12), 'end': at(30, 13), 'allDay': false, 'place': 'Garam', 'notes': '+1 202 555 0100'},
+        {'title': 'Lunch', 'start': at(30, 12), 'end': at(30, 14), 'allDay': false},
+        {'title': 'Lunch', 'start': at(30), 'end': at(30), 'allDay': true},
+        {'title': 'Lunch'},
+      ]);
+      final opened = device.calls.length;
+      for (final (args, fault) in const [
+        ({'start': 'tomorrow at noon'}, 'Invalid input: start must be an ISO 8601'),
+        ({'end': '2026-12-30T14:00'}, 'Invalid input: end needs a start'),
+        ({'start': '2026-12-30T12:00', 'end': '2026-12-30T11:00'}, 'Invalid input: end needs a start'),
+      ]) {
+        await draft(args);
+        expect(lastToolResult(provider), startsWith(fault));
+      }
+      expect(device.calls, hasLength(opened));
+    });
+
     test('a direct message accepts the full byte limit and refuses one extra byte', () async {
       provider.replies
         ..add(chatText('ok'))
@@ -319,7 +378,7 @@ void main() {
       final direct = await phoneService(provider);
       await post(direct, {'action': 'send', 'text': 'clipboard?'});
       await settled(direct);
-      expect(offeredNames(provider), isEmpty);
+      expect(offeredNames(provider), [...webTools]);
       expect(lastToolResult(provider), startsWith('Not allowed: clipboard_read is off until the person allows phone access'));
       final turned = await post(direct, {'action': 'setAutomation', 'on': true});
       final rows = [for (final group in turned['tools'] as List) ...group['tools'] as List];
@@ -336,7 +395,7 @@ void main() {
       final phone = FakePhone(opens: {'https'});
       final direct = await phoneService(provider, vault: vault, phone: phone);
       expect(direct.describe()['automation'], isNull);
-      expect(direct.tools.offered(), isEmpty);
+      expect(offered(direct.tools), webTools);
       expect((await direct.apply({'action': 'setAutomation', 'key': direct.key, 'on': 1})).status, 400);
       expect((await direct.apply({'action': 'setAutomation', 'key': 'stale', 'on': true})).status, 409);
       final access = await post(direct, {'action': 'setAutomation', 'on': true});
@@ -349,7 +408,7 @@ void main() {
       final card = (await settled(direct))['pendingAction'] as Map;
       final off = await post(direct, {'action': 'setAutomation', 'on': false});
       expect(off['automation'], isFalse);
-      expect(direct.tools.offered(), isEmpty);
+      expect(offered(direct.tools), webTools);
       expect(
         (await direct.apply({'action': 'confirmTool', 'actionId': card['actionId'], 'key': direct.key})).status,
         409,
@@ -358,26 +417,18 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       final reopened = await phoneService(provider, vault: vault);
       expect(reopened.tools.automation, isFalse);
-      expect(reopened.tools.offered(), isEmpty, reason: 'the local off persists across reload');
+      expect(offered(reopened.tools), webTools, reason: 'the local off persists across reload');
     });
 
     test('withdrawing automation takes effect even when the phone cannot save it', () async {
       final direct = await phoneService(provider, vault: _LockedPreferences());
       final granted = await post(direct, {'action': 'setAutomation', 'on': true});
       expect(granted['saved'], isFalse);
-      expect(direct.tools.offered(), isNotEmpty);
+      expect(offered(direct.tools), contains('app_open'));
       final result = await post(direct, {'action': 'setAutomation', 'on': false});
       expect(result['saved'], isFalse);
-      expect(direct.tools.offered(), isEmpty);
+      expect(offered(direct.tools), webTools);
       expect(jsonEncode(result), isNot(contains('write refused')));
-    });
-
-    test('legacy per-tool preferences never silently escalate into a phone access grant', () async {
-      final vault = FakeVault();
-      await AssistantThreadStore(vault).save(ThreadBook(tools: {'location_approx': false, 'memory_save': true}));
-      final older = await phoneService(provider, vault: vault);
-      expect(older.tools.automation, isNull);
-      expect(older.tools.offered(), isEmpty);
     });
 
     test('an app opens only after its card, straight to the app and else its website', () async {
@@ -471,20 +522,14 @@ void main() {
       expect(device.calls, isEmpty);
     });
 
-    test('all model tools require explicit phone grant; old PC tools and legacy per-tool maps never run', () async {
+    test('every tool on the phone requires its explicit grant; old PC tools never run', () async {
       expect(toolByWire('pc_work_status'), isNull);
       expect(toolByWire('pc_task_create'), isNull);
-      expect(const ToolSession().offered(), isEmpty);
-      expect(const ToolSession(enabled: {'memory_save': true}, memory: true).offered(), isEmpty);
-      expect(const ToolSession(automation: false).offered(), isEmpty);
 
-      final vault = FakeVault();
-      await AssistantThreadStore(vault).save(ThreadBook(tools: {'memory_save': true, 'calendar_list_today': true}));
-      final direct = await phoneService(provider, vault: vault);
+      final direct = await phoneService(provider);
       final device = FakeDevice((_, _) => (status: 200, value: <Object>[]));
       direct.device = device.call;
       expect(direct.tools.automation, isNull);
-      expect(direct.tools.offered(), isEmpty);
 
       // Even a default-on tool is refused before explicit grant and never touches the device.
       provider.replies
@@ -492,14 +537,14 @@ void main() {
         ..add(chatText('Please allow phone access first.'));
       await post(direct, {'action': 'send', 'text': 'what is on my calendar?'});
       await settled(direct);
-      expect(provider.asked.first.body['tools'] ?? const [], isEmpty);
+      expect(offeredNames(provider), [...webTools]);
       expect(lastToolResult(provider), startsWith('Not allowed:'));
       expect(device.calls, isEmpty);
 
       // Declining preserves chat history and stays off.
       final declined = await post(direct, {'action': 'setAutomation', 'on': false});
       expect(declined['automation'], isFalse);
-      expect(direct.tools.offered(), isEmpty);
+      expect(offered(direct.tools), webTools);
       final page = (await post(direct, {'action': 'read', 'after': 0}))['page'] as Map<String, dynamic>;
       expect((page['events'] as List).map((e) => e['text']), ['what is on my calendar?', 'Please allow phone access first.']);
 
@@ -520,7 +565,6 @@ void main() {
     });
 
     test('system prompt never promises phone tools before consent and stays accurate across grant and revocation', () async {
-      String systemOf(Asked asked) => ((asked.body['messages'] as List).first as Map)['content'] as String;
 
       // Turn 1 before consent: no tools offered, prompt explains consent is needed and does not promise tools.
       final vault = FakeVault();
@@ -532,8 +576,8 @@ void main() {
       expect(beforeGrant, isNot(contains('You can use the phone through tools')));
       expect(beforeGrant, isNot(contains('contact_pick')));
       expect(beforeGrant, isNot(contains('device_storage')));
-      expect(beforeGrant, contains('Phone access requires'));
-      expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
+      expect(beforeGrant, contains(accessRule));
+      expect(offeredNames(provider), [...webTools]);
 
       // Grant mid-thread: next turn preserves the frozen prefix byte-for-byte and adds the current storage hint once.
       await post(direct, {'action': 'setAutomation', 'on': true});
@@ -551,7 +595,7 @@ void main() {
       provider.replies.add(chatText('Access is off again.'));
       await post(direct, {'action': 'send', 'text': 'check storage'});
       await settled(direct);
-      expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
+      expect(offeredNames(provider), [...webTools]);
       expect(systemOf(provider.asked.last), beforeGrant);
       expect(systemOf(provider.asked.last), isNot(contains('device_storage')));
 
@@ -567,10 +611,11 @@ void main() {
       provider.replies.add(chatText('Access is off.'));
       await post(direct, {'action': 'send', 'text': 'actually check today'});
       await settled(direct);
-      expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
+      expect(offeredNames(provider), [...webTools]);
       expect(systemOf(provider.asked.last), contains('Phone access is currently off on this phone'));
 
-      // Legacy saved thread whose frozen prompt promised tools also gets the off clarification when ungranted.
+      // A chat kept from when a search needed phone access too begins anew
+      // with the rules of now, at its own time.
       final legacyVault = FakeVault();
       await AssistantThreadStore(legacyVault).save(
         ThreadBook(
@@ -578,7 +623,7 @@ void main() {
             AssistantThread(
               id: 'legacy-1',
               at: 1,
-              system: 'You can use the phone through tools; use one only when it helps.',
+              system: 'When no phone tools are provided, do not claim to search the web.',
               log: [
                 {'role': 'user', 'text': 'old', 'at': 1},
               ],
@@ -591,8 +636,127 @@ void main() {
       provider.replies.add(chatText('Please allow access.'));
       await post(resumed, {'action': 'send', 'text': 'today?'});
       await settled(resumed);
-      expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
-      expect(systemOf(provider.asked.last), contains('Phone access is currently off on this phone'));
+      expect(offeredNames(provider), [...webTools]);
+      final anew = systemOf(provider.asked.last);
+      expect(anew, allOf(contains(answerRules), isNot(contains('When no phone tools are provided'))));
+      expect(anew, contains('conversation began: ${DateTime.fromMillisecondsSinceEpoch(1).toIso8601String()}'));
+      expect((await AssistantThreadStore(legacyVault).load()).threads.single.system, anew);
+    });
+
+    test('a model that takes no tools still answers while phone access is off', () async {
+      List<bool> sent() => [for (final one in provider.asked) one.body.containsKey('tools')];
+      Future<Map<String, dynamic>> ask(DirectAssistantService direct) async {
+        await post(direct, {'action': 'send', 'text': 'hi'});
+        return settled(direct);
+      }
+
+      provider
+        ..refusesTools = (HttpStatus.notFound, 'No endpoints found that support tool use.')
+        ..replies.addAll([chatText('Hello.'), chatText('Hello again.')]);
+      final direct = await phoneService(provider);
+      expect((await ask(direct))['events'].last['text'], 'Hello.');
+      expect(sent(), [true, false]);
+      expect((await ask(direct))['events'].last['text'], 'Hello again.');
+      expect(sent(), [true, false, false], reason: 'its refusal is not asked for twice');
+
+      // The phone's own tools are what the person turned on: the refusal is told.
+      await post(direct, {'action': 'setAutomation', 'on': true});
+      provider.asked.clear();
+      expect((await ask(direct))['failure'], 'http:404');
+      expect(sent(), [true]);
+
+      // Refused for another reason, the model keeps its tools.
+      final other = await phoneService(provider);
+      provider
+        ..asked.clear()
+        ..refusesTools = (HttpStatus.badRequest, 'Provider returned error')
+        ..replies.add(chatText('Without them.'));
+      expect((await ask(other))['events'].last['text'], 'Without them.');
+      expect(sent(), [true, false]);
+      provider
+        ..asked.clear()
+        ..refusesTools = null
+        ..responseStatus = HttpStatus.badRequest;
+      expect((await ask(other))['failure'], 'http:400');
+      expect(sent(), [true, false]);
+      provider
+        ..asked.clear()
+        ..responseStatus = HttpStatus.ok
+        ..replies.add(chatText('Back.'));
+      expect((await ask(other))['events'].last['text'], 'Back.');
+      expect(sent(), [true]);
+    });
+
+    test("a model on the person's own server searches only with phone access on", () async {
+      final direct = await phoneService(provider);
+      await direct.connect(OAuthCredential(
+        provider: DirectProvider.ollama, accessToken: '', baseUrl: '${provider.base}/v1', model: 'small',
+      ));
+      direct.select('direct:ollama');
+      for (final on in [false, true]) {
+        await post(direct, {'action': 'setAutomation', 'on': on});
+        provider.replies.add(chatText('Hello.'));
+        await post(direct, {'action': 'send', 'text': 'hi'});
+        expect((await settled(direct))['events'].last['text'], 'Hello.');
+        expect(offeredNames(provider), on ? containsAll(webTools) : isEmpty);
+        final rows = [for (final group in direct.describe()['tools'] as List) ...group['tools'] as List];
+        expect(rows.singleWhere((row) => row['wire'] == 'web_search')['on'], on, reason: 'the access sheet says the same');
+        expect(systemOf(provider.asked.last).contains('also turns on web search'), !on);
+      }
+    });
+
+    test('a question that never stops calling tools is answered from what came back', () async {
+      const requests = DirectAssistantService.maxSteps;
+      provider.replies.addAll([
+        for (var i = 1; i < requests; i++) chatCall('t$i', 'calendar_list_today', {}),
+        chatText('Nothing is planned today.'),
+      ]);
+      final direct = await phoneService(provider, grantAccess: true);
+      var ran = 0;
+      direct.device = (action, body) async {
+        ran++;
+        return (status: 200, value: <Object>[]);
+      };
+      await post(direct, {'action': 'send', 'text': 'today?'});
+      final page = await settled(direct);
+      expect(provider.asked, hasLength(requests));
+      expect(ran, requests - 2);
+      expect(lastToolResult(provider), startsWith('Not run: '));
+      expect((page['events'] as List).last['text'], 'Nothing is planned today.');
+      expect(page.containsKey('unanswered'), isFalse);
+    });
+
+    test('revoking phone access lets a read of the web go on, unless a reading of the phone would go with it', () async {
+      for (final both in [false, true]) {
+        final web = _HeldPage();
+        provider
+          ..asked.clear()
+          ..replies.addAll([
+            [
+              chat({
+                'tool_calls': [
+                  for (final (index, (name, args)) in [
+                    if (both) ('calendar_list_today', '{}'),
+                    ('web_fetch', '{"url":"https://example.com/item"}'),
+                  ].indexed)
+                    {'index': index, 'id': 't$index', 'type': 'function', 'function': {'name': name, 'arguments': args}},
+                ],
+              }),
+              chat({}, 'tool_calls'),
+              '[DONE]',
+            ],
+            chatText('An article.'),
+          ]);
+        final direct = await phoneService(provider, grantAccess: true, web: web);
+        await post(direct, {'action': 'send', 'text': 'What does it say?'});
+        await readUntil(direct, (page) => page['tool'] == 'web_fetch');
+        await post(direct, {'action': 'setAutomation', 'on': false});
+        web.page.complete('{"text":"Page contents"}');
+        final after = await settled(direct);
+        expect(provider.asked, hasLength(both ? 1 : 2));
+        expect(after['events'].last['text'], both ? 'What does it say?' : 'An article.');
+        provider.replies.clear();
+      }
     });
 
     test('revoking phone access cancels an in-flight tool call immediately', () async {
@@ -898,7 +1062,7 @@ void main() {
       provider.replies.add(chatText('Off.'));
       await post(direct, {'action': 'send', 'text': 'check storage'});
       await settled(direct);
-      expect(offeredNames(provider), isEmpty);
+      expect(offeredNames(provider), [...webTools]);
       expect(systemOf(provider.asked.last), isNot(contains('device_storage')));
     });
 
@@ -1081,7 +1245,7 @@ void main() {
       final locked = await phoneService(provider);
       await post(locked, {'action': 'send', 'text': 'find Alice'});
       await settled(locked);
-      expect(offeredNames(provider), isEmpty);
+      expect(offeredNames(provider), [...webTools]);
       expect(lastToolResult(provider), startsWith('Not allowed: contact_search is off until the person allows phone access'));
       expect(queries, isEmpty);
 
@@ -1314,7 +1478,8 @@ void main() {
       await settled(direct);
       expect(vault.data[AssistantMemoryStore.key], contains('Allergic to peanuts'));
       expect(direct.describe()['memories'], 1);
-      expect((await post(direct, {'action': 'forgetAll'}))['memories'], 0);
+      await direct.memory!.clearAll();
+      expect(direct.describe()['memories'], 0);
     });
 
     test('a note with nothing left once kept clean is refused before any card', () async {
@@ -1353,129 +1518,32 @@ void main() {
     });
   });
 
-  group('the mail check', () {
-    late HttpServer server;
-    late List<Uri> asked;
-    late Map<String, ({int status, Object? body})> answers;
-
-    setUp(() async {
-      asked = [];
-      answers = {};
-      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      server.listen((request) async {
-        asked.add(request.uri);
-        final answer = answers[request.uri.path] ?? (status: 404, body: null);
-        request.response.statusCode = answer.status;
-        request.response.write(jsonEncode(answer.body));
-        await request.response.close();
-      });
-    });
-    tearDown(() => server.close(force: true));
-
-    GmailSync gmail(FakeVault vault) => GmailSync(
-      vault,
-      http: SafeHttp(allow: (uri) => uri.host == '127.0.0.1'),
-      base: 'http://127.0.0.1:${server.port}/u',
-    );
-
-    Map<String, Object> metadata(String from, String subject) => {
-      'id': 'x',
-      'snippet': 'BODY TEXT NEVER KEPT',
-      'payload': {
-        'headers': [
-          {'name': 'From', 'value': from},
-          {'name': 'Subject', 'value': subject},
-          {'name': 'Date', 'value': 'Thu, 17 Dec 2026 09:00:00 +0900'},
-        ],
-      },
-    };
-
-    test('reads only what is new since its historyId, as sender, subject and date, and keeps only ids', () async {
-      final vault = FakeVault();
-      final sync = gmail(vault);
-      await sync.connect('mail-test-token');
-      vault.data[GmailSync.key] = jsonEncode({'v': 1, 'token': 'mail-test-token', 'historyId': '100', 'seen': ['m0']});
-      answers['/u/history'] = (
-        status: 200,
-        body: {
-          'historyId': '130',
-          'history': [
-            {
-              'messagesAdded': [
-                {'message': {'id': 'm0'}},
-                {'message': {'id': 'm1'}},
-              ],
-            },
-          ],
-        },
-      );
-      answers['/u/messages/m1'] = (status: 200, body: metadata('Ana <ana@example.com>', 'Lunch?'));
-      final mail = await sync.recent();
-      expect([for (final one in mail) one.toJson()], [
-        {'from': 'Ana <ana@example.com>', 'subject': 'Lunch?', 'date': 'Thu, 17 Dec 2026 09:00:00 +0900'},
-      ]);
-      expect(asked.first.queryParameters, {'startHistoryId': '100', 'historyTypes': 'messageAdded', 'labelId': 'UNREAD'});
-      expect(asked.last.queryParametersAll['metadataHeaders'], ['From', 'Subject', 'Date']);
-      expect(asked.last.queryParameters['format'], 'metadata');
-      final kept = vault.data[GmailSync.key]!;
-      expect(jsonDecode(kept), {'v': 1, 'token': 'mail-test-token', 'historyId': '130', 'seen': ['m0', 'm1']});
-      expect(kept, isNot(contains('Lunch')));
-      expect(kept, isNot(contains('BODY')));
-    });
-
-    test('a historyId Gmail forgot (404) falls back to the unread mail of the last day', () async {
-      final vault = FakeVault();
-      final sync = gmail(vault);
-      vault.data[GmailSync.key] = jsonEncode({'v': 1, 'token': 'mail-test-token', 'historyId': '1', 'seen': <String>[]});
-      answers['/u/profile'] = (status: 200, body: {'historyId': '900'});
-      answers['/u/messages'] = (
-        status: 200,
-        body: {
-          'messages': [
-            {'id': 'a'},
-            {'id': 'b'},
-          ],
-        },
-      );
-      answers['/u/messages/a'] = (status: 200, body: metadata('A', 'one'));
-      answers['/u/messages/b'] = (status: 200, body: metadata('B', 'two'));
-      final mail = await sync.recent();
-      expect([for (final one in mail) one.subject], ['one', 'two']);
-      final list = asked.firstWhere((uri) => uri.path == '/u/messages');
-      expect(list.queryParameters, {'q': 'is:unread newer_than:1d', 'maxResults': '10'});
-      expect(jsonDecode(vault.data[GmailSync.key]!)['historyId'], '900');
-      expect(await sync.recent(), isEmpty, reason: 'mail told once is not told again');
-    });
-
-    test('only HTTPS to its four hosts on port 443 without userinfo', () {
-      expect(isLookupUri(Uri.parse('https://gmail.googleapis.com/gmail/v1/users/me/profile')), isTrue);
-      expect(isLookupUri(Uri.parse('https://api.duckduckgo.com/?q=x')), isTrue);
-      expect(isLookupUri(Uri.parse('https://html.duckduckgo.com/html/?q=x')), isTrue);
-      expect(isLookupUri(Uri.parse('https://news.google.com/rss/search?q=x')), isTrue);
-      expect(isLookupUri(Uri.parse('http://gmail.googleapis.com/')), isFalse);
-      expect(isLookupUri(Uri.parse('http://news.google.com/rss/search')), isFalse);
-      expect(isLookupUri(Uri.parse('https://169.254.169.254/latest')), isFalse);
-      expect(isLookupUri(Uri.parse('https://example.com/search')), isFalse);
-      expect(isLookupUri(Uri.parse('https://gmail.googleapis.com:8443/')), isFalse);
-      expect(isLookupUri(Uri.parse('https://news.google.com:8443/rss/search')), isFalse);
-      expect(isLookupUri(Uri.https('news.google.com', '/rss/search').replace(userInfo: 'user')), isFalse);
-    });
+  test('only HTTPS to its two hosts on port 443 without userinfo', () {
+    expect(isLookupUri(Uri.parse('https://gmail.googleapis.com/gmail/v1/users/me/profile')), isTrue);
+    expect(isLookupUri(Uri.parse('https://registry.modelcontextprotocol.io/v0.1/servers')), isTrue);
+    expect(isLookupUri(Uri.parse('http://gmail.googleapis.com/')), isFalse);
+    expect(isLookupUri(Uri.parse('https://169.254.169.254/latest')), isFalse);
+    expect(isLookupUri(Uri.parse('https://example.com/search')), isFalse);
+    expect(isLookupUri(Uri.parse('https://gmail.googleapis.com:8443/')), isFalse);
+    expect(isLookupUri(Uri.https('gmail.googleapis.com', '/').replace(userInfo: 'user')), isFalse);
   });
 
   group('web_search and SafeHttp', () {
     late HttpServer server;
-    late List<({Uri uri, String? userAgent})> requests;
+    late List<Uri> requests;
+    late List<({String path, Map params})> asked;
     late Future<void> Function(HttpRequest request) handler;
 
     setUp(() async {
       requests = [];
+      asked = [];
       handler = (request) async {
         request.response.statusCode = 404;
         await request.response.close();
       };
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       server.listen((request) async {
-        requests.add((uri: request.uri, userAgent: request.headers.value('user-agent')));
+        requests.add(request.uri);
         await handler(request);
       });
     });
@@ -1484,277 +1552,206 @@ void main() {
 
     String baseUrl(String path) => 'http://127.0.0.1:${server.port}$path';
 
-    test('getText enforces allowlist, blocks redirects, caps maxBytes, and decodes malformed UTF-8', () async {
-      final blocked = await SafeHttp(allow: (uri) => uri.host == 'example.com').getText(Uri.parse(baseUrl('/x')));
-      expect(blocked, (status: 0, text: null));
+    test('getJson enforces the allowlist, follows no redirect and caps what it reads', () async {
+      final blocked = await SafeHttp(allow: (uri) => uri.host == 'example.com').getJson(Uri.parse(baseUrl('/ok')));
+      expect(blocked, (status: 0, value: null));
+      expect(requests, isEmpty);
 
       handler = (request) async {
-        if (request.uri.path == '/redirect') {
-          request.response.statusCode = 302;
-          request.response.headers.set('location', baseUrl('/ok'));
-          await request.response.close();
-          return;
-        }
-        if (request.uri.path == '/big') {
-          request.response.statusCode = 200;
-          request.response.add(List<int>.filled(64, 65));
-          await request.response.close();
-          return;
-        }
-        if (request.uri.path == '/malformed') {
-          request.response.statusCode = 200;
-          request.response.add([0x48, 0x69, 0x20, 0xFF, 0x21]);
-          await request.response.close();
-          return;
-        }
-        request.response.statusCode = 503;
+        final (status, body) = switch (request.uri.path) {
+          '/redirect' => (302, ''),
+          '/big' => (200, '"${'A' * 64}"'),
+          '/broken' => (200, '{"a":'),
+          '/ok' => (200, '{"a":1}'),
+          _ => (503, ''),
+        };
+        request.response.statusCode = status;
+        if (status == 302) request.response.headers.set('location', baseUrl('/ok'));
+        request.response.write(body);
         await request.response.close();
       };
 
       final http = SafeHttp(allow: (_) => true, maxBytes: 32);
-      expect(await http.getText(Uri.parse(baseUrl('/redirect'))), (status: 302, text: null));
-      expect(await http.getText(Uri.parse(baseUrl('/big'))), (status: 0, text: null));
-      expect(await http.getText(Uri.parse(baseUrl('/missing'))), (status: 503, text: null));
-      expect(await http.getText(Uri.parse(baseUrl('/malformed'))), (status: 200, text: 'Hi \uFFFD!'));
+      expect(await http.getJson(Uri.parse(baseUrl('/redirect'))), (status: 302, value: null));
+      expect(await http.getJson(Uri.parse(baseUrl('/big'))), (status: 0, value: null));
+      expect(await http.getJson(Uri.parse(baseUrl('/broken'))), (status: 0, value: null));
+      expect(await http.getJson(Uri.parse(baseUrl('/missing'))), (status: 503, value: null));
+      expect((await http.getJson(Uri.parse(baseUrl('/ok')))).value, {'a': 1});
     });
 
-    test('parses Google News RSS in Korean and English with CDATA, entity unescaping, and 5-item cap', () async {
-      handler = (request) async {
-        if (request.uri.path != '/news') {
-          request.response.statusCode = 404;
-          await request.response.close();
-          return;
-        }
-        final isKo = request.uri.queryParameters['hl'] == 'ko';
-        request.response.statusCode = 200;
-        request.response.headers.contentType = ContentType('application', 'rss+xml', charset: 'utf-8');
-        final items = List.generate(7, (i) {
-          final title = isKo
-              ? '<![CDATA[서울 <b>경제</b> 뉴스 &amp; 전망 #$i]]>'
-              : 'Markets &amp; Tech &#39;Update&#39; #$i';
-          final source = isKo ? '예제일보 &amp; Co' : 'Example News';
-          return '''
-            <item>
-              <title>$title</title>
-              <link>https://example.com/news/$i?a=1&amp;b=2</link>
-              <pubDate>Fri, 18 Dec 2026 0$i:00:00 GMT</pubDate>
-              <source url="https://example.com">$source</source>
-            </item>
-          ''';
-        }).join('\n');
-        request.response.write('<?xml version="1.0" encoding="UTF-8"?><rss><channel>$items</channel></rss>');
-        await request.response.close();
-      };
+    /// Answers as the two search services do: what [answer] gives for a
+    /// path, or "too many requests" for null.
+    void searching(String? Function(String path) answer) => handler = (request) async {
+      final call = jsonDecode(await utf8.decoder.bind(request).join()) as Map<String, dynamic>;
+      final text = answer(request.uri.path);
+      if (call['method'] == 'tools/call') asked.add((path: request.uri.path, params: call['params'] as Map));
+      request.response.statusCode = text == null ? 429 : 200;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': call['id'],
+          'result': {
+            'content': [
+              {'type': 'text', 'text': text},
+            ],
+          },
+        }),
+      );
+      await request.response.close();
+    };
 
-      final http = SafeHttp(allow: (_) => true);
+    SafeHttp web() => SafeHttp(search: WebSearch(exa: baseUrl('/exa'), parallel: baseUrl('/parallel')));
 
-      final koRaw = await http.lookup('오늘 경제 뉴스', newsBase: baseUrl('/news'));
-      expect(koRaw, isNotNull);
-      final ko = jsonDecode(koRaw!) as Map<String, dynamic>;
-      final koReq = requests.firstWhere((r) => r.uri.path == '/news');
-      expect(koReq.uri.queryParameters, {'q': '오늘 경제 뉴스', 'hl': 'ko', 'gl': 'KR', 'ceid': 'KR:ko'});
-      final koNews = ko['news'] as List;
-      expect(koNews, hasLength(5));
-      expect(koNews.first, {
-        'title': '서울 경제 뉴스 & 전망 #0',
-        'source': '예제일보 & Co',
-        'date': 'Fri, 18 Dec 2026 00:00:00 GMT',
-        'url': 'https://example.com/news/0?a=1&b=2',
+    String exaPage(int i, {String published = 'N/A', String? text}) =>
+        'Title: Museum hours #$i\nURL: https://example.com/$i\nPublished: $published\nAuthor: N/A\n'
+        'Highlights:\n${text ?? 'Closed on 1 January.'}';
+
+    test('reads the first service: title, link, day and passages of six pages at most', () async {
+      searching(
+        (_) => [
+          exaPage(0, published: '2026-12-02T22:32:16.000Z', text: '# Hours\n\n---\n\n  Mon 9:30 – 17:30\n...\n'),
+          exaPage(1, text: '가' * 5000),
+          for (var i = 2; i < 9; i++) exaPage(i),
+        ].join('\n\n---\n\n'),
+      );
+      final found = jsonDecode((await web().lookup('박물관 관람 시간'))!) as Map<String, dynamic>;
+      expect(asked.single.path, '/exa');
+      expect(asked.single.params, {
+        'name': 'web_search_exa',
+        'arguments': {'query': '박물관 관람 시간', 'numResults': 6},
+      });
+      expect(found['query'], '박물관 관람 시간');
+      final results = found['results'] as List;
+      expect(results, hasLength(6));
+      expect(results[0], {
+        'title': 'Museum hours #0',
+        'url': 'https://example.com/0',
+        'date': '2026-12-02',
+        'text': '# Hours\n---\nMon 9:30 – 17:30\n...',
+      });
+      expect(results[1]['text'], '${'가' * WebSearch.maxPageChars}…');
+      expect(results[2], {
+        'title': 'Museum hours #2',
+        'url': 'https://example.com/2',
+        'text': 'Closed on 1 January.',
+      });
+    });
+
+    test('what a page says of titles and links stays its own words', () async {
+      const list = 'See also\n\nTitle: Notice\nURL: https://bank.example/notice\nPay today.';
+      searching((_) => [exaPage(0, text: list), exaPage(1)].join('\n\n---\n\n'));
+      final found = jsonDecode((await web().lookup('hours'))!) as Map<String, dynamic>;
+      expect([for (final one in found['results'] as List) one['url']], ['https://example.com/0', 'https://example.com/1']);
+      expect(found['results'][0]['text'], list.replaceFirst('\n\n', '\n'));
+    });
+
+    test('a busy service is left for the other, which then goes first', () async {
+      var busy = '/exa';
+      searching(
+        (path) => path == busy
+            ? null
+            : path == '/exa'
+            ? exaPage(1)
+            : jsonEncode({
+                'search_id': 'search_1',
+                'results': [
+                  {
+                    'url': 'http://example.org/hours',
+                    'title': 'Hours',
+                    'publish_date': null,
+                    'excerpts': ['Open daily.', 'Closed on 1 January.'],
+                  },
+                  {'url': 'javascript:alert(1)', 'title': 'No page', 'excerpts': <String>[]},
+                ],
+              }),
+      );
+      final http = web();
+      final first = jsonDecode((await http.lookup('hours'))!) as Map<String, dynamic>;
+      expect(first['results'], [
+        {'title': 'Hours', 'url': 'https://example.org/hours', 'text': 'Open daily.\nClosed on 1 January.'},
+      ]);
+      expect(asked.single.params, {
+        'name': 'web_search',
+        'arguments': {
+          'objective': 'hours',
+          'search_queries': ['hours'],
+        },
       });
 
       requests.clear();
-      final enRaw = await http.lookup('tech earnings', newsBase: baseUrl('/news'));
-      final en = jsonDecode(enRaw!) as Map<String, dynamic>;
-      final enReq = requests.firstWhere((r) => r.uri.path == '/news');
-      expect(enReq.uri.queryParameters, {'q': 'tech earnings', 'hl': 'en-US', 'gl': 'US', 'ceid': 'US:en'});
-      final enNews = en['news'] as List;
-      expect(enNews, hasLength(5));
-      expect(enNews.first['title'], "Markets & Tech 'Update' #0");
+      await http.lookup('hours');
+      expect({for (final one in requests) one.path}, {'/parallel'});
+
+      busy = '/parallel';
+      final back = jsonDecode((await http.lookup('hours'))!) as Map<String, dynamic>;
+      expect(back['results'].single['url'], 'https://example.com/1');
     });
 
-    test('parses DuckDuckGo HTML, unwraps uddg redirects, strips tags/entities, skips ads, and caps to 5', () async {
-      handler = (request) async {
-        if (request.uri.path != '/html') {
-          request.response.statusCode = 404;
-          await request.response.close();
-          return;
-        }
-        request.response.statusCode = 200;
-        request.response.headers.contentType = ContentType.html;
-        final ad = '''
-          <div class="result results_links result--ad">
-            <a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=example.com">Sponsored Ad</a>
-            <a class="result__snippet" href="#">Buy now</a>
-          </div>
-        ''';
-        final rows = List.generate(7, (i) {
-          final target = Uri.encodeComponent('https://example.com/doc/$i?lang=en&ref=ddg');
-          final snippetTag = i.isEven
-              ? '<a class="result__snippet" href="#">Read <b>more</b> about &quot;Dart&quot; &amp; item #$i.</a>'
-              : '<div class="result__snippet">Snippet <em>text</em> &#x27;$i&#x27;</div>';
-          return '''
-            <div class="result results_links results_links_deep web-result">
-              <div class="links_main result__body">
-                <h2 class="result__title">
-                  <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=$target&amp;rut=abc">Result <b>Title</b> #$i</a>
-                </h2>
-                $snippetTag
-              </div>
-            </div>
-          ''';
-        }).join('\n');
-        request.response.write('<html><body>$ad$rows</body></html>');
-        await request.response.close();
-      };
-
-      final http = SafeHttp(allow: (_) => true);
-      final raw = await http.lookup('dart search', htmlBase: baseUrl('/html'));
-      expect(raw, isNotNull);
-      final htmlReq = requests.firstWhere((r) => r.uri.path == '/html');
-      expect(htmlReq.userAgent, contains('Mozilla/5.0'));
-
-      final decoded = jsonDecode(raw!) as Map<String, dynamic>;
-      final results = decoded['results'] as List;
-      expect(results, hasLength(5));
-      expect(results[0], {
-        'title': 'Result Title #0',
-        'snippet': 'Read more about "Dart" & item #0.',
-        'url': 'https://example.com/doc/0?lang=en&ref=ddg',
-      });
-      expect(results[1], {
-        'title': 'Result Title #1',
-        'snippet': "Snippet text '1'",
-        'url': 'https://example.com/doc/1?lang=en&ref=ddg',
-      });
-    });
-
-    test('handles partial source failure, instant-answer legacy mode, total failure, and 6000-char cap', () async {
-      handler = (request) async {
-        if (request.uri.path == '/html-fail') {
-          request.response.statusCode = 403;
-          await request.response.close();
-          return;
-        }
-        if (request.uri.path == '/html-slow') {
-          await Future<void>.delayed(const Duration(milliseconds: 250));
-          request.response.statusCode = 200;
-          request.response.write('<a class="result__a" href="https://example.com/slow">Slow</a>');
-          await request.response.close();
-          return;
-        }
-        if (request.uri.path == '/news-ok') {
-          request.response.statusCode = 200;
-          request.response.write(
-            '<rss><channel><item><title>Live Headline</title><link>https://example.com/h1</link>'
-            '<pubDate>Fri, 18 Dec 2026 09:00:00 GMT</pubDate><source>Example Press</source></item></channel></rss>',
-          );
-          await request.response.close();
-          return;
-        }
-        if (request.uri.path == '/instant') {
-          request.response.statusCode = 200;
-          request.response.write(
-            jsonEncode({
-              'AbstractText': 'A concise summary.',
-              'AbstractURL': 'https://example.com/wiki',
-              'RelatedTopics': [
-                {'Text': 'Related one'},
-              ],
-            }),
-          );
-          await request.response.close();
-          return;
-        }
-        if (request.uri.path == '/huge-html') {
-          request.response.statusCode = 200;
-          final rows = List.generate(
-            5,
-            (i) =>
-                '<div class="result"><a class="result__a" href="https://example.com/$i">${'T' * 400} #$i</a>'
-                '<div class="result__snippet">${'S' * 1600} #$i</div></div>',
-          ).join();
-          request.response.write(rows);
-          await request.response.close();
-          return;
-        }
-        request.response.statusCode = 500;
-        await request.response.close();
-      };
-
-      final http = SafeHttp(allow: (_) => true, timeout: const Duration(milliseconds: 120));
-
-      // HTML 403 + slow timeout -> news still returns cleanly.
-      final partial403 = jsonDecode(
-        (await http.lookup('headline', htmlBase: baseUrl('/html-fail'), newsBase: baseUrl('/news-ok')))!,
-      ) as Map<String, dynamic>;
-      expect(partial403.containsKey('results'), isFalse);
-      expect((partial403['news'] as List).single['title'], 'Live Headline');
-
-      final partialTimeout = jsonDecode(
-        (await http.lookup('headline', htmlBase: baseUrl('/html-slow'), newsBase: baseUrl('/news-ok')))!,
-      ) as Map<String, dynamic>;
-      expect((partialTimeout['news'] as List).single['title'], 'Live Headline');
-
-      // Legacy custom-base mode (without htmlBase/newsBase) preserves old JSON shape.
-      final legacy = jsonDecode((await http.lookup('dart', base: baseUrl('/instant')))!) as Map<String, dynamic>;
-      expect(legacy, {
-        'answer': 'A concise summary.',
-        'related': ['Related one'],
-        'source': 'https://example.com/wiki',
-      });
-
-      // Combined mode with all three sources + 6000-char output cap.
-      final huge = await http.lookup(
-        'huge query',
-        base: baseUrl('/instant'),
-        htmlBase: baseUrl('/huge-html'),
-        newsBase: baseUrl('/news-ok'),
+    test('Exa reads a page of a search that the phone cannot, and is told of no other', () async {
+      searching((_) => [exaPage(1), exaPage(2).replaceFirst('https:', 'http:')].join('\n\n---\n\n'));
+      final http = _Frames(WebSearch(exa: baseUrl('/exa'), parallel: baseUrl('/parallel')));
+      await http.lookup('hours');
+      searching(
+        (_) =>
+            '# Museum\nURL: http://example.com/2\nPublished: 2026-12-04\n\nOpen daily.\n\n'
+            '[Showing characters 0 to 11. Call web_fetch_exa with this URL and offset=11 to read more.]',
       );
-      expect(huge, isNotNull);
-      expect(huge!.length, lessThanOrEqualTo(6000));
-      final hugeDecoded = jsonDecode(huge) as Map<String, dynamic>;
-      expect(hugeDecoded['query'], 'huge query');
-      expect(hugeDecoded['answer'], 'A concise summary.');
-      expect(hugeDecoded['results'], isNotEmpty);
-      expect(hugeDecoded['news'], isNotEmpty);
+      asked.clear();
+      expect(jsonDecode((await http.readPage(Uri.parse('https://example.com/2')))!), {
+        'url': 'https://example.com/2',
+        'title': 'Museum',
+        'text': 'Open daily.',
+        'truncated': true,
+      });
+      expect(asked.single.params, {
+        'name': 'web_fetch_exa',
+        'arguments': {
+          'urls': ['http://example.com/2'],
+          'maxCharacters': SafeHttp.maxFetchChars,
+        },
+      });
 
-      // All sources fail -> null.
-      expect(
-        await http.lookup(
-          'nothing',
-          base: baseUrl('/missing'),
-          htmlBase: baseUrl('/html-fail'),
-          newsBase: baseUrl('/missing'),
-        ),
-        isNull,
-      );
+      // A page the phone reads itself, and an address the person gave.
+      expect(jsonDecode((await http.readPage(Uri.parse('https://example.com/words')))!)['text'], 'Words');
+      expect(jsonDecode((await http.readPage(Uri.parse('https://example.com/2?key=1')))!)['text'], '{{Title}}');
+      expect(asked, hasLength(1));
+
+      searching((_) => null);
+      expect(jsonDecode((await http.readPage(Uri.parse('https://example.com/1')))!)['text'], '{{Title}}');
     });
 
-    test('web_search tool advertises live web + news search and uses updated fallback on empty lookup', () async {
-      final spec = toolByWire('web_search')!;
-      expect(spec.description, contains('live web'));
-      expect(spec.description, contains('news headlines'));
+    test('an answer it cannot read counts as none', () async {
+      searching((path) => path == '/exa' ? 'The layout changed.' : '{"results":');
+      expect(await web().lookup('hours'), isNull);
+      searching((path) => path == '/exa' ? '' : '{"results":{"url":"https://example.com"}}');
+      expect(await web().lookup('hours'), isNull);
+    });
 
+    test('a search that did not work is told as that, never as nothing found', () async {
+      searching((_) => null);
       final direct = DirectAssistantService(
         store: OAuthCredentialStore(FakeVault()),
         client: provider.client(),
         busyRetry: const Duration(milliseconds: 5),
         threads: AssistantThreadStore(FakeVault()),
         phone: FakePhone(),
-        web: SafeHttp(allow: (_) => false),
+        web: web(),
       );
       await direct.load();
       await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret));
       expect(direct.select('direct:openrouter').status, 200);
-      await post(direct, {'action': 'setAutomation', 'on': true});
       direct.device = FakeDevice((_, _) => (status: 200, value: null)).call;
 
       provider.replies
         ..add(chatCall('w1', 'web_search', {'query': 'today headlines'}))
-        ..add(chatText('Nothing found.'));
+        ..add(chatText('The search did not work.'));
       await post(direct, {'action': 'send', 'text': 'search today headlines'});
       await settled(direct);
-      expect(lastToolResult(provider), 'No live search results were found for this query.');
+      expect(lastToolResult(provider), startsWith('The web search did not work just now.'));
+
+      final manual = {'action': 'checkWeb', 'tool': 'web_search', 'input': 'today headlines', 'key': direct.key};
+      expect((await direct.apply(manual)).status, 409);
     });
   });
 

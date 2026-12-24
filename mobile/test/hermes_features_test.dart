@@ -67,6 +67,9 @@ void main() {
     });
 
     test('extracts HTML title and readable text, strips script/style/nav/footer, and truncates at 12000 chars', () async {
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const korean = [0xB0, 0xA1]; // 가 in EUC-KR, and no UTF-8.
+      var moves = 0;
       handler = (request) async {
         if (request.uri.path == '/article') {
           request.response.statusCode = 200;
@@ -86,6 +89,17 @@ void main() {
                 <h1>Main Heading</h1>
                 <p>Hello &quot;world&quot; &#39;test&#39;&nbsp;&lt;ok&gt;!</p>
                 <ul><li>First item</li><li>Second item</li></ul>
+                <table>
+                  <tr><th>Model</th>
+                      <th>Screen</th><th>Battery</th></tr>
+                  <tr>
+                    <td>One</td>
+                    <td></td>
+                    <td>
+                      146,000
+                    </td>
+                  </tr>
+                </table>
                 <footer>Copyright 2026</footer>
               </body>
             </html>
@@ -100,9 +114,33 @@ void main() {
           await request.response.close();
           return;
         }
-        if (request.uri.path == '/redirect') {
+        if (request.uri.path == '/built') {
+          request.response.headers.contentType = ContentType.html;
+          request.response.write('<body><script>${'x' * 1200 * 1024}</script><p>Open until 9 pm</p></body>');
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path.startsWith('/drawn')) {
+          final title = '<title>A shop &amp; more</title>';
+          request.response.headers.contentType = ContentType.html;
+          request.response.write('${request.uri.path == '/drawn' ? '<head>$title</head>' : title}<body><script>draw()</script></body>');
+          await request.response.close();
+          return;
+        }
+        if ({'/redirect': '/article', '/away': 'http://localhost:${request.requestedUri.port}/article', '/loop': '/loop', '/lost': ''}
+            [request.uri.path] case final to?) {
+          moves++;
           request.response.statusCode = 302;
-          request.response.headers.set('location', localUri('/article').toString());
+          if (to.isNotEmpty) request.response.headers.set('location', to);
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path.startsWith('/old')) {
+          request.response.headers.set('content-type', request.uri.path == '/old' ? 'text/html; charset=EUC-KR' : 'text/html');
+          request.response
+            ..write('<html><head><title>x</title><meta http-equiv="Content-Type" content="text/html; charset=euc-kr">')
+            ..write('<meta name="description" content="a > b"></head><body><p>')
+            ..add(korean);
           await request.response.close();
           return;
         }
@@ -110,7 +148,16 @@ void main() {
         await request.response.close();
       };
 
-      final http = SafeHttp(allowFetch: (uri) => uri.host == '127.0.0.1');
+      const phone = MethodChannel('test/decode');
+      final asked = <Object?>[];
+      messenger.setMockMethodCallHandler(phone, (call) async {
+        final args = call.arguments as Map;
+        asked.add(args['charset']);
+        final bytes = args['bytes'] as Uint8List;
+        expect(bytes.sublist(bytes.length - korean.length), korean);
+        return '<head><meta name="description" content="a > b"></head><p>케이블카\u00a0\u00a0\u00a0요금</p>';
+      });
+      final http = SafeHttp(allowFetch: (uri) => uri.host == '127.0.0.1', native: const AssistantNative(phone));
 
       final raw = await http.fetchPage(localUri('/article'));
       expect(raw, isNotNull);
@@ -121,7 +168,9 @@ void main() {
       final text = parsed['text'] as String;
       expect(text, contains('Main Heading'));
       expect(text, contains('Hello "world" \'test\' <ok>!'));
-      expect(text, contains('First item'));
+      expect(text, contains('First item\n\nSecond item'));
+      expect(text, contains('| Model | Screen | Battery\n'));
+      expect(text, contains('| One | | 146,000'), reason: 'a price keeps its column, empty ones too');
       expect(text, isNot(contains('secret-script')));
       expect(text, isNot(contains('color: red')));
       expect(text, isNot(contains('NavLink')));
@@ -132,13 +181,30 @@ void main() {
       final longParsed = jsonDecode(longRaw!) as Map<String, dynamic>;
       expect(longParsed['truncated'], isTrue);
       expect((longParsed['text'] as String).length, SafeHttp.maxFetchChars);
+      final built = jsonDecode((await http.fetchPage(localUri('/built')))!) as Map<String, dynamic>;
+      expect(built['text'], 'Open until 9 pm', reason: 'what a site builder makes is mostly scripts');
+      for (final path in ['/drawn', '/drawn-no-head']) {
+        expect(await http.fetchPage(localUri(path)), isNull, reason: 'its title alone is not the page');
+      }
 
-      expect(await http.fetchPage(localUri('/redirect')), isNull);
+      expect(await http.fetchPage(localUri('/redirect')), raw, reason: 'read, and named, where it is now');
+      expect(await http.fetchPage(localUri('/away')), isNull, reason: 'the guard looks at the new address too');
+      moves = 0;
+      expect(await http.fetchPage(localUri('/loop')), isNull);
+      expect(moves, 4);
+      expect(await http.fetchPage(localUri('/lost')), isNull);
+      expect(moves, 5, reason: 'it names no new address, so nothing is asked again');
+
+      for (final path in ['/old', '/old-meta']) {
+        final old = jsonDecode((await http.fetchPage(localUri(path)))!) as Map<String, dynamic>;
+        expect(old['text'], '케이블카 요금', reason: path);
+      }
+      expect(asked, ['windows-949', 'windows-949'], reason: 'UTF-8 never asks the phone');
     });
   });
 
-  group('AssistantMemoryStore patch/frozenSummary and AssistantThreadStore.search', () {
-    test('patch updates note in place and frozenSummary formats newest-first within maxChars', () async {
+  group('AssistantMemoryStore patch/summary and AssistantThreadStore.search', () {
+    test('patch updates note in place and the summary goes newest-first, whole notes only', () async {
       var tick = 1000;
       final vault = FakeVault();
       final store = AssistantMemoryStore(vault, clock: () => DateTime.fromMillisecondsSinceEpoch(tick += 100));
@@ -150,18 +216,17 @@ void main() {
       expect(patched, isNotNull);
       expect(patched!.id, first.id);
       expect(patched.text, 'Prefers black coffee');
-      expect(patched.savedAtMs, greaterThan(first.at));
+      expect(patched.at, greaterThan(first.at));
 
       expect(await store.patch('missing-id', 'Ignored'), isNull);
 
-      final summary = await store.frozenSummary();
+      final summary = store.summary();
       expect(summary, contains(first.id));
       expect(summary, contains('Prefers black coffee'));
       expect(summary, contains(second.id));
       expect(summary.indexOf(first.id), lessThan(summary.indexOf(second.id)));
 
-      final capped = await store.frozenSummary(maxChars: 35);
-      expect(capped.length, lessThanOrEqualTo(35));
+      expect(store.summary(maxChars: summary.length - 1), summary.split('\n').first);
     });
 
     test('AssistantThreadStore.search matches tokens case-insensitively and caps excerpts at 240 chars', () async {
@@ -196,8 +261,8 @@ void main() {
     });
   });
 
-  group('AssistantSkillStore and AssistantRoutineStore', () {
-    test('skill CRUD, slug validation, and frozenIndex', () async {
+  group('AssistantSkillStore', () {
+    test('skill CRUD, slug validation, and its index', () async {
       final vault = FakeVault();
       final store = AssistantSkillStore(vault, clock: () => DateTime(2026, 12, 18, 8));
       expect(AssistantSkill.normalizeSlug('Morning-Brief_1'), 'morning-brief_1');
@@ -225,44 +290,30 @@ void main() {
       final loaded = await store.load();
       expect(loaded, hasLength(1));
       expect((await store.get('morning-brief'))!.name, 'Morning Brief v2');
-      expect(await store.frozenIndex(), '- /morning-brief: Morning summary trigger');
+      expect(AssistantSkillStore.indexFor(await store.load()), '- /morning-brief: Morning summary trigger');
 
       expect(await store.delete('morning-brief'), isTrue);
       expect(await store.load(), isEmpty);
-      expect(await store.frozenIndex(), '');
+      expect(AssistantSkillStore.indexFor(await store.load()), '');
     });
 
-    test('routine CRUD and validation', () async {
-      final vault = FakeVault();
-      final store = AssistantRoutineStore(vault, clock: () => DateTime(2026, 12, 18, 8));
-
-      final r = await store.save(
-        const AssistantRoutine(
-          id: 'r1',
-          title: 'Daily Standup',
-          prompt: 'Summarize open reminders',
-          schedule: 'daily',
-          hour: 9,
-          minute: 30,
-          createdAtMs: 500,
-        ),
-      );
-      expect(r.id, 'r1');
-      expect(await store.load(), hasLength(1));
-      expect(await store.delete('r1'), isTrue);
-      expect(await store.load(), isEmpty);
-    });
   });
 
   group('AssistantNative extensions', () {
-    test('scheduleAlert forwards repeat params and completeReminder invokes method channel', () async {
+    test('a notification is set, listed and deleted by iOS, and a reminder completed', () async {
       final calls = <MethodCall>[];
       const channel = MethodChannel('test/hermes_native');
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
         calls.add(call);
-        if (call.method == 'scheduleAlert') return 'scheduled';
-        if (call.method == 'completeReminder') return true;
-        return null;
+        return switch (call.method) {
+          'scheduleAlert' => 'scheduled',
+          'waitingAlerts' => [
+            {'id': 'a', 'title': 'Standup', 'body': 'Check tasks', 'at': 1000, 'repeat': 'weekly'},
+            {'id': 'b', 'title': 'From an earlier version', 'body': ''},
+          ],
+          'deleteAlert' || 'completeReminder' => true,
+          _ => null,
+        };
       });
       addTearDown(
         () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null),
@@ -272,17 +323,23 @@ void main() {
       final alertResult = await native.scheduleAlert(
         'Standup',
         DateTime(2026, 12, 19, 9, 0),
-        id: 'r1',
         body: 'Check tasks',
         repeat: 'weekly',
-        hour: 9,
-        minute: 0,
-        weekday: 2,
       );
       expect(alertResult, AlertResult.scheduled);
-      expect(calls.last.method, 'scheduleAlert');
-      expect((calls.last.arguments as Map)['repeat'], 'weekly');
-      expect((calls.last.arguments as Map)['weekday'], 2);
+      expect(calls.last.arguments, {
+        'title': 'Standup',
+        'body': 'Check tasks',
+        'at': DateTime(2026, 12, 19, 9, 0).millisecondsSinceEpoch,
+        'max': 32,
+        'repeat': 'weekly',
+      });
+      expect(await native.waitingAlerts(), [
+        (id: 'a', title: 'Standup', text: 'Check tasks', at: DateTime.fromMillisecondsSinceEpoch(1000), repeat: 'weekly'),
+        (id: 'b', title: 'From an earlier version', text: '', at: null, repeat: null),
+      ]);
+      expect(await native.deleteAlert('a'), isTrue);
+      expect(calls.last.arguments, {'id': 'a'});
 
       expect(await native.completeReminder('rem-123'), isTrue);
       expect(calls.last.method, 'completeReminder');
@@ -428,6 +485,11 @@ void main() {
       final done = await settled(direct);
       expect(done['status'], 'idle');
       expect(lastToolResult(provider), 'The person chose: Morning');
+
+      // A choice a line may hold a comma, as an amount does.
+      provider.replies.add(chatCall('c2', 'clarify', {'question': 'How much?', 'options': '10,000원\n20,000원\n\n30,000원'}));
+      await post(direct, {'action': 'send', 'text': 'pick a present'});
+      expect(((await settled(direct))['pendingAction'] as Map)['options'], ['10,000원', '20,000원', '30,000원']);
     });
 
     test('MCP allowAlways + mode=always skips confirmation on second call and clears on newThread and setAutomation(false)', () async {
@@ -559,9 +621,41 @@ void main() {
       expect((asking4['pendingAction'] as Map)['tool'], 'mcp_1_ping');
     });
 
-    test('new tools (skill_save/read/list/delete, memory_patch, session_search, routine_*) run through DirectAssistantService', () async {
+    test('new tools (skill_save/read/list/delete, memory_patch, session_search, alert_*) run through DirectAssistantService', () async {
       final vault = FakeVault();
-      final direct = await phoneService(provider, vault: vault, grantAccess: true);
+      // iOS keeps the one list, with what an earlier version set.
+      final rings = <Map<Object?, Object?>>[
+        {'id': 'rold', 'title': 'Water', 'body': 'Drink', 'at': DateTime(2026, 12, 25, 8).millisecondsSinceEpoch, 'repeat': 'daily'},
+      ];
+      const routines = 'zeroide.assistant.routines.v1';
+      vault.data[routines] = '{"v":1,"routines":[]}';
+      var answer = 'refused';
+      const native = MethodChannel('test/assistant_native');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(native, (call) async {
+        final args = call.arguments;
+        switch (call.method) {
+          case 'scheduleAlert':
+            if (answer == 'scheduled') rings.add({'id': 'new', ...args as Map});
+            return answer;
+          case 'waitingAlerts':
+            return rings;
+          case 'deleteAlert':
+            final before = rings.length;
+            rings.removeWhere((one) => one['id'] == (args as Map)['id']);
+            return rings.length < before;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(native, null));
+      final direct = await phoneService(
+        provider,
+        vault: vault,
+        phone: FakePhone(platform: TargetPlatform.iOS),
+        grantAccess: true,
+      );
+      expect(rings, hasLength(1), reason: 'the app starting takes back none');
+      expect(vault.data, contains(routines), reason: 'that version, put back, silences every routine it finds no list for');
 
       // skill_save (tier 1 auto-install) -> skill_list -> skill_read -> skill_delete (asks)
       provider.replies
@@ -604,39 +698,60 @@ void main() {
       expect((await AssistantMemoryStore(vault).load()).single.text, 'Drinks black coffee');
       expect(lastToolResult(provider), contains('save standup skill'));
 
-      // routine_schedule -> routine_list -> routine_delete -> skill_delete
+      // alert_schedule -> alert_list -> alert_delete -> skill_delete
       expect(toolByWire('web_fetch')!.tier, 1);
       expect(toolByWire('reminder_complete')!.checkAvailable(const ToolSession(platform: TargetPlatform.iOS)), isTrue);
       expect(toolByWire('reminder_complete')!.checkAvailable(const ToolSession(platform: TargetPlatform.android)), isFalse);
 
-      provider.replies
-        ..add(chatCall('rs', 'routine_schedule', {
+      // The time of day counts, not the day it is told with: that has passed.
+      final evening = DateTime(2020, 1, 2, 20, 15);
+      for (final (say, expected) in [
+        ('refused', 'could not do this'),
+        ('full', 'One has to be deleted first'),
+        ('scheduled', 'Evening Review'),
+      ]) {
+        answer = say;
+        provider.replies.add(chatCall('as', 'alert_schedule', {
           'title': 'Evening Review',
-          'prompt': 'Summarize today',
-          'schedule': 'daily',
-          'hour': 20,
-          'minute': 15,
-        }))
-        ..add(chatCall('rl', 'routine_list', {}))
-        ..add(chatText('Routine listed.'));
-      await post(direct, {'action': 'send', 'text': 'schedule evening review'});
-      final askRoutine = await settled(direct);
-      await post(direct, {'action': 'confirmTool', 'actionId': (askRoutine['pendingAction'] as Map)['actionId']});
-      await settled(direct);
-      expect(lastToolResult(provider), contains('Evening Review'));
-      final routineId = (await AssistantRoutineStore(vault).load()).single.id;
+          'text': 'Summarize today',
+          'at': evening.toIso8601String(),
+          'repeat': 'daily',
+        }));
+        if (say == 'scheduled') provider.replies.add(chatCall('al', 'alert_list', {}));
+        provider.replies.add(chatText('Told.'));
+        await post(direct, {'action': 'send', 'text': 'schedule evening review'});
+        final card = (await settled(direct))['pendingAction'] as Map;
+        expect(card['target'], 'Evening Review');
+        expect(card['reason'], 'Summarize today');
+        expect(card['at'], evening.millisecondsSinceEpoch);
+        expect(card['repeat'], 'daily');
+        await post(direct, {'action': 'confirmTool', 'actionId': card['actionId']});
+        await settled(direct);
+        expect(lastToolResult(provider), contains(expected));
+        expect(rings, hasLength(say == 'scheduled' ? 2 : 1), reason: say);
+      }
+      expect(lastToolResult(provider), contains('"id":"rold"'));
 
       provider.replies
-        ..add(chatCall('rd', 'routine_delete', {'id': routineId}))
+        ..add(chatCall('past', 'alert_schedule', {'title': 'Once', 'at': evening.toIso8601String()}))
+        ..add(chatCall('gone', 'alert_delete', {'id': 'never'}))
+        ..add(chatCall('ad', 'alert_delete', {'id': 'rold'}))
         ..add(chatCall('sd', 'skill_delete', {'slug': 'standup'}))
         ..add(chatText('Cleaned up.'));
-      await post(direct, {'action': 'send', 'text': 'delete routine and skill'});
-      final askRd = await settled(direct);
-      await post(direct, {'action': 'confirmTool', 'actionId': (askRd['pendingAction'] as Map)['actionId']});
+      await post(direct, {'action': 'send', 'text': 'delete the water one and the skill'});
+      final askDelete = (await settled(direct))['pendingAction'] as Map;
+      expect(askDelete['tool'], 'alert_delete');
+      expect(askDelete['target'], 'Water', reason: 'nobody is asked about a time that has passed, or an id it made up');
+      expect(askDelete['repeat'], 'daily');
+      expect(rings, hasLength(2), reason: 'nothing goes before the person says so');
+      await post(direct, {'action': 'confirmTool', 'actionId': askDelete['actionId']});
       final askSd = await settled(direct);
       await post(direct, {'action': 'confirmTool', 'actionId': (askSd['pendingAction'] as Map)['actionId']});
       await settled(direct);
-      expect(await AssistantRoutineStore(vault).load(), isEmpty);
+      expect([for (final one in rings) one['id']], ['new']);
+      final told = jsonEncode(provider.asked.last.body['messages']);
+      expect(told, contains('at must be in the future'));
+      expect(told, contains('no waiting notification has the id never'));
       expect(await AssistantSkillStore(vault).load(), isEmpty);
     });
   });

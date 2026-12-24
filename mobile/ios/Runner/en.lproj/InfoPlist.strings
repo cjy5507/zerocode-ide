@@ -1,6 +1,7 @@
 "CFBundleDisplayName" = "ZeroIDE Mobile";
 "NSCameraUsageDescription" = "Scan a pairing code or take a photo to review before sharing it with your assistant.";
 "NSPhotoLibraryUsageDescription" = "Choose one photo to preview before sharing it with your assistant.";
+"NSPhotoLibraryAddUsageDescription" = "Save a picture you made to your photos when you choose Save Image.";
 "NSLocationWhenInUseUsageDescription" = "Use your approximate location for a draft or to find nearby places on request. You choose whether to share the area name with your team.";
 "NSLocalNetworkUsageDescription" = "ZeroIDE Mobile connects to the PC or model server you choose on your local network.";
 "NSMicrophoneUsageDescription" = "Dictate a request and review it before sending it to your selected AI.";

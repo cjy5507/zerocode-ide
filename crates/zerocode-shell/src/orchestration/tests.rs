@@ -8193,7 +8193,10 @@ fn the_beat_notifies_one_stalled_worker_without_turn_end_nags() {
 /// jobs of its own was read as one that finished without a report (m-158429,
 /// confidence 0.55). The cause is a fact the window holds, not a guess: told
 /// at full confidence, with no plain `stalled` notice beside it and no
-/// question to the stall seat.
+/// question to the stall seat. A line job is not told at all: the line tells
+/// the worker its end, and each such letter woke a coordinator that had
+/// nothing to do — 87 of the 344 one took in two days told of a worker waiting
+/// on its own work (2026-12-24).
 ///
 /// Under the real window's own rule: the held end keeps the pane `working`,
 /// and a `working` hook younger than [`zerocode_core::interrupt::STALE_AFTER_MS`]
@@ -8206,11 +8209,11 @@ fn a_quiet_worker_waiting_on_its_own_work_is_told_as_waiting() {
     use zerocode_core::interrupt::STALE_AFTER_MS;
     use zerocode_core::orchestration::STALL_JUDGED_REASON;
     let folder = tempfile::tempdir().expect("a line of its own");
-    for (band, shell, job, waits) in [
-        (9_130, true, None, true),
-        (9_132, false, Some("running"), true),
-        (9_134, false, Some("passed"), false),
-        (9_136, false, None, false),
+    for (band, shell, job, told) in [
+        (9_130, true, None, Some("long_running_tool")),
+        (9_132, false, Some("running"), None),
+        (9_134, false, Some("passed"), Some("stalled")),
+        (9_136, false, None, Some("stalled")),
     ] {
         let (leader, worker_term) = (band, band + 1);
         let _window = the_window();
@@ -8265,7 +8268,14 @@ fn a_quiet_worker_waiting_on_its_own_work_is_told_as_waiting() {
             .iter()
             .filter(|body| body["reason"] == STALL_JUDGED_REASON)
             .collect();
-        if waits {
+        let Some(told) = told else {
+            assert!(
+                late.is_empty(),
+                "{band}: a wait in the line was news: {late:?}"
+            );
+            continue;
+        };
+        if told == "long_running_tool" {
             assert_eq!(
                 stalled, 0,
                 "{band}: a waiting worker read as stalled: {late:?}"
@@ -8354,11 +8364,9 @@ fn quiet_notices(host: &dyn Host, team: &str, worker: &str, now_ms: i64) -> Vec<
         .collect()
 }
 
-/// The notice that a worker waits is no notice that it stalled (t-158340):
-/// the SAME worker, in the SAME ledger, told as waiting on its build line
-/// job, whose job then ends while it stays silent, is told stalled — once.
-/// Before, the waiting notice spent the silence's one notice, and a worker
-/// that never spoke again after its job ended was never told at all.
+/// A worker's wait in the build line does not spend its silence's one notice
+/// (t-158340): the SAME worker, in the SAME ledger, nobody told while its job
+/// is open, whose job then ends while it stays silent, is told stalled — once.
 #[test]
 fn a_silence_after_the_work_it_waited_on_is_told_as_a_stall_once() {
     use zerocode_core::interrupt::STALE_AFTER_MS;
@@ -8413,15 +8421,7 @@ fn a_silence_after_the_work_it_waited_on_is_told_as_a_stall_once() {
     crate::agent_teams::forget_term(worker_term);
     crate::agent_teams::forget_term(leader);
 
-    assert_eq!(reasons(&waiting, "stalled"), 0, "{waiting:?}");
-    assert_eq!(reasons(&waiting, STALL_JUDGED_REASON), 1, "{waiting:?}");
-    assert!(
-        waiting
-            .iter()
-            .any(|body| body["reason"] == STALL_JUDGED_REASON
-                && body["cause"] == "long_running_tool"),
-        "{waiting:?}"
-    );
+    assert!(waiting.is_empty(), "{waiting:?}");
     assert_eq!(
         reasons(&after, "stalled"),
         1,
@@ -8432,7 +8432,7 @@ fn a_silence_after_the_work_it_waited_on_is_told_as_a_stall_once() {
         1,
         "the same silence was told twice: {later:?}"
     );
-    assert_eq!(reasons(&later, STALL_JUDGED_REASON), 1, "{later:?}");
+    assert_eq!(reasons(&later, STALL_JUDGED_REASON), 0, "{later:?}");
 }
 
 /// A death travels the whole road: a term that exits reaches the
@@ -26514,6 +26514,9 @@ mod browser_handback;
 /// t-68069: one folder, two conversations, two panes — each pane opens its own
 /// (`tests/one_folder.rs`).
 mod one_folder;
+/// t-221555: the ledger opens behind the window, and who asks meanwhile waits
+/// for it (`tests/opening.rs`).
+mod opening;
 /// t-65286: a run is one project's — its mail is not pointed at a pane of
 /// another, its workers do not open there, and a verb from one is written
 /// down, then refused once the boundary is on (`tests/project_scope.rs`).

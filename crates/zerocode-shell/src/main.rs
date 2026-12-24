@@ -295,6 +295,7 @@ use browser_guest_runtime::*;
 use browser_nav_state::*;
 use browser_runtime::*;
 use cmd::approve_automation_flow;
+use cmd::checkouts_gone;
 use cmd::judgment_latest_request;
 use cmd::note_term_detached;
 use cmd::{
@@ -387,14 +388,15 @@ use cmd::{
     preview_warp_terminal_themes, probe_remote_workspace, probe_ssh_host, process_memory,
     project_catalog, project_kind, project_scripts, pull_request_seed, quota_wall_handover,
     quota_wall_retry, read_answer_pdf, read_image_file, read_primary_selection, read_text_file,
-    recall_folder_panel, record_archive_trust, record_repo_trust, refresh_summon_lineup,
-    release_status, release_untitled_markdown, relogin_claude_account, relogin_codex_account,
-    relogin_codex_login, remember_judgment_applied, remember_model_connection_check,
-    remember_model_judgment_check, remembered_model_connection_checks, remote_workspaces,
-    remove_antigravity_account, remove_api_router, remove_claude_account, remove_codex_account,
-    remove_project, remove_remote_workspace, remove_ssh_host, remove_type_value_key,
-    remove_typesafe_key, remove_worktree, render_mermaid, reopen_onboarding, reorder_projects,
-    repo_trust_standing, report_terminal_colors, request_developer_permission, reset_agent_launch,
+    ready_folder_panel, recall_folder_panel, record_archive_trust, record_repo_trust,
+    refresh_summon_lineup, release_status, release_untitled_markdown, relogin_claude_account,
+    relogin_codex_account, relogin_codex_login, remember_judgment_applied,
+    remember_model_connection_check, remember_model_judgment_check,
+    remembered_model_connection_checks, remote_workspaces, remove_antigravity_account,
+    remove_api_router, remove_claude_account, remove_codex_account, remove_project,
+    remove_remote_workspace, remove_ssh_host, remove_type_value_key, remove_typesafe_key,
+    remove_worktree, render_mermaid, reopen_onboarding, reorder_projects, repo_trust_standing,
+    report_terminal_colors, request_developer_permission, reset_agent_launch,
     reset_computer_use_permissions, resize_lane, resolve_claude_account_identity, resolve_mr_base,
     resolve_pr_base, resource_snapshot, respond_permission, resume_line, resume_session,
     resume_vault_session, reveal_board_agent, reveal_run_evidence, reveal_vault_session,
@@ -2757,9 +2759,9 @@ fn main() -> ExitCode {
         // Versioned updates (t-3191): the feed check and the signed
         // download. Registered, not granted — `capabilities/default.json`
         // names neither plugin, so the window's only roads are the five
-        // `update_*` commands and the way out's `leave_now`, which reaches
-        // `relaunch_window` once its notice has stood (design §2.3, §3;
-        // t-67936).
+        // `update_*` commands and the way out, which reaches
+        // `relaunch_window` on a press or once a wait's notice has stood
+        // (design §2.3, §3; t-67936).
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         // Every command asks the second wall first (t-73906).
@@ -3005,6 +3007,7 @@ fn main() -> ExitCode {
             list_worktrees,
             worktree_stamp,
             worktree_landing_stamp,
+            checkouts_gone,
             create_worktree,
             plan_worktree,
             worktree_prefs,
@@ -3041,6 +3044,7 @@ fn main() -> ExitCode {
             search_text,
             choose_project,
             choose_paths,
+            ready_folder_panel,
             recall_folder_panel,
             cancel_folder_panel,
             clone_target_name,
@@ -3657,6 +3661,7 @@ fn main() -> ExitCode {
 
         ]))
         .setup(move |app| {
+            boot_timeline::step("setup_began");
             computer_use::initialize(app.path().resource_dir().ok());
             run_evidence::install_window(app.handle().clone());
             kill_witness::install_window(app.handle().clone());
@@ -3723,7 +3728,9 @@ fn main() -> ExitCode {
             // conversations come back, on a thread of its own.
             pane_leftovers::sweep_at_boot(crash_root.to_path_buf(), note_window_event);
             boot_timeline::set_root(paths.active_root(app_paths::PathClass::LocalData));
+            boot_timeline::step("paths_ready");
             let state = build_app_state(paths, root.clone());
+            boot_timeline::step("state_built");
             state.set_legacy_authority(legacy_authority);
             let wants_blur = state.window_blur_active();
             if !app.manage(state) {
@@ -3812,6 +3819,7 @@ fn main() -> ExitCode {
             #[cfg(target_os = "macos")]
             native_tray::watch_full_screen_exit(&handle);
             close_popout_with_main(&handle);
+            boot_timeline::step("window_placed");
             // The hook bridge, before anything can launch an agent. `start`
             // binds loopback and writes the endpoint file; `None` means this
             // machine gets no hooks and every other surface still works.
@@ -3840,32 +3848,38 @@ fn main() -> ExitCode {
             // showed it — what does not outlive it is the terminals, and every
             // one of those is closed here rather than being carried forward as
             // a pane that is not there.
+            //
+            // Behind the window (t-221555): this hook stands on the main
+            // thread, and the page neither loads nor paints until it returns.
+            // Whoever needs the ledger waits for it at its own door.
             crumbs::record("boot", format_args!("ledger"));
-            let swept = orchestration::open(&local_data_root, now_epoch_ms());
-            if swept.ended > 0 {
-                note_window_event(
-                    &local_data_root,
-                    &format!(
-                        "orchestration: {} terminals ended with the last window",
-                        swept.ended
-                    ),
-                );
-            }
-            // Said separately because it is the opposite fact: these attempts
-            // did NOT end, and their tasks are still dispatched.
-            if swept.sleeping > 0 {
-                note_window_event(
-                    &local_data_root,
-                    &format!(
-                        "orchestration: {} terminals are being seated again",
-                        swept.sleeping
-                    ),
-                );
-            }
-            // The integration queue's next run (t-45315): batches a crash left half way are
-            // settled from what git holds, on a thread of their own.
-            orchestration::settle_land_batches_at_start(now_epoch_ms());
-            boot_timeline::mark(boot_timeline::Phase::LedgerReady);
+            boot_timeline::step("ledger_began");
+            let ledger_root = local_data_root.clone();
+            orchestration::open_behind_the_window(&local_data_root, now_epoch_ms(), move |swept| {
+                if swept.ended > 0 {
+                    note_window_event(
+                        &ledger_root,
+                        &format!(
+                            "orchestration: {} terminals ended with the last window",
+                            swept.ended
+                        ),
+                    );
+                }
+                // Said separately because it is the opposite fact: these attempts
+                // did NOT end, and their tasks are still dispatched.
+                if swept.sleeping > 0 {
+                    note_window_event(
+                        &ledger_root,
+                        &format!(
+                            "orchestration: {} terminals are being seated again",
+                            swept.sleeping
+                        ),
+                    );
+                }
+                // The integration queue's next run (t-45315): batches a crash left half way are
+                // settled from what git holds, on a thread of their own.
+                orchestration::settle_land_batches_at_start(now_epoch_ms());
+            });
             crumbs::record("boot", format_args!("hooks"));
             if let Some((events, teams, browser, computer, federation)) =
                 hooks::start(&local_data_root)
@@ -3899,6 +3913,7 @@ fn main() -> ExitCode {
                     federation_loop(farm, federation).await
                 });
             }
+            boot_timeline::step("hooks_ready");
             // And the socket a walk's first question will ride (t-5535). The
             // agents' roads are open above, so a walk can now be asked for;
             // the handshake it would otherwise pay is opened here instead, on
@@ -3943,6 +3958,7 @@ fn main() -> ExitCode {
             )), handle.clone());
             artifact_runtime::note_retention_days(retention_days);
             automation_runtime::adopt_stored_evidence(&local_data_root);
+            boot_timeline::step("artifacts_open");
             cmd::bots::spawn_bots_routine_loop(handle.clone());
             // A killed window leaves its endpoint-bot turn homes behind; only the
             // window that holds the single-instance lock clears them.
@@ -4105,10 +4121,13 @@ fn main() -> ExitCode {
         // The main page starting to load is the earliest the webview engine
         // can be said to be up; the page's own script and paint follow.
         .on_page_load(|webview, payload| {
-            if webview.label() == MAIN_WINDOW_LABEL
-                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-            {
-                boot_timeline::mark(boot_timeline::Phase::RendererUp);
+            if webview.label() == MAIN_WINDOW_LABEL {
+                match payload.event() {
+                    tauri::webview::PageLoadEvent::Started => {
+                        boot_timeline::mark(boot_timeline::Phase::RendererUp);
+                    }
+                    tauri::webview::PageLoadEvent::Finished => boot_timeline::step("page_loaded"),
+                }
             }
         })
         .build(tauri::generate_context!());
@@ -4134,6 +4153,7 @@ fn main() -> ExitCode {
             );
         }
     }
+    boot_timeline::step("loop_began");
     app.run(|handle, event| {
         let _scope = crumbs::MainScope::enter(hang_watchdog::event_name(&event));
         // The one moment every shell is still alive and nothing more will be
@@ -4264,6 +4284,11 @@ fn main() -> ExitCode {
                         .state::<AppState>()
                         .native_tray()
                         .clear_activity(handle);
+                } else if label == MAIN_WINDOW_LABEL {
+                    // To macOS a waiting helper is a second ZeroCode, and one
+                    // that answers nothing: behind another app there must be
+                    // one to bring back.
+                    drop(take_ready_pick_helper());
                 }
                 webview_memory::note_window_focus(handle, &label, focused);
             }

@@ -11,6 +11,11 @@ zerocode-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# The ledger's row digests (`ledger_store.rs`): every row is hashed as the
+# window opens. 0.11 takes the chip's own SHA-256 instructions on Apple
+# silicon, where 0.10 without its assembler crate computes them in software
+# (t-221555). Already in the lock, named apart as the shell names it.
+sha2_11 = { package = "sha2", version = "0.11" }
 rand = { workspace = true }
 thiserror = { workspace = true }
 # Workflow authority is a durable coordination boundary. Bundle SQLite so its

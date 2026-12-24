@@ -6,11 +6,11 @@ import 'package:geocoding/geocoding.dart' show Placemark;
 import 'package:zeroide_mobile/src/bridge.dart' show DeviceAction;
 import 'package:zeroide_mobile/src/device_actions.dart' show DeviceActions;
 import 'package:zeroide_mobile/src/assistant_memory.dart';
-import 'package:zeroide_mobile/src/answer_choices.dart';
 import 'package:zeroide_mobile/src/assistant_team.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
+import 'package:zeroide_mobile/src/web_evidence.dart';
 
 import 'direct_assistant_test.dart'
     show
@@ -42,10 +42,10 @@ class _Web extends SafeHttp {
   }
 
   @override
-  Future<String?> lookup(String query, {String base = '', String? htmlBase, String? newsBase}) async {
+  Future<String?> lookup(String query) async {
     searches.add(query);
     return jsonEncode({
-      'news': [
+      'results': [
         {'title': 'Public facts', 'url': 'https://example.com/item'},
         {'title': 'Blocked', 'url': 'javascript:alert(1)'},
       ],
@@ -523,7 +523,7 @@ void main() {
     expect(jsonEncode(page), isNot(contains(photo)));
   });
 
-  test('manual search and read stay in the sheet, scoped to the current access grant', () async {
+  test('manual search and read stay in the sheet and need no phone access', () async {
     const request = {'action': 'checkWeb', 'tool': 'web_search', 'input': 'public transport'};
     final result = await post(direct, request);
     expect(web.searches, ['public transport']);
@@ -540,24 +540,118 @@ void main() {
     expect(web.pages, [Uri.parse('https://example.com/item')]);
     expect((await direct.apply({...request, 'tool': 'url_open', 'key': direct.key})).status, 400);
     await post(direct, {'action': 'setAutomation', 'on': false});
+    expect((await direct.apply({...request, 'key': direct.key})).status, 200);
+    direct.pageOpen = () => false;
     expect((await direct.apply({...request, 'key': direct.key})).status, 409);
-    expect(web.searches, hasLength(1));
+    direct.pageOpen = () => true;
+    expect(web.searches, hasLength(2));
     expect((await post(direct, {'action': 'read'}))['page']['events'], isEmpty);
     expect(gemini.asked, isEmpty);
   });
 
-  test('only a successful tool read upgrades a result, even for a local-only account', () async {
+  test('what stands under an answer begins with the pages it links', () {
+    String at(int page) => 'https://example.com/$page';
+    final found = [1, for (var next = 10; next < 22; next++) next];
+    final evidence = WebEvidence()
+      ..add(jsonEncode({'results': [for (final page in found) {'url': at(page), 'title': 'Page $page'}]}))
+      ..add(jsonEncode({'url': at(20), 'text': 'words'}), asked: at(20));
+    List<int> under(String answer) => [
+      for (final row in evidence.under(answer)) int.parse(row['url']!.split('/').last),
+    ];
+    expect(under('Try [one](${at(21)}) or [two](${at(12)}).'), [12, 21, 20, 1, 10, 11, 13, 14]);
+    expect(under('No link.'), [20, 1, 10, 11, 12, 13, 14, 15]);
+
+    // A page that moved is one page, by whichever address the answer links it. One that a search found
+    // stays as it was found: where it moved to may be a sign-in page.
+    evidence
+      ..add(jsonEncode({'url': at(30), 'title': 'Sign in', 'text': 'words'}), asked: at(21))
+      ..add(jsonEncode({'url': at(41), 'title': 'New home', 'text': 'words'}), asked: at(40));
+    expect(under('No link.'), [20, 21, 41, 1, 10, 11, 12, 13]);
+    expect(under('Try [it](${at(30)}).'), [21, 20, 41, 1, 10, 11, 12, 13]);
+    expect(under('Try [it](${at(40)}).'), [41, 20, 21, 1, 10, 11, 12, 13]);
+    expect([for (final row in evidence.under('').take(3)) row['title']], [null, 'Page 21', 'New home']);
+    // Found again, or read by its other address, it is still that one page.
+    evidence
+      ..add(jsonEncode({'results': [{'url': at(30)}, {'url': at(40)}]}))
+      ..add(jsonEncode({'url': at(30), 'text': 'words'}), asked: at(30));
+    expect(under('No link.'), [20, 21, 41, 1, 10, 11, 12, 13]);
+
+    // Read first, an article may lead to a sign-in page. Found by its name, it replaces that one,
+    // but not a page which was read for itself or which another address led to as well.
+    for (final (asked, left) in [
+      ([21], 'Page 21'),
+      ([30, 21], 'Home'),
+      ([21, 30], 'Home'),
+      ([21, 22], 'Home'),
+    ]) {
+      final evidence = WebEvidence();
+      for (final page in asked) {
+        evidence.add(jsonEncode({'url': at(30), 'title': 'Home', 'text': 'words'}), asked: at(page));
+      }
+      evidence.add(jsonEncode({'results': [{'url': at(21), 'title': 'Page 21'}]}));
+      expect([for (final row in evidence.rows) (row['kind'], row['title'])], [('page', left)], reason: '$asked');
+    }
+  });
+
+  test('the assistant searches with phone access off, and the first search of all marks its question', () async {
+    await post(direct, {'action': 'setAutomation', 'on': false});
+    gemini.replies
+      ..add(geminiReply({'text': 'hello'}))
+      ..add(geminiCall('web_search', {'query': 'public transport'}))
+      ..add(geminiReply({'text': 'Two routes.'}))
+      ..add(geminiCall('web_search', {'query': 'bus fares'}))
+      ..add(geminiReply({'text': 'Cheap.'}));
+    await post(direct, {'action': 'send', 'text': 'hello'});
+    expect((await settled(direct))['searched'], isNull);
+    await post(direct, {'action': 'send', 'text': 'Compare two routes'});
+    final page = await settled(direct);
+    final at = (page['events'] as List).lastWhere((one) => one['role'] == 'user')['at'];
+    expect(page['searched'], at);
+    expect(page['events'].last['sources'], isNotEmpty);
+    await post(direct, {'action': 'newThread'});
+    await post(direct, {'action': 'send', 'text': 'And fares?'});
+    expect((await settled(direct))['searched'], at, reason: 'once for all conversations');
+    expect(web.searches, ['public transport', 'bus fares']);
+    await settle();
+    expect((await AssistantThreadStore(vault).load()).searched, at);
+  });
+
+  test('the first question searched for stays marked when it is asked again', () async {
+    gemini.replies.add(geminiCall('web_fetch', {'url': 'https://example.com/item'}));
+    gemini.replies.insert(0, geminiCall('web_search', {'query': 'public transport'}));
+    web.onFetch = () => gemini.responseStatus = HttpStatus.internalServerError;
+    await post(direct, {'action': 'send', 'text': 'Compare two routes'});
+    final lost = await settled(direct);
+    final at = lost['events'].first['at'] as int;
+    expect([lost['unanswered'], lost['searched']], [true, at]);
+    while (DateTime.now().millisecondsSinceEpoch == at) {
+      await settle();
+    }
+    gemini
+      ..responseStatus = HttpStatus.ok
+      ..replies.clear()
+      ..replies.add(geminiReply({'text': 'Two routes.'}));
+    await post(direct, {'action': 'again'});
+    final page = await settled(direct);
+    expect(page['events'].first['at'], isNot(at));
+    expect(page['searched'], page['events'].first['at']);
+    await settle();
+    expect((await AssistantThreadStore(vault).load()).searched, page['searched']);
+  });
+
+  test('only a successful tool read upgrades a result, and a local-only account reads the page too', () async {
     const url = 'https://example.com/item';
     gemini.replies
       ..add(geminiCall('web_search', {'query': 'public transport'}))
-      ..add(geminiCall('web_fetch', {'url': url}))
+      ..add(geminiCall('web_fetch', {'url': 'http://example.com/item'}))
       ..add(geminiReply({'text': 'Here is a different link https://example.org/other'}));
     await post(direct, {'action': 'send', 'text': 'Compare two routes'});
     final result = await settled(direct);
     expect(result['events'].last['sources'], [
       {'title': 'Article', 'url': url, 'kind': 'page'},
     ]);
-    expect(jsonEncode(gemini.asked.last.body), isNot(contains('Page contents')));
+    expect(jsonEncode(gemini.asked.last.body), contains('Page contents'));
+    expect(direct.localReadouts.value, isEmpty);
     gemini.replies.add(geminiReply({'text': 'hello'}));
     await post(direct, {'action': 'send', 'text': 'hello'});
     expect((await settled(direct))['events'].last['sources'], isNull);
@@ -660,7 +754,7 @@ void main() {
     );
   });
 
-  test('lost access and changed participants do not reuse a saved selection', () async {
+  test('changed participants do not reuse a saved selection', () async {
     final select = {
       'action': 'setTeam',
       'key': direct.key,
@@ -675,8 +769,7 @@ void main() {
       expect((await direct.apply({...select, 'team': list})).status, 409);
     }
     await post(direct, {'action': 'setAutomation', 'on': false});
-    expect((await direct.apply({...select, 'search': true})).status, 409);
-    expect((await direct.apply(select)).status, 200);
+    expect((await direct.apply({...select, 'search': true})).status, 200, reason: 'the web needs no phone access');
     final oldKey = direct.key;
     await direct.connect(const OAuthCredential(provider: a, accessToken: 'replacement-test-credential'));
     expect(direct.describe()['teamPreset'], isNull);
@@ -972,6 +1065,7 @@ void main() {
     expect((await direct.apply({...confirm, 'key': direct.key})).status, 409);
     final page = await settled(direct);
     expect(page['team']['phase'], 'done');
+    expect(page['searched'], page['events'].first['at']);
     expect(web.searches, unorderedEquals(['$area Rail timetable', '$area Ticket prices']));
     for (final provider in [anthropic, openai]) {
       expect(provider.asked.single.body['tools'] ?? [], isEmpty);
@@ -1012,7 +1106,7 @@ void main() {
       expect(uri.host, 'app.catchtable.co.kr');
       expect(uri.queryParameters['keywordSearch'], 'lunch');
       reviews++;
-      return 'reviewed text';
+      return (host: uri.host, text: 'reviewed text');
     };
     anthropic.replies
       ..add([
@@ -1101,6 +1195,35 @@ void main() {
     expect(anthropic.asked, isEmpty);
     expect(openai.asked, isEmpty);
     expect(jsonEncode(gemini.asked.map((r) => r.body).toList()), isNot(contains('2025550101')));
+  });
+
+  test('what Claude thought while planning does not follow its phone action into the chat', () async {
+    List<String> thought(String signature, Map<String, Object?> block, String stop) => [
+      jsonEncode({
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'thinking', 'thinking': '', 'signature': signature},
+      }),
+      jsonEncode({'type': 'content_block_start', 'index': 1, 'content_block': block}),
+      jsonEncode({
+        'type': 'message_delta',
+        'delta': {'stop_reason': stop},
+      }),
+    ];
+    direct.device = FakeDevice((_, _) => (status: 200, value: <Object>[])).call;
+    direct.select(a.id);
+    anthropic.replies
+      ..add(thought('sig-chat', {'type': 'text', 'text': 'Hello.'}, 'end_turn'))
+      ..add(
+        thought('sig-plan', {'type': 'tool_use', 'id': 'toolu_1', 'name': 'calendar_list_today', 'input': {}}, 'tool_use'),
+      )
+      ..add(claudeText('Nothing today.'));
+    await post(direct, {'action': 'send', 'text': 'hi'});
+    await settled(direct);
+    await post(direct, {'action': 'send', 'team': [lead.id, b.id], 'text': 'my day?'});
+    expect((await settled(direct))['events'].last['text'], 'Nothing today.');
+    expect(anthropic.asked, hasLength(3));
+    expect(jsonEncode(anthropic.asked.last.body['messages']), allOf(contains('toolu_1'), isNot(contains('sig-'))));
   });
 
   test('auto keeps the roster but calls only the needed worker and answers a correction in one call', () async {
@@ -1285,9 +1408,6 @@ void main() {
       await post(direct, {'action':'send', 'text':'Compare my options', ...operation});
       expect((await settled(direct))['events'].last['text'], response);
       expect(jsonEncode(gemini.asked.last.body), contains('fenced comparison block'));
-      for (final id in comparisonArt.keys) {
-        expect(jsonEncode(gemini.asked.last.body), contains(id));
-      }
     }
     for (final worker in [anthropic,openai]) {
       expect(jsonEncode(worker.asked.single.body), isNot(contains('fenced comparison block')));

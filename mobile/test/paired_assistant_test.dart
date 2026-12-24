@@ -173,9 +173,6 @@ const _defaultPcAssistant = <String, dynamic>{
   'scope': 'pc-scope-1',
   'agent': 'claude',
   'maxTextBytes': 1000,
-  'voice': 'twilio',
-  'inCall': false,
-  'hasCall': false,
 };
 
 void main() {
@@ -303,9 +300,6 @@ void main() {
           'model': 'claude-opus-5-5',
           'efforts': ['low', 'high'],
           'effort': 'auto',
-          'voice': 'twilio',
-          'inCall': true,
-          'hasCall': true,
           'name': 'PcNameIgnored',
           'nameMax': 32,
           'page': null,
@@ -324,9 +318,6 @@ void main() {
       expect(pcSelect['key'], isNot(direct.key));
       expect(pcSelect['name'], isNull);
       expect(pcSelect['nameMax'], 0);
-      expect(pcSelect['voice'], isNull);
-      expect(pcSelect['inCall'], isFalse);
-      expect(pcSelect['hasCall'], isFalse);
       expect(pcSelect['models'], ['claude-opus-5-5', 'claude-sonnet-5-5']);
       expect(pcSelect['model'], 'claude-opus-5-5');
       expect(pcSelect['efforts'], ['low', 'high']);
@@ -876,7 +867,7 @@ void main() {
       bridge.onDevice = (action, body) async {
         deviceCalls.add(action);
         if (action == DeviceAction.contact) {
-          return (status: 200, value: {'name': 'Mom', 'number': '2025550199', 'international': '+1 202-555-0199'});
+          return (status: 200, value: {'name': 'Mom', 'number': '2025550199'});
         }
         return (status: 200, value: true);
       };
@@ -928,16 +919,12 @@ void main() {
         {'action': 'takeAppInput', 'key': pcKey},
         {'action': 'pasteAppText', 'key': pcKey},
         {'action': 'rename', 'key': pcKey, 'name': 'Spoof'},
-        {'action': 'call', 'key': pcKey, 'number': '+12025550199', 'task': 'dial'},
-        {'action': 'callStatus', 'key': pcKey},
-        {'action': 'hangUp', 'key': pcKey},
         {'action': 'threads', 'key': pcKey},
         {'action': 'newThread', 'key': pcKey},
         {'action': 'openThread', 'key': pcKey, 'id': 't1'},
         {'action': 'deleteThread', 'key': pcKey, 'id': 't1'},
         {'action': 'restoreThread', 'key': pcKey, 'id': 't1'},
         {'action': 'clearThreads', 'key': pcKey, 'count': 1},
-        {'action': 'forgetAll', 'key': pcKey},
         {'action': 'openApp', 'key': pcKey, 'app': 'gmail'},
         {'action': 'runShortcut', 'key': pcKey, 'name': 'Test'},
         {'action': 'gmailInbox', 'key': pcKey},
@@ -1060,9 +1047,6 @@ void main() {
           'automation': true,
           'appAccess': 'ios',
           'gmail': 'connected',
-          'voice': 'twilio',
-          'inCall': true,
-          'hasCall': true,
         },
       ),
     ));
@@ -1101,9 +1085,6 @@ void main() {
         ],
         'appAccess': 'ios',
         'gmail': 'connected',
-        'voice': 'twilio',
-        'inCall': true,
-        'hasCall': true,
         'name': 'SpoofedName',
         'nameMax': 99,
         'maxTextBytes': 999999999,
@@ -1128,9 +1109,6 @@ void main() {
     expect(selected.containsKey('gmail'), isFalse);
     expect(selected.containsKey('name'), isFalse);
     expect(selected['nameMax'], 0);
-    expect(selected['voice'], isNull);
-    expect(selected['inCall'], isFalse);
-    expect(selected['hasCall'], isFalse);
     expect(selected['maxTextBytes'], maxPcAssistantTextBytes);
     expect(selected['models'], ['opus']);
     expect(selected['efforts'], ['high']);

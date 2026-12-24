@@ -20,8 +20,9 @@
 //! and a `last` job only fills a slot nothing else wants. A `solo` job (a whole
 //! suite, an e2e run) takes the first slot only; a `quiet` job (a measurement)
 //! runs alone: from its turn until the machine is empty nothing new starts.
-//! Nothing starts while the line is paused or the disk is below its floor. The
-//! window reads the records and never writes them: its buttons run `zo line`.
+//! Nothing starts while the line is paused, the disk is below its floor or the
+//! system says that its memory runs short. The window reads the records and
+//! never writes them: its buttons run `zo line`.
 
 use std::collections::HashMap;
 use std::io::{self, Read as _};
@@ -485,6 +486,8 @@ pub struct Machine {
     pub slots: u32,
     /// Free disk below the floor: nothing starts.
     pub disk_low: bool,
+    /// The system's memory runs short ([`memory_is_short`]): nothing starts.
+    pub memory_short: bool,
     pub paused: bool,
 }
 
@@ -493,8 +496,37 @@ pub struct Machine {
 pub enum Hold {
     Paused,
     DiskLow,
+    MemoryShort,
     /// A quiet job waits for the machine to empty.
     QuietWanted,
+}
+
+/// Whether the system says that its memory runs short: macOS' own pressure
+/// level at critical. A build started then takes from a machine that has none
+/// left to give, as on 2026-12-23, when this one went down. The warning level
+/// below it holds nothing: on 2026-12-24 it stood for an hour with 34 to 52 % of
+/// the memory free, and no job that started in it failed for memory. Always
+/// `false` where the system has no such word.
+#[must_use]
+pub fn memory_is_short() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        const CRITICAL: i32 = 4;
+        let (mut level, mut size) = (0, std::mem::size_of::<i32>());
+        // SAFETY: the kernel writes at most `size` bytes into `level`.
+        let answered = unsafe {
+            libc::sysctlbyname(
+                c"kern.memorystatus_vm_pressure_level".as_ptr(),
+                (&raw mut level).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        answered == 0 && level >= CRITICAL
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 /// The job that takes `slot` now, among `jobs`, by the line's rule — or why
@@ -512,6 +544,9 @@ pub fn next_up<'jobs>(
     }
     if machine.disk_low {
         return Err(Hold::DiskLow);
+    }
+    if machine.memory_short {
+        return Err(Hold::MemoryShort);
     }
     let running: Vec<&Job> = jobs
         .iter()
@@ -991,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pause_or_a_low_disk_starts_nothing_and_a_withdrawn_or_stopped_job_never_starts() {
+    fn a_held_line_starts_nothing_and_a_withdrawn_or_stopped_job_never_starts() {
         let jobs = vec![job("a", "w-1", 1)];
         let paused = Machine {
             paused: true,
@@ -1003,6 +1038,11 @@ mod tests {
         };
         assert_eq!(next_up(&jobs, 0, &paused, &never, 0), Err(Hold::Paused));
         assert_eq!(next_up(&jobs, 0, &low, &never, 0), Err(Hold::DiskLow));
+        let short = Machine {
+            memory_short: true,
+            ..machine(2)
+        };
+        assert_eq!(next_up(&jobs, 0, &short, &never, 0), Err(Hold::MemoryShort));
         let mut out = job("o", "w-2", 0);
         out.state = JobState::Withdrawn;
         let mut asked = job("s", "w-3", 0);

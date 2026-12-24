@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import 'answer_link.dart';
+import 'app_catalog.dart' show PageExcerpt;
 import 'app_search.dart';
 import 'bridge.dart';
 import 'device_actions.dart';
@@ -58,6 +59,7 @@ class _PhonePageState extends State<PhonePage> {
   bool _openingLink = false;
   bool _takenBack = false;
   VoidCallback? _home;
+  VoidCallback? _computers;
 
   @override
   void initState() {
@@ -65,6 +67,7 @@ class _PhonePageState extends State<PhonePage> {
     _web = newPhoneWebView();
     _bridge = widget.attach(_web.runJavaScript);
     _home = _bridge.onHome;
+    _computers = _bridge.openComputers;
     _bridge.hasUnsentInput = () async {
       if (!_shown || _stopped) return false;
       final response = await _web.runJavaScriptReturningResult('window.zeroideHasUnsentInput()');
@@ -97,7 +100,7 @@ class _PhonePageState extends State<PhonePage> {
       if (_openingLink || !valid()) return null;
       _openingLink = true;
       try {
-        return await Navigator.of(context).push<String>(
+        return await Navigator.of(context).push<PageExcerpt>(
           MaterialPageRoute(
             fullscreenDialog: true,
             builder: (_) => AppSearchPage(start: start, active: valid, draft: draft),
@@ -211,6 +214,7 @@ class _PhonePageState extends State<PhonePage> {
               const SizedBox(height: 16),
               OutlinedButton(onPressed: widget.onReload, child: Text(words('page.reload'))),
               if (_home != null) TextButton(onPressed: _home, child: Text(words('standalone.close'))),
+              if (_computers != null) TextButton(onPressed: _computers, child: Text(words('pc.list'))),
             ],
           ),
         ),

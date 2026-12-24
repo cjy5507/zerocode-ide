@@ -247,6 +247,40 @@ async function tool(browser, origin, ok) {
       JSON.stringify(answered),
     );
 
+    // The same question in the middle of a sentence, after a pause to pick the next word or a line only broken: the
+    // next key is the sentence's, not an answer.
+    const interrupted = [];
+    for (const [last, promptId] of [["a", 131], ["Shift+Enter", 132], ["Alt+Enter", 133]]) {
+      await page.evaluate(async () => {
+        window.__ASK_T__.reset();
+        await openTermTab({ placement: "tab" });
+        keySink.focus();
+      });
+      await page.keyboard.press(last);
+      await page.waitForTimeout(1300);
+      const midway = await page.evaluate((prompt_id) => {
+        const T = window.__ASK_T__;
+        T.frame("s-a", {
+          type: "permission_prompt", prompt_id, tool_name: "bash", reasoning: "rm -r build", audit_hint: null,
+          choices: [{ key: "y", label: "한 번 허용", decision: "allow_once" }, { key: "n", label: "거부", decision: "deny" }],
+        });
+        return document.activeElement?.classList.contains("permission") ?? false;
+      }, promptId);
+      await page.keyboard.press("Space");
+      await page.keyboard.press("Enter");
+      const typedOver = await page.evaluate(() => window.__ASK_T__.sent.length);
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(90);
+      const meant = await page.evaluate(() => window.__ASK_T__.sent.map((one) => one.decision).join());
+      interrupted.push({ last, midway, typedOver, meant });
+    }
+    ok(
+      "a permission that comes up in the middle of a sentence takes none of its keys for an answer, and Tab then Enter still gives one",
+      interrupted.every((one) => one.midway && one.typedOver === 0 && one.meant === "allow_once"),
+      JSON.stringify(interrupted),
+    );
+
     // A frame that names the classifier's decline as its tool but says nothing
     // of its kind is a tool prompt: the window never recognises a question by
     // a tool string.

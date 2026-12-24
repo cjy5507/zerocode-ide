@@ -71,8 +71,3 @@ bool bodyFits((String, String) call, Map<String, dynamic>? body, int bytes) {
       textShare <= maxAssistantTextWire &&
       bytes - photoShare - textShare <= maxRequestBody;
 }
-
-/// These are the two urgent stops on an already verified pairing. Both may
-/// use the last working route while the link rechecks the PC.
-bool isStop((String, String) call, Map<String, dynamic>? body) =>
-    call == stopRequest || (call == assistantRequest && body?['action'] == 'hangUp');

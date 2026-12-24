@@ -549,7 +549,7 @@ void main() {
 
       // Run delegate_to_pc end-to-end through select -> send -> read (working -> idle).
       provider.replies
-        ..add(chatCall('pc1', 'delegate_to_pc', {'agent': 'claude', 'task': 'fix build'}))
+        ..add(chatCall('pc1', 'delegate_to_pc', {'agent': 'claude', 'task': 'fix\nbuild'}))
         ..add(chatText('PC fixed the build.'));
       await post(direct, {'action': 'send', 'text': 'fix build on PC'});
       final asking = await settled(direct);

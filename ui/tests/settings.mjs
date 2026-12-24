@@ -16536,10 +16536,10 @@ await test("stale windows preserve disjoint shortcut and task-source item patche
   // from that stale view. Item commands must preserve both backend facts.
   backend.dropNextDeliveryFor("B");
   const shortcutA = backend.calls.length;
-  await pageA.uncheck("#show-tasks");
+  await pageA.evaluate(() => setShortcutHidden("tasks", true));
   await backend.waitForCall("A", "set_shortcut_visibility", shortcutA);
   const shortcutB = backend.calls.length;
-  await pageB.uncheck("#show-automations");
+  await pageB.evaluate(() => setShortcutHidden("automations", true));
   await backend.waitForCall("B", "set_shortcut_visibility", shortcutB);
   assertEqual(
     backend.settings.hidden_shortcuts,

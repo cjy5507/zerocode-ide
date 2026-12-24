@@ -199,7 +199,9 @@ self.phoneTeamHome = function phoneTeamHome(context, assistant) {
       const setup = button("work-link", t(people.length > 1 ? "team.edit" : "assistant.accounts"),
         people.length > 1 ? assistant.chooseTeam : assistant.accounts, people.length > 1 ? "settings" : "plus");
       setup.disabled = assistant.busy();
+      setup.dataset.setting = "team";
       const profilesButton = button("work-link", t("team.profiles"), edit, "people");
+      profilesButton.dataset.setting = "profiles";
       const team = assistant.report();
       const parts = [heading];
       if (team?.jobs.length) {
@@ -214,6 +216,7 @@ self.phoneTeamHome = function phoneTeamHome(context, assistant) {
           const name = node("span", "work-body", node("strong", "", label(person)));
           if (assistant.alias(person)) name.append(node("span", "work-sub", person.name));
           const member = button("work-house-member", portrait(person), () => edit(person));
+          member.dataset.setting = "member-" + person.id;
           member.append(name);
           if (participants.includes(person)) {
             member.append(node("span", "work-house-member-status",

@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart' show ReplyAspect, ReplyStyle;
+import 'package:zeroide_mobile/src/assistant_skills.dart' show mobileStarterSkills;
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart' show directEfforts;
 import 'package:zeroide_mobile/src/oauth_flow.dart' show DirectProvider;
@@ -43,6 +44,20 @@ void main() {
     }
   });
 
+  test('what the page names is called the same here', () {
+    final page = File('../ui/phone/phone-i18n.js').readAsStringSync();
+    for (final language in Words.languages) {
+      final catalog = page.substring(page.indexOf('\n    $language: {\n'));
+      String there(String key) => RegExp('"${RegExp.escape(key)}": "([^"]+)"').firstMatch(catalog)![1]!;
+      final here = Words(language).call;
+      expect(here('page.miniapps'), '${there('hub.title')} → ${there('hub.tabMiniapps')}', reason: language);
+      expect(here('page.connectApps'), there('apps.connect'), reason: language);
+      for (final effort in ['auto', ...directEfforts]) {
+        expect(here('direct.effort.$effort'), there('effort.$effort'), reason: '$language $effort');
+      }
+    }
+  });
+
   test('every key the app asks for exists, and every key is asked for', () {
     final profile = File('lib/src/personalization.dart').readAsStringSync();
     final asked = <String>{
@@ -53,6 +68,7 @@ void main() {
       for (final route in PcRoute.values) 'route.${route.name}',
       for (final provider in DirectProvider.values) 'direct.via.${provider.name}',
       for (final effort in ['auto', ...directEfforts]) 'direct.effort.$effort',
+      for (final skill in mobileStarterSkills) ...['skill.${skill.slug}', 'skill.${skill.slug}.when'],
     };
     final source = Directory(
       'lib',
@@ -211,12 +227,19 @@ void main() {
     const policyHints = {'ko': '제3자', 'en': 'third-party', 'ja': '第三者', 'zh': '第三方', 'es': 'terceros'};
     expect(const Words('ko')('direct.claude'), 'Claude Code로 로그인');
     expect(const Words('en')('direct.claude'), 'Sign in with Claude Code');
+    // What the page calls the two tabs.
+    const tabs = {
+      'ko': ('작업', '개인 비서'),
+      'en': ('Work', 'Assistant'),
+      'ja': ('作業', 'アシスタント'),
+      'zh': ('工作', '助手'),
+      'es': ('Trabajo', 'Asistente'),
+    };
     for (final language in Words.languages) {
       final words = Words(language);
       final subscriptionHint = subscriptionHints[language]!;
       final accountStayHint = accountStayHints[language]!;
-      final workLabel = words('drawer.work');
-      final assistantLabel = words('drawer.assistant');
+      final (workLabel, assistantLabel) = tabs[language]!;
       expect(words('direct.claude'), contains('Claude Code'), reason: language);
       expect(words('direct.via.claudeOAuth'), allOf(contains('Claude Code'), contains('OAuth')), reason: language);
       expect(words('direct.claudeBlocked'), allOf(contains('HTTP 403'), contains('API')), reason: language);
@@ -240,19 +263,6 @@ void main() {
       );
       expect(note.toLowerCase(), isNot(contains('openrouter')), reason: language);
       expect(words('direct.deviceRisk'), allOf(contains('ChatGPT'), contains('Codex')), reason: language);
-
-      final pcWork = words('drawer.pcWork');
-      expect(
-        pcWork,
-        allOf(
-          contains('Claude Code'),
-          contains(assistantLabel),
-          contains(workLabel),
-          contains(accountStayHint),
-        ),
-        reason: language,
-      );
-      expect(pcWork.toLowerCase(), isNot(contains('openrouter')), reason: language);
 
       final statusStrings = {
         words('direct.modelsLoading'),

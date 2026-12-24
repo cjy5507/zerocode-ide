@@ -29,12 +29,19 @@
 //! way; a non-zero exit is the helper saying it could not open the panel.
 
 use std::ffi::{OsStr, OsString};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 /// The helper's file name, without the platform's executable suffix.
 pub const HELPER_NAME: &str = "zerocode-pick";
+
+/// The argument that starts a helper BEFORE anybody asks for a panel (macOS):
+/// it does the slow part of opening one, shows nothing, says so with an empty
+/// line on stdout, and waits for the request on stdin
+/// ([`PickRequest::to_stdin`]).
+pub const READY_FLAG: &str = "--ready";
 
 /// What kind of thing the panel is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +203,34 @@ impl PickRequest {
         request.kind = kind.ok_or_else(|| "--kind 가 없습니다".to_string())?;
         Ok(request)
     }
+
+    /// The request for a helper that is already waiting ([`READY_FLAG`]): how
+    /// many words [`Self::argv`] has, then the words, each ended by the NUL no
+    /// word can hold. The count is the end of the request: on macOS another
+    /// child of the window can hold this pipe open, so its closing is not.
+    #[must_use]
+    pub fn to_stdin(&self) -> Vec<u8> {
+        let words = self.argv();
+        let mut said = format!("{}\0", words.len()).into_bytes();
+        for word in words {
+            said.extend(path_bytes(Path::new(&word)));
+            said.push(0);
+        }
+        said
+    }
+
+    /// The waiting helper's reading of its stdin. `None`: it closed before a
+    /// whole request — nobody wanted a panel, or the window is gone.
+    pub fn from_stdin(mut stdin: impl BufRead) -> Option<Result<Self, String>> {
+        let mut next = || {
+            let mut word = Vec::new();
+            stdin.read_until(0, &mut word).ok()?;
+            (word.pop() == Some(0)).then(|| path_from_bytes(&word).into_os_string())
+        };
+        let count: usize = next()?.to_str()?.parse().ok()?;
+        let words: Vec<OsString> = (0..count).map(|_| next()).collect::<Option<_>>()?;
+        Some(Self::parse_argv(words))
+    }
 }
 
 /// The helper's answer: one path per line, byte-faithful on Unix. A path
@@ -282,6 +317,28 @@ mod tests {
         let bare = PickRequest::new(PickKind::Folder);
         assert_eq!(bare.argv(), ["--kind", "folder"].map(OsString::from));
         assert_eq!(PickRequest::parse_argv(bare.argv()).expect("parsed"), bare);
+    }
+
+    #[test]
+    fn a_request_rides_stdin_whole_and_a_closed_stdin_asks_for_nothing() {
+        let request = PickRequest::new(PickKind::Files)
+            .starting_at("/Users/me/새 폴더\nwith a line")
+            .titled("고르기")
+            .filtered("Warp YAML theme", &["yaml", "yml"]);
+        let said = request.to_stdin();
+        // The request ends where it says it does, not where the pipe closes.
+        assert_eq!(
+            PickRequest::from_stdin([&said[..], b"--more"].concat().as_slice()),
+            Some(Ok(request))
+        );
+        // Closed unasked, or cut off anywhere: the window died while asking.
+        for cut in 0..said.len() {
+            assert_eq!(PickRequest::from_stdin(&said[..cut]), None, "cut at {cut}");
+        }
+        assert!(matches!(
+            PickRequest::from_stdin(&b"2\0--kind\0drawer\0"[..]),
+            Some(Err(_))
+        ));
     }
 
     #[test]

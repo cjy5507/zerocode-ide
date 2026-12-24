@@ -200,6 +200,9 @@ typedef ComputerChoice = ({String id, String name, bool selected});
 extension ComputerLabel on ComputerChoice {
   String get shortId => id.substring(0, 6).toUpperCase();
   bool needsId(List<ComputerChoice> all) => all.any((pc) => pc.id != id && pc.name == name);
+
+  /// Its name, which tells two of one name apart.
+  String label(List<ComputerChoice> all) => name.isNotEmpty && needsId(all) ? '$shortId · $name' : name;
 }
 
 /// The app's one state: no PC, scanning, pairing, paired, or held by the PC
@@ -279,6 +282,7 @@ class AppController extends ChangeNotifier {
   /// The page that has had a list, and how long a list waits for the PC: the
   /// first one hardly at all, a later one until the page asks for the next.
   int _listed = 0;
+
   static const _firstList = Duration(seconds: 1), _nextList = Duration(milliseconds: 4800);
 
   Phase _phase = const Loading();
@@ -632,9 +636,12 @@ class AppController extends ChangeNotifier {
     final attached = _attach(bridge, live: live);
     bridgeId = live ? _bridgeId : 0;
     if (live && _direct != null) {
-      attached.onPlace = (atAssistant) => unawaited(
-        _locked(() => _store.rememberPlace(atAssistant: atAssistant)).catchError((Object _) {}),
-      );
+      attached.onPlace = (tab) {
+        if (tab == 'settings') return;
+        unawaited(
+          _locked(() => _store.rememberPlace(atAssistant: tab == 'assistant')).catchError((Object _) {}),
+        );
+      };
     }
     return attached;
   }
@@ -689,9 +696,6 @@ class AppController extends ChangeNotifier {
   bool _canUsePcAssistant(int session, int bridgeId) =>
       _isLiveBridge(session, bridgeId) && _compatible == true && !_recheck;
 
-  /// Shows a place of the page on screen, as the drawer asks.
-  void showPage(String tab) => _bridge?.show(tab);
-
   bool _isStandalone(int session) {
     final phase = _phase;
     return phase is Standalone && phase.session == session && !_disposed;
@@ -744,18 +748,29 @@ class AppController extends ChangeNotifier {
         direct: direct,
         body: body,
         canUsePc: () => _canUsePcAssistant(session, bridgeId),
-        sendToPc: (pcBody) => _sendPcAssistant(session, bridgeId, pcBody),
+        sendToPc: (pcBody) => _sendPc(session, bridgeId, '/api/assistant', pcBody),
         refreshPageOpen: _refreshPageOpen,
       );
     }
     return null;
   }
 
-  Future<Reply> _sendPcAssistant(int session, int bridgeId, Map<String, dynamic> pcBody) async {
-    if (!_canUsePcAssistant(session, bridgeId)) return (status: 0, value: null);
+  /// Posts [body] to the PC while its assistant may be used, or whenever it is
+  /// connected with [allowDuringRecheck]. Status 0 when it did not get there.
+  Future<Reply> _sendPc(
+    int session,
+    int bridgeId,
+    String path,
+    Map<String, dynamic> body, {
+    bool allowDuringRecheck = false,
+  }) async {
+    final canSend = allowDuringRecheck
+        ? _isLiveBridge(session, bridgeId) && _compatible == true
+        : _canUsePcAssistant(session, bridgeId);
+    if (!canSend) return (status: 0, value: null);
     Reply reply;
     try {
-      reply = await _sendFor(session, 'POST', '/api/assistant', pcBody);
+      reply = await _sendFor(session, 'POST', path, body);
     } catch (error) {
       _outcome(session, error);
       return (status: 0, value: null);
@@ -788,10 +803,18 @@ class AppController extends ChangeNotifier {
       _listed == bridgeId ? _nextList : _firstList,
       onTimeout: () => _knownBoard(session, bridgeId, direct),
     );
-    if (reply.status != 200 || _listed == bridgeId) return reply;
+    if (reply.status != 200) return reply;
+    final opening = _listed != bridgeId;
     _listed = bridgeId;
-    final first = reply.value! as Map<String, dynamic>;
-    return (status: 200, value: {...first, if (_store.atAssistant) 'startInAssistant': true});
+    final all = computers;
+    return (
+      status: 200,
+      value: {
+        ...reply.value! as Map<String, dynamic>,
+        'pcName': ?all.where((pc) => pc.selected).firstOrNull?.label(all),
+        if (opening && _store.atAssistant) 'startInAssistant': true,
+      },
+    );
   }
 
   /// The last board as it was, until the PC is known to be away.
@@ -957,7 +980,7 @@ class AppController extends ChangeNotifier {
     }
     // A lost connection does not undo the initial 401 decision. Recheck
     // before new work, but keep emergency stop available on the pinned link.
-    if (_recheck && method == 'POST' && !isStop(call, body)) return (status: 0, value: null);
+    if (_recheck && method == 'POST' && call != stopRequest) return (status: 0, value: null);
     // The PC keeps a pairing it just allowed in memory until its first
     // authorized status, and refuses any other request of it with the 401 a
     // removed phone gets. A read sent before a status of this pairing was
@@ -1185,6 +1208,9 @@ class AppController extends ChangeNotifier {
     _enter(await _erase(pairing) ? Start(notice) : const Start(Notice.eraseFailed));
   }
 
+  // The PC types a task into the agent's own line, so it takes no line break.
+  static String _oneLine(String text) => text.replaceAll(RegExp(r'\s+'), ' ');
+
   Future<String> _delegateToPc(int session, int bridgeId, String agent, String task) async {
     final normalized = agent.trim().toLowerCase();
     if (normalized != 'claude' && normalized != 'codex' && normalized != 'gemini') {
@@ -1201,7 +1227,7 @@ class AppController extends ChangeNotifier {
       throw const ToolUnavailableError('Paired PC assistant is unavailable.');
     }
 
-    final selectReply = await _sendPcAssistant(session, bridgeId, {
+    final selectReply = await _sendPc(session, bridgeId, '/api/assistant', {
       'action': 'select',
       'key': initialKey,
       'agent': normalized,
@@ -1215,13 +1241,15 @@ class AppController extends ChangeNotifier {
     }
     _pairedAssistant.syncPcKey(selectedKey);
 
-    final sendReply = await _sendPcAssistant(session, bridgeId, {
+    final sendReply = await _sendPc(session, bridgeId, '/api/assistant', {
       'action': 'send',
       'key': selectedKey,
-      'text': task,
+      'text': _oneLine(task),
     });
     if (sendReply.status != 200 || sendReply.value is! Map) {
-      return 'PC agent $normalized rejected the task (status ${sendReply.status}).';
+      final value = sendReply.value;
+      final error = value is Map && value['error'] is String ? value['error'] : 'status ${sendReply.status}';
+      return 'PC agent $normalized rejected the task ($error).';
     }
     var readKey = ((sendReply.value as Map)['key'] as String?) ?? selectedKey;
     _pairedAssistant.syncPcKey(readKey);
@@ -1232,7 +1260,7 @@ class AppController extends ChangeNotifier {
       if (!_canUsePcAssistant(session, bridgeId)) {
         return 'Lost connection to the paired PC.';
       }
-      final readReply = await _sendPcAssistant(session, bridgeId, {
+      final readReply = await _sendPc(session, bridgeId, '/api/assistant', {
         'action': 'read',
         'key': readKey,
         'after': 0,
@@ -1283,7 +1311,8 @@ class AppController extends ChangeNotifier {
         return 'The PC agent failed to complete the task$detail.';
       }
     }
-    return 'The PC agent is still working (timed out after 60s); check the IDE/Work tab for progress.';
+    return 'The PC agent is still working after 60 seconds, and this phone cannot read its answer any more. '
+        'Longer work belongs in start_pc_task, which the Work tab shows.';
   }
 
   String _requestId() {
@@ -1296,35 +1325,16 @@ class AppController extends ChangeNotifier {
     return '${hex(0, 4)}-${hex(4, 6)}-${hex(6, 8)}-${hex(8, 10)}-${hex(10, 16)}';
   }
 
-  Future<Reply> _sendPcWorkspaces(int session, int bridgeId, Map<String, dynamic> body) async {
-    if (!_canUsePcAssistant(session, bridgeId)) return (status: 0, value: null);
-    Reply reply;
-    try {
-      reply = await _sendFor(session, 'POST', '/api/workspaces', body);
-    } catch (error) {
-      _outcome(session, error);
-      return (status: 0, value: null);
+  /// Why the PC did not do it, for the assistant to say.
+  Exception _pcFailure(Reply reply, String prefix) {
+    if (reply.status == 0) return ToolUnavailableError('$prefix: lost connection to the paired PC.');
+    final code = reply.value is Map ? (reply.value as Map)['error'] : null;
+    if (code == 'start-not-allowed' || code == 'instruct-not-allowed') {
+      return ToolUnavailableError(
+        '$prefix: on the PC, Full mobile access must be on for this phone (Settings › Permissions › Phones).',
+      );
     }
-    if (!_isSession(session)) return (status: 0, value: null);
-    if (reply.status == 401) {
-      unawaited(_lost(session));
-      return (status: 0, value: null);
-    }
-    if (reply.status == 0) return reply;
-    _outcome(session, null);
-    return reply;
-  }
-
-  Exception _workspaceFailure(Reply reply, String prefix) {
-    final error = reply.value is Map ? (reply.value as Map)['error'] : null;
-    final code = error is String && error.isNotEmpty ? error : null;
-    if (reply.status == 0) {
-      return ToolUnavailableError('$prefix: lost connection to the paired PC.');
-    }
-    if (reply.status == 403) {
-      final detail = code == null ? '' : ' ($code)';
-      return ToolUnavailableError('$prefix: PC mobile task permission is required$detail.');
-    }
+    final detail = code is String && code.isNotEmpty ? code : 'status ${reply.status}';
     const inputCodes = {
       'root-changed',
       'folder-unavailable',
@@ -1334,20 +1344,16 @@ class AppController extends ChangeNotifier {
       'model-unavailable',
       'invalid-workspace',
     };
-    if (code != null && inputCodes.contains(code)) {
-      return ToolInputError('$prefix ($code).');
-    }
-    final detail = code != null ? ' ($code)' : ' (status ${reply.status})';
-    return ToolUnavailableError('$prefix$detail.');
+    return inputCodes.contains(code) ? ToolInputError('$prefix ($detail).') : ToolUnavailableError('$prefix ($detail).');
   }
 
   Future<String> _pcWorkspaces(int session, int bridgeId) async {
     if (!_canUsePcAssistant(session, bridgeId)) {
       throw const ToolUnavailableError('Paired PC is not connected.');
     }
-    final reply = await _sendPcWorkspaces(session, bridgeId, {'action': 'catalog'});
+    final reply = await _sendPc(session, bridgeId, '/api/workspaces', {'action': 'catalog'});
     if (reply.status != 200 || reply.value is! Map) {
-      throw _workspaceFailure(reply, 'Could not list paired PC workspaces');
+      throw _pcFailure(reply, 'Could not list paired PC workspaces');
     }
     final map = reply.value as Map;
     final rawRoots = map['roots'] is List ? map['roots'] as List : const [];
@@ -1387,9 +1393,9 @@ class AppController extends ChangeNotifier {
     var segments = parsePcSubpath(subpath);
     final folderToCreate = validatePcFolderName(createFolder);
 
-    final catalogReply = await _sendPcWorkspaces(session, bridgeId, {'action': 'catalog'});
+    final catalogReply = await _sendPc(session, bridgeId, '/api/workspaces', {'action': 'catalog'});
     if (catalogReply.status != 200 || catalogReply.value is! Map) {
-      throw _workspaceFailure(catalogReply, 'Could not load paired PC workspace catalog');
+      throw _pcFailure(catalogReply, 'Could not load paired PC workspace catalog');
     }
     final catalog = catalogReply.value as Map;
     final rawRoots = catalog['roots'] is List ? catalog['roots'] as List : const [];
@@ -1439,30 +1445,30 @@ class AppController extends ChangeNotifier {
     }
 
     if (folderToCreate != null) {
-      final createReply = await _sendPcWorkspaces(session, bridgeId, {
+      final createReply = await _sendPc(session, bridgeId, '/api/workspaces', {
         'action': 'create',
         'folder': {'root': rootId, 'path': segments},
         'name': folderToCreate,
         'requestId': _requestId(),
       });
       if (createReply.status != 200) {
-        throw _workspaceFailure(createReply, 'Could not create folder "$folderToCreate"');
+        throw _pcFailure(createReply, 'Could not create folder "$folderToCreate"');
       }
       segments = [...segments, folderToCreate];
     }
 
-    final startReply = await _sendPcWorkspaces(session, bridgeId, {
+    final startReply = await _sendPc(session, bridgeId, '/api/workspaces', {
       'action': 'start',
       'folder': {'root': rootId, 'path': segments},
       'agent': agentId,
-      'text': prompt,
+      'text': _oneLine(prompt),
       'requestId': _requestId(),
     });
     if (startReply.status != 200 ||
         startReply.value is! Map ||
         (startReply.value as Map)['pane'] is! String ||
         ((startReply.value as Map)['pane'] as String).isEmpty) {
-      throw _workspaceFailure(startReply, 'Could not start coding task on the paired PC');
+      throw _pcFailure(startReply, 'Could not start coding task on the paired PC');
     }
 
     final pane = (startReply.value as Map)['pane'] as String;
@@ -1471,35 +1477,6 @@ class AppController extends ChangeNotifier {
       _bridge?.refresh();
     }
     return jsonEncode({'started': true, 'pane': pane, 'folder': label, 'agent': agentId});
-  }
-
-  Future<Reply> _sendPcCall(
-    int session,
-    int bridgeId,
-    String method,
-    String path,
-    Map<String, dynamic>? body, {
-    bool allowDuringRecheck = false,
-  }) async {
-    final canSend = allowDuringRecheck
-        ? (_isLiveBridge(session, bridgeId) && _compatible == true)
-        : _canUsePcAssistant(session, bridgeId);
-    if (!canSend) return (status: 0, value: null);
-    Reply reply;
-    try {
-      reply = await _sendFor(session, method, path, body);
-    } catch (error) {
-      _outcome(session, error);
-      return (status: 0, value: null);
-    }
-    if (!_isSession(session)) return (status: 0, value: null);
-    if (reply.status == 401) {
-      unawaited(_lost(session));
-      return (status: 0, value: null);
-    }
-    if (reply.status == 0) return reply;
-    _outcome(session, null);
-    return reply;
   }
 
   // Only physical handles advertised by this paired, authorized PC are
@@ -1519,25 +1496,6 @@ class AppController extends ChangeNotifier {
     return targets;
   }
 
-  Exception _cuFailure(Reply reply, String prefix) {
-    final error = reply.value is Map ? (reply.value as Map)['error'] : null;
-    final code = error is String && error.isNotEmpty ? error : null;
-    if (reply.status == 0) {
-      return ToolUnavailableError('$prefix: lost connection to the paired PC.');
-    }
-    if (reply.status == 403) {
-      if (code == 'instruct-not-allowed') {
-        return const ToolUnavailableError(
-          'Mac ZeroCode 설정 → 모바일 연결에서 이 iPhone의 "모바일 전체 권한"을 먼저 켜 주세요.',
-        );
-      }
-      final detail = code == null ? '' : ' ($code)';
-      return ToolUnavailableError('$prefix: PC Computer-Use permission is required$detail.');
-    }
-    final detail = code != null ? ' ($code)' : ' (status ${reply.status})';
-    return ToolUnavailableError('$prefix$detail.');
-  }
-
   String _resolvePhoneCuTarget(int session, int bridgeId, String target) {
     final board = _lastBoard;
     if (!_canUsePcAssistant(session, bridgeId) || board == null || !_parseCuTargets(board).containsKey(target)) {
@@ -1552,7 +1510,7 @@ class AppController extends ChangeNotifier {
     Map<String, dynamic> body,
     String prefix,
   ) async {
-    final reply = await _sendPcCall(session, bridgeId, 'POST', '/api/cu/device', body);
+    final reply = await _sendPc(session, bridgeId, '/api/cu/device', body);
     if (reply.status == 404) {
       throw const ToolUnavailableError(
         'Paired Mac ZeroCode needs an update/restart to enable direct mobile driver (/api/cu/device).',
@@ -1560,7 +1518,7 @@ class AppController extends ChangeNotifier {
     }
     if (reply.status != 200) {
       if (reply.status == 403) _lastBoard = null;
-      throw _cuFailure(reply, prefix);
+      throw _pcFailure(reply, prefix);
     }
     final val = reply.value;
     if (val is String) return val;
@@ -1782,16 +1740,9 @@ class AppController extends ChangeNotifier {
     if (!_isLiveBridge(session, bridgeId) || _compatible != true) {
       throw const ToolUnavailableError('Paired PC is not connected.');
     }
-    final stopReply = await _sendPcCall(
-      session,
-      bridgeId,
-      'POST',
-      '/api/cu/stop',
-      const <String, dynamic>{},
-      allowDuringRecheck: true,
-    );
+    final stopReply = await _sendPc(session, bridgeId, '/api/cu/stop', const {}, allowDuringRecheck: true);
     if (stopReply.status != 200) {
-      throw _cuFailure(stopReply, 'Could not stop mobile Computer Use on the paired PC');
+      throw _pcFailure(stopReply, 'Could not stop mobile Computer Use on the paired PC');
     }
     return jsonEncode({'stopped': true});
   }

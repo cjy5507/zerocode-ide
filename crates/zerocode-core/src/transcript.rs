@@ -1054,16 +1054,25 @@ const COPIES_FOLLOWED: usize = 32;
 /// 「Branched session (Branch 4)」 over 「폴더 열기가 느린 문제」, on every
 /// pane a restart brought back after an account switch (2026-12-24). A copy's
 /// own title is that mark, so the name is the conversation's it was copied
-/// from.
+/// from. A branch a person asked for wears the mark too: named (`/branch
+/// try-b`), it keeps its own name, `try-b (Branch)`.
 #[must_use]
 pub fn conversation_title(path: &Path) -> Option<String> {
     let mut path = path.to_path_buf();
     for _ in 0..COPIES_FOLLOWED {
-        let title = Tail::read(&path)?.lines().rev().find_map(title_line);
-        match title {
-            Some(title) if !is_copy_title(&title) => return Some(clamp(&title)),
-            _ => path = copied_from(&head_of(&path)?, &path)?,
+        let marked = match Tail::read(&path)?.lines().rev().find_map(title_line) {
+            Some(title) if copy_name(&title).is_none() => return Some(clamp(&title)),
+            marked => marked,
+        };
+        let head = head_of(&path)?;
+        let original = copied_from(&head, &path)?;
+        if let Some(title) = marked
+            && copy_name(&title).is_some_and(|name| !named_by_the_cli(name, &head))
+            && head_of(&original).is_none_or(|before| !login_changed(&head, &before))
+        {
+            return Some(clamp(&title));
         }
+        path = original;
     }
     None
 }
@@ -1087,9 +1096,8 @@ pub fn carried_on_from(path: &Path) -> Vec<String> {
         let Some(before) = head_of(&original) else {
             break;
         };
-        match (session_owner(&head), session_owner(&before)) {
-            (Some(now), Some(then)) if now != then => {}
-            _ => break,
+        if !login_changed(&head, &before) {
+            break;
         }
         ids.extend(
             original
@@ -1117,18 +1125,28 @@ fn title_line(line: &str) -> Option<String> {
     (!said.is_empty()).then(|| said.to_string())
 }
 
-/// Whether `title` ends in the mark Claude Code puts on a copy: ` (Branch)`,
-/// ` (Branch 2)`.
-fn is_copy_title(title: &str) -> bool {
-    title
-        .strip_suffix(')')
-        .and_then(|title| title.rsplit_once(" (Branch"))
-        .is_some_and(|(_, nth)| {
-            nth.is_empty()
-                || nth
-                    .strip_prefix(' ')
-                    .is_some_and(|nth| nth.bytes().all(|byte| byte.is_ascii_digit()))
-        })
+/// How Claude Code titles a copy of a conversation it finds no first words in.
+const NAMELESS_COPY: &str = "Branched session";
+
+/// The name before the mark Claude Code puts on a copy, ` (Branch)` or
+/// ` (Branch 2)`; `None` for a title without the mark.
+fn copy_name(title: &str) -> Option<&str> {
+    let (name, nth) = title.strip_suffix(')')?.rsplit_once(" (Branch")?;
+    let numbered = nth
+        .strip_prefix(' ')
+        .is_some_and(|nth| nth.bytes().all(|byte| byte.is_ascii_digit()));
+    (nth.is_empty() || numbered).then_some(name)
+}
+
+/// Whether nobody chose a copy's `name`: Claude Code calls it after the first
+/// words typed in it. Those of a long conversation stand further in than
+/// `head` reads, and its copy goes by them.
+fn named_by_the_cli(name: &str, head: &str) -> bool {
+    let begins = |said: String| {
+        let words: Vec<_> = said.split_whitespace().collect();
+        words.join(" ").starts_with(name)
+    };
+    name == NAMELESS_COPY || head.lines().filter_map(typed_prompt).any(begins)
 }
 
 /// The first [`MAX_TAIL_BYTES`] of a transcript, where Claude Code writes
@@ -1158,6 +1176,15 @@ fn copied_from(head: &str, path: &Path) -> Option<PathBuf> {
             .then(|| id.to_string())
     })?;
     Some(path.with_file_name(format!("{id}.jsonl")))
+}
+
+/// Whether the copy that begins with `head` was made because the login had
+/// changed since the conversation that begins with `before`.
+fn login_changed(head: &str, before: &str) -> bool {
+    matches!(
+        (session_owner(head), session_owner(before)),
+        (Some(now), Some(then)) if now != then
+    )
 }
 
 /// Whose login a Claude conversation began under (`session-owner`).
@@ -4546,7 +4573,8 @@ mod tests {
     /// A copy Claude Code made because the login changed is called what the
     /// conversation it carries on is called, however many logins ago that was
     /// — and it carries every one of them on. A copy a person asked for keeps
-    /// its login: it borrows the name and stands for nothing but itself.
+    /// its login and stands for nothing but itself: it goes by the name they
+    /// gave it, and borrows the original's when they gave none.
     #[test]
     fn a_copy_is_called_and_counted_as_the_conversation_it_carries_on() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4569,11 +4597,9 @@ mod tests {
             let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
             std::fs::write(file(id), text).expect("write");
         };
-        let mark = |nth: &str| {
-            Some(
-                serde_json::json!({ "type": "custom-title", "customTitle": format!("Branched session (Branch{nth})") }),
-            )
-        };
+        let titled =
+            |title: &str| Some(serde_json::json!({ "type": "custom-title", "customTitle": title }));
+        let mark = |nth: &str| titled(&format!("Branched session (Branch{nth})"));
         write(
             "first",
             "a",
@@ -4588,13 +4614,52 @@ mod tests {
         write("orphan", "b", Some("gone"), mark(" 4"));
         write("itself", "a", Some("itself"), mark(" 5"));
         write("elsewhere", "b", Some("../first"), mark(" 6"));
+        write(
+            "carried",
+            "b",
+            Some("first"),
+            titled("Look at this (Branch 7)"),
+        );
+        write(
+            "first-words",
+            "a",
+            Some("first"),
+            titled("look at \"forkedFrom\" (Branch)"),
+        );
+        write("branch", "a", Some("first"), titled("try-b (Branch)"));
+        write(
+            "branch-carried",
+            "b",
+            Some("branch"),
+            titled("Look at this (Branch 8)"),
+        );
+        write(
+            "alone",
+            "b",
+            Some("gone"),
+            titled("Look at this (Branch 9)"),
+        );
 
-        for id in ["first", "second", "third", "asked-for"] {
+        for id in [
+            "first",
+            "second",
+            "third",
+            "asked-for",
+            "carried",
+            "first-words",
+        ] {
             assert_eq!(
                 conversation_title(&file(id)).as_deref(),
                 Some("Slow folder picker"),
                 "{id}"
             );
+        }
+        for (id, own) in [
+            ("branch", "try-b (Branch)"),
+            ("branch-carried", "try-b (Branch)"),
+            ("alone", "Look at this (Branch 9)"),
+        ] {
+            assert_eq!(conversation_title(&file(id)).as_deref(), Some(own), "{id}");
         }
         for id in [
             "unnamed",
@@ -4617,7 +4682,7 @@ mod tests {
         ] {
             assert!(carried_on_from(&file(id)).is_empty(), "{id}");
         }
-        assert!(!is_copy_title("Merge (Branch protection)"));
+        assert_eq!(copy_name("Merge (Branch protection)"), None);
     }
 
     /// The prompt whole, for a caller that tells one long prompt from

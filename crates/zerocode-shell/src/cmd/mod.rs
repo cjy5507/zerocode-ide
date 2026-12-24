@@ -150,8 +150,9 @@ pub(crate) use appearance::{
 pub(crate) use onboarding::{
     cancel_folder_panel, choose_paths, choose_project, clone_repository, clone_target_name,
     close_onboarding, create_project, default_project_parent, make_folder, mark_first_run_seen,
-    mark_onboarding, plan_project_folder, recall_folder_panel, reopen_onboarding,
-    save_onboarding_step, set_guide_dismissed, setup_guide, start_git, tip_verdict, tour_decision,
+    mark_onboarding, plan_project_folder, ready_folder_panel, recall_folder_panel,
+    reopen_onboarding, save_onboarding_step, set_guide_dismissed, setup_guide, start_git,
+    tip_verdict, tour_decision,
 };
 
 pub(crate) use agent_launch::{
@@ -277,6 +278,8 @@ pub(crate) use system::release_status;
 pub(crate) use update::{
     patch_update_prefs, update_check, update_download, update_history, update_install,
 };
+
+pub(crate) use worktree::checkouts_gone;
 
 pub(crate) use worktree::{
     commit_landings, create_worktree, github_assignable_users, github_comment_work_item,

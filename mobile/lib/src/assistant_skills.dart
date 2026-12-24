@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 
 import 'store.dart';
+import 'words.dart';
 
 final _controlOneLine = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
 final _controlMultiLine = RegExp(r'[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
@@ -125,7 +125,8 @@ class AssistantSkill {
       slug: slug,
       name: name,
       trigger: trigger,
-      steps: steps,
+      // Notifications had other tool names once.
+      steps: steps.replaceAll(RegExp(r'\broutine_(?=(schedule|list|delete)\b)'), 'alert_'),
       updatedAtMs: updatedAtMs,
     );
   }
@@ -193,9 +194,9 @@ class AssistantSkillStore {
         if (one.slug != validated.slug) one,
       validated,
     ];
+    if (next.length > maxSkills) throw const ListFullError(maxSkills);
     next.sort((a, b) => a.updatedAtMs.compareTo(b.updatedAtMs));
-    final bounded = next.sublist(max(0, next.length - maxSkills));
-    await _write(bounded);
+    await _write(next);
     return validated;
   });
 
@@ -212,21 +213,13 @@ class AssistantSkillStore {
     return true;
   });
 
-  Future<String> frozenIndex({int maxChars = 1200}) async => indexFor(await load(), maxChars: maxChars);
-
-  static String indexFor(List<AssistantSkill> skills, {int maxChars = 1200}) {
-    if (skills.isEmpty || maxChars <= 0) return '';
+  static String indexFor(List<AssistantSkill> skills) {
+    const maxChars = 1200;
     final buffer = StringBuffer();
     for (final skill in skills.reversed) {
       final line = '- /${skill.slug}: ${skill.trigger}';
       final needed = (buffer.isEmpty ? 0 : 1) + line.length;
-      if (buffer.length + needed > maxChars) {
-        if (buffer.isEmpty) {
-          final take = maxChars <= 1 ? maxChars : maxChars - 1;
-          return maxChars <= 1 ? line.substring(0, take) : '${line.substring(0, take)}…';
-        }
-        break;
-      }
+      if (buffer.length + needed > maxChars) break;
       if (buffer.isNotEmpty) buffer.write('\n');
       buffer.write(line);
     }
@@ -234,74 +227,42 @@ class AssistantSkillStore {
   }
 }
 
-/// One curated starter skill in the built-in mobile catalog.
+/// One skill of the built-in catalog. Its name and the words that say when
+/// to use it are the app's own, under `skill.<slug>` in [Words].
 class StarterSkill {
-  const StarterSkill({
-    required this.slug,
-    required this.name,
-    required this.trigger,
-    required this.steps,
-    required this.category,
-  });
+  const StarterSkill({required this.slug, required this.steps});
 
   final String slug;
-  final String name;
-  final String trigger;
   final String steps;
-  final String category;
 
-  AssistantSkill toAssistantSkill({required int updatedAtMs}) {
-    final validated = AssistantSkill.validated(
-      slug: slug,
-      name: name,
-      trigger: trigger,
-      steps: steps,
-      updatedAtMs: updatedAtMs,
-    );
-    if (validated == null) {
-      throw FormatException('invalid starter skill: $slug');
-    }
-    return validated;
-  }
+  String name(Words words) => words('skill.$slug');
 
-  Map<String, Object?> toJson() => {
+  Map<String, Object?> toJson(Words words) => {
     'slug': slug,
-    'name': name,
-    'trigger': trigger,
-    'steps': steps,
-    'category': category,
+    'name': name(words),
+    'trigger': words('skill.$slug.when'),
   };
+
+  AssistantSkill toAssistantSkill(Words words, {required int updatedAtMs}) => AssistantSkill(
+    slug: slug,
+    name: name(words),
+    trigger: words('skill.$slug.when'),
+    steps: steps,
+    updatedAtMs: updatedAtMs,
+  );
 }
 
-/// Six high-utility everyday mobile skills ready for 1-tap or voice install.
-const List<StarterSkill> mobileStarterSkills = [
-  StarterSkill(
-    slug: 'nearby',
-    name: '근처 카페·맛집 빠른 찾기',
-    trigger: '근처 카페, 식당, 맛집, 지금 문 연 곳을 빠르게 찾아달라고 할 때',
-    category: 'local',
-    steps:
-        '1. Call location_approx to read current coordinates.\n'
-        '2. Run web_search (or connected Exa MCP search) for nearby open places matching the request.\n'
-        '3. Summarize the top 3 places in 1-2 seconds with approximate distance, hours, and one-line highlight.\n'
-        '4. Offer maps_navigate, app_open, or url_open for quick map navigation without slow screen automation unless explicitly requested.',
-  ),
+const mobileStarterSkills = [
   StarterSkill(
     slug: 'morning',
-    name: '아침 브리핑',
-    trigger: '오늘 일정, 할 일, 안 읽은 메일, 주요 뉴스를 한 번에 브리핑해달라고 할 때',
-    category: 'daily',
     steps:
         '1. Check today\'s schedule with calendar_list_today and open tasks with reminder_list when available.\n'
-        '2. If mailbox tools are connected, check recent unread headers via email_list or mail_recent.\n'
+        '2. If mailbox tools are connected, check recent unread headers via email_list.\n'
         '3. Fetch top headlines for today via web_search.\n'
         '4. Deliver a crisp, natural spoken-friendly morning briefing in 4-5 short points.',
   ),
   StarterSkill(
     slug: 'market',
-    name: '주식·시장 빠른 체크',
-    trigger: '주식 시황, 지수, 환율, 특정 종목 뉴스와 차트를 빠르게 확인할 때',
-    category: 'finance',
     steps:
         '1. Run web_search for the requested market index, FX rate, crypto, or ticker news and latest moves.\n'
         '2. Highlight the key price move and top 2-3 catalysts concisely.\n'
@@ -309,9 +270,6 @@ const List<StarterSkill> mobileStarterSkills = [
   ),
   StarterSkill(
     slug: 'brief',
-    name: '뉴스·웹 3줄 요약',
-    trigger: '최신 뉴스 주제나 웹 문서를 음성으로 듣기 좋게 핵심 3줄로 요약해달라고 할 때',
-    category: 'research',
     steps:
         '1. Run web_search for the topic (or inspect the given HTTPS URL directly).\n'
         '2. Call web_fetch on the single most authoritative public HTTPS source.\n'
@@ -319,45 +277,25 @@ const List<StarterSkill> mobileStarterSkills = [
   ),
   StarterSkill(
     slug: 'plan',
-    name: '말로 일정·루틴 정리',
-    trigger: '말로 두서없이 말한 일정, 할 일, 반복 루틴을 깔끔하게 등록해달라고 할 때',
-    category: 'productivity',
     steps:
-        '1. Parse spoken natural plans into one-off events, reminders, and recurring habits.\n'
-        '2. Use calendar_create_draft for calendar events, reminder_create for to-dos, and routine_schedule for recurring daily/weekly routines.\n'
+        '1. Parse spoken natural plans into one-off events, to-dos, and daily or weekly notifications.\n'
+        '2. Use calendar_create_draft for calendar events, reminder_create for to-dos, and alert_schedule with repeat for daily or weekly ones.\n'
         '3. Confirm what was scheduled in one clear summary line.',
-  ),
-  StarterSkill(
-    slug: 'miniapp',
-    name: '미니앱 바로 만들기',
-    trigger: '계산기, 타이머, 트래커, 미니게임 등 작은 인터랙티브 앱이나 도구를 폰에서 바로 만들어달라고 할 때',
-    category: 'coding',
-    steps:
-        '1. Design a clean, touch-friendly, mobile-responsive single-file HTML/CSS/JS document.\n'
-        '2. Use 100% inline CSS and inline JS only — zero external CDN scripts, stylesheets, or external fonts so it runs offline inside the strict CSP sandbox.\n'
-        '3. Save the complete HTML document with miniapp_save and tell the person they can run and edit it anytime in 도구 · 연결 → 미니앱.',
   ),
 ];
 
-/// Matches [query] against [mobileStarterSkills] by exact `slug` or
-/// case-insensitive `name`/`slug` substring.
-StarterSkill? findStarterSkill(String query) {
+/// The starter skill [query] names by its slug, or by a part of its slug or
+/// of its name in the person's language.
+StarterSkill? findStarterSkill(String query, Words words) {
   var q = query.trim().toLowerCase();
   if (q.startsWith('/')) q = q.substring(1).trim();
-  if (q.isEmpty || q.startsWith('https://') || q.startsWith('http://')) {
-    return null;
-  }
+  if (q.startsWith('https://') || q.startsWith('http://')) return null;
   for (final skill in mobileStarterSkills) {
     if (skill.slug == q) return skill;
   }
-  for (final skill in mobileStarterSkills) {
-    if (skill.name.toLowerCase() == q) return skill;
-  }
   if (q.runes.length < 2) return null;
   for (final skill in mobileStarterSkills) {
-    if (skill.slug.contains(q) || skill.name.toLowerCase().contains(q)) {
-      return skill;
-    }
+    if (skill.slug.contains(q) || skill.name(words).toLowerCase().contains(q)) return skill;
   }
   return null;
 }
@@ -465,196 +403,4 @@ AssistantSkill? parseRemoteSkillDocument(
     steps: stepsSource,
     updatedAtMs: updatedAtMs,
   );
-}
-
-/// One scheduled assistant routine stored on the device.
-class AssistantRoutine {
-  const AssistantRoutine({
-    required this.id,
-    required this.title,
-    required this.prompt,
-    required this.schedule,
-    required this.hour,
-    required this.minute,
-    this.weekday,
-    this.enabled = true,
-    required this.createdAtMs,
-  });
-
-  static const validSchedules = {'once', 'daily', 'weekly'};
-
-  final String id;
-  final String title;
-  final String prompt;
-  final String schedule;
-  final int hour;
-  final int minute;
-  final int? weekday;
-  final bool enabled;
-  final int createdAtMs;
-
-  static AssistantRoutine? validated({
-    required String id,
-    required String title,
-    required String prompt,
-    required String schedule,
-    required int hour,
-    required int minute,
-    int? weekday,
-    bool enabled = true,
-    required int createdAtMs,
-  }) {
-    final cleanId = _cleanOneLine(id, 64);
-    final cleanTitle = _cleanOneLine(title, 80);
-    final cleanPrompt = _cleanOneLine(prompt, 400);
-    final cleanSchedule = schedule.trim().toLowerCase();
-    if (cleanId.isEmpty || cleanTitle.isEmpty || cleanPrompt.isEmpty) return null;
-    if (!validSchedules.contains(cleanSchedule)) return null;
-    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
-    if (cleanSchedule == 'weekly') {
-      if (weekday == null || weekday < 1 || weekday > 7) return null;
-    } else if (weekday != null && (weekday < 1 || weekday > 7)) {
-      return null;
-    }
-    return AssistantRoutine(
-      id: cleanId,
-      title: cleanTitle,
-      prompt: cleanPrompt,
-      schedule: cleanSchedule,
-      hour: hour,
-      minute: minute,
-      weekday: cleanSchedule == 'weekly' ? weekday : null,
-      enabled: enabled,
-      createdAtMs: createdAtMs,
-    );
-  }
-
-  Map<String, Object?> toJson() => {
-    'id': id,
-    'title': title,
-    'prompt': prompt,
-    'schedule': schedule,
-    'hour': hour,
-    'minute': minute,
-    'weekday': ?weekday,
-    'enabled': enabled,
-    'createdAtMs': createdAtMs,
-  };
-
-  static AssistantRoutine? fromJson(Object? json) {
-    if (json is! Map) return null;
-    final id = json['id'];
-    final title = json['title'];
-    final prompt = json['prompt'];
-    final schedule = json['schedule'];
-    final hour = json['hour'];
-    final minute = json['minute'];
-    final weekday = json['weekday'];
-    final enabled = json['enabled'];
-    final createdAtMs = json['createdAtMs'];
-    if (id is! String ||
-        title is! String ||
-        prompt is! String ||
-        schedule is! String ||
-        hour is! int ||
-        minute is! int ||
-        (weekday != null && weekday is! int) ||
-        (enabled != null && enabled is! bool) ||
-        createdAtMs is! int) {
-      return null;
-    }
-    return validated(
-      id: id,
-      title: title,
-      prompt: prompt,
-      schedule: schedule,
-      hour: hour,
-      minute: minute,
-      weekday: weekday as int?,
-      enabled: enabled as bool? ?? true,
-      createdAtMs: createdAtMs,
-    );
-  }
-}
-
-/// Device-local store of scheduled routines, persisted in [Vault].
-class AssistantRoutineStore {
-  AssistantRoutineStore(this._vault, {DateTime Function()? clock, Random? random})
-    : _clock = clock ?? DateTime.now,
-      _random = random ?? Random.secure();
-
-  static const key = 'zeroide.assistant.routines.v1';
-  static const maxRoutines = 24;
-
-  final Vault _vault;
-  final DateTime Function() _clock;
-  final Random _random;
-  final _serial = _Serial();
-
-  String nextId() => 'r${_random.nextInt(1 << 32).toRadixString(36)}';
-
-  Future<List<AssistantRoutine>> load() async {
-    final record = _decodeJson(await _vault.read(key));
-    if (record is! Map || record['v'] != 1 || record['routines'] is! List) {
-      return const <AssistantRoutine>[];
-    }
-    return [
-      for (final one in record['routines'] as List) ?AssistantRoutine.fromJson(one),
-    ];
-  }
-
-  Future<void> _write(List<AssistantRoutine> routines) async {
-    if (routines.isEmpty) {
-      await _vault.delete(key);
-      return;
-    }
-    await _vault.write(
-      key,
-      jsonEncode({
-        'v': 1,
-        'routines': [for (final routine in routines) routine.toJson()],
-      }),
-    );
-  }
-
-  Future<AssistantRoutine> save(AssistantRoutine routine) => _serial.run(() async {
-    final id = routine.id.trim().isEmpty ? nextId() : routine.id;
-    final validated = AssistantRoutine.validated(
-      id: id,
-      title: routine.title,
-      prompt: routine.prompt,
-      schedule: routine.schedule,
-      hour: routine.hour,
-      minute: routine.minute,
-      weekday: routine.weekday,
-      enabled: routine.enabled,
-      createdAtMs: routine.createdAtMs > 0 ? routine.createdAtMs : _clock().millisecondsSinceEpoch,
-    );
-    if (validated == null) {
-      throw const FormatException('invalid routine');
-    }
-    final existing = await load();
-    final next = [
-      for (final one in existing)
-        if (one.id != validated.id) one,
-      validated,
-    ];
-    next.sort((a, b) => a.createdAtMs.compareTo(b.createdAtMs));
-    final bounded = next.sublist(max(0, next.length - maxRoutines));
-    await _write(bounded);
-    return validated;
-  });
-
-  Future<bool> delete(String id) => _serial.run(() async {
-    final cleanId = id.trim();
-    if (cleanId.isEmpty) return false;
-    final existing = await load();
-    final kept = [
-      for (final one in existing)
-        if (one.id != cleanId) one,
-    ];
-    if (kept.length == existing.length) return false;
-    await _write(kept);
-    return true;
-  });
 }

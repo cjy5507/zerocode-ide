@@ -7,7 +7,7 @@ import EventKit
 import Flutter
 import ImageIO
 import JavaScriptCore
-import Photos
+import MapKit
 import Speech
 import UIKit
 import UniformTypeIdentifiers
@@ -142,9 +142,9 @@ final class SignInAnchor: NSObject, ASWebAuthenticationPresentationContextProvid
   }
 }
 
-/// Local notifications, Reminders, the share sheet, the battery, and local
-/// storage overview, for the phone's own assistant. Each call answers once; a
-/// refusal is a plain value, never a thrown error.
+/// Local notifications, Reminders, the share sheet, Apple Maps, the battery,
+/// and local storage overview, for the phone's own assistant. Each call answers
+/// once; a refusal is a plain value, never a thrown error.
 final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
   /// The app's side, once its engine runs.
   var channel: FlutterMethodChannel?
@@ -157,7 +157,7 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
   private static let maxCacheSeconds: TimeInterval = 0.5
   private static let permissionOrder = [
     "calendar", "reminders", "notifications", "contacts", "location",
-    "photos", "camera", "microphone", "speech",
+    "camera", "microphone", "speech",
   ]
   private static let permissionIdSet = Set(permissionOrder)
   private let reminders = EKEventStore()
@@ -180,7 +180,8 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
     case "requestPermissions": requestPermissions(args, result: result)
     case "searchContacts": searchContacts(args, result: result)
     case "scheduleAlert": scheduleAlert(args, result: result)
-    case "cancelAlerts": cancelAlerts(result: result)
+    case "waitingAlerts": waitingAlerts(result: result)
+    case "deleteAlert": deleteAlert(args, result: result)
     case "takeAlertTap":
       result(alertTap)
       alertTap = nil
@@ -193,6 +194,10 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
       let level = UIDevice.current.batteryLevel
       result(level < 0 ? -1 : Int((level * 100).rounded()))
     case "storageOverview": storageOverview(result: result)
+    case "decodeText": result(Self.decodeText(args))
+    case "placeSearch", "placeMap", "placeOpen":
+      guard #available(iOS 18.0, *) else { return result(nil) }
+      Task { @MainActor in result(await Places.shared.handle(method, args)) }
     case "pasteImage": pasteImage(result: result)
     case "takeAppInput":
       if #available(iOS 16.0, *) {
@@ -238,6 +243,8 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
         DispatchQueue.main.async(execute: startTask)
       }
     case "endBackgroundTask":
+      // What it says is being done is over.
+      UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [Self.statusBannerId])
       let finishTask = {
         if self.cuBackgroundTask != .invalid {
           let active = self.cuBackgroundTask
@@ -255,45 +262,27 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
     }
   }
 
-  /// One notification at a future time (or repeating daily/weekly routine),
-  /// while fewer than `max` of this app's wait.
+  /// One notification at `at`, or each day or week at that time, while fewer
+  /// than `max` of this app's wait.
   private func scheduleAlert(_ args: [String: Any], result: @escaping FlutterResult) {
-    guard let title = args["title"] as? String, let max = args["max"] as? Int
+    guard let title = args["title"] as? String, let body = args["body"] as? String,
+      let at = args["at"] as? Int, let max = args["max"] as? Int
     else { return result("refused") }
-    let repeatMode = args["repeat"] as? String
-    let hour = args["hour"] as? Int
-    let minute = args["minute"] as? Int
-    let weekday = args["weekday"] as? Int
-    let body = args["body"] as? String
-    let customId = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
     // The conversation it was asked for in, for the press on it.
     let origin = args.filter { $0.key == "thread" || $0.key == "asked" }
-
-    let trigger: UNNotificationTrigger
-    if repeatMode == "daily",
-      let hour, let minute,
-      (0...23).contains(hour), (0...59).contains(minute)
-    {
-      trigger = UNCalendarNotificationTrigger(
-        dateMatching: DateComponents(hour: hour, minute: minute), repeats: true)
-    } else if repeatMode == "weekly",
-      let hour, let minute, let weekday,
-      (0...23).contains(hour), (0...59).contains(minute), (1...7).contains(weekday)
-    {
-      trigger = UNCalendarNotificationTrigger(
-        dateMatching: DateComponents(hour: hour, minute: minute, weekday: weekday), repeats: true)
-    } else {
-      let wait: Double
-      if let at = args["at"] as? Int {
-        wait = Double(at) / 1000 - Date().timeIntervalSince1970
-      } else if let inSeconds = args["inSeconds"] as? Int {
-        wait = Double(inSeconds)
-      } else {
-        return result("refused")
-      }
-      guard wait > 0 else { return result("refused") }
-      trigger = UNTimeIntervalNotificationTrigger(timeInterval: wait, repeats: false)
+    let when = Date(timeIntervalSince1970: Double(at) / 1000)
+    let parts: Set<Calendar.Component>
+    switch args["repeat"] as? String {
+    case "daily": parts = [.hour, .minute]
+    case "weekly": parts = [.weekday, .hour, .minute]
+    default:
+      guard when > Date() else { return result("refused") }
+      // That moment, wherever the phone is by then.
+      parts = [.calendar, .timeZone, .year, .month, .day, .hour, .minute, .second]
     }
+    let trigger = UNCalendarNotificationTrigger(
+      dateMatching: Calendar.current.dateComponents(parts, from: when),
+      repeats: !parts.contains(.year))
 
     let center = UNUserNotificationCenter.current()
     center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
@@ -304,17 +293,15 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
         }
         let content = UNMutableNotificationContent()
         content.title = title
-        if let body, !body.isEmpty {
-          content.body = body
-        }
+        content.body = body
         content.sound = .default
         content.userInfo = origin
-        let identifier =
-          (customId != nil && !customId!.isEmpty)
-          ? Self.prefix + customId!
-          : Self.prefix + UUID().uuidString
+        // Its moment can pass while the person is asked for permission: then
+        // it comes at once.
+        let missed = trigger.nextTriggerDate() == nil
         let request = UNNotificationRequest(
-          identifier: identifier, content: content, trigger: trigger)
+          identifier: Self.prefix + UUID().uuidString, content: content,
+          trigger: missed ? UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false) : trigger)
         center.add(request) { error in
           DispatchQueue.main.async { result(error == nil ? "scheduled" : "refused") }
         }
@@ -350,12 +337,36 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
     done()
   }
 
-  private func cancelAlerts(result: @escaping FlutterResult) {
+  /// The alerts of this app that still wait, the soonest first. A single one
+  /// set by an earlier version counts from when it was set, which iOS does not
+  /// say, so it has no time here.
+  private func waitingAlerts(result: @escaping FlutterResult) {
+    UNUserNotificationCenter.current().getPendingNotificationRequests { pending in
+      let list: [[String: Any]] = pending.filter { $0.identifier.hasPrefix(Self.prefix) }.map { one in
+        var row: [String: Any] = [
+          "id": String(one.identifier.dropFirst(Self.prefix.count)),
+          "title": one.content.title, "body": one.content.body,
+        ]
+        if let trigger = one.trigger as? UNCalendarNotificationTrigger {
+          if let next = trigger.nextTriggerDate() { row["at"] = Int(next.timeIntervalSince1970 * 1000) }
+          if trigger.repeats { row["repeat"] = trigger.dateComponents.weekday == nil ? "daily" : "weekly" }
+        }
+        return row
+      }
+      let sorted = list.sorted { ($0["at"] as? Int ?? .max) < ($1["at"] as? Int ?? .max) }
+      DispatchQueue.main.async { result(sorted) }
+    }
+  }
+
+  /// Takes back one alert of this app; false when it no longer waits.
+  private func deleteAlert(_ args: [String: Any], result: @escaping FlutterResult) {
+    guard let id = args["id"] as? String else { return result(false) }
+    let name = Self.prefix + id
     let center = UNUserNotificationCenter.current()
     center.getPendingNotificationRequests { pending in
-      let ours = pending.map(\.identifier).filter { $0.hasPrefix(Self.prefix) }
-      center.removePendingNotificationRequests(withIdentifiers: ours)
-      DispatchQueue.main.async { result(nil) }
+      let waits = pending.contains { $0.identifier == name }
+      if waits { center.removePendingNotificationRequests(withIdentifiers: [name]) }
+      DispatchQueue.main.async { result(waits) }
     }
   }
 
@@ -438,14 +449,19 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
     }
   }
 
-  /// The system share sheet over the app's key window, or its first window
-  /// when none is key, with one text.
-  private func share(_ args: [String: Any], result: @escaping FlutterResult) {
+  /// What stands on top in the app's key window, or in its first window when
+  /// none is key: where a system sheet rises.
+  static var top: UIViewController? {
     let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
     let windows = scenes.flatMap { $0.windows }
-    let window = windows.first { $0.isKeyWindow } ?? windows.first
-    guard let text = args["text"] as? String, var top = window?.rootViewController else { return result(false) }
-    while let shown = top.presentedViewController { top = shown }
+    var top = (windows.first { $0.isKeyWindow } ?? windows.first)?.rootViewController
+    while let shown = top?.presentedViewController { top = shown }
+    return top
+  }
+
+  /// The system share sheet, with one text.
+  private func share(_ args: [String: Any], result: @escaping FlutterResult) {
+    guard let text = args["text"] as? String, let top = Self.top else { return result(false) }
     let sheet = UIActivityViewController(activityItems: [text], applicationActivities: nil)
     // An iPad shows the sheet as a popover, which needs a place to point at.
     sheet.popoverPresentationController?.sourceView = top.view
@@ -466,6 +482,25 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
       let photo = try? AppInputStaging.preparePhotoBase64(fromData: data)
       DispatchQueue.main.async { result(photo) }
     }
+  }
+
+  /// A few letters outside the set do not cost the rest of the page.
+  private static func decodeText(_ args: [String: Any]) -> String? {
+    guard let bytes = (args["bytes"] as? FlutterStandardTypedData)?.data,
+      let name = args["charset"] as? String
+    else { return nil }
+    let set = CFStringConvertIANACharSetNameToEncoding(name as CFString)
+    guard set != kCFStringEncodingInvalidId else { return nil }
+    var text: NSString?
+    _ = NSString.stringEncoding(
+      for: bytes,
+      encodingOptions: [
+        .suggestedEncodingsKey: [CFStringConvertEncodingToNSStringEncoding(set)],
+        .useOnlySuggestedEncodingsKey: true,
+        .allowLossyKey: true,
+      ],
+      convertedString: &text, usedLossyConversion: nil)
+    return text as String?
   }
 
   /// App-volume capacity and this app's Caches size, read-only off the main
@@ -611,7 +646,6 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
           ["id": "notifications", "status": notifStatus],
           ["id": "contacts", "status": self.contactsStatus()],
           ["id": "location", "status": self.locationStatus()],
-          ["id": "photos", "status": self.photosStatus()],
           ["id": "camera", "status": self.cameraStatus()],
           ["id": "microphone", "status": self.microphoneStatus()],
           ["id": "speech", "status": self.speechStatus()],
@@ -667,17 +701,6 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
   private func locationStatus() -> String {
     switch CLLocationManager().authorizationStatus {
     case .authorizedWhenInUse, .authorizedAlways: return "granted"
-    case .notDetermined: return "notDetermined"
-    case .denied: return "denied"
-    case .restricted: return "restricted"
-    @unknown default: return "denied"
-    }
-  }
-
-  private func photosStatus() -> String {
-    switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
-    case .authorized: return "granted"
-    case .limited: return "limited"
     case .notDetermined: return "notDetermined"
     case .denied: return "denied"
     case .restricted: return "restricted"
@@ -817,8 +840,6 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
         self?.locationRequester = nil
         done()
       }
-    case "photos":
-      PHPhotoLibrary.requestAuthorization(for: .readWrite) { _ in done() }
     case "camera":
       AVCaptureDevice.requestAccess(for: .video) { _ in done() }
     case "microphone":
@@ -1635,6 +1656,186 @@ enum AppInputStaging {
       return nil
     }
     return output as Data
+  }
+}
+
+/// Apple Maps for the phone's own assistant: the places around a spot, the
+/// picture under an answer that names some, and Apple's own card for one. Its
+/// license lets an app keep a place's identifier but not what the map says of
+/// it, so the items here last only while the app runs.
+@available(iOS 18.0, *)
+@MainActor
+final class Places: NSObject, MKMapItemDetailViewControllerDelegate {
+  static let shared = Places()
+  private var items: [String: MKMapItem] = [:]
+
+  func handle(_ method: String, _ args: [String: Any]) async -> Any? {
+    let ids = args["ids"] as? [String] ?? []
+    switch method {
+    case "placeSearch":
+      return await search(
+        args["query"] as? String ?? "", near: args["near"] as? String ?? "",
+        anywhere: args["anywhere"] as? Bool ?? false)
+    case "placeMap":
+      guard let width = args["width"] as? Int, let height = args["height"] as? Int else { return nil }
+      return await map(ids, size: CGSize(width: width, height: height), dark: args["dark"] as? Bool ?? false)
+    default:
+      return await open(ids, how: args["how"] as? String ?? "")
+    }
+  }
+
+  private func search(_ words: String, near: String, anywhere: Bool) async -> [String: Any]? {
+    do {
+      guard let (center, place) = try await spot(near, anywhere: anywhere) else { return ["places": [Any]()] }
+      var found: [MKMapItem] = []
+      // A walk around it first, then a short ride.
+      for metres in [2_000.0, 10_000] where found.isEmpty {
+        let ask = MKLocalSearch.Request(
+          naturalLanguageQuery: words,
+          region: MKCoordinateRegion(center: center, latitudinalMeters: metres, longitudinalMeters: metres))
+        ask.resultTypes = .pointOfInterest
+        ask.regionPriority = .required
+        found = try await answer(ask)
+      }
+      if items.count > 200 { items = [:] }
+      let rows = found.prefix(10).compactMap { item -> [String: Any]? in
+        guard let id = item.identifier?.rawValue, let name = item.name else { return nil }
+        items[id] = item
+        var row: [String: Any] = [
+          "id": id, "name": name,
+          "distance_m": Int(MKMapPoint(center).distance(to: MKMapPoint(item.spot))),
+        ]
+        row["kind"] = item.pointOfInterestCategory?.rawValue.replacingOccurrences(of: "MKPOICategory", with: "")
+        row["address"] = item.street
+        row["phone"] = item.phoneNumber
+        row["url"] = item.url?.absoluteString
+        return row
+      }
+      return ["near": place, "places": rows]
+    } catch {
+      return nil
+    }
+  }
+
+  /// Where [near] is: "latitude, longitude", or the first the map has by that
+  /// name, which may be in another town: so its own name and address come
+  /// along. Nil when it has none. On a Mac a search with no region leaned on
+  /// about where it is, so [anywhere] names the whole world.
+  private func spot(_ near: String, anywhere: Bool) async throws -> (CLLocationCoordinate2D, String)? {
+    let parts = near.split(separator: ",").map { Double($0.trimmingCharacters(in: .whitespaces)) }
+    if parts.count == 2, let latitude = parts[0], let longitude = parts[1] {
+      let spot = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+      return CLLocationCoordinate2DIsValid(spot) ? (spot, near) : nil
+    }
+    let ask = MKLocalSearch.Request(naturalLanguageQuery: near)
+    if anywhere { ask.region = MKCoordinateRegion(.world) }
+    guard let item = try await answer(ask).first else { return nil }
+    return (item.spot, [item.name, item.street].compactMap { $0 }.joined(separator: ", "))
+  }
+
+  /// The map says that it found nothing with an error.
+  private func answer(_ ask: MKLocalSearch.Request) async throws -> [MKMapItem] {
+    do {
+      return try await MKLocalSearch(request: ask).start().mapItems
+    } catch let error as MKError where error.code == .placemarkNotFound {
+      return []
+    }
+  }
+
+  /// The items [ids] name with their number there, asked for anew once the app
+  /// has restarted. A place that is gone from the map is left out.
+  private func recall(_ ids: [String]) async -> [(place: Int, item: MKMapItem)] {
+    var found: [(place: Int, item: MKMapItem)] = []
+    for (place, id) in ids.enumerated() {
+      if items[id] == nil, let known = MKMapItem.Identifier(rawValue: id) {
+        items[id] = try? await MKMapItemRequest(mapItemIdentifier: known).mapItem
+      }
+      if let item = items[id] { found.append((place, item)) }
+    }
+    return found
+  }
+
+  private func map(_ ids: [String], size: CGSize, dark: Bool) async -> [String: Any]? {
+    let found = await recall(ids)
+    let latitudes = found.map(\.item.spot.latitude), longitudes = found.map(\.item.spot.longitude)
+    guard let south = latitudes.min(), let north = latitudes.max(),
+      let west = longitudes.min(), let east = longitudes.max()
+    else { return nil }
+    let options = MKMapSnapshotter.Options()
+    options.size = size
+    // 44 points above and below stay free: a pin reaches 14 past its place, and
+    // nothing may cover Apple's mark, which stands in the lowest 27. A span
+    // wider than the world is an exception, which ends the app.
+    let tall = size.height / max(size.height - 88, size.height / 4)
+    options.region = MKCoordinateRegion(
+      center: CLLocationCoordinate2D(latitude: (south + north) / 2, longitude: (west + east) / 2),
+      span: MKCoordinateSpan(
+        latitudeDelta: min(180, max(0.004, (north - south) * tall)),
+        longitudeDelta: min(360, max(0.004, (east - west) * 1.4))))
+    // Stations are what people find their way by; other shops only crowd it.
+    let look = MKStandardMapConfiguration(emphasisStyle: .muted)
+    look.pointOfInterestFilter = MKPointOfInterestFilter(including: [.publicTransport])
+    options.preferredConfiguration = look
+    options.traitCollection = UITraitCollection {
+      $0.userInterfaceStyle = dark ? .dark : .light
+      $0.displayScale = 3
+    }
+    guard let picture = try? await MKMapSnapshotter(options: options).start(),
+      let image = picture.image.jpegData(compressionQuality: 0.8)
+    else { return nil }
+    let rows = found.map { place, item -> [String: Any] in
+      let at = picture.point(for: item.spot)
+      var row: [String: Any] = ["place": place, "call": item.phoneNumber != nil]
+      // A pole is nowhere on a flat map: without these two its row is left out.
+      row["x"] = Int(exactly: at.x.rounded())
+      row["y"] = Int(exactly: at.y.rounded())
+      row["name"] = item.name
+      row["address"] = item.street
+      return row
+    }
+    return ["image": image.base64EncodedString(), "places": rows]
+  }
+
+  private func open(_ ids: [String], how: String) async -> Bool {
+    let found = await recall(ids).map(\.item)
+    guard let item = found.first else { return false }
+    switch how {
+    case "maps":
+      return MKMapItem.openMaps(with: found)
+    case "call":
+      // Digits alone, never a service code. The phone asks before it calls,
+      // and what the person says to that is no failure.
+      let number = (item.phoneNumber ?? "").filter { "+0123456789".contains($0) }
+      guard !number.isEmpty, let url = URL(string: "tel:" + number) else { return false }
+      _ = await UIApplication.shared.open(url)
+      return true
+    default:
+      guard let top = AssistantNative.top else { return false }
+      // A second press while it rises is the same press.
+      if top is MKMapItemDetailViewController { return true }
+      let card = MKMapItemDetailViewController(mapItem: item, displaysMap: true)
+      card.delegate = self
+      card.sheetPresentationController?.detents = [.medium(), .large()]
+      top.present(card, animated: true)
+      return true
+    }
+  }
+
+  func mapItemDetailViewControllerDidFinish(_ card: MKMapItemDetailViewController) {
+    card.dismiss(animated: true)
+  }
+}
+
+@available(iOS 18.0, *)
+extension MKMapItem {
+  fileprivate var spot: CLLocationCoordinate2D {
+    if #available(iOS 26.0, *) { return location.coordinate }
+    return placemark.coordinate
+  }
+
+  fileprivate var street: String? {
+    if #available(iOS 26.0, *) { return address?.shortAddress ?? address?.fullAddress }
+    return placemark.title
   }
 }
 

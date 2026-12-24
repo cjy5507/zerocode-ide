@@ -6,6 +6,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart';
 import 'package:zeroide_mobile/src/bridge.dart' show Reply;
+import 'package:zeroide_mobile/src/assistant_tools.dart' show webTools;
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/personalization.dart';
@@ -84,7 +85,7 @@ void main() {
       final kept = jsonDecode(vault.data[AssistantThreadStore.key]!) as Map;
       expect(words, (kept['threads'] as List).firstWhere((one) => one['log'][0]['text'] == 'A new subject')['system']);
       expect(provider.asked, hasLength(2), reason: 'one request a question');
-      expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
+      expect([for (final tool in provider.asked.last.body['tools'] as List) tool['function']['name']], [...webTools]);
       expect(direct.describe(), containsPair('remember', null));
     });
 
@@ -116,7 +117,7 @@ void main() {
       expect(direct.key, key, reason: 'the page goes on with the conversation it shows');
       expect(await told(direct), allOf(contains('Be playful'), contains('Vegetarian')));
       expect(provider.asked, hasLength(3), reason: 'one look back at what was just said');
-      expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
+      expect([for (final tool in provider.asked.last.body['tools'] as List) tool['function']['name']], [...webTools]);
       expect((await decide(direct, false)).status, 409, reason: 'the switch is on the memory screen from here');
       expect(remembers(direct), isTrue);
     });

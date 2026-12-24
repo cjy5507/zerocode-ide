@@ -136,13 +136,12 @@ mod tests {
         // (t-3191), the settings notice's button and the window material's
         // relaunch — each ask `askBeforeRestart` with their own word. And no
         // door reaches the restart road itself (t-67936): nothing busy goes
-        // by the way out's `leave_now`, unasked, whose restart stands its
-        // notice on the screen first — the window invokes `relaunch_window`
-        // nowhere.
+        // by the way out's `leave_now`, unasked — the window invokes
+        // `relaunch_window` nowhere.
         assert_eq!(
             window.matches("invoke(\"relaunch_window\"").count(),
             0,
-            "a door restarts the window with no notice on the screen"
+            "a door restarts the window past the way out"
         );
         let asking = block_after(window, "async function askBeforeRestart(");
         assert!(
@@ -151,7 +150,7 @@ mod tests {
                 && asking.contains(
                     "invoke(\"leave_now\", { road: \"restart\", door, by, unasked: true }, { hand: flowHand(started) })"
                 ),
-            "the restart question lost its census or its notice:\n{asking}"
+            "the restart question lost its census or its way out:\n{asking}"
         );
         let doors = include_str!("../../src/exit_runtime.rs");
         for door in [
@@ -1067,6 +1066,21 @@ mod tests {
                 && asked < forward.find("read_until_active(&app)")
                 && helper.find("    come_forward();") < helper.find("= match ask(&request)"),
             "the panel opens before the helper has read that it is active:\n{forward}"
+        );
+        // Getting ready happens while the person types in the Projects dialog:
+        // nothing of it may show or take the focus.
+        let ready = block_after(helper, "fn get_ready(");
+        assert!(
+            ready.contains("NSOpenPanel::openPanel(mtm)")
+                && ["activate", "come_forward", "runModal", "orderFront"]
+                    .iter()
+                    .all(|shows| !ready.contains(shows)),
+            "a helper that only gets ready shows itself:\n{ready}"
+        );
+        assert!(
+            block_after(shipped, "event: tauri::WindowEvent::Focused(focused),")
+                .contains("drop(take_ready_pick_helper())"),
+            "behind another app there are two ZeroCodes for macOS to bring back"
         );
         // Every picker rides the one road: two commands for the window's
         // browser (folder and files), Warp files and folder, the cookie
@@ -7001,10 +7015,16 @@ mod tests {
             asking.contains("await askConfirm({")
                 && asking.contains("danger: true,")
                 && asking.contains(
-                    "invoke(\"clear_diff_notes\", { workspace: activeWorktreePath, filePath }, { hand: flowHand(started) })"
+                    "invoke(\"clear_diff_notes\", { workspace, filePath }, { hand: flowHand(started) })"
                 ),
             "clearing notes stopped asking first, or reaches past this \
              checkout:\n{asking}"
+        );
+        // Named before the question: the window may stand elsewhere by the answer.
+        let named = asking.find("const workspace = activeWorktreePath;");
+        assert!(
+            named.is_some() && named < asking.find("await askConfirm({"),
+            "the notes cleared are of whichever checkout is in front at the answer:\n{asking}"
         );
 
         // The send hand's two scopes.
@@ -10246,7 +10266,8 @@ mod tests {
     /// one named constant spells them.
     fn disabled_chromium_features(chromium: &str) -> Vec<&str> {
         chromium
-            .split_once("const CEF_DISABLED_FEATURES: &str = \"")
+            .split_once("const CEF_DISABLED_FEATURES: &str =")
+            .and_then(|(_, rest)| rest.split_once('"'))
             .and_then(|(_, rest)| rest.split_once("\";"))
             .map(|(list, _)| list.split(',').collect())
             .expect("the disabled-features constant")
@@ -19124,9 +19145,10 @@ mod tests {
              one:\n{adopting}"
         );
         assert!(
-            adopting.contains(
-                "  if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return tab;"
-            ),
+            adopting.contains(concat!(
+                "  if (tab.worktree !== activeWorktreePath &&\n",
+                "      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return tab;",
+            )),
             "the watching door stages a tab the active workspace does not draw, \
              which is a click that looks like nothing happened:\n{adopting}"
         );
@@ -20282,6 +20304,8 @@ mod tests {
         let watching = [
             "  if (tab.activePane !== term && paneLeaves(tab.layout).includes(term)) {",
             "    tab.activePane = term;",
+            // Not behind a pane the person enlarged in that tab.
+            "    tab.expandedPane = null;",
             "    renderPanes(tab);",
             "    updateStage();",
             "    keySink.focus();",
@@ -20305,7 +20329,7 @@ mod tests {
     #[test]
     fn orchestration_tests_do_not_measure_the_developers_disk() {
         let orchestration = include_str!("../../src/orchestration.rs");
-        let production = block_after(orchestration, "pub(crate) fn open(");
+        let production = block_after(orchestration, "pub(crate) fn open_behind_the_window(");
         assert!(
             production.contains("HeadroomSource::Measured"),
             "the product stopped measuring the ledger volume:\n{production}"
@@ -22425,11 +22449,24 @@ mod tests {
         );
         assert_eq!(
             window.matches("dropWorktreeSurfaces(").count(),
-            4,
+            5,
             "a road that removes a checkout is sweeping it by hand again \
              instead of through the one door (one declaration, and one call \
-             in each of the removal dialog, the cleanup table and the space \
-             page)"
+             in each of the removal dialog, the cleanup table, the space \
+             page and the look for checkouts another hand removed)"
+        );
+        // A checkout no door of this window removed — the beat's reclaim, an
+        // agent's `git worktree remove` — is met by the refresh its row leaves
+        // on, and only on the disk's word: a list that failed says the same.
+        let vanished = block_after(window, "async function dropVanishedCheckouts() {");
+        let asked = vanished.find("await invoke(\"checkouts_gone\"");
+        assert!(
+            block_after(window, "async function refreshWorktrees() {")
+                .contains("void dropVanishedCheckouts();")
+                && asked.is_some()
+                && asked < vanished.find("await dropWorktreeSurfaces(path);"),
+            "a checkout removed by another hand leaves its pages running, or \
+             loses them on the list's word alone:\n{vanished}"
         );
 
         // And the language registry holds handles, never elements. Every list
@@ -23251,9 +23288,10 @@ mod tests {
         // The door activates first.
         let door = block_after(window, "async function openPaneFromBoard(");
         assert!(
-            door.contains(
-                "if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return;"
-            ),
+            door.contains(concat!(
+                "  if (tab.worktree !== activeWorktreePath &&\n",
+                "      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return;",
+            )),
             "the door stages a foreign worktree's tab without activating it, \
              which is a tab the stage is not showing:\n{door}"
         );
@@ -29981,7 +30019,7 @@ mod tests {
         for door in [
             "openPath(relative, { preview: true })",
             "openPath(hit, { preview: true })",
-            "openPath(hit.path, { preview: true })",
+            "openPath(hit.path, { preview: true, line: hit.line })",
             "openDiff(entry.path, { preview: true })",
         ] {
             assert!(
@@ -34494,14 +34532,13 @@ mod tests {
     ///
     /// Five zombies were found under one live session — every one a system
     /// opener spawned and dropped, standing in the process table for the
-    /// window's whole life (1-fj). The main wiring has exactly three bare
+    /// window's whole life (1-fj). The main wiring has exactly two bare
     /// children — `run_once`, waited, and the `zerocode-pick`
     /// helper (t-2982), spawned with `kill_on_drop` and waited or killed on
-    /// every arm of its road, and the watchdog's bounded native sampler
-    /// (t-3232), reaped on completion or killed and waited on timeout. The
-    /// fourth is the desktop operator's `run` (`desktop_run`): both streams
+    /// every arm of its road, or dropped when it got ready and nobody asked.
+    /// The third is the desktop operator's `run` (`desktop_run`): both streams
     /// read to the end on their own threads, waited to its budget and
-    /// killed and waited past it. The sixth is a wire session's child
+    /// killed and waited past it. The fifth is a wire session's child
     /// (`wire_runtime`): its stdout is read to the end on the session's
     /// reader thread, and the session kills and waits it when it is stopped
     /// or dropped. The sampler's runner (`resource_usage::run_bounded`)
@@ -34509,7 +34546,7 @@ mod tests {
     /// (r3w-4, t-84800 r2 P3-2): both streams read to the end on their own
     /// threads, waited to its budget, and killed and let go of past it —
     /// a thread reaps it, so no caller waits on a helper that holds its pipes.
-    /// The seventh is the build card's `zo build` (`build_buttons::start`):
+    /// The sixth is the build card's `zo build` (`build_buttons::start`):
     /// its stderr is a file no one names, read only if it ends before it
     /// holds the project; after that a thread waits it.
     /// Emulator children moved behind the shared
@@ -34522,7 +34559,7 @@ mod tests {
         let (shipped, _) = shell.split_once("#[cfg(test)]").unwrap_or((shell, ""));
         assert_eq!(
             shipped.matches(".spawn()").count(),
-            7,
+            6,
             "a new bare child appeared in main.rs"
         );
         let wire = include_str!("../../src/wire_runtime.rs");
@@ -34540,21 +34577,24 @@ mod tests {
             files.contains(".kill_on_drop(true)") && files.contains("ProcessSftp::open(process)"),
             "the SFTP subsystem must be owned and killed with its session"
         );
-        let sampling = block_after(shipped, "pub(crate) fn sample_main_thread()");
-        for held in [
-            "child.try_wait()",
-            "child.kill()",
-            "child.wait()",
-            "Limits::SAMPLE_TIMEOUT_MS",
-        ] {
-            assert!(sampling.contains(held), "the bounded sampler lost {held}");
-        }
         let picking = block_after(shipped, "async fn run_pick_helper(");
         assert!(
-            picking.contains(".kill_on_drop(true)")
+            block_after(shipped, "fn spawn_pick_helper(").contains(".kill_on_drop(true)")
                 && picking.matches("child.kill().await").count() >= 3
                 && picking.matches("child.wait().await").count() >= 3,
             "the pick helper is a child nobody collects:\n{picking}"
+        );
+        // Those waits are tokio's, and tokio hears of a child's end through
+        // the SIGCHLD handler it puts in once: the browser engine puts its own
+        // over it, and must give it back.
+        let engine = include_str!("../../src/chromium_browser.rs");
+        let engine = block_after(engine, "fn initialize(app: &AppHandle");
+        let (before, after) = engine.split_once("cef::initialize(").expect("the start");
+        assert!(
+            before.contains("libc::sigaction(libc::SIGCHLD, std::ptr::null(),")
+                && after.contains("if on_child_end.sa_sigaction != libc::SIG_DFL {")
+                && after.contains("libc::sigaction(libc::SIGCHLD, &on_child_end,"),
+            "the engine's start takes tokio's SIGCHLD handler away:\n{engine}"
         );
         let desktop = block_after(shipped, "fn desktop_run(");
         for held in [
@@ -39663,6 +39703,7 @@ mod tests {
             "const FOLDER_PANEL_PRESUMED_LOST: Duration",
             "const FOLDER_PANEL_HELPER_WAIT: Duration",
             "const FOLDER_PANEL_RAISE_DELAY: Duration",
+            "const FOLDER_PANEL_READY_KEEP: Duration",
             "const FOLDER_PANEL_OVERDUE_EVENT: &str",
             "const FOLDER_PANEL_STANDING: &str",
             "const FOLDER_BROWSE_ENTRY_CAP: usize",
@@ -39675,7 +39716,7 @@ mod tests {
         }
         assert_eq!(
             shipped.matches("const FOLDER_PANEL_").count(),
-            7,
+            8,
             "a folder-panel number was spelled out somewhere other than the table"
         );
         assert_eq!(
@@ -39751,6 +39792,7 @@ mod tests {
         //    are registered, so the browser's strip and the toast talk to
         //    something.
         for command in [
+            "ready_folder_panel",
             "recall_folder_panel",
             "cancel_folder_panel",
             "choose_paths",

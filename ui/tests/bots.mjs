@@ -18,7 +18,7 @@
  *    kept after a card is refused, a turn told once at its start and its end (also when the bot rests before its reply, as the
  *    runtime sends them, in a relay of two bots, and when the send ends before the frame of its events), one streaming tick of
  *    a 20,000-character reply
- * 12. 1.1.202 slice 2: a room's topic and member chips (the first is the chair), what a send costs said before it is sent,
+ * 12. 1.1.202 slice 2: a room's topic and its bots (the first is the chair), what a send costs said before it is sent,
  *    a tag answering alone, the conclusion card, a bot standing aside, `+1 round` (its conclusion told when it arrives), a
  *    deleted member that does not block the room's settings, the keyboard kept on a pressed chip, and the person-only room commands
  * 13. 1.1.202 auto-generation: a run setting the person chose is kept, words the person typed are asked about once, one
@@ -131,6 +131,13 @@ async function checkBotsCatalogs() {
   console.log(`BOTS_I18N_OK keys=${requested.size} catalogs=4 missing=0 unused=0 duplicates=0`);
 }
 
+/* A bot's card, opened from its row as a person does. With no id it is the first bot's. */
+async function openCard(page, id = "") {
+  const row = page.locator(`#bots-list .bots-item${id && `[data-bot-id="${id}"]`}`).first();
+  if (await row.getAttribute("aria-expanded") === "false") await row.click();
+  await page.locator("#bot-card").waitFor();
+}
+
 /* The bubble of a turn still being written is gone: hidden, and holding neither name nor words. */
 const streamIsGone = (stream) => stream.evaluate((banner) => banner.hidden && banner.childElementCount === 0 && banner.textContent === "");
 
@@ -235,7 +242,7 @@ async function checkStageBDelta(page, baseUrl) {
   }, "&queue-warning");
 
   await stageB2Case(page, baseUrl, "document save requires a trusted event", async () => {
-    await page.click("#btn-toggle-inspector");
+    await openCard(page);
     const save = page.locator("#btn-save-docs");
     await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
     await save.dispatchEvent("click");
@@ -285,7 +292,7 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
     await page.keyboard.insertText("가 ");
     await composer.press("Enter");
     await page.getByText("[bot-reviewer] live wire reply to: @디자이너가", { exact: true }).waitFor();
-    assert(await page.locator("#active-bot-name").textContent() === "디자이너", "send must select the first tagged bot");
+    assert(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-reviewer", "send must go to the first tagged bot");
 
     await composer.fill("먼저 @STUD");
     assert(await options.count() === 1 && (await options.textContent()).includes("Studio Bot"), "ASCII filtering must ignore case");
@@ -306,8 +313,8 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
 
     await sendText("먼저 @STUDIO 확인, 뒤에 @디자이너");
     assert(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "studio", "the first valid explicit tag must win even mid-message");
-    await sendText("example@bot-research @bot-reviewer-extra @unknown");
-    assert(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "studio", "invalid tags must leave the selected bot unchanged");
+    await sendText("example@studio @bot-reviewer-extra @unknown");
+    assert(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-research", "invalid tags name nobody: the room's chair answers");
   });
 
   await stageB2Case(page, baseUrl, "relay cards and notices", async () => {
@@ -571,26 +578,20 @@ async function checkBotMarkdown(page, baseUrl) {
 async function checkAuditChat(page, baseUrl) {
   const composer = page.locator("#composer-input");
   const send = page.locator("#btn-send");
-  const usage = "대기 메시지는 순서대로 전송되며 봇 계정의 사용량이나 구독 한도에 포함됩니다.";
-
   await stageB2Case(page, baseUrl, "noisy peer-relay and debug chrome stay removed", async () => {
     for (const removed of ["#relay-status-pill", "#btn-peer-relay", "#chk-force-reanchor", "#take-control-help", "#active-room-name"]) {
       expect(await page.locator(removed).count() === 0, `noisy/dead chrome ${removed} must be removed`);
     }
   }, "&audit");
 
-  await stageB2Case(page, baseUrl, "room details say an account once (audit item 4)", async () => {
+  await stageB2Case(page, baseUrl, "a bot's card says its account once (audit item 4)", async () => {
     const badge = page.locator("#active-bot-account");
     await page.waitForFunction(() => document.getElementById("active-bot-account").textContent.includes("dev@example.com"));
-    const stage = page.locator(".bots-stage");
-    expect(await badge.isHidden() && !/dev@example|\/Users\/dev/.test(await stage.innerText()), "private account and workspace must start folded");
-    await page.press("#room-details > summary", "Enter");
+    expect(await badge.isHidden() && !/dev@example|\/Users\/dev/.test(await page.locator(".bots-stage").innerText()), "private account and workspace must start out of sight");
+    await openCard(page);
     const words = await badge.innerText();
     expect(await badge.isVisible() && words.includes("dev@example.com (a…27-0)") && (words.match(/dev@example\.com/g) ?? []).length === 1 && !words.includes("Organization"), `account and short ID must be readable once without hover: ${words}`);
-    expect((await page.locator("#active-bot-details").innerText()).includes("/Users/dev/acme"), "the workspace path must be readable in details");
-    await page.press("#room-details > summary", "Space");
-    expect(await badge.isHidden(), "Space folds the account again");
-    await page.click("#btn-toggle-inspector");
+    expect((await page.locator("#active-bot-folder").innerText()).includes("/Users/dev/acme"), "the workspace path must be readable on the card");
     await page.click("#inspector-tab-shared");
     // The shared settings keep the account in full.
     const shared = await page.locator("#shared-settings-list").textContent();
@@ -605,20 +606,16 @@ async function checkAuditChat(page, baseUrl) {
     await page.waitForFunction(() => document.getElementById("active-bot-account").textContent.includes("dev@example.com · Acme"));
   }, "&audit");
 
-  await stageB2Case(page, baseUrl, "a bot is its display name in the chips and the list (audit item 7)", async () => {
-    const chips = page.locator(".bots-mention-chip");
+  await stageB2Case(page, baseUrl, "a bot is its display name where it is named and in the list (audit item 7)", async () => {
     const popup = page.locator("#mention-popup");
-    expect((await chips.allTextContents()).join("|") === "@기획봇|@디자이너 (bot-reviewer)|@Studio Bot|@디자이너 (twin)", `audit item 7: the chips must be display names, with an ID only where two names are one: ${JSON.stringify(await chips.allTextContents())}`);
-    expect(await chips.evaluateAll((all) => all.map((chip) => chip.dataset.botId).join()) === "bot-research,bot-reviewer,studio,twin", "audit item 7: a chip keeps its bot's ID on the element, not on screen");
-
-    await chips.nth(0).click();
-    expect(await composer.inputValue() === "@기획봇 ", `audit item 7: a chip must insert the display name, got ${JSON.stringify(await composer.inputValue())}`);
-    await composer.fill("");
-    await chips.nth(2).click();
-    expect(await composer.inputValue() === "@Studio Bot ", "audit item 7: a display name with a space must be inserted as it is");
-    await composer.fill("");
-    await chips.nth(1).click();
+    const ask = (id) => page.locator(`#bots-list [data-bot-ask="${id}"]`);
+    await ask("bot-research").click();
+    expect(await composer.inputValue() === "@기획봇 ", `audit item 7: a bot's @ must insert its display name, got ${JSON.stringify(await composer.inputValue())}`);
+    await ask("studio").click();
+    expect(await composer.inputValue() === "@Studio Bot ", "audit item 7: a display name with a space must be inserted as it is, and only this bot is asked");
+    await ask("bot-reviewer").click();
     expect(await composer.inputValue() === "@bot-reviewer ", "audit item 7: a name two bots share must be told apart by the ID");
+    expect(await page.locator("#bots-inspector").isHidden(), "asking a bot does not open its card");
 
     // The words typed reach the bot they name.
     await composer.fill("@기획봇 안녕하세요");
@@ -640,24 +637,25 @@ async function checkAuditChat(page, baseUrl) {
     await composer.fill("@디자");
     await popup.getByRole("option").nth(1).click();
     expect(await composer.inputValue() === "@twin ", "audit item 7: choosing the second of two shared names must insert its own ID");
-    await chips.first().click();
-    expect(await page.locator("#discussion-cost").innerText() === "@디자이너 (twin)에게 먼저 전송 · 다음 후보: @기획봇", "a second chip must not replace the first matched recipient in a relay");
+    await composer.press("End");
+    await page.keyboard.insertText("@기획봇 ");
+    expect(await page.locator("#discussion-cost").innerText() === "@디자이너 (twin)에게 먼저 전송 · 다음 후보: @기획봇", "a second name must not replace the first matched recipient in a relay");
   }, "&audit");
 
   await stageB2Case(page, baseUrl, "the composer has one button, and the queue's cost is said once (audit item 8)", async () => {
     const bar = page.locator(".bots-composer-bar");
     const tray = page.locator("#queue-tray");
     const primary = () => bar.locator(".bots-btn-primary:visible").count();
-    const notices = () => page.locator(".bots-queue-usage:visible").count();
+    const foot = () => page.locator("#discussion-cost").innerText();
     const button = () => page.evaluate(() => {
       const el = document.getElementById("btn-send");
-      return { same: el === window.__firstSendButton, label: el.textContent.trim(), mode: el.dataset.mode, type: el.type, disabled: el.disabled, busy: el.getAttribute("aria-busy"), described: el.getAttribute("aria-describedby") };
+      return { same: el === window.__firstSendButton, label: el.textContent.trim(), mode: el.dataset.mode, type: el.type, disabled: el.disabled, busy: el.getAttribute("aria-busy") };
     });
     await page.evaluate(() => { window.__firstSendButton = document.getElementById("btn-send"); });
 
     const idle = await button();
-    expect(idle.label === "전송" && idle.mode === "send" && idle.type === "submit" && !idle.disabled && idle.described === null, `audit item 8: an idle composer has Send: ${JSON.stringify(idle)}`);
-    expect(await primary() === 1 && await notices() === 0, "audit item 8: an idle composer with no waiting message has one button and no usage notice");
+    expect(idle.label === "전송" && idle.mode === "send" && idle.type === "submit" && !idle.disabled, `audit item 8: an idle composer has Send: ${JSON.stringify(idle)}`);
+    expect(await primary() === 1 && await foot() === "기획봇에게 전송", "audit item 8: an idle composer has one button and says who gets the message");
 
     // The bot is busy with the person's turn: the same button offers the queue.
     await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
@@ -665,11 +663,11 @@ async function checkAuditChat(page, baseUrl) {
     await send.click();
     await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
     const busy = await button();
-    expect(busy.same && busy.label === "대기 줄에 올리기" && busy.mode === "queue" && busy.type === "button" && busy.described === "queue-usage", `audit item 8: a busy bot must turn the one button into Add to queue: ${JSON.stringify(busy)}`);
+    expect(busy.same && busy.label === "대기 줄에 올리기" && busy.mode === "queue" && busy.type === "button", `audit item 8: a busy bot must turn the one button into Add to queue: ${JSON.stringify(busy)}`);
     expect(busy.disabled, "audit item 8: with nothing typed there is nothing to queue");
-    expect(await primary() === 1 && await bar.locator("button:not(#btn-stop-turn):visible").count() === 1 && await bar.getByText("전송 중...").count() === 0, "audit item 8: a busy composer must not show a second, disabled Sending button");
-    expect(await notices() === 1 && await page.getByText(usage, { exact: true }).isVisible(), "audit item 8: a busy composer says what the queue costs, once");
-    expect(await page.getByText(usage, { exact: true }).count() === 1, "audit item 8: the usage sentence must stand in the page once");
+    expect(await primary() === 1 && await bar.locator(".bots-composer-actions button:not(#btn-stop-turn):visible").count() === 1 && await bar.getByText("전송 중...").count() === 0, "audit item 8: a busy composer must not show a second, disabled Sending button");
+    const cost = "기획봇의 답이 끝난 뒤 차례로 보냅니다 · 사용량에 포함됩니다";
+    expect(await foot() === cost && await page.getByText("사용량에 포함됩니다").count() === 1, `audit item 8: a busy composer says when the message goes and what it costs, once: ${await foot()}`);
 
     // A draft enables it; Enter still never queues.
     await composer.fill("두 번째 요청");
@@ -690,18 +688,17 @@ async function checkAuditChat(page, baseUrl) {
     await tray.waitFor();
     await page.waitForFunction(() => document.getElementById("btn-send").getAttribute("aria-busy") === "false");
 
-    // A message waits: the notice stands below its tray, still once.
-    expect(await notices() === 1 && await page.evaluate(() => Boolean(document.getElementById("queue-tray").compareDocumentPosition(document.getElementById("queue-usage")) & Node.DOCUMENT_POSITION_FOLLOWING)), "audit item 8: with a message waiting the notice must stand once, below the tray");
+    expect(await foot() === cost && await page.getByText("사용량에 포함됩니다").count() === 1, "audit item 8: with a message waiting the cost is still said once");
 
-    // The bot is free again: Send is back, and the notice stays only for the message that waits.
+    // The bot is free again: Send is back, and so is who gets the message.
     await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
     await page.waitForFunction(() => document.getElementById("btn-send").dataset.mode === "send");
     const free = await button();
-    expect(free.same && free.label === "전송" && free.type === "submit" && !free.disabled && free.described === null, `audit item 8: a free bot must give Send back on the same button: ${JSON.stringify(free)}`);
-    expect(await notices() === 1, "audit item 8: a waiting message keeps its cost said");
+    expect(free.same && free.label === "전송" && free.type === "submit" && !free.disabled, `audit item 8: a free bot must give Send back on the same button: ${JSON.stringify(free)}`);
+    expect(await foot() === "기획봇에게 전송", "audit item 8: a free bot takes the next message at once");
     await tray.getByRole("button", { name: "취소", exact: true }).click();
     await tray.waitFor({ state: "hidden" });
-    expect(await notices() === 0 && await primary() === 1, "audit item 8: with the queue empty and the bot free there is one button and no notice");
+    expect(await primary() === 1, "audit item 8: with the queue empty and the bot free there is one button");
   }, "&audit");
 
 }
@@ -719,35 +716,42 @@ const CHROME_WORDS = {
 async function checkConversationLayout(page, baseUrl) {
   const focused = (selector) => page.evaluate((selector) => document.activeElement.matches(selector), selector);
   await stageB2Case(page, baseUrl, "room disclosures and sidebar keyboard navigation", async () => {
-    const toggle = page.locator("#btn-toggle-inspector");
-    expect(await toggle.getAttribute("aria-expanded") === "false" && await page.locator("#bots-inspector").isHidden(), "role and memory start folded");
-    await toggle.press("Enter");
-    expect(await focused("#inspector-tab-memory") && await page.locator("#btn-edit-bot").isVisible(), "opening the inspector reaches the active tab and edit action");
+    const card = page.locator("#bots-inspector");
+    const row = page.locator('#bots-list [data-bot-id="bot-research"]');
+    expect(await row.getAttribute("aria-expanded") === "false" && await row.getAttribute("aria-controls") === "bots-inspector" && await card.isHidden(), "no card stands open at first");
+    await row.press("Enter");
+    expect(await card.isVisible() && await focused('[data-bot-id="bot-research"][aria-expanded="true"]') && await page.locator("#btn-edit-bot").isVisible(), "a press on a bot opens its card beside the talk and keeps the focus");
+    await page.focus("#btn-close-card");
     await page.keyboard.press("Escape");
-    expect(await focused("#btn-toggle-inspector") && await page.locator("#bots-inspector").isHidden(), "Escape returns to the inspector toggle");
-    expect(await page.locator("#routine-form").isHidden() && await page.locator("#routines-list button").first().isVisible(), "saved routines remain available outside the folded form");
-    await page.press("#routine-create > summary", "Space");
-    await page.keyboard.press("Tab");
-    expect(await focused("#routine-prompt") && await page.locator("#routine-subscription-note").isVisible(), "the new routine includes subscription help and a reachable first field");
-    await page.press("#routine-create > summary", "Enter");
+    expect(await focused('[data-bot-id="bot-research"][aria-expanded="false"]') && await card.isHidden(), "Escape closes the card and returns to its bot");
+    const newRoutine = page.locator("#btn-new-routine");
+    expect(await page.locator("#routine-form").isHidden() && await newRoutine.getAttribute("aria-expanded") === "false" && await page.locator("#routines-list button").first().isVisible(), "saved routines remain available outside the folded form");
+    await newRoutine.press("Space");
+    expect(await focused("#routine-prompt") && await newRoutine.getAttribute("aria-expanded") === "true" && await page.locator("#routine-subscription-note").isVisible(), "the new routine includes subscription help and starts at what to do");
+    await newRoutine.press("Enter");
+    expect(await page.locator("#routine-form").isHidden(), "a second press folds the form");
     const rail = page.locator("#bots-rail");
     const railToggle = page.locator("#btn-toggle-rail");
     await page.keyboard.press("Escape");
-    expect(await rail.isVisible() && await focused("#routine-create > summary"), "Escape leaves the desktop list pinned and focused");
+    expect(await rail.isVisible() && await focused("#btn-new-routine"), "Escape leaves the desktop list pinned and focused");
     await page.setViewportSize({ width: 320, height: 580 });
     try {
       expect(await railToggle.getAttribute("aria-controls") === "bots-rail" && await railToggle.getAttribute("aria-expanded") === "false", "the list toggle starts collapsed");
       await railToggle.press("Enter");
-      await page.locator('#bots-rail [aria-current="true"]:focus').waitFor();
-      expect(await railToggle.getAttribute("aria-expanded") === "true", "opening the list focuses a selection and announces the expanded state");
+      expect(await focused('#bots-rail [aria-current="true"]') && await railToggle.getAttribute("aria-expanded") === "true", "the press that opens the list has the focus on a selection and announces the expanded state");
       const bots = page.getByRole("list", { name: "내 봇" });
       const rooms = page.getByRole("list", { name: "공유 대화방" });
       await bots.getByRole("button", { name: /^디자이너/ }).press("Enter");
-      expect(await focused('#bots-list [aria-current="true"]') && await bots.getByRole("listitem").count() === 3, "the chosen bot keeps focus in a native list");
+      expect(await focused("#btn-close-card") && await card.isVisible() && await railToggle.getAttribute("aria-expanded") === "false", "on a narrow window the card takes the list's place and the focus");
+      await page.keyboard.press("Escape");
+      expect(await card.isHidden() && await focused("#btn-toggle-rail"), "closing the card returns to the button that brings the list");
+      await rail.waitFor({ state: "hidden" });
+      await railToggle.press("Enter");
+      expect(await focused('#bots-list [data-bot-id="bot-reviewer"]') && await bots.getByRole("listitem").count() === 3, "the chosen bot keeps focus in a native list");
       await page.keyboard.press("Tab");
       await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "bot_mood", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working" }));
       await page.locator('#bots-list [aria-current] [data-mood="working"]').waitFor();
-      expect(await focused('[data-bot-edit="bot-reviewer"]'), "the edit button keeps focus during a mood update");
+      expect(await focused('[data-bot-ask="bot-reviewer"]'), "the @ button keeps focus during a mood update");
       await rooms.getByRole("button", { name: "#ch-design", exact: true }).press("Space");
       expect(await focused('#channels-list [aria-current="true"]'), "room selection keeps focus");
       await page.keyboard.press("Tab");
@@ -758,17 +762,21 @@ async function checkConversationLayout(page, baseUrl) {
       expect(await focused('[data-channel-delete="ch-design"]') && await railToggle.getAttribute("aria-expanded") === "true", "Escape during composition leaves the list open");
       await page.keyboard.press("Escape");
       expect(await focused("#btn-toggle-rail") && await railToggle.getAttribute("aria-expanded") === "false", "Escape closes the list and restores toggle focus");
-      const summary = page.locator("#room-details > summary");
+      const summary = page.locator("#btn-room-members");
       await summary.press("Enter");
-      expect(await page.locator("#room-details[open]").count() === 1, "Enter opens room details after the list closes");
+      expect(await page.locator("#room-roster[open]").count() === 1, "Enter opens the room's bots after the list closes");
+      await page.keyboard.press("Escape");
+      expect(await page.locator("#room-roster[open]").count() === 0 && await focused("#btn-room-members"), "Escape closes them as a menu does");
       await summary.click();
-      expect(await page.locator("#room-details[open]").count() === 0, "a click reaches room details without the list in the way");
+      await page.click("#composer-input");
+      expect(await page.locator("#room-roster[open]").count() === 0, "so does a press elsewhere");
       await page.fill("#composer-input", "draft");
       await railToggle.press("Enter");
-      await toggle.press("Enter");
-      expect(await focused("#inspector-tab-memory") && await railToggle.getAttribute("aria-expanded") === "false", "opening the inspector closes the overlay list");
+      await bots.getByRole("button", { name: /^기획봇/ }).press("Enter");
+      expect(await card.isVisible() && await railToggle.getAttribute("aria-expanded") === "false", "opening a card closes the overlay list");
+      await page.evaluate(() => document.getElementById("btn-toggle-rail").focus());
       await railToggle.press("Enter");
-      expect(await page.locator("#bots-inspector").isHidden(), "opening the overlay list closes the inspector");
+      expect(await card.isHidden(), "opening the overlay list closes the card");
       await railToggle.press("Escape");
       expect(await railToggle.getAttribute("aria-expanded") === "false" && await focused("#btn-toggle-rail"), "Escape also works on the toggle itself");
       expect(await page.inputValue("#composer-input") === "draft" && await page.locator('[data-channel-id="ch-design"][aria-current="true"]').count() === 1, "overlay changes preserve the draft and selected room");
@@ -815,7 +823,9 @@ async function checkConversationLayout(page, baseUrl) {
         await approve.click({ trial: true });
         await page.focus("#composer-input");
         await page.keyboard.press("Tab");
-        expect(await focused("#btn-stop-turn"), `${width}x${height}: Tab from the draft reaches Stop`);
+        expect(await focused('#ask-choice [aria-checked="true"]'), `${width}x${height}: Tab from the draft reaches who answers, one stop for the four`);
+        for (let step = 0; step < 3; step += 1) await page.keyboard.press("Tab");
+        expect(await focused("#btn-stop-turn"), `${width}x${height}: then the two attachments and Stop`);
         await stop.click({ trial: true });
         await page.click("#room-details > summary");
         expect(await page.locator("#room-cost-details").isVisible() && await page.locator(".bots-stage").evaluate((el) => el.scrollWidth === el.clientWidth), `${width}x${height}: full details wrap`);
@@ -829,7 +839,8 @@ async function checkConversationLayout(page, baseUrl) {
 
 async function checkAuditChrome(page, baseUrl) {
   const pick = async (option, shown) => {
-    await page.locator("#bots-list").getByRole("button", { name: option }).first().click();
+    const row = page.locator("#bots-list").getByRole("button", { name: option }).first();
+    if (await row.getAttribute("aria-expanded") === "false") await row.click();
     await page.waitForFunction((shown) => document.getElementById("active-bot-name")?.textContent === shown, shown);
   };
   const setLocale = async (locale) => {
@@ -838,23 +849,23 @@ async function checkAuditChrome(page, baseUrl) {
       window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
     }, locale);
     await page.locator(`html[lang="${locale}"]`).waitFor();
-    await page.waitForFunction((words) => document.getElementById("btn-toggle-inspector").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
+    await page.waitForFunction((words) => document.getElementById("inspector-tab-memory").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
   };
   const KO = CHROME_WORDS.ko;
 
-  await stageB2Case(page, baseUrl, "the header names no transport, only what a person can use (audit item 5)", async () => {
+  await stageB2Case(page, baseUrl, "the card names no transport, only what a person can use (audit item 5)", async () => {
     const wire = page.locator("#active-bot-wire");
-    const stageText = () => page.locator(".bots-stage-header").innerText();
+    const stageText = () => page.locator("#bot-card").innerText();
     // Claude over its stream, Codex over its app server: a transport's own name is not a fact a person can use.
-    for (const [option, shown, label] of [[/^기획봇/, "기획봇", "Claude"], [/^디자이너/, "디자이너", "Codex"]]) {
+    // Two bots of this scene are called 디자이너, so the card says which one it is.
+    for (const [option, shown, label] of [[/^기획봇/, "기획봇", "Claude"], [/^디자이너/, "디자이너 (bot-reviewer)", "Codex"]]) {
       await pick(option, shown);
       const text = await stageText();
-      expect(await wire.isHidden() && !/stream|app[-_ ]?server|pending/i.test(text), `audit item 5: a ${label} bot's header must not name its transport: ${JSON.stringify(text)}`);
+      expect(await wire.isHidden() && !/stream|app[-_ ]?server|pending/i.test(text), `audit item 5: a ${label} bot's header must not name its transport on the card: ${JSON.stringify(text)}`);
     }
     await pick(/^슬롯 봇/, "슬롯 봇");
     expect(await wire.isVisible() && await wire.textContent() === "단일 로그인 슬롯", `audit item 5: a single-login bot keeps its badge, got ${JSON.stringify(await wire.textContent())}`);
     await pick(/^로컬 봇/, "로컬 봇");
-    await page.click("#room-details > summary");
     expect(await wire.isVisible() && await wire.textContent() === "전용 격리" && (await page.locator("#active-bot-account").innerText()).endsWith("127.0.0.1:11434"), "audit item 5: an isolated bot keeps its 전용 격리 badge beside its host");
     // The new-bot form still names the wire where the person chooses one.
     await page.click("#btn-new-bot");
@@ -863,21 +874,21 @@ async function checkAuditChrome(page, baseUrl) {
     await page.keyboard.press("Escape");
   }, "&audit&chrome&stage-c2");
 
-  await stageB2Case(page, baseUrl, "the top bar and the headings say a name once, in plain words (audit items 6, 12 and 15)", async () => {
-    // 15: the window's title is the title bar's; the top bar does not say it again.
+  await stageB2Case(page, baseUrl, "the bar and the headings say a name once, in plain words (audit items 6, 12 and 15)", async () => {
+    // 15: the window's title is the title bar's; the bar over the talk does not say it again.
     expect(await page.title() === "ZeroCode 봇", "audit item 15: the window keeps its title for the title bar");
     expect(await page.locator(".bots-brand, .bots-brand-title").count() === 0, "audit item 15: no visible heading may repeat the window's title");
     const heading = page.locator("h1.sr-only");
     const headingBox = await heading.boundingBox();
     expect(await page.locator("h1").count() === 1 && await heading.textContent() === "ZeroCode 봇" && headingBox !== null && headingBox.width <= 1 && headingBox.height <= 1,
       "1.1.202 item 15: one visually hidden h1 keeps the window's name for a screen reader");
-    expect(!(await page.locator(".bots-topbar").innerText()).includes("ZeroCode 봇"), `audit item 15: the top bar must not say the window's name: ${JSON.stringify(await page.locator(".bots-topbar").innerText())}`);
+    expect(await page.locator(".bots-topbar").count() === 0 && !(await page.locator("#room-bar").innerText()).includes("ZeroCode 봇"), `audit item 15: the one bar must not say the window's name: ${JSON.stringify(await page.locator("#room-bar").innerText())}`);
 
     // 6: the process count is the machine's, not the person's.
     expect(await page.locator("#budget-pill, .bots-budget-pill").count() === 0 && !/프로세스|\d+\/\d+ 활성/.test(await page.locator("body").innerText()), "audit item 6: the process-count pill must be gone");
 
     // 6: plain names in the inspector.
-    await page.click("#btn-toggle-inspector");
+    await openCard(page);
     const inspector = page.locator("#bots-inspector");
     expect(await page.locator('label[for="doc-role-md"]').textContent() === KO.role && await page.locator('label[for="doc-memory-md"]').textContent() === KO.memory, "audit item 6: the two documents are named 역할 and 기억");
     expect(await page.locator("#btn-edit-bot").textContent() === KO.edit, `audit item 6: the binding button says what it changes, got ${JSON.stringify(await page.locator("#btn-edit-bot").textContent())}`);
@@ -889,19 +900,14 @@ async function checkAuditChrome(page, baseUrl) {
     const fine = await page.locator("#inspector-feedback").textContent();
     expect(fine === KO.saved, `audit item 6: a saved role says it plainly, got ${JSON.stringify(fine)}`);
 
-    // 12: one name for the role and the memory, without redundant inner heading inside #inspector-bot-docs.
-    const names = {
-      toggle: (await page.locator("#btn-toggle-inspector").textContent()).trim(),
-      tab: (await page.locator("#inspector-tab-memory").textContent()).trim(),
-    };
-    expect(Object.values(names).every((words) => words === KO.roleMemory), `audit item 12: the toggle and the tab must be one name: ${JSON.stringify(names)}`);
-    expect(await page.locator("#inspector-bot-docs .bots-section-head > span").count() === 0, "audit item 12: redundant inner 역할 · 기억 heading must be removed");
+    // 12: one name for the role and the memory, on their tab.
+    expect((await page.locator("#inspector-tab-memory").textContent()).trim() === KO.roleMemory && await page.locator("#inspector-bot-docs .bots-section-head > span").count() === 0, "audit item 12: the tab names the role and the memory, and nothing says it again");
     expect((await page.locator("#btn-save-docs").textContent()).trim() === KO.save, "audit item 12: the save button is 저장, under the heading that names what it saves");
     const page_text = await page.locator("body").evaluate((node) => node.textContent);
     expect(!/기억·설정|절대 안 까먹는/.test(page_text), "audit item 12: no older name for the role and memory may stay in the page");
   }, "&audit");
 
-  await stageB2Case(page, baseUrl, "the top bar speaks of logins only when there is none (audit item 13)", async () => {
+  await stageB2Case(page, baseUrl, "the bar speaks of logins only when there is none (audit item 13)", async () => {
     const pill = page.locator("#oauth-sync-pill");
     const sign = async (connections) => {
       await page.evaluate((connections) => {
@@ -912,7 +918,7 @@ async function checkAuditChrome(page, baseUrl) {
     };
     const GOOGLE = { id: "google", label: "Google", source: "google", signed_in: true, account_hint: "dev@example.com", runnable_in_bots: true };
     const STORED = { id: "openai_oauth", label: "OpenAI", source: "zo", signed_in: true, runnable_in_bots: false };
-    expect(await pill.isHidden() && !(await page.locator(".bots-topbar").innerText()).includes("OAuth"), "audit item 13: with a login the top bar must say nothing of OAuth");
+    expect(await pill.isHidden() && !(await page.locator("#room-bar").innerText()).includes("OAuth"), "audit item 13: with a login the bar must say nothing of OAuth");
 
     await sign([STORED]);
     await pill.waitFor();
@@ -925,15 +931,15 @@ async function checkAuditChrome(page, baseUrl) {
     expect(await pill.textContent() === "", "audit item 13: a hidden notice must not keep its words");
 
     // The login is still said where it matters.
-    await page.click("#btn-toggle-inspector");
+    await openCard(page);
     await page.click("#inspector-tab-shared");
     const shared = await page.locator("#shared-oauth-list").textContent();
     expect(shared.includes("Google") && shared.includes("dev@example.com"), `audit item 13: the shared settings keep the login: ${shared}`);
   }, "&audit");
 
   await stageB2Case(page, baseUrl, "the routine's interval has a name, a unit and one line of limits (audit item 14)", async () => {
-    await page.click("#routine-create > summary");
-    const row = page.locator(".bots-routine-row");
+    await page.click("#btn-new-routine");
+    const row = page.locator(".bots-routine-row").filter({ has: page.locator("#routine-minutes") });
     const limits = page.locator("#routine-limits");
     expect(await page.locator("#routine-minutes").evaluate((input) => input.labels[0]?.textContent.trim()) === KO.every, "audit item 14: the interval's number must have a label of its own");
     expect((await row.innerText()).replace(/\s+/g, " ") === `${KO.every} ${KO.unit} 추가`, `audit item 14: the row must read 반복 간격 [15] 분마다 [추가]: ${JSON.stringify(await row.innerText())}`);
@@ -948,10 +954,10 @@ async function checkAuditChrome(page, baseUrl) {
     expect(await page.locator("#routines-list > li").count() === 2, "audit item 14: the count follows the routines");
   }, "&audit");
 
-  await stageB2Case(page, baseUrl, "직접 제어 keeps its tooltip while noisy controls stay removed", async () => {
+  await stageB2Case(page, baseUrl, "직접 제어 says what it does on the card, and noisy controls stay removed", async () => {
+    await openCard(page);
     const take = page.locator("#btn-take-control");
-    expect(await page.locator("#take-control-help").count() === 0, "직접 제어: #take-control-help paragraph is removed");
-    expect(await take.getAttribute("title") === KO.help && (await take.getAttribute("aria-describedby")) === null, "직접 제어: the button keeps its tooltip without aria-describedby");
+    expect(await page.locator("#take-help").innerText() === KO.help && await take.getAttribute("aria-describedby") === "take-help", "직접 제어: what it does stands under it, and a screen reader hears it with the switch");
 
     // The approval strip's own 직접 제어 says the same.
     await page.evaluate(() => window.__TEST_STATE__.deltaListener({
@@ -969,32 +975,31 @@ async function checkAuditChrome(page, baseUrl) {
   }, "&empty");
 
   await stageB2Case(page, baseUrl, "the chrome's words are in each of the five languages (audit items 6, 12, 14)", async () => {
-    await page.click("#routine-create > summary");
-    await page.click("#btn-toggle-inspector");
+    await page.click("#btn-new-routine");
+    await openCard(page);
     for (const locale of ["en", "es", "ja", "zh", "ko"]) {
       await setLocale(locale);
       const words = CHROME_WORDS[locale];
       const seen = await page.evaluate(() => {
         const text = (selector) => document.querySelector(selector)?.textContent.trim().replace(/\s+/g, " ");
         return {
-          toggle: text("#btn-toggle-inspector"),
           tab: text("#inspector-tab-memory"),
           save: text("#btn-save-docs"),
           role: text('label[for="doc-role-md"]'),
           memory: text('label[for="doc-memory-md"]'),
           edit: text("#btn-edit-bot"),
           every: text('label[for="routine-minutes"]'),
-          unit: text(".bots-routine-row > span"),
+          unit: text("#routine-minutes + span"),
           limits: text("#routine-limits"),
-          title: document.getElementById("btn-take-control").title,
+          take: text("#take-help"),
           windowTitle: document.title,
         };
       });
-      const wanted = { toggle: words.roleMemory, tab: words.roleMemory, save: words.save, role: words.role, memory: words.memory, edit: words.edit, every: words.every, unit: words.unit, limits: words.limits, title: words.help };
+      const wanted = { tab: words.roleMemory, save: words.save, role: words.role, memory: words.memory, edit: words.edit, every: words.every, unit: words.unit, limits: words.limits, take: words.help };
       const wrong = Object.entries(wanted).filter(([part, said]) => seen[part] !== said).map(([part, said]) => `${part}: wanted ${JSON.stringify(said)}, got ${JSON.stringify(seen[part])}`);
       expect(wrong.length === 0, `the ${locale} chrome must carry its own words: ${wrong.join("; ")}`);
       // The longer words of a language must still fit the rail, the header and the inspector.
-      const spill = await page.evaluate(() => ["#bots-rail", ".bots-routine-row", ".bots-stage-header", "#inspector-bot-docs .bots-section-head", ".bots-topbar"]
+      const spill = await page.evaluate(() => ["#bots-rail", "#routine-form", "#room-bar", "#bot-card", "#inspector-bot-docs"]
         .map((selector) => [selector, document.querySelector(selector).scrollWidth - document.querySelector(selector).clientWidth])
         .filter(([, extra]) => extra > 0));
       expect(spill.length === 0, `the ${locale} chrome must not overflow its boxes: ${JSON.stringify(spill)}`);
@@ -1019,7 +1024,7 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
   const research = page.locator("#bots-list").getByRole("button", { name: /^기획봇/ });
   const designer = page.locator("#bots-list").getByRole("button", { name: /^디자이너/ });
   const queueCommands = () => page.evaluate(() => window.__TEST_STATE__.queueCalls);
-  const waitForCount = (n) => tray.getByText(`대기 줄 ${n}/5`, { exact: true }).waitFor();
+  const waitForCount = (n) => tray.getByText(`대기 줄 ${n}`, { exact: true }).waitFor();
   const pauseQueue = (status) => page.evaluate((status) => {
     const { bootstrap, emitQueueUpdate } = window.__TEST_STATE__;
     for (const item of bootstrap.queued_messages) {
@@ -1029,14 +1034,13 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
   }, status);
 
   await stageB2Case(page, baseUrl, "manual queue controls and busy enqueue", async () => {
-    assert(await tray.isVisible(), "bootstrap must show the selected bot's stopped queue");
-    const usage = "대기 메시지는 순서대로 전송되며 봇 계정의 사용량이나 구독 한도에 포함됩니다.";
-    const notice = page.getByText(usage, { exact: true });
-    expect(await notice.isVisible() && await page.locator(".bots-queue-usage:visible").count() === 1, "Stage B delta: the queue tray must disclose account usage, once");
-    await waitForCount(2);
+    assert(await tray.isVisible(), "bootstrap must show what waits in the open room");
+    await waitForCount(3);
     const restarted = tray.getByText("재시작으로 멈춤 — 자동 실행 안 함", { exact: true });
     await restarted.waitFor();
-    assert(await tray.getByText("#ch-design", { exact: true }).isVisible(), "a bot's queue must include items from its other rooms");
+    const waiting = () => tray.locator("li").evaluateAll((rows) => rows.map((row) => `${row.querySelector(".bots-queue-to").textContent} ${row.querySelector(".bots-queue-preview").textContent}`).join(" | "));
+    expect(await waiting() === "@기획봇 시안 두 가지를 비교해 주세요. | @기획봇 · #ch-design 작은 화면에서 버튼 위치를 다시 확인해 주세요. | @디자이너 디자이너의 다음 요청",
+      `each message names its bot, and one the same bot holds for another room names that room: ${await waiting()}`);
     assert(await enqueue.isHidden(), "a stopped queue alone must not switch the composer to enqueue mode");
     assert((await queueCommands()).length === 0, "bootstrap must not resume stopped items");
     const resume = tray.getByRole("button", { name: "다시 보내기", exact: true });
@@ -1056,24 +1060,27 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
 
     await resume.press("Enter");
     await restarted.waitFor({ state: "hidden" });
-    await waitForCount(2);
-    assert((await queueCommands()).some(({ cmd, args }) => cmd === "bots_queue_resume" && args.bot_id === "bot-research"), "resume must send bot_id for the selected bot");
+    await waitForCount(3);
+    assert((await queueCommands()).some(({ cmd, args }) => cmd === "bots_queue_resume" && args.bot_id === "bot-research"), "resume must name the bot whose messages were held");
+    assert(!(await queueCommands()).some(({ cmd, args }) => cmd === "bots_queue_resume" && args.bot_id === "bot-reviewer"), "and no bot whose queue was running");
     await pauseQueue("paused_turn_failed");
     await tray.getByText("앞 턴 실패로 일시정지", { exact: true }).waitFor();
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    await waitForCount(2);
+    assert(await waiting() === "@기획봇 · #ch-main 시안 두 가지를 비교해 주세요. | @기획봇 작은 화면에서 버튼 위치를 다시 확인해 주세요.", "a bot with nothing waiting in this room is not in its box");
+    await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').click();
+    await waitForCount(3);
     await clear.click();
     await tray.waitFor({ state: "hidden" });
-    assert((await queueCommands()).some(({ cmd, args }) => cmd === "bots_queue_clear" && args.bot_id === "bot-research"), "clear must send the selected bot_id");
-    await designer.click();
-    await waitForCount(1);
-    assert(await tray.getByText("디자이너의 다음 요청", { exact: true }).isVisible(), "clear must not affect another bot's queue");
-    await research.click();
+    assert((await queueCommands()).filter(({ cmd }) => cmd === "bots_queue_clear").map(({ args }) => args.bot_id).join() === "bot-research,bot-reviewer", "clear must take what the box listed");
+    await page.locator('.bots-channel-btn[data-channel-id="ch-main"][aria-current="true"]').waitFor();
 
     await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
     await composer.fill("첫 요청을 처리해 주세요.");
     await send.click();
     await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
     assert(await send.isDisabled() && await enqueue.isVisible() && await send.getAttribute("data-mode") === "queue", "a channel send lock must offer queueing instead of plain Send");
-    expect(await notice.isVisible() && await page.locator(".bots-queue-usage:visible").count() === 1, "Stage B delta: the enqueue action must disclose account usage even with an empty queue, once");
+    expect(await page.locator("#discussion-cost").innerText() === "기획봇의 답이 끝난 뒤 차례로 보냅니다 · 사용량에 포함됩니다", "Stage B delta: the enqueue action must disclose account usage even with an empty queue");
     for (let n = 1; n <= 5; n += 1) {
       await composer.fill(`후속 요청 ${n}`);
       await enqueue.click();
@@ -1096,6 +1103,7 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
     assert((await queueCommands()).some(({ cmd, args }) => cmd === "bots_queue_cancel" && args.queue_id === "test-queue-1"), "cancel must send the chosen queue_id");
     await pauseQueue("paused_takeover");
     await tray.getByText("직접 제어로 일시정지", { exact: true }).waitFor();
+    expect(await page.locator("#discussion-cost").innerText() === "기획봇의 대기 줄이 멈춰 있습니다 · 「다시 보내기」를 눌러야 나갑니다", "a message put in a held queue is not said to go out by itself");
     assert(await resume.isVisible() && await clear.isVisible(), "takeover must show both manual controls");
     await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
     await enqueue.waitFor({ state: "hidden" });
@@ -1106,7 +1114,7 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
   });
 
   await stageB2Case(page, baseUrl, "one routine per submission, without clearing the next draft", async () => {
-    await page.click("#routine-create > summary");
+    await page.click("#btn-new-routine");
     const prompt = page.locator("#routine-prompt");
     const add = page.locator("#routine-form button");
     await page.evaluate(() => {
@@ -1193,8 +1201,24 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
       "an empty repaired schedule replaces the old one without restarting the window");
   });
 
+  await stageB2Case(page, baseUrl, "a new routine goes to the bot picked in its form", async () => {
+    await designer.click();
+    await page.click("#btn-new-routine");
+    const bot = page.locator("#routine-bot");
+    expect(await bot.inputValue() === "bot-reviewer", "the form opens on the bot that answers here");
+    expect((await bot.locator("option").allTextContents()).join() === "기획봇,디자이너,Studio Bot", "every bot can be picked");
+    await bot.selectOption("studio");
+    await research.click();
+    expect(await bot.inputValue() === "studio", "looking at another bot's card leaves the pick");
+    await page.fill("#routine-prompt", "시안 정리");
+    await page.press("#routine-prompt", "Enter");
+    const card = page.locator("#routines-list li").filter({ hasText: "시안 정리" });
+    await card.waitFor();
+    expect(await page.evaluate(() => window.__TEST_STATE__.bootstrap.routines.at(-1).spec.bot_id) === "studio" && (await card.innerText()).includes("Studio Bot"), "the routine is the picked bot's");
+  });
+
   await stageB2Case(page, baseUrl, "a deleted bot's routine keeps its identity", async () => {
-    await page.click("#btn-toggle-inspector");
+    await openCard(page, "bot-research");
     await page.click("#btn-edit-bot");
     await page.click("#btn-modal-delete-bot");
     expect((await page.innerText("#bot-delete-desc")).includes("루틴 1개"), "say what stays before deleting the bot");
@@ -1213,15 +1237,16 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
   });
 
   await stageB2Case(page, baseUrl, "the routine subscription notice and locale changes", async () => {
-    await page.click("#routine-create > summary");
+    await page.click("#btn-new-routine");
+    const bot = page.locator("#routine-bot");
     const routineWords = "구독 계정으로 실행되는 루틴은 정해진 시각마다 구독 한도를 사용합니다";
     assert(await notice.isVisible() && await notice.textContent() === routineWords, "a bot bound to the active subscription must disclose routine usage");
-    await designer.click();
+    await bot.selectOption("bot-reviewer");
     assert(await notice.isHidden(), "a bot following an API key must not show the subscription notice");
-    await page.locator("#bots-list").getByRole("button", { name: /^Studio Bot/ }).click();
+    await bot.selectOption("studio");
     assert(await notice.isHidden(), "a bot pinned to an inactive OAuth account cannot run on that subscription");
 
-    await designer.click();
+    await bot.selectOption("bot-reviewer");
     await page.evaluate(() => {
       const { bootstrap, accountsListener } = window.__TEST_STATE__;
       bootstrap.accounts.find(({ is_system }) => is_system).active = false;
@@ -1230,7 +1255,6 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
     });
     await notice.waitFor();
     assert(await notice.textContent() === routineWords, "following a new IDE OAuth account must update the routine notice");
-    await research.click();
     await composer.fill("@");
     for (const [locale, idle] of [["en", "Idle"], ["es", "En espera"], ["ja", "待機中"], ["zh", "空闲"], ["ko", "대기 중"]]) {
       await page.evaluate((locale) => {
@@ -1241,7 +1265,7 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
       await page.locator(`html[lang="${locale}"]`).waitFor();
       await page.locator("#mention-popup").getByText(idle, { exact: true }).first().waitFor();
       assert(((await notice.textContent()) === routineWords) === (locale === "ko"), `the routine notice must show ${locale} words`);
-      assert(((await tray.textContent()).includes("대기 줄 2/5")) === (locale === "ko"), `the queue tray must show ${locale} words`);
+      assert(((await tray.textContent()).includes("대기 줄 3")) === (locale === "ko"), `the queue tray must show ${locale} words`);
     }
     await composer.press("Escape");
     await page.evaluate(() => {
@@ -1512,7 +1536,7 @@ async function checkBots213bFixes(page, baseUrl) {
 
   // #10 (R5): renaming a bot updates routine cards immediately while keeping bot_id
   await stageB2Case(page, baseUrl, "213b #10 R5: renaming a bot updates routine card display name while keeping bot_id", async () => {
-    await page.click("#btn-toggle-inspector");
+    await openCard(page, "bot-research");
     const meta = page.locator('#routines-list .bots-routine-card[data-routine-id="r-init-1"] .bots-routine-meta');
     await meta.waitFor();
     expect((await meta.textContent()).includes("기획봇"), `213b #10 R5: expected initial bot name in routine meta, got: ${await meta.textContent()}`);
@@ -1557,49 +1581,132 @@ async function checkBotsRoomUxAndCharts(page, baseUrl) {
     await page.locator("#room-modal").waitFor({ state: "hidden" });
   }, "&discussion");
 
-  // 2. Neutral toggleable @mention chips + non-blue #btn-reply-all.
-  await stageB2Case(page, baseUrl, "room UX: neutral toggleable mention chips and non-blue reply-all button", async () => {
-    const chips = page.locator("#mention-chips .bots-mention-chip");
-    await chips.first().waitFor();
-    const initialStates = await chips.evaluateAll((nodes) => nodes.map((n) => ({
-      pressed: n.getAttribute("aria-pressed"),
-      active: n.classList.contains("is-active"),
-    })));
-    expect(
-      initialStates.length >= 2 && initialStates.every((s) => s.pressed === "false" && !s.active),
-      `room UX: unselected mention chips must start neutral with aria-pressed="false": ${JSON.stringify(initialStates)}`,
-    );
-    const replyAllStyle = await page.evaluate(() => {
-      const btn = document.getElementById("btn-reply-all");
-      const rootStyle = getComputedStyle(document.documentElement);
-      const probe = document.createElement("span");
+  // 2. Who answers is one choice under the box, and it holds for one message.
+  await stageB2Case(page, baseUrl, "who answers: one choice under the box, and what it says is what is sent", async () => {
+    const box = page.locator("#composer-input");
+    const send = page.locator("#btn-send");
+    const foot = page.locator("#discussion-cost");
+    const pick = (name) => page.locator("#ask-choice").getByRole("radio", { name });
+    const picked = () => page.locator('#ask-choice [aria-checked="true"]').allTextContents().then((all) => all.map((words) => words.trim()).join());
+    const sent = (text) => page.waitForFunction((text) => window.__TEST_STATE__.lastSendArgs?.text === text, text);
+    const free = async () => { await page.locator('#btn-send[data-mode="send"]').waitFor(); };
+
+    expect((await page.locator("#ask-choice button:visible").allTextContents()).map((words) => words.trim()).join() === "자동,모두에게,주제 토론,한 봇에게", "four ways to be answered, in one place");
+    expect(await page.locator("#ask-choice").getAttribute("role") === "radiogroup" && await picked() === "자동" && await foot.innerText() === "진행자 기획봇에게 전송", "a room starts on its own way and says who gets the message");
+    const blue = await page.evaluate(() => {
+      const probe = document.body.appendChild(document.createElement("span"));
       probe.style.backgroundColor = "var(--signal-you-ground)";
-      document.body.appendChild(probe);
-      const blueGround = getComputedStyle(probe).backgroundColor;
+      const ground = getComputedStyle(probe).backgroundColor;
       probe.remove();
-      return {
-        bg: btn ? getComputedStyle(btn).backgroundColor : "",
-        blueGround,
-        rootSignal: rootStyle.getPropertyValue("--signal-you-ground").trim(),
-      };
+      return [...document.querySelectorAll("#ask-choice button")].some((button) => getComputedStyle(button).backgroundColor === ground);
     });
-    expect(
-      replyAllStyle.bg && replyAllStyle.bg !== replyAllStyle.blueGround,
-      `room UX: #btn-reply-all must not use active-blue --signal-you-ground styling: ${JSON.stringify(replyAllStyle)}`,
-    );
-    await chips.nth(1).click();
+    expect(!blue, "a choice is not in the colour of what waits for the person");
+
+    // Everyone: the button says so before it is pressed, and the pick is spent by the send.
+    await pick("모두에게").click();
+    expect(await picked() === "모두에게" && (await send.textContent()).trim() === "모두에게 전송", "a pick sends nothing, and the button says what it will do");
+    expect(await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message ?? 0) === 0, "no message left by picking");
+    await box.fill("각자 의견을 주세요");
+    await send.click();
+    await sent("각자 의견을 주세요");
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.reply_all_to?.join()) === "bot-research,bot-reviewer,bot-writer", "every bot of the room is asked");
+    await free();
+    expect(await picked() === "자동" && (await send.textContent()).trim() === "전송", "after the send the room is back on its own way");
+
+    // One bot: the pick opens the @ list, and the bot named under the box is the bot that is asked.
+    await pick("한 봇에게").click();
+    const names = page.locator("#mention-popup").getByRole("option");
+    await names.first().waitFor();
+    await names.filter({ hasText: "디자이너" }).click();
+    expect(await box.inputValue() === "@디자이너 " && await picked() === "@디자이너" && await foot.innerText() === "@디자이너만 응답 · 1턴", `the pick and the line under the box name the bot: ${await picked()} / ${await foot.innerText()}`);
+    await box.press("End");
+    await page.keyboard.insertText("이 화면 어때요?");
+    await send.click();
+    await sent("@디자이너 이 화면 어때요?");
+    const one = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
+    expect(one.bot_id === "bot-reviewer" && !one.reply_all_to && !one.discuss, `the message goes to the bot that was named: ${JSON.stringify(one)}`);
+    await free();
+    expect(await picked() === "자동", "a tag is spent with its message");
+
+    // Another pick takes the tag back, and an @ nobody finished leaves with its list.
+    await pick("한 봇에게").click();
+    await names.filter({ hasText: "문서봇" }).click();
+    await pick("주제 토론").click();
+    expect(await box.inputValue() === "" && await picked() === "주제 토론" && (await send.textContent()).trim() === "토론 시작", "picking a discussion takes the tag back");
+    await pick("한 봇에게").click();
+    expect(await box.inputValue() === "@", "one bot is the list that typing @ opens");
+    await pick("자동").click();
+    expect(await box.inputValue() === "" && await page.locator("#mention-popup").isHidden() && await picked() === "자동", "an unfinished @ leaves with the list");
+
+    // While a bot answers, a question for all of them waits, and says so before it is pressed.
+    await box.fill("모두 확인해 주세요");
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-reviewer", mood: "working" }));
+    await pick("모두에게").click();
+    await page.locator("#btn-send[disabled]").waitFor();
+    expect(await send.isDisabled() && await foot.innerText() === "지금 하는 답이 끝나면 모두에게 보낼 수 있습니다", `held, with the reason: ${await foot.innerText()}`);
+    await pick("주제 토론").click();
+    expect(await send.isDisabled() && await foot.innerText() === "지금 하는 답이 끝나면 토론을 시작할 수 있습니다", "a discussion waits too");
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_completed", channel_id: "ch-main", bot_id: "bot-reviewer", mood: "idle" }));
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    expect(await box.inputValue() === "모두 확인해 주세요" && await picked() === "주제 토론", "the words and the pick outlast the wait");
+
+    // The arrows move, a press picks.
+    await pick("주제 토론").focus();
+    await page.keyboard.press("ArrowLeft");
+    expect(await page.evaluate(() => document.activeElement.id) === "btn-reply-all" && await picked() === "주제 토론", "an arrow moves the focus and picks nothing");
+    await page.keyboard.press("Enter");
+    expect(await picked() === "모두에게", "Enter picks");
+
+    // A bot's @ in the list asks that bot alone, whatever was picked.
+    await page.locator('#bots-list [data-bot-ask="bot-writer"]').click();
+    expect(await picked() === "@문서봇" && (await box.inputValue()).includes("@문서봇"), "the list's @ names one bot");
+    await page.locator('#bots-list [data-bot-ask="bot-research"]').click();
+    expect(await picked() === "@기획봇" && !(await box.inputValue()).includes("@문서봇"), "and another @ takes its place");
+  }, "&discussion");
+
+  await stageB2Case(page, baseUrl, "who answers: a name with a particle on it is taken back whole, and a pick is spent by a queued message too", async () => {
+    const box = page.locator("#composer-input");
+    const pick = (name) => page.locator("#ask-choice").getByRole("radio", { name });
+    const picked = () => page.locator('#ask-choice [aria-checked="true"]').innerText();
+    await box.fill("@디자이너에게 물어봐");
+    await pick("모두에게").click();
+    expect(await box.inputValue() === "물어봐" && await picked() === "모두에게", `a pick takes the name back: ${await box.inputValue()} / ${await picked()}`);
+    await box.fill("먼저 @문서봇에게 물어봐");
+    await page.click('#bots-list [data-bot-ask="bot-reviewer"]');
+    expect(await box.inputValue() === "먼저 물어봐 @디자이너 " && await picked() === "@디자이너", `and so does another bot's @: ${await box.inputValue()}`);
+
+    await box.fill("");
+    await pick("모두에게").click();
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-writer", mood: "working" }));
+    await box.fill("@문서봇 끝나면 이것도요");
+    await page.locator('#btn-send[data-mode="queue"]').click();
+    await page.waitForFunction(() => document.getElementById("composer-input").value === "");
+    expect(await picked() === "자동", `the next message is not for everyone: ${await picked()}`);
+  }, "&discussion");
+
+  await stageB2Case(page, baseUrl, "Stop ends the turn just asked for, not another bot's in the same room", async () => {
+    const works = (bot_id) => page.evaluate((bot_id) => window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id, mood: "working" }), bot_id);
+    const names = () => page.locator("#btn-stop-turn").getAttribute("aria-label");
+    await openCard(page, "bot-research");
+    await works("bot-research");
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-reviewer"; });
+    await page.fill("#composer-input", "@디자이너 이것부터요");
+    await page.click("#btn-send");
+    await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
+    await works("bot-reviewer");
     await frames();
-    expect(
-      (await chips.nth(1).getAttribute("aria-pressed")) === "true" && (await chips.nth(1).evaluate((n) => n.classList.contains("is-active"))),
-      "room UX: clicking a mention chip must mark it active and aria-pressed=true",
-    );
-    expect((await page.locator("#composer-input").inputValue()).includes("@"), "room UX: clicking a mention chip must insert @mention");
-    await chips.nth(1).click();
-    await frames();
-    expect(
-      (await chips.nth(1).getAttribute("aria-pressed")) === "false" && !(await chips.nth(1).evaluate((n) => n.classList.contains("is-active"))),
-      "room UX: clicking an active mention chip again must remove the @mention and reset aria-pressed",
-    );
+    expect(await names() === "디자이너의 응답 중지", `Stop names the bot that was asked: ${await names()}`);
+  }, "&discussion");
+
+  await stageB2Case(page, baseUrl, "who answers: a room of one bot has nothing to pick, and its own bot answers", async () => {
+    await page.locator('#bots-list [data-bot-id="bot-research"]').click();
+    await page.click('.bots-channel-btn[data-channel-id="ch-design"]');
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"][aria-current="true"]').waitFor();
+    expect(await page.locator("#ask-choice").isHidden() && await page.locator("#discussion-cost").innerText() === "디자이너에게 전송", "the room's one bot is named under the box");
+    await page.fill("#composer-input", "안녕하세요");
+    await page.click("#btn-send");
+    await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs?.text === "안녕하세요");
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-reviewer", "and answers, whichever card is open");
   }, "&discussion");
 
   // 3. Zero bottom clipping when #live-stream-banner hides and #failed-turn-strip appears.
@@ -2107,7 +2214,7 @@ async function checkRoomActivity(page, baseUrl) {
       for (const approval of [
         { ...question, id: "other", channel_id: "ch-design" },
         { ...question, id: "allow", channel_id: "ch-design", kind: "approval", tool: "Read", summary: "안내문" },
-        { ...question, id: "unknown", channel_id: "ch-extra", bot_id: "bot-extra", kind: "approval" },
+        { ...question, id: "unknown", channel_id: "ch-extra", bot_id: "bot-extra", kind: "approval", tool: "Read", summary: "안내문" },
       ]) window.__TEST_STATE__.deltaListener({ kind: "approval_requested", channel_id: approval.channel_id, approval });
     }, question);
     await frames();
@@ -2115,13 +2222,14 @@ async function checkRoomActivity(page, baseUrl) {
     const cards = await page.evaluate(() => {
       const answer = window.__TEST_STATE__.answer;
       return { typed: answer.value, focused: document.activeElement === answer,
-        ...Object.fromEntries([...document.querySelectorAll("#approvals-strip .bots-approval-card")].map((el) =>
-          [el.dataset.approvalId, el.getClientRects().length ? el.innerText : ""])) };
+        shown: [...document.querySelectorAll("#approvals-strip .bots-approval-card")].filter((el) => el.checkVisibility()).map((el) => el.dataset.approvalId).join(),
+        main: document.querySelector('[data-approval-id="main"]').innerText,
+        lines: [...document.querySelectorAll("#requests-elsewhere .bots-elsewhere-line")].map((el) => el.innerText) };
     });
     expect(cards.focused && cards.typed === "내일", "a snapshot must not move focus or lose a typed answer");
-    for (const [id, room, bot] of [["main", "ch-main", "기획봇"], ["other", "디자인 리뷰", "기획봇"], ["allow", "디자인 리뷰", "기획봇"], ["unknown", "ch-extra", "bot-extra"]]) {
-      expect(cards[id]?.includes(room) && cards[id].includes(bot), `request ${id} must visibly name ${room} and ${bot}: ${cards[id]}`);
-    }
+    expect(cards.shown === "main" && cards.main.includes("기획봇") && !cards.main.includes("#"), `only this room's request is a card here: ${JSON.stringify(cards)}`);
+    expect(cards.lines.length === 2 && cards.lines[0].includes("#디자인 리뷰 · 요청 2건이 답을 기다림") && cards.lines[0].includes("기획봇")
+      && cards.lines[1].includes("#ch-extra · bot-extra"), `each other room is one line that names the room and the bot: ${JSON.stringify(cards.lines)}`);
     await snapshot(pending, true);
     await page.evaluate(() => document.querySelector('[data-approval-id="main"] .bots-btn-primary').click());
     await page.waitForFunction(() => !document.querySelector('[data-approval-id="main"]'));
@@ -2336,7 +2444,7 @@ async function checkRoomActivity(page, baseUrl) {
       state.approval = document.querySelector(".bots-approval-card");
       state.mutations = 0;
       const observer = new MutationObserver((records) => { state.mutations += records.length; });
-      for (const id of ["bots-rail", "active-bot-banner", "approvals-strip", "discussion-cost", "shared-settings-list"]) {
+      for (const id of ["bots-rail", "bot-card", "approvals-strip", "discussion-cost", "shared-settings-list"]) {
         observer.observe(document.getElementById(id), { childList: true, attributes: true, subtree: true, characterData: true });
       }
     });
@@ -2460,15 +2568,15 @@ async function checkBotsAtWork(page, baseUrl) {
     await tell(turn("bot-qa", "searching", { channel_id: "ch-design" }));
     same(await inList("bot-qa"), "busy | 검색 중 · #디자인 리뷰 | working", "work in another room names the room");
     same(await room(), "rest: ", "this room does not tell another room's work");
-    const chip = page.locator('#room-members [data-bot-id="bot-qa"]');
-    expect(await chip.getAttribute("data-mood") === "idle", "a chip tells only this room's work");
+    expect(await page.locator('#room-members [data-bot-id="bot-qa"] .bot-avatar').getAttribute("data-mood") === "idle", "the room's own list tells only this room's work");
     await tell({ kind: "turn_cancelled", bot_id: "bot-qa", channel_id: "ch-design", mood: "idle" });
 
+    const held = "bot-research";
+    await openCard(page, held);
     const hold = async (on) => {
       await page.locator("#btn-take-control").click();
       await page.waitForFunction((on) => document.getElementById("btn-take-control").getAttribute("aria-pressed") === String(on), on);
     };
-    const held = await page.locator('#bots-list [aria-current="true"]').getAttribute("data-bot-id");
     await tell(turn(held, "searching"), asked(asks("read", held, "approval")));
     await hold(true);
     same(await inList(held), "held | 직접 제어 중 | idle", "taking a bot in hand closes what it asked");
@@ -2496,12 +2604,189 @@ async function checkBotsAtWork(page, baseUrl) {
     same(await room(), "busy: 검수봇이 검색 중", "the room that is entered tells its work");
   }, scene);
 
+  await stageB2Case(page, baseUrl, "a request stands right over the message box and says until when it waits", async () => {
+    const card = asks("when", "bot-writer", "question");
+    await tell(turn("bot-writer", "waiting_approval"), asked(card));
+    const clock = (ms) => page.evaluate((ms) => new Intl.DateTimeFormat("ko", { hour: "numeric", minute: "2-digit" }).format(ms), ms);
+    const until = page.locator('[data-approval-id="when"] .bots-request-until');
+    same(await until.textContent(), `${await clock(card.created_at_ms + 300_000)}까지 기다립니다`, "the clock time the backend stops waiting at");
+    expect(await page.evaluate(() => {
+      const strip = document.getElementById("approvals-strip");
+      return strip.nextElementSibling.id === "composer-form" && strip.getBoundingClientRect().top >= document.getElementById("transcript-viewport").getBoundingClientRect().bottom - 1;
+    }), "nothing stands between the request and the box");
+
+    // Another room's request: one line that says who, what and until when. Answering it leaves the person where they are.
+    const other = { ...asks("read", "bot-qa", "approval"), channel_id: "ch-design" };
+    await tell({ ...asked(other), channel_id: "ch-design" });
+    const line = page.locator("#requests-elsewhere .bots-elsewhere-line");
+    const parts = await line.locator("strong, span").allTextContents();
+    same(parts.join(" | "), `#디자인 리뷰 · 검수봇이 승인을 기다림 | 안내문 | ${await clock(other.created_at_ms + 300_000)}까지 기다립니다`, "one line for the other room");
+    same(await room(), "you: 문서봇이 답을 기다림", "this room's sentence is its own");
+    const here = page.locator('[data-approval-id="read"]');
+    expect(await here.isHidden(), "the other room's card is not here yet");
+    await page.fill("#composer-input", "쓰던 글");
+    await line.getByRole("button", { name: "여기서 답하기", exact: true }).click();
+    expect(await here.isVisible() && await line.count() === 0 && await here.evaluate((node) => node === document.activeElement), "asked for, its card is here and has the keyboard, and a key still held presses none of its buttons");
+    expect((await here.locator(".bots-request-title").textContent()).startsWith("#디자인 리뷰"), "and says which room it is of");
+    await here.getByRole("button", { name: "허용", exact: true }).click();
+    await here.waitFor({ state: "detached" });
+    const answer = await page.evaluate(() => window.__TEST_STATE__.resolveCalls.at(-1));
+    expect(answer.approval_id === "read" && answer.decision === "allow" && answer.hand === "person", `the answer goes to that request: ${JSON.stringify(answer)}`);
+    expect(await page.locator('.bots-channel-btn[aria-current="true"]').getAttribute("data-channel-id") === "ch-main" && await page.inputValue("#composer-input") === "쓰던 글", "the room and the message being written stay");
+
+    // Or the person goes there.
+    await tell({ ...asked({ ...other, id: "read-2" }), channel_id: "ch-design" });
+    await line.getByRole("button", { name: "방으로 가기", exact: true }).click();
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"][aria-current="true"]').waitFor();
+    await page.locator('[data-approval-id="read-2"]:focus').waitFor();
+    expect(await page.locator('[data-approval-id="read-2"]').isVisible() && (await line.locator("strong").textContent()).startsWith("#ch-main · 문서봇"), `in its room the request is a card, and the room left behind is the line: ${await line.allTextContents()}`);
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "a bot's card: a press opens it, a press puts it away, and its blue words lead to the request", async () => {
+    const row = page.locator('#bots-list .bots-item[data-bot-id="bot-writer"]');
+    const card = page.locator("#bots-inspector");
+    expect(await card.isHidden() && await row.getAttribute("aria-expanded") === "false", "the talk has the window to itself");
+    await row.click();
+    expect(await card.isVisible() && await row.getAttribute("aria-expanded") === "true", "a press opens the card");
+    const said = await page.evaluate(() => Object.fromEntries(["active-bot-name", "active-bot-state", "active-bot-summary", "active-bot-model", "active-bot-account", "yolo-help", "take-help", "btn-toggle-yolo", "btn-take-control"]
+      .map((id) => [id, document.getElementById(id).innerText.trim()])));
+    expect(Object.values(said).every(Boolean) && said["active-bot-name"] === "문서봇" && said["active-bot-state"] === "대기 중" && said["btn-toggle-yolo"] === "꺼짐" && said["btn-take-control"] === "꺼짐",
+      `what a person can know and set of a bot is on it: ${JSON.stringify(said)}`);
+    await row.click();
+    expect(await card.isHidden() && await row.getAttribute("aria-expanded") === "false", "a second press puts it away");
+    await row.click();
+    await page.locator('#bots-list .bots-item[data-bot-id="studio"]').click();
+    expect(await card.isVisible() && await row.getAttribute("aria-expanded") === "false" && await page.locator('#bots-list .bots-item[aria-expanded="true"]').getAttribute("data-bot-id") === "studio", "another bot's row changes whose card it is");
+    await page.click("#btn-close-card");
+    expect(await card.isHidden() && await page.evaluate(() => document.activeElement.dataset.botId) === "studio", "✕ puts it away and gives the keyboard back to the row");
+
+    // The card's own @.
+    await openCard(page, "bot-writer");
+    await page.click("#btn-ask-this-bot");
+    expect(await page.inputValue("#composer-input") === "@문서봇 " && await page.locator("#discussion-cost").innerText() === "@문서봇만 응답 · 1턴", "the card's @ asks this bot alone");
+    await page.fill("#composer-input", "");
+
+    // What it waits for is a press away, even in another room.
+    const other = { ...asks("when", "bot-writer", "question"), channel_id: "ch-design" };
+    await tell({ ...asked(other), channel_id: "ch-design" });
+    const go = page.locator("#active-bot-state").getByRole("button", { name: "답을 기다림 · #디자인 리뷰", exact: true });
+    await go.click();
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"][aria-current="true"]').waitFor();
+    expect(await page.locator('[data-approval-id="when"]').evaluate((node) => node.checkVisibility() && node.contains(document.activeElement)), "the words lead to the request");
+    await tell({ ...answered(other, "answered"), channel_id: "ch-design" });
+    expect(await page.locator("#active-bot-state button").count() === 0, "with nothing to answer they are words again");
+
+    // A switch that did not take says so on the card, where the press was.
+    await page.evaluate(() => {
+      const bridge = window.__BOTS_BRIDGE__, ask = bridge.invoke;
+      bridge.invoke = (cmd, args, options) => cmd === "bots_set_yolo" ? new Promise((_, refuse) => { window.__REFUSE__ = () => refuse("fixture refused"); }) : ask(cmd, args, options);
+    });
+    await page.click("#btn-toggle-yolo");
+    await page.evaluate(() => window.__REFUSE__());
+    await page.locator("#card-error").waitFor();
+    expect(await page.locator("#btn-toggle-yolo").getAttribute("aria-pressed") === "false" && (await page.locator("#card-error").textContent()).trim() !== "", "a refused switch stays off and says why");
+    await page.locator('#bots-list .bots-item[data-bot-id="studio"]').click();
+    expect(await page.locator("#card-error").isHidden(), "the reason leaves with the bot it was about");
+    await page.click("#btn-toggle-yolo");
+    await row.click();
+    await page.evaluate(() => window.__REFUSE__());
+    await page.locator("#last-compile-info").filter({ hasText: /^Studio Bot · / }).waitFor();
+    expect(await page.locator("#card-error").isHidden(), "a reason that comes late is told by its bot's name, not on another bot's card");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "the room list says the last thing said, and what a room waits for or does", async () => {
+    const rowOf = (id) => page.locator(`.bots-channel-btn[data-channel-id="${id}"]`);
+    const line = async (id) => `${await rowOf(id).getAttribute("data-standing")}: ${await rowOf(id).locator(".bots-item-sub").textContent()}`;
+    const at = await page.evaluate(() => window.__TEST_STATE__.bootstrap.last_lines["ch-design"].created_at_ms);
+    const said = (seq, sender_id, text) => ({ seq, channel_id: "ch-design", sender_id, kind: sender_id === "person" ? "human" : "bot", text, created_at_ms: at, reply_to_seq: null });
+
+    // Rooms the window has not opened yet: their last lines come with the first answer from the backend.
+    same(await line("ch-design"), "rest: 디자이너: 여백을 넓혔어요. 첫 화면", "a room not opened since the window opened, in plain words");
+    same(await line("ch-3f9a7c10"), "rest: 아직 대화가 없습니다", "a room with no talk says so");
+    same(await rowOf("ch-design").locator(".bots-channel-time").textContent(), await page.evaluate((at) => new Intl.DateTimeFormat("ko", { hour: "numeric", minute: "2-digit" }).format(at), at), "and when");
+    expect(await rowOf("ch-main").locator(".bot-avatar").count() === 4, "a room of five bots shows four faces");
+    expect(await page.locator('[data-channel-edit="ch-design"]').isVisible() && await page.locator('[data-channel-delete="ch-design"]').isVisible(), "the pencil and the bin are always there");
+
+    // Words change in place: the row under the pointer is the row that is pressed.
+    await rowOf("ch-design").evaluate((row) => { window.__ROW__ = row; });
+    await tell({ kind: "human_message", channel_id: "ch-design", message: said(41, "person", "고마워요") });
+    same(await line("ch-design"), "rest: 나: 고마워요", "what is said next");
+    await tell({ ...turn("bot-reviewer", "searching"), channel_id: "ch-design" });
+    same(await line("ch-design"), "busy: 디자이너가 검색 중", "work in a room not open");
+    const card = { ...asks("when", "bot-reviewer", "question"), channel_id: "ch-design" };
+    await tell({ ...asked(card), channel_id: "ch-design" });
+    same(await line("ch-design"), "you: 디자이너가 답을 기다림", "a request comes first");
+    expect(await rowOf("ch-design").evaluate((row) => row === window.__ROW__), "the row was never drawn again");
+    await tell({ ...answered(card, "answered"), channel_id: "ch-design" }, { kind: "turn_completed", bot_id: "bot-reviewer", channel_id: "ch-design", mood: "responded", message: said(42, "bot-reviewer", "끝냈어요") });
+    same(await line("ch-design"), "rest: 디자이너: 끝냈어요", "and the answer closes it");
+  }, `${scene}&last-said`);
+
+  await stageB2Case(page, baseUrl, "a new room says what it can do, and a press only gets the message ready", async () => {
+    await page.evaluate(() => { window.__TEST_STATE__.clearedChannels = new Set(["ch-main"]); });
+    await tell({ kind: "channel_cleared" });
+    const guide = page.locator("#transcript-empty");
+    await guide.waitFor();
+    const start = (way) => guide.locator(`[data-start="${way}"]`);
+    const seen = () => page.evaluate(() => [document.querySelector('#ask-choice [aria-checked="true"]').textContent.trim(), document.getElementById("composer-input").value, document.getElementById("btn-send").textContent.trim()].join(" | "));
+    same((await guide.locator("[data-start] strong").allTextContents()).join(), "모두에게 묻기,주제 토론,일 나눠 맡기기,한 봇과 이야기", "four things a room can do");
+    expect((await start("discuss").innerText()).includes("IDE에 초안으로"), "that a conclusion can go to the IDE is said here");
+    await start("everyone").click();
+    same(await seen(), "모두에게 |  | 모두에게 전송", "ask everyone");
+    await start("discuss").click();
+    same(await seen(), "주제 토론 |  | 토론 시작", "discuss");
+    await start("split").click();
+    same(await seen(), "자동 | 나눠서 맡아 줘:  | 전송", "split the work");
+    await page.fill("#composer-input", "내가 쓴 글");
+    await start("split").click();
+    same(await seen(), "자동 | 내가 쓴 글 | 전송", "what the person wrote is not written over");
+    await page.fill("#composer-input", "");
+    await start("one").click();
+    await page.locator("#mention-popup").getByRole("option").first().waitFor();
+    expect(await page.evaluate(() => (window.__TEST_STATE__.counts.bots_send_message ?? 0)) === 0, "not one press sent anything");
+    await page.keyboard.press("Escape");
+    await page.click('.bots-channel-btn[data-channel-id="ch-design"]');
+    await page.evaluate(() => { window.__TEST_STATE__.clearedChannels.add("ch-design"); });
+    await tell({ kind: "channel_cleared", channel_id: "ch-design" });
+    await guide.waitFor();
+    same(await page.locator("#room-start-title").textContent(), "디자이너에게 첫 말을 건네 보세요", "a room of one bot names it");
+    expect(await page.locator("#room-start-list").isHidden() && await page.locator("#room-start-how").isHidden(), "and has nothing to choose");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "the faces in the bar open the room's bots, one box at a time", async () => {
+    const roster = page.locator("#room-roster");
+    const usage = page.locator("#room-details");
+    const open = (box) => box.evaluate((node) => node.open);
+    await page.click("#btn-room-members");
+    expect(await open(roster) && await page.locator("#room-members > li").count() === 5, "the bots of the room, all five");
+    await usage.locator("summary").click();
+    expect(await open(usage) && !await open(roster), "the usage takes its place");
+    await page.keyboard.press("Escape");
+    expect(!await open(usage) && await usage.locator("summary").evaluate((node) => node === document.activeElement), "Escape closes it and keeps the keyboard there");
+    await page.click("#btn-room-members");
+    await page.click("#composer-input");
+    expect(!await open(roster), "a press elsewhere closes it");
+    await page.click("#btn-room-members");
+    await page.click("#btn-edit-members");
+    expect(await page.locator("#room-modal").isVisible(), "the bots are put in and taken out in the room's settings");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "standing: a room at rest with no topic says who answers there", async () => {
+    same(await room(), "rest: 진행자 기획봇", "the chair of a room of two");
+    await tell(turn("bot-reviewer", "searching"));
+    same(await room(), "busy: 디자이너가 검색 중", "work takes the line");
+    await tell({ kind: "turn_cancelled", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "idle" });
+    same(await room(), "rest: 진행자 기획봇", "and gives it back");
+    await page.click('.bots-channel-btn[data-channel-id="ch-design"]');
+    await page.waitForFunction(() => document.getElementById("room-status-text").textContent === "디자이너");
+    same(await room(), "rest: 디자이너", "the only bot of a room");
+  }, "&main-members");
+
   await stageB2Case(page, baseUrl, "standing: every language says it in its own words, and the line keeps its height", async () => {
     const card = asks("when", "bot-writer", "question");
     const tall = () => page.locator("#room-bar").evaluate((bar) => bar.offsetHeight);
     const was = page.viewportSize();
     try {
-      for (const width of [1440, 760, 420, 320]) {
+      for (const width of [1440, 760, 560, 480, 420, 320]) {
         await page.setViewportSize({ width, height: 900 });
         await frames();
         const rest = await tall();
@@ -2511,8 +2796,11 @@ async function checkBotsAtWork(page, baseUrl) {
         await tell(asked(card));
         const waits = await tall();
         await tell({ kind: "discussion_progress", discussion_phase: "rebuttal", discussion_completed: 1, discussion_total: 2 });
-        expect(await page.locator("#room-status-text").evaluate((line) => line.clientWidth > 0 && line.scrollWidth <= line.clientWidth),
-          `a request is read whole beside a discussion in a ${width}px window`);
+        const line = await page.locator("#room-status-text").evaluate((line) => ({
+          fits: line.clientWidth > 0 && line.scrollWidth <= line.clientWidth, text: line.textContent, standing: line.dataset.standing,
+          px: [line.clientWidth, line.scrollWidth, line.getBoundingClientRect().width, line.parentElement.getBoundingClientRect().width],
+        }));
+        expect(line.fits, `a request is read whole beside a discussion in a ${width}px window: ${JSON.stringify(line)}`);
         await tell({ kind: "discussion_progress", discussion_phase: "done" }, answered(card, "answered"), { kind: "turn_cancelled", bot_id: "bot-writer", mood: "idle" });
         expect(rest === busy && busy === waits, `the talk does not jump in a ${width}px window: ${[rest, busy, waits]}`);
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `nothing runs off a ${width}px window`);
@@ -2577,7 +2865,7 @@ async function checkBotsAtWork(page, baseUrl) {
     await reading("ch-design");
     await page.evaluate(() => window.__TEST_STATE__.openIdeGate());
     await frames();
-    same(JSON.stringify(await page.evaluate(() => window.__TEST_STATE__.lineSaid)), "[]", "a fork never tells the work of the room it came from");
+    same(JSON.stringify(await page.evaluate(() => window.__TEST_STATE__.lineSaid)), '["디자이너"]', "a fork says who answers there, and never the work of the room it came from");
   }, scene);
 
   await stageB2Case(page, baseUrl, "the bot list folds into a line of faces and stays as the person left it", async () => {
@@ -2599,10 +2887,11 @@ async function checkBotsAtWork(page, baseUrl) {
       expect(await page.evaluate(() => document.activeElement.id) === "btn-fold-bots", "folding keeps the keyboard where it was");
       await tell(turn("bot-writer", "waiting_approval"), asked(asks("when", "bot-writer", "question")));
       same(await inList("bot-writer"), "you | 답을 기다림 | waiting", "a folded face still asks");
+      await openCard(page);
       await page.locator("#btn-toggle-yolo").click();
       await page.locator('#bots-list .bot-avatar[title*="YOLO"]').waitFor();
       await list.getByRole("button", { name: /^문서봇.*답을 기다림/ }).click();
-      expect(await page.locator('#bots-list [data-bot-id="bot-writer"]').getAttribute("aria-current") === "true", "a folded face still chooses its bot");
+      expect(await page.locator('#bots-list [data-bot-id="bot-writer"]').getAttribute("aria-current") === "true" && await page.locator("#active-bot-name").innerText() === "문서봇", "a folded face still opens its bot's card");
 
       await page.reload();
       await page.waitForFunction(() => window.__BOTS_DEBUG__);
@@ -2611,7 +2900,7 @@ async function checkBotsAtWork(page, baseUrl) {
       await page.setViewportSize({ width: 320, height: 640 });
       try {
         await page.locator("#btn-toggle-rail").press("Enter");
-        await page.locator('#bots-list [aria-current="true"]:focus').waitFor();
+        await page.locator("#bots-rail :focus").waitFor();
         expect(await page.evaluate(() => {
           const rail = document.getElementById("bots-rail");
           return rail.scrollWidth <= rail.clientWidth && document.documentElement.scrollWidth <= innerWidth;
@@ -2790,7 +3079,7 @@ async function checkStopAndQuestions(page, baseUrl) {
       const want = catalogs[locale];
       expect(words.send === want["bots.questionSend"] && words.skip === want["bots.questionSkip"] && words.own === want["bots.questionOwn"] && words.hint === want["bots.questionNeedAll"],
         `1.1.202 question (${locale}): the card's words come from the ${locale} catalog: ${JSON.stringify(words)}`);
-      expect(words.title === `#ch-main · ${want["bots.questionTitle"].replace("{{bot}}", botName)}`, `1.1.202 question (${locale}): the title names the room and bot in ${locale}: ${words.title}`);
+      expect(words.title === want["bots.questionTitle"].replace("{{bot}}", botName), `1.1.202 question (${locale}): the title names the bot in ${locale}, and the open room needs no name: ${words.title}`);
       expect(words.stop === want["bots.stopTurnNamed"].replace("{{bot}}", botName), `1.1.202 stop (${locale}): the button is named in ${locale}: ${words.stop}`);
     }
   });
@@ -2915,7 +3204,7 @@ async function checkLinksAndFieldRefusals(page, baseUrl) {
         window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
       }, locale);
       await page.locator(`html[lang="${locale}"]`).waitFor();
-      await page.waitForFunction((words) => document.getElementById("btn-toggle-inspector").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
+      await page.waitForFunction((words) => document.getElementById("inspector-tab-memory").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
     };
     const submitAndRead = async () => {
       await page.click("#btn-submit-bot");
@@ -3558,7 +3847,7 @@ async function checkSliceOneReview(page, baseUrl) {
       window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
     }, locale);
     await page.locator(`html[lang="${locale}"]`).waitFor();
-    await page.waitForFunction((words) => document.getElementById("btn-toggle-inspector").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
+    await page.waitForFunction((words) => document.getElementById("inspector-tab-memory").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
   };
   // What the status region is told, one entry for each change of its words, however many come in one frame.
   const watchTold = () => page.evaluate(() => {
@@ -3850,7 +4139,7 @@ async function checkSliceOneReview(page, baseUrl) {
   }, "&bubbles");
 }
 
-/* The discussion scene as two pictures, dark and light, in Korean: a room of three bots with its topic and chips, what a
+/* The discussion scene as two pictures, dark and light, in Korean: a room of three bots with its topic, what a
  * send will cost, each bot's answer in its bubble and the chair's conclusion card with `+1 round` below it.
  * `BOTS_SHOTS_ONLY=<name>` takes only these, as <name>-dark-ko.png and <name>-light-ko.png, so one build's window can
  * be set beside another's: a window from before the discussion draws the same fixtures without its header and card. */
@@ -3877,7 +4166,12 @@ async function checkDiscussion(page, baseUrl) {
   const composer = page.locator("#composer-input");
   const cost = page.locator("#discussion-cost");
   const more = page.locator("#btn-more-round");
-  const chips = page.locator("#room-members .bots-room-chip");
+  const members = page.locator("#room-members > li");
+  const memberIds = () => members.evaluateAll((rows) => rows.map((row) => row.dataset.botId));
+  const makeChair = (id) => page.locator(`#room-members [data-bot-chair="${id}"]`);
+  const openRoster = async () => {
+    if (!await page.locator("#room-roster[open]").count()) await page.click("#btn-room-members");
+  };
   const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const setLocale = async (locale) => {
     await page.evaluate((locale) => {
@@ -3918,10 +4212,11 @@ async function checkDiscussion(page, baseUrl) {
     expect(sent.hand === "person" && sent.preferences?.value.mode === "review"
       && sent.preferences.expected.mode === "auto" && sent.member_bot_ids === null,
       "saving the mode must not turn inherited membership into an explicit list");
-    expect((await cost.innerText()).includes("독립 평가"), "the composer shows the selected mode");
-    expect(!await page.locator("#room-members .is-chair").count(), "independent reviews have no moderator");
-    await page.locator("#room-members .bots-room-chip").last().click();
-    expect((await composer.inputValue()).includes("@문서봇"), "a member in an independent room inserts a direct mention");
+    expect((await page.locator("#btn-ask-room").innerText()).trim() === "독립 평가" && (await cost.innerText()).startsWith("다른 봇의 이번 답변을 보지 않고"), "the composer names the room's own way first and says what it does");
+    await openRoster();
+    expect(await members.count() === 3 && !await page.locator("#room-members .bots-room-chair, #room-members [data-bot-chair]").count(), "independent reviews have no moderator, and nobody to make one");
+    await page.locator('#bots-list [data-bot-ask="bot-writer"]').click();
+    expect((await composer.inputValue()).includes("@문서봇"), "a bot's @ asks it directly in an independent room");
     await enter(composer, "@문서봇 확인해줘");
     expect((await cost.innerText()).includes("1턴"), "a direct tag overrides even independent review");
     await composer.press("Escape");
@@ -3953,13 +4248,13 @@ async function checkDiscussion(page, baseUrl) {
     await composer.press("Enter");
     await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs);
     const audience = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.expected_room);
-    const displayed = await chips.evaluateAll((items) => items.map((item) => item.dataset.botId));
+    const displayed = await memberIds();
     expect(audience.mode === current.mode && JSON.stringify(audience.members) === JSON.stringify(displayed),
       "pressing Enter binds both mode and roster to what the person saw");
   }, scene);
 
   await stageB2Case(page, baseUrl, "independent review keeps answers, failures and passes distinct", async () => {
-    const roster = await chips.evaluateAll((nodes) => nodes.map((node) => node.dataset.botId));
+    const roster = await memberIds();
     await page.evaluate((ids) => {
       const channel_id = "ch-main";
       const msg = (seq, kind, sender_id, text, fields = {}) => ({
@@ -4019,7 +4314,7 @@ async function checkDiscussion(page, baseUrl) {
     await page.selectOption("#room-mode", "review");
     await page.click("#btn-room-modal-save");
     await page.locator("#room-modal").waitFor({ state: "hidden" });
-    const roster = await chips.evaluateAll((items) => items.map((item) => item.dataset.botId));
+    const roster = await memberIds();
     const answers = [
       "기존 사용자부터 시작해요. 첫 주 재방문율을 보고 공개 범위를 넓히면 이탈 원인을 찾기 쉬워요.",
       "모바일에서는 주요 기능을 찾기 어려워요. 작은 화면에서 첫 작업을 마칠 수 있는지 먼저 확인하고 싶어요.",
@@ -4089,28 +4384,27 @@ async function checkDiscussion(page, baseUrl) {
 
   await stageB2Case(page, baseUrl, "room: the whole roster answers once, distinct from tagging or debate", async () => {
     const all = page.locator("#btn-reply-all");
-    const roster = await chips.evaluateAll((nodes) => nodes.map((node) => node.dataset.botId));
-    expect(roster.length > 1 && await chips.locator(".bot-avatar").count() === roster.length,
+    const roster = await memberIds();
+    expect(roster.length > 1 && await members.locator(".bot-avatar").count() === roster.length,
       "the selected room shows each of its own members");
     expect(await page.locator('[data-channel-id="ch-main"] .bots-room-faces .bot-avatar').count() === roster.length,
       "the sidebar shows the same room, including only its members");
-    const quick = await page.locator("#mention-chips button").evaluateAll((items) => items.map((item) => item.dataset.botId));
-    expect(JSON.stringify(quick) === JSON.stringify(roster), "the quick mention row follows the visible room in order");
     await enter(composer, "@Studio");
     await page.locator('#mention-popup [data-bot-id="studio"]').click();
     expect(await composer.inputValue() === "@Studio Bot ", "the full mention search still reaches bots outside this room");
     await enter(composer, "");
     for (const code of ["en", "es", "ja", "zh", "ko"]) {
       await setLocale(code);
-      expect((await all.innerText()).includes(String(roster.length)) && (await all.getAttribute("title")).includes(String(roster.length)),
+      expect((await all.getAttribute("title")).includes(String(roster.length)),
         `the room action states the real number of recipients in ${code}`);
     }
     await enter(composer, "@문서봇 한마디만 해 주세요");
-    expect(await all.isDisabled(), "an explicit mention cannot silently expand to the whole room");
+    expect(await all.getAttribute("aria-checked") === "false", "an explicit mention cannot silently expand to the whole room");
     await enter(composer, "여기 있는 분들의 의견이 궁금해요.");
+    await all.click();
     const text = await composer.inputValue();
     await page.evaluate(() => { window.__TEST_STATE__.sendStreamOnly = true; });
-    await all.click();
+    await page.click("#btn-send");
     await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
     const args = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
     expect(args.text === text && !args.discuss && args.bot_id === roster[0] && JSON.stringify(args.reply_all_to) === JSON.stringify(roster),
@@ -4120,7 +4414,7 @@ async function checkDiscussion(page, baseUrl) {
       discussion_completed: 1, discussion_total: ids.length, active_bot_ids: ids.slice(1),
     }), roster);
     await page.locator("#room-discussion-progress").waitFor();
-    expect(await all.isDisabled() && (await page.locator("#btn-stop-turn").innerText()).trim() === "전체 답변 중지",
+    expect(await page.locator("#btn-send").isDisabled() && (await page.locator("#btn-stop-turn").innerText()).trim() === "전체 답변 중지",
       "one Stop, with no duplicate room send while answers are in progress");
     expect((await page.locator("#room-discussion-progress-text").textContent()).includes(`1/${roster.length}`),
       "individual replies show progress without promising a conclusion");
@@ -4141,10 +4435,13 @@ async function checkDiscussion(page, baseUrl) {
     expect((await page.locator("#room-topic").textContent()) === "신제품 출시 순서 정하기", "discussion: the room's topic is one line in its header");
     expect(await page.getByRole("heading", { name: /#ch-main.*신제품 출시 순서 정하기/ }).isVisible() && await page.locator('#room-bar [aria-controls="room-modal"]').count() === 1, "the room heading is not another settings control");
     expect(await page.locator("#room-cost-details").isHidden() && await cost.innerText() === "진행자 기획봇에게 전송", "the composer names the chair without exposing accounts or turn caps");
-    const labels = await chips.evaluateAll((nodes) => nodes.map((node) => ({ text: node.textContent, chair: node.classList.contains("is-chair"), pressed: node.getAttribute("aria-pressed") })));
-    expect(labels.length === 3 && labels[0].chair && labels[0].text.includes("기획봇") && labels[0].text.includes("진행자 · 맺는 이") && labels[0].pressed === "true" && !labels[1].chair && !labels[2].text.includes("진행자"), `discussion: three chips, the first the chair: ${JSON.stringify(labels)}`);
+    expect((await page.locator("#btn-room-members").innerText()).trim() === "봇 3명" && await members.first().isHidden(), "discussion: the room's bots are behind their faces");
+    await openRoster();
+    const labels = await members.evaluateAll((rows) => rows.map((row) => row.innerText.replace(/\s+/g, " ").trim()));
+    expect(labels.join("|") === "기획봇 진행자|디자이너 진행자로 바꾸기|문서봇 진행자로 바꾸기", `discussion: three bots, the first the chair: ${JSON.stringify(labels)}`);
 
     await page.press("#room-details > summary", "Enter");
+    expect(await members.first().isHidden(), "discussion: one of the bar's lists at a time");
     const expectedChairHint = "진행자(기획봇)가 혼자 답하거나 모두에게 묻고, 주제면 토론(최대 6턴)·업무면 분담(최대 5턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그";
     const line = (await page.locator("#room-cost-details").innerText()).trim();
     expect(line === expectedChairHint, `discussion: the cost is said before the send: ${line}`);
@@ -4152,11 +4449,11 @@ async function checkDiscussion(page, baseUrl) {
     expect(await discussBtn.isVisible() && await discussBtn.isEnabled(), "discussion: #btn-discuss is visible and enabled in a multi-bot room");
     await enter(composer, "@문서봇 한마디만 해 주세요");
     expect((await cost.textContent()).trim() === "@문서봇만 응답 · 1턴", "discussion: a tag says it runs alone, without a split or the room's discussion");
-    expect(await discussBtn.isDisabled(), "discussion: @mention disables #btn-discuss");
+    expect((await page.locator('#ask-choice [aria-checked="true"]').innerText()).trim() === "@문서봇", "discussion: a tag is the one pick");
     await composer.press("Escape");
     await enter(composer, "");
     expect((await page.locator("#room-cost-details").innerText()).trim() === expectedChairHint, "discussion: the cost line comes back when no one is tagged");
-    expect(await discussBtn.isEnabled(), "discussion: clearing @mention re-enables #btn-discuss");
+    expect(await page.locator("#btn-ask-room").getAttribute("aria-checked") === "true", "discussion: without the tag the room is back on its own way");
 
     // The extra round sits under the conclusion and says its cost first; a newer line takes it away.
     expect((await more.textContent()).trim() === "+1바퀴 더 (최대 4턴)" && await more.isVisible(), `discussion: +1 round says its cost: ${JSON.stringify(await more.textContent())} visible=${await more.isVisible()}`);
@@ -4165,7 +4462,7 @@ async function checkDiscussion(page, baseUrl) {
     // and both normal #btn-send (discuss: false) and #btn-discuss (discuss: true) route untagged sends to the chair.
     await page.locator("#bots-list").getByRole("button", { name: /^디자이너/ }).click();
     await frames();
-    const hintWithNonChairSelected = (await page.locator("#room-cost-details").innerText()).trim();
+    const hintWithNonChairSelected = (await page.locator("#room-cost-details").textContent()).trim();
     expect(
       hintWithNonChairSelected === expectedChairHint && hintWithNonChairSelected.includes("기획봇") && hintWithNonChairSelected.includes("예제 구독 계정") && hintWithNonChairSelected.includes("예제 API 계정"),
       `discussion: selecting non-chair bot must still show chair + all participating accounts in pre-send hint: ${hintWithNonChairSelected}`,
@@ -4177,8 +4474,9 @@ async function checkDiscussion(page, baseUrl) {
     await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
     await enter(composer, "주제 토론을 시작해 주세요");
     await discussBtn.click();
+    await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 2);
-    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id === "bot-research" && window.__TEST_STATE__.lastSendArgs.discuss === true), "discussion: #btn-discuss sends to the chair with discuss: true");
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id === "bot-research" && window.__TEST_STATE__.lastSendArgs.discuss === true), "discussion: a picked discussion sends to the chair with discuss: true");
     await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
     await enter(composer, "@문서봇 정리만 부탁해요");
     await composer.press("Escape");
@@ -4227,24 +4525,24 @@ async function checkDiscussion(page, baseUrl) {
     expect(await more.isEnabled(), "discussion: +1 round is offered again under the new card");
   }, scene);
 
-  await stageB2Case(page, baseUrl, "discussion: chips and settings", async () => {
+  await stageB2Case(page, baseUrl, "discussion: the room's bots and settings", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
-    // The keyboard reaches the chips, and the chip it stands on shows the 2px ring every control here shows.
-    await chips.first().focus();
+    // The keyboard reaches the bots behind the faces, and each stop shows the 2px ring every control here shows.
+    await page.press("#btn-room-members", "Enter");
     await page.keyboard.press("Tab");
     const ring = await page.evaluate(() => {
       const style = getComputedStyle(document.activeElement);
-      return { chip: document.activeElement.classList.contains("bots-room-chip"), style: style.outlineStyle, width: style.outlineWidth };
+      return { chair: document.activeElement.dataset.botChair, style: style.outlineStyle, width: style.outlineWidth };
     });
-    expect(ring.chip && ring.style === "solid" && ring.width === "2px", `discussion: a focused chip shows its ring: ${JSON.stringify(ring)}`);
+    expect(ring.chair === "bot-reviewer" && ring.style === "solid" && ring.width === "2px", `discussion: a focused choice shows its ring: ${JSON.stringify(ring)}`);
 
-    // Pressing another chip makes it the chair.
-    await chips.nth(2).click();
+    // Another bot is made the chair there.
+    await makeChair("bot-writer").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update_channel_meta === 1);
     const promote = await page.evaluate(() => window.__TEST_STATE__.metaCalls[0]);
-    expect(promote.hand === "person" && promote.channel_id === "ch-main" && promote.member_bot_ids.join() === "bot-writer,bot-research,bot-reviewer" && promote.topic === "신제품 출시 순서 정하기" && promote.display_name === null, `discussion: promoting a chip is the person's press and only reorders: ${JSON.stringify(promote)}`);
-    await page.waitForFunction(() => document.querySelector("#room-members .bots-room-chip")?.textContent.includes("문서봇"));
-    expect((await chips.first().textContent()).includes("진행자 · 맺는 이") && await chips.first().evaluate((node) => node.classList.contains("is-chair")), "discussion: the new chair wears the mark");
+    expect(promote.hand === "person" && promote.channel_id === "ch-main" && promote.member_bot_ids.join() === "bot-writer,bot-research,bot-reviewer" && promote.topic === "신제품 출시 순서 정하기" && promote.display_name === null, `discussion: making a chair is the person's press and only reorders: ${JSON.stringify(promote)}`);
+    await page.waitForFunction(() => document.querySelector("#room-members > li").textContent.includes("문서봇"));
+    expect((await members.first().innerText()).includes("진행자") && await makeChair("bot-writer").count() === 0 && await makeChair("bot-research").count() === 1, "discussion: the new chair wears the mark, and the old one can take it back");
     await enter(composer, "다음 순서를 정해 주세요");
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
@@ -4264,7 +4562,7 @@ async function checkDiscussion(page, baseUrl) {
     expect(saved.hand === "person" && saved.topic === "  출시   일정  " && saved.member_bot_ids.join() === "bot-writer,bot-research", `discussion: the settings are the person's press: ${JSON.stringify(saved)}`);
     await page.locator("#room-modal").waitFor({ state: "hidden" });
     expect((await page.locator("#room-topic").textContent()) === "출시 일정", "discussion: the saved topic is the one the backend kept");
-    await page.click("#room-details > summary");
+    await page.press("#room-details > summary", "Enter");
     expect((await page.locator("#room-cost-details").innerText()).trim() === "진행자(문서봇)가 혼자 답하거나 모두에게 묻고, 주제면 토론(최대 4턴)·업무면 분담(최대 4턴)합니다 · 사용 계정: 예제 API 계정, 예제 구독 계정 · 한 봇만 부르려면 @태그", `discussion: the cost follows the members: ${await page.locator("#room-cost-details").innerText()}`);
 
     // A refusal is told in words, and a room of one bot discusses nothing.
@@ -4279,11 +4577,11 @@ async function checkDiscussion(page, baseUrl) {
     await page.locator("#room-modal").waitFor({ state: "hidden" });
     await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
     await frames();
-    expect(await more.isHidden() && await page.locator("#btn-discuss").isHidden() && await chips.count() === 1, "discussion: a room of one bot never discusses");
-    expect(await chips.innerText() === "디자이너" && await cost.innerText() === "문서봇에게 전송", "the sole participant is not a chair; the selection receives the message");
+    expect(await more.isHidden() && await page.locator("#btn-discuss").isHidden() && await members.count() === 1, "discussion: a room of one bot never discusses");
+    expect(await members.textContent() === "디자이너" && await cost.innerText() === "디자이너에게 전송", "the sole participant is not a chair, and it receives the message");
     await page.locator('.bots-channel-btn[data-channel-id="ch-3f9a7c10"]').click();
     await frames();
-    expect(await cost.isHidden() && await page.locator("#btn-discuss").isHidden() && await chips.count() === 0 && await page.getByRole("heading", { name: "#기획 회의방", exact: true }).isVisible(), "discussion: a room from before topics shows none and discusses nothing");
+    expect((await cost.innerText()).startsWith("참여 봇 미지정 · ") && await page.locator("#btn-discuss").isHidden() && await members.count() === 0 && await page.getByRole("heading", { name: "#기획 회의방", exact: true }).isVisible(), "discussion: a room from before topics shows none and discusses nothing");
 
     // No hand, no change: the backend refuses what the person did not press.
     const refused = await page.evaluate(async () => {
@@ -4317,15 +4615,15 @@ async function checkDiscussion(page, baseUrl) {
    * it saves is only those. */
   await stageB2Case(page, baseUrl, "discussion: a deleted member does not block saving the room's settings", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
-    await page.locator(".bots-item", { hasText: "문서봇" }).click();
-    await page.click("#btn-toggle-inspector");
+    await openCard(page, "bot-writer");
     await page.locator("#btn-edit-bot").click();
     await page.locator("#bot-modal").waitFor();
     await page.locator("#btn-modal-delete-bot").click();
     await page.locator("#btn-modal-confirm-delete-bot").click();
     await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_delete || 0) === 1);
     await page.locator("#bot-modal").waitFor({ state: "hidden" });
-    await page.waitForFunction(() => document.querySelectorAll("#room-members .bots-room-chip").length === 2);
+    await page.waitForFunction(() => document.querySelectorAll("#room-members > li").length === 2);
+    expect(await page.locator("#bots-inspector").isHidden(), "discussion: a deleted bot's card goes with it");
     await page.locator("#btn-room-settings").click();
     await page.locator("#room-modal").waitFor();
     const picks = page.locator("#room-modal-picks .bots-room-chip");
@@ -4340,8 +4638,9 @@ async function checkDiscussion(page, baseUrl) {
     expect(saved.member_bot_ids.join() === "bot-research,bot-reviewer" && saved.topic === "출시 일정", `discussion: the save carries only the bots that exist: ${JSON.stringify(saved)}`);
     await page.locator("#room-modal").waitFor({ state: "hidden" });
     expect(await page.locator("#room-modal-hint").isHidden() && (await page.locator("#room-topic").textContent()) === "출시 일정", "discussion: the settings were saved, with no refusal");
-    // Pressing a chip saves the room too, and it too carries only the bots that exist.
-    await page.locator("#room-members .bots-room-chip").nth(1).click();
+    // Making a chair saves the room too, and it too carries only the bots that exist.
+    await openRoster();
+    await makeChair("bot-reviewer").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update_channel_meta === 2);
     const promoted = await page.evaluate(() => window.__TEST_STATE__.metaCalls[1]);
     expect(promoted.member_bot_ids.join() === "bot-reviewer,bot-research", `discussion: promoting after a deletion saves only the bots that exist: ${JSON.stringify(promoted)}`);
@@ -4388,20 +4687,19 @@ async function checkDiscussion(page, baseUrl) {
     expect(await streamIsGone(page.locator("#live-stream-banner")), "discussion: and the bubble is gone");
   }, scene);
 
-  /* A press on a chip or a pick redraws its button: the keyboard must still be on it afterwards. */
-  await stageB2Case(page, baseUrl, "discussion: the keyboard stays on a chip or a pick after it is pressed", async () => {
+  /* A press redraws what was pressed: the keyboard must still have its place afterwards. */
+  await stageB2Case(page, baseUrl, "discussion: the keyboard keeps its place after a new chair or a pick", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     const standing = () => page.evaluate(() => {
       const node = document.activeElement;
-      return { bot: node?.dataset?.botId ?? null, chip: Boolean(node?.closest?.("#room-members")), pick: Boolean(node?.closest?.("#room-modal-picks")), pressed: node?.getAttribute?.("aria-pressed") ?? null, chair: Boolean(node?.classList?.contains("is-chair")), tag: node?.tagName ?? null };
+      return { bot: node?.dataset?.botId ?? null, pick: Boolean(node?.closest?.("#room-modal-picks")), pressed: node?.getAttribute?.("aria-pressed") ?? null, tag: node?.tagName ?? null };
     });
-    await chips.nth(2).focus();
-    await page.keyboard.press("Enter");
+    await openRoster();
+    await makeChair("bot-writer").press("Enter");
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update_channel_meta === 1);
-    await page.waitForFunction(() => document.querySelector("#room-members .bots-room-chip")?.textContent.includes("문서봇"));
-    await frames();
-    const promoted = await standing();
-    expect(promoted.tag === "BUTTON" && promoted.bot === "bot-writer" && promoted.chip && promoted.chair, `discussion: the keyboard stays on the chip it promoted: ${JSON.stringify(promoted)}`);
+    await page.waitForFunction(() => document.querySelector("#room-members > li").textContent.includes("문서봇"));
+    await page.locator("#btn-room-members:focus").waitFor();
+    expect(await page.locator("#room-roster[open]").count() === 1, "discussion: the list stays open with the new chair, and the keyboard is on the button that opened it");
 
     await page.locator("#btn-room-settings").click();
     await page.locator("#room-modal").waitFor();
@@ -4539,6 +4837,7 @@ async function checkDelegation(page, baseUrl) {
         glyph: row.querySelector(".bots-delegation-glyph").textContent,
         glyphHidden: row.querySelector(".bots-delegation-glyph").getAttribute("aria-hidden"),
       })),
+      columns: new Set([...box.querySelectorAll(".bots-delegation-share")].map((share) => Math.round(share.getBoundingClientRect().left))).size,
       caption: box.querySelector(".bots-delegation-caption")?.textContent ?? null,
       phase: bar?.dataset.phase ?? null,
       role: bar?.getAttribute("role") ?? null,
@@ -4701,6 +5000,7 @@ async function checkDelegation(page, baseUrl) {
     await request.waitFor({ state: "hidden" });
     await frames();
     const permitted = await card(7);
+    expect(permitted.rows.length > 1 && permitted.columns === 1, `the words of every share start at one place, whatever its badge says: ${permitted.columns}`);
     expect(permitted.now === "1" && permitted.rows[2].state !== "waiting_person",
       "allowing one tool neither answers the request nor leaves it waiting for permission");
     expect(permitted.rows[1].state === "waiting_person" && await design.locator("input").inputValue() === "First page",
@@ -4967,7 +5267,7 @@ async function checkDelegation(page, baseUrl) {
     await page.locator("#last-compile-info").filter({ hasText: "남은 분담 턴을 취소했습니다" }).waitFor();
     expect(await stop.isVisible() && await stop.isDisabled(), "a running Antigravity call keeps Stop pending immediately after a room Stop");
     const info = (await page.locator("#last-compile-info").textContent()).trim();
-    const chairMoodWhileRunning = await page.locator('.bots-item[aria-current="true"] [data-mood]').getAttribute("data-mood");
+    const chairMoodWhileRunning = await page.locator('.bots-item[data-bot-id="bot-research"] [data-mood]').getAttribute("data-mood");
     expect(
       info.includes("남은 분담 턴을 취소했습니다") && !info.includes("중지했습니다") && chairMoodWhileRunning === "working",
       `delegation: running Antigravity bot stays working and notice is honest: info="${info}", mood=${chairMoodWhileRunning}`,
@@ -4977,7 +5277,7 @@ async function checkDelegation(page, baseUrl) {
       window.__TEST_STATE__.pendingSend?.resolve({ binding_mode: "direct", dynamic_memory_sent: false });
     });
     await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
-    const chairMoodAfterFinish = await page.locator('.bots-item[aria-current="true"] [data-mood]').getAttribute("data-mood");
+    const chairMoodAfterFinish = await page.locator('.bots-item[data-bot-id="bot-research"] [data-mood]').getAttribute("data-mood");
     expect(chairMoodAfterFinish === "idle", `delegation: Antigravity bot returns to idle only after backend finish_turn: ${chairMoodAfterFinish}`);
   }, `${past}&antigravity-chair`);
 
@@ -5336,20 +5636,20 @@ async function checkStageC2Endpoint(page, baseUrl) {
     const [keyCall, ...others] = await keyCalls();
     assert(!others.length && keyCall.cmd === "bots_set_endpoint_api_key" && keyCall.bot_id === draft.id && keyCall.api_key === "sk-local-fixture-key" && keyCall.hand === "person", `the typed key is kept once, for the new bot, by the person: ${JSON.stringify(await keyCalls())}`);
     assert(await page.inputValue("#form-endpoint-key") === "", "the key typed is not left in the form");
-    await page.click("#room-details > summary");
-    assert(await page.locator("#active-bot-wire").textContent() === "전용 격리" && (await page.locator("#active-bot-account").innerText()).endsWith("127.0.0.1:11434"), "the stage says where the endpoint bot talks to, not an account");
+    await openCard(page, draft.id);
+    assert(await page.locator("#active-bot-wire").textContent() === "전용 격리" && (await page.locator("#active-bot-account").innerText()).endsWith("127.0.0.1:11434"), "the card says where the endpoint bot talks to, not an account");
     assert(await page.locator('.bots-item[aria-current="true"] .bots-item-sub').textContent() === "내 컴퓨터의 모델로 답합니다.", "the list says what the bot is for");
-    await page.click("#routine-create > summary");
+    await page.click("#btn-new-routine");
     assert(await page.locator("#routine-subscription-note").isHidden(), "an endpoint bot's routines use no subscription, so the notice stays away");
   });
 
   await c2Case("the shared settings and the edit form of a saved endpoint bot", async () => {
-    await page.locator("#bots-list").getByRole("button", { name: /^기획봇/ }).click();
-    await page.click("#routine-create > summary");
+    await page.click("#btn-new-routine");
+    await page.selectOption("#routine-bot", "bot-research");
     assert(await page.locator("#routine-subscription-note").isVisible(), "an account bot on a subscription still says so");
-    await local.click();
+    await page.selectOption("#routine-bot", "bot-local");
     assert(await page.locator("#routine-subscription-note").isHidden(), "the endpoint bot's routines say nothing of a subscription");
-    await page.click("#btn-toggle-inspector");
+    await local.click();
     await page.click("#inspector-tab-shared");
     const row = page.locator("#shared-settings-list li").filter({ hasText: "API 연결" });
     assert(await row.count() === 1, "the shared providers list the endpoint provider");
@@ -5401,7 +5701,6 @@ async function checkStageC2Endpoint(page, baseUrl) {
 
   await c2Case("only the person's own press keeps or removes a key", async () => {
     await local.click();
-    await page.click("#btn-toggle-inspector");
     await page.click("#inspector-tab-shared");
     const clear = card.getByRole("button", { name: "지우기", exact: true });
     await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
@@ -5507,7 +5806,6 @@ async function checkStageC2Endpoint(page, baseUrl) {
     await modal.waitFor({ state: "hidden" });
 
     await page.locator("#bots-list").getByRole("button", { name: /^기획봇/ }).click();
-    await page.click("#btn-toggle-inspector");
     await page.click("#btn-edit-bot");
     await page.fill("#form-bot-summary", "Changed by a script.");
     await page.locator("#bot-form").dispatchEvent("submit");
@@ -5640,7 +5938,7 @@ async function checkIdeTools(page, baseUrl) {
   });
 
   await toolsCase("the inspector lists the same tools and the saved connections without an address or a key", async () => {
-    await page.click("#btn-toggle-inspector");
+    await openCard(page);
     await page.click("#inspector-tab-shared");
     const tools = page.locator("#shared-external-list li");
     assert(await tools.count() === 3 && (await page.locator("#shared-external-title").textContent()) === "IDE의 다른 도구", "the shared tab lists the same three tools");
@@ -6147,7 +6445,7 @@ async function checkRolePresets(page, baseUrl) {
     await page.keyboard.press("Escape");
     await page.locator("#bot-modal").waitFor({ state: "hidden" });
 
-    await page.click("#btn-toggle-inspector");
+    await openCard(page);
     await page.click("#btn-edit-bot");
     expect(await page.locator("#bot-role-presets-field").isHidden(),
       "editing an existing bot never shows role starter presets");
@@ -6247,16 +6545,14 @@ async function checkRolePresets(page, baseUrl) {
 }
 
 async function checkMobileQueue(page, baseUrl) {
-  await stageB2Case(page, baseUrl, "the queue tray and its usage notice at 390 px", async () => {
+  await stageB2Case(page, baseUrl, "the queue tray at 390 px", async () => {
     try {
       await page.setViewportSize({ width: 390, height: 844 });
       const tray = page.locator("#queue-tray");
       await tray.waitFor();
       await tray.scrollIntoViewIfNeeded();
-      const usage = page.getByText("대기 메시지는 순서대로 전송되며 봇 계정의 사용량이나 구독 한도에 포함됩니다.", { exact: true });
-      await tray.getByText("대기 줄 2/5", { exact: true }).waitFor();
+      await tray.getByText("대기 줄 3", { exact: true }).waitFor();
       await tray.getByText("재시작으로 멈춤 — 자동 실행 안 함", { exact: true }).first().waitFor();
-      assert(await usage.isVisible(), "the usage notice is drawn with the tray");
       const seen = await page.evaluate(() => {
         const inView = (el) => {
           const box = el.getBoundingClientRect();
@@ -6264,12 +6560,11 @@ async function checkMobileQueue(page, baseUrl) {
         };
         return {
           tray: inView(document.getElementById("queue-tray").querySelector(".bots-queue-head")),
-          usage: inView(document.getElementById("queue-usage")),
           overflow: document.documentElement.scrollWidth - window.innerWidth,
           stage: document.querySelector(".bots-stage").scrollWidth - document.querySelector(".bots-stage").clientWidth,
         };
       });
-      assert(seen.tray && seen.usage, `the tray's head and its usage notice must both be on screen: ${JSON.stringify(seen)}`);
+      assert(seen.tray, `the tray's head must be on screen: ${JSON.stringify(seen)}`);
       assert(seen.overflow <= 0 && seen.stage <= 0, `the tray must not widen the page at 390 px: ${JSON.stringify(seen)}`);
       assert(await page.locator('html[lang="ko"][data-theme="dark"]').count() === 1, "the 390 px queue screenshot must be dark Korean");
       await pause(page, 100);
@@ -6304,7 +6599,7 @@ async function shootCreateBot(page, baseUrl, name, view) {
     });
     const idea = "주말마다 같이 선형대수를 공부해 주는 친구";
     if (view === "inspector") {
-      await page.click("#btn-toggle-inspector");
+      await openCard(page);
       await page.click("#inspector-tab-shared");
     } else {
       await page.click("#btn-new-bot");
@@ -6413,7 +6708,7 @@ async function checkCrudModals(page, baseUrl) {
     await page.fill("#room-modal-topic", "New topic");
     await page.click("#btn-room-modal-save");
     await page.locator("#room-modal").waitFor({ state: "hidden" });
-    expect(await page.locator("#room-members .bots-room-chip").count() === 3, "keep every member on a topic-only change");
+    expect(await page.locator("#room-members > li").count() === 3, "keep every member on a topic-only change");
     await page.click("#btn-room-settings");
     const pick = page.locator("#room-modal-picks button").first();
     await pick.click();
@@ -6525,8 +6820,8 @@ async function checkCrudModals(page, baseUrl) {
 
   await stageB2Case(page, baseUrl, "crud modals: bot 3-section modal, sticky header/footer, edit ROLE.md, dirty guard, focus trap/return, and dark/light shots", async () => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    const rowEdit = page.locator('.bots-row-edit[data-bot-edit="bot-research"]');
-    await rowEdit.click();
+    await openCard(page, "bot-research");
+    await page.click("#btn-edit-bot");
     await page.locator("#bot-modal").waitFor();
 
     // 3 sections + Edit ROLE.md visible & populated.
@@ -6563,7 +6858,6 @@ async function checkCrudModals(page, baseUrl) {
     await page.locator("#form-role-md").fill("# Research Bot\nUpdated soul in modal.");
     await page.locator("#btn-submit-bot").click();
     await page.locator("#bot-modal").waitFor({ state: "hidden" });
-    await page.click("#btn-toggle-inspector");
     expect((await page.locator("#doc-role-md").inputValue()).includes("Updated soul in modal."), "editing ROLE.md in modal updates inspector");
 
     // Edit ROLE.md in inspector, save via bots_save_docs, reopen modal, and verify two-way sync.
@@ -6620,7 +6914,8 @@ async function checkCrudModals(page, baseUrl) {
         "bot-reviewer": new Promise((resolve) => { window.__TEST_STATE__.resolveReviewerDocs = resolve; }),
       };
     });
-    await page.locator('.bots-row-edit[data-bot-edit="bot-reviewer"]').click();
+    await openCard(page, "bot-reviewer");
+    await page.click("#btn-edit-bot");
     await page.locator("#bot-modal").waitFor();
     expect(await page.locator("#form-role-md").isDisabled(), "#1 loading: #form-role-md must be disabled while bots_read_docs is pending");
     expect(await page.locator("#btn-submit-bot").isDisabled(), "#1 loading: Save must be disabled while bots_read_docs is pending");
@@ -6651,7 +6946,8 @@ async function checkCrudModals(page, baseUrl) {
       window.__TEST_STATE__.readDocsError = { "bot-reviewer": "disk read error" };
     });
     const saveCallsBeforeError = await page.evaluate(() => window.__TEST_STATE__.saveDocsCalls?.length ?? 0);
-    await page.locator('.bots-row-edit[data-bot-edit="bot-reviewer"]').click();
+    await openCard(page, "bot-reviewer");
+    await page.click("#btn-edit-bot");
     await page.locator("#bot-modal").waitFor();
     await page.locator("#form-role-status").waitFor();
     expect(await page.locator("#form-role-md").isDisabled(), "#1 error: #form-role-md stays disabled when bots_read_docs fails");
@@ -6669,9 +6965,8 @@ async function checkCrudModals(page, baseUrl) {
 
     // #1 Part C: preserve unsaved inspector #doc-role-md and #doc-memory-md across modal save.
     await page.evaluate(() => { window.__TEST_STATE__.readDocsError = null; });
-    await page.locator('.bots-rail-row', { has: page.locator('.bots-row-edit[data-bot-edit="bot-research"]') }).locator('.bots-item').click();
+    await openCard(page, "bot-research");
     await page.waitForFunction(() => document.getElementById("doc-role-md").value.includes("Research Bot"));
-    await page.click("#btn-toggle-inspector");
     await page.locator("#doc-role-md").fill("# Unsaved inspector role");
     await page.click("#memory-source > summary");
     await page.locator("#doc-memory-md").fill("## Unsaved inspector memory");
@@ -6804,7 +7099,7 @@ async function checkBotsEfficiencySlice2(page, baseUrl) {
       `direct delete button must carry accessible room label, got ${await designDelete.getAttribute("aria-label")}`);
 
     // Routine metadata shows bot name and #roomName
-    await page.click("#routine-create > summary");
+    await page.click("#btn-new-routine");
     await page.fill("#routine-prompt", "Daily summary check");
     await page.press("#routine-prompt", "Enter");
     const meta = page.locator("#routines-list .bots-routine-meta").first();
@@ -6947,7 +7242,7 @@ async function checkBotsEfficiencySlice2(page, baseUrl) {
     });
     expect(seqOrderOk, "out-of-order fresh seq=100 message must render strictly between seq=5 and newer message in ascending seq order");
 
-    // Ctrl+Shift+Enter triggers topic discussion (discuss: true)
+    // Ctrl+Shift+Enter starts a topic discussion at once (discuss: true), with nothing picked
     await page.fill("#composer-input", "단축키로 주제 토론 시작");
     await page.press("#composer-input", "Control+Shift+Enter");
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 2);
@@ -7418,7 +7713,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
         (await page.locator(".bots-btn-memory-save").first().isDisabled()),
       "saved memory button must show 기억에 저장됨 and be disabled",
     );
-    await page.click("#btn-toggle-inspector");
+    await openCard(page);
     const memVal = await page.inputValue("#doc-memory-md");
     expect(memVal.includes("## Active Decisions") && memVal.includes("품질 기준"), "inspector MEMORY.md must sync after append");
   }, "&discussion");
@@ -7721,14 +8016,14 @@ async function checkBots208Fixes(page, baseUrl) {
     }
   });
 
-  // (c) Bug #5: #ch-main receiving default participating bots renders chips, chair badge, #btn-discuss, and @bot-A @bot-B replies
+  // (c) Bug #5: #ch-main receiving default participating bots shows them, the chair's mark, #btn-discuss, and @bot-A @bot-B replies
   await stageB2Case(page, baseUrl, "bots-208 #5: #ch-main default participating bots UX and multi-mention replies", async () => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    const chips = page.locator("#room-members .bots-room-chip");
-    await chips.first().waitFor();
-    expect((await chips.count()) === 2, `bots-208 #5: #ch-main must render 2 member chips, got ${await chips.count()}`);
-    expect(await chips.nth(0).evaluate((el) => el.classList.contains("is-chair")), "bots-208 #5: first member chip on #ch-main must wear .is-chair");
-    expect((await chips.nth(0).locator(".bots-room-chair").textContent()).trim() === "진행자 · 맺는 이", "bots-208 #5: chair badge must render on #ch-main");
+    await page.click("#btn-room-members");
+    const members = page.locator("#room-members > li");
+    await members.first().waitFor();
+    expect((await members.count()) === 2, `bots-208 #5: #ch-main must show 2 member bots, got ${await members.count()}`);
+    expect((await members.first().locator(".bots-room-chair").textContent()).trim() === "진행자", "bots-208 #5: the chair is marked on #ch-main");
     expect(await page.locator("#btn-discuss").isVisible() && await page.locator("#btn-discuss").isEnabled(), "bots-208 #5: #btn-discuss must be visible and enabled on #ch-main");
 
     await page.evaluate(() => { window.__TEST_STATE__.emitMentionPeers = true; });
@@ -8007,7 +8302,7 @@ async function checkBotsV3Phase1(page, baseUrl) {
     );
 
     // 6. Pillar #5: ACP Bot Creation from External Providers + Bot Modal + [data-provider="acp"] live dots
-    await page.click("#btn-toggle-inspector");
+    await openCard(page);
     await page.click("#inspector-tab-shared");
     const openCodeRow = page.locator('#shared-external-list li', { hasText: "OpenCode" });
     await openCodeRow.waitFor({ state: "visible" });
@@ -8029,9 +8324,8 @@ async function checkBotsV3Phase1(page, baseUrl) {
       createdAcp?.binding?.provider === "acp" && createdAcp?.binding?.acp_agent_id === "gemini",
       `ACP bot creation payload mismatch: ${JSON.stringify(createdAcp)}`,
     );
-    assert((await page.locator("#active-bot-wire").textContent()).trim() === "ACP", "ACP stage banner must display ACP badge");
-    await page.click("#room-details > summary");
-    assert((await page.locator("#active-bot-account").innerText()).endsWith("Gemini"), "ACP stage banner must display selected ACP agent label");
+    assert((await page.locator("#active-bot-wire").textContent()).trim() === "ACP", "the card must display the ACP badge");
+    assert((await page.locator("#active-bot-account").innerText()).endsWith("Gemini"), "the card must display the selected ACP agent label");
 
     // Emit live turn_streaming for the newly created ACP bot and check [data-provider="acp"] styling + 3 dots
     await page.evaluate((botId) => {
@@ -8275,6 +8569,7 @@ async function checkBotsV3Phase2(page, baseUrl) {
     expect((await page.locator("#room-status-text").textContent()) === "", "the discussion's own line says what goes on, and nothing says it twice");
 
     // 4b. YOLO mode 1-click toggle (#btn-toggle-yolo), live sidebar badge, and modal sync (default OFF)
+    await openCard(page, "bot-research");
     const yoloBtn = page.locator("#btn-toggle-yolo");
     await yoloBtn.waitFor({ state: "visible" });
     expect(await yoloBtn.getAttribute("aria-pressed") === "false", "YOLO toggle must default to off");
@@ -8282,7 +8577,6 @@ async function checkBotsV3Phase2(page, baseUrl) {
     await page.waitForFunction(() => document.getElementById("btn-toggle-yolo")?.getAttribute("aria-pressed") === "true");
     expect(await page.locator(".bots-item .bots-yolo-badge").count() >= 1, "sidebar bot item must render YOLO badge when enabled");
     expect(await page.locator("#transcript-items .bots-yolo-badge").count() === 0, "a bubble says who speaks, not how the bot is set");
-    await page.click("#btn-toggle-inspector");
     await page.click("#btn-edit-bot");
     await page.locator("#bot-modal:not([hidden])").waitFor({ state: "visible" });
     expect(await page.locator("#form-yolo").isChecked(), "modal #form-yolo must reflect enabled YOLO state");
@@ -8461,8 +8755,8 @@ async function checkBots210Fixes(page, baseUrl) {
     // Sending the new question and switching bots must not resurrect the old failed draft
     await send.click();
     await page.locator("#btn-send:not([disabled])").waitFor();
-    await page.locator('#bots-rail .bots-item', { hasText: "디자이너" }).click();
-    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    await page.locator('#bots-list .bots-item', { hasText: "디자이너" }).click();
+    await page.locator('#bots-list .bots-item', { hasText: "기획봇" }).click();
     expect(await composer.inputValue() === "", "after sending new question, old failed draft must stay cleared");
     expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 0, "after sending new question, old failed attachments must not reappear");
 
@@ -9272,7 +9566,7 @@ async function checkBots210Fixes(page, baseUrl) {
     };
 
     // 1. Hold direct B (bot-reviewer) before persistence while queued A (bot-research) fails with A's trigger_seq
-    await page.locator('#bots-rail .bots-item', { hasText: "디자이너" }).click();
+    await page.locator('#bots-list .bots-item', { hasText: "디자이너" }).click();
     await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-reviewer"; });
     await attachFileAndVault("wiki/architecture", {
       path: "/Users/dev/acme/src/b-draft.js",
@@ -9754,10 +10048,10 @@ async function checkBots210Fixes(page, baseUrl) {
       return page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
     };
 
-    // 1. Normal room A (bot-research selected) -> delayed rewind -> switch to discussion room B (chair bot-reviewer)
+    // 1. Room A with no bots of its own (bot-research selected) -> delayed rewind -> switch to discussion room B (chair bot-reviewer)
     await setRoomMembers("ch-main", ["bot-reviewer", "bot-research"]);
-    await openRoom("ch-design");
-    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    await setRoomMembers("ch-design", []);
+    await page.locator('#bots-list .bots-item', { hasText: "기획봇" }).click();
     await composer.fill("일반 방 씨앗 질문");
     await send.click();
     await page.locator("#btn-send:not([disabled])").waitFor();
@@ -9769,9 +10063,7 @@ async function checkBots210Fixes(page, baseUrl) {
     expect(await composer.inputValue() === "" && await strip.isHidden(), "room B must stay clean after delayed rewind in room A");
 
     // 2. Opposite: discussion room A (chair bot-reviewer) while bot-research is active -> delayed rewind -> normal room B + persisted retry seq
-    await setRoomMembers("ch-design", []);
     await openRoom("ch-main");
-    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
     await startDelayedEdit(3, "rewind", "토론 A 되감기 후 저장 실패 질문");
     await page.evaluate(() => {
       window.__TEST_STATE__.emitHumanDeltaOnSend = 955;
@@ -9796,20 +10088,20 @@ async function checkBots210Fixes(page, baseUrl) {
 
     // 3. Normal room bot-selection change while rewind awaits keeps click-time recipient without clobbering new selection
     await openRoom("ch-design");
-    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    await page.locator('#bots-list .bots-item', { hasText: "기획봇" }).click();
     await composer.fill("봇 변경 시험 씨앗");
     await send.click();
     await page.locator("#btn-send:not([disabled])").waitFor();
     const designSeq2 = await page.evaluate(() => window.__TEST_STATE__.channelMessages["ch-design"].findLast((m) => m.kind === "human")?.seq);
     await startDelayedEdit(designSeq2, "rewind", "일반 방 봇 변경 중 되감기");
-    await page.locator('#bots-rail .bots-item', { hasText: "디자이너" }).click();
+    await page.locator('#bots-list .bots-item', { hasText: "디자이너" }).click();
     const req3 = await finishDelayedEdit("일반 방 봇 변경 중 되감기");
     expect(req3?.channel_id === "ch-design" && req3?.bot_id === "bot-research", `changing bot during rewind wait must keep click-time bot-research, got ${JSON.stringify(req3)}`);
-    expect((await page.locator('#bots-rail .bots-item[aria-current="true"]').textContent()).includes("디자이너"), "delayed edit send must not overwrite the bot the user switched to while waiting");
+    expect((await page.locator('#bots-list .bots-item[aria-current="true"]').textContent()).includes("디자이너"), "delayed edit send must not overwrite the bot the user switched to while waiting");
 
     // 4. @mention wins over destination discussion chair and switched room/bot during delayed fork
     await openRoom("ch-main");
-    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    await page.locator('#bots-list .bots-item', { hasText: "기획봇" }).click();
     await page.evaluate(() => { window.__TEST_STATE__.nextForkMemberBotIds = ["bot-reviewer", "bot-research"]; });
     await startDelayedEdit(1, "fork", "@Studio Bot 멘션 우선 분기 질문");
     await openRoom("ch-design");
@@ -9818,7 +10110,7 @@ async function checkBots210Fixes(page, baseUrl) {
 
     // 5. Fork destination room members decide chair (non-discussion fork vs discussion fork across switches)
     await openRoom("ch-design");
-    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    await page.locator('#bots-list .bots-item', { hasText: "기획봇" }).click();
     const designSeq3 = await page.evaluate(() => window.__TEST_STATE__.channelMessages["ch-design"].findLast((m) => m.kind === "human")?.seq);
     await page.evaluate(() => { window.__TEST_STATE__.nextForkMemberBotIds = ["bot-research"]; });
     await startDelayedEdit(designSeq3, "fork", "일반 분기 방으로 전송");
@@ -9828,7 +10120,7 @@ async function checkBots210Fixes(page, baseUrl) {
 
     await setRoomMembers("ch-main", ["bot-research", "bot-reviewer"]);
     await openRoom("ch-design");
-    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    await page.locator('#bots-list .bots-item', { hasText: "기획봇" }).click();
     await page.evaluate(() => { window.__TEST_STATE__.nextForkMemberBotIds = ["bot-reviewer", "bot-research"]; });
     await startDelayedEdit(designSeq3, "fork", "토론 분기 방 진행자로 전송");
     await openRoom("ch-main");
@@ -9837,10 +10129,10 @@ async function checkBots210Fixes(page, baseUrl) {
 
     // 6. Deleted pinned bot must never be reassigned to another bot
     await openRoom("ch-design");
-    await page.locator('#bots-rail .bots-item', { hasText: "Studio Bot" }).click();
+    await page.locator('#bots-list .bots-item', { hasText: "Studio Bot" }).click();
     const sendsBeforeMissing = await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message || 0);
     await startDelayedEdit(designSeq3, "rewind", "사라진 봇 확인 수정문");
-    await page.click("#btn-toggle-inspector");
+    await openCard(page, "studio");
     await page.click("#btn-edit-bot");
     await page.click("#btn-modal-delete-bot");
     await page.click("#btn-modal-confirm-delete-bot");
@@ -10011,7 +10303,7 @@ async function checkBotDraftRecovery(page, baseUrl) {
     await page.click("#btn-attach-files");
     await composer.press("Enter");
     await composer.press("Control+Shift+Enter");
-    expect(await send.isDisabled() && await page.locator("#btn-discuss").isDisabled() && !await page.evaluate(() => window.__TEST_STATE__.lastSendArgs), "keyboard and buttons must wait for all files");
+    expect(await send.isDisabled() && !await page.evaluate(() => window.__TEST_STATE__.lastSendArgs), "keyboard and button must wait for all files");
     await page.evaluate(() => window.__TEST_STATE__.releasePick());
     await frames();
     expect(await send.isDisabled(), "finishing one of two preparations does not unblock send");
@@ -10117,7 +10409,7 @@ async function checkBotOwnership(page, baseUrl) {
   const reviewer = "bot-reviewer";
   const research = "bot-research";
   await stageB2Case(page, baseUrl, "documents: a failed or outstanding read cannot save the previous bot", async () => {
-    await page.click("#btn-toggle-inspector");
+    await openCard(page, research);
     await role.fill("unfinished role");
     await page.evaluate(() => {
       const state = window.__TEST_STATE__;
@@ -10140,7 +10432,7 @@ async function checkBotOwnership(page, baseUrl) {
     expect(await role.inputValue() === "unfinished role", "a manual switch keeps the original bot's draft");
   });
   await stageB2Case(page, baseUrl, "documents: a save cannot repaint a different inspector", async () => {
-    await page.click("#btn-toggle-inspector");
+    await openCard(page, research);
     await page.evaluate(() => {
       const state = window.__TEST_STATE__;
       state.saveDocsGate = new Promise((done) => { state.finishSave = done; });
@@ -10163,7 +10455,8 @@ async function checkBotOwnership(page, baseUrl) {
       s.updateGate = new Promise((done) => { s.finishUpdate = done; });
     });
     const edit = async (id, text) => {
-      await page.click(`[data-bot-edit="${id}"]`);
+      await openCard(page, id);
+      await page.click("#btn-edit-bot");
       await page.fill("#form-role-md", text);
     };
     await edit(research, "First role");
@@ -10185,21 +10478,23 @@ async function checkBotOwnership(page, baseUrl) {
       s.deleteGate = new Promise((done) => { s.finishDelete = done; });
       s.mainRoom = { id: "ch-main", member_bot_ids: ["bot-reviewer", "studio"] };
     });
-    await page.click(`[data-bot-edit="${research}"]`);
+    await openCard(page, research);
+    await page.click("#btn-edit-bot");
     await page.click("#btn-modal-delete-bot");
     await page.click("#btn-modal-confirm-delete-bot");
     expect(await page.isDisabled("#btn-modal-confirm-delete-bot"), "do not offer to delete the same bot twice");
     await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
-    await page.click(`[data-bot-edit="${reviewer}"]`);
+    await openCard(page, reviewer);
+    await page.click("#btn-edit-bot");
     await page.fill("#form-role-md", "New role");
     await page.evaluate(() => window.__TEST_STATE__.finishDelete());
-    await page.locator(`[data-bot-edit="${research}"]`).waitFor({ state: "detached" });
+    await page.locator(`#bots-list [data-bot-id="${research}"]`).waitFor({ state: "detached" });
     expect(await page.isVisible("#bot-modal") && await page.inputValue("#form-role-md") === "New role"
-      && await page.locator("#room-members .bots-room-chip").count() === 2, "update the deleted bot's room, not the next editor");
+      && await page.locator("#room-members > li").count() === 2, "update the deleted bot's room, not the next editor");
   });
   await stageB2Case(page, baseUrl, "documents: the version seen is the only version a save may replace", async () => {
-    await page.click("#btn-toggle-inspector");
+    await openCard(page, research);
     await page.fill("#memory-threads", "draft");
     await page.evaluate(() => {
       window.__TEST_STATE__.docs["bot-research"].memory_md += "- elsewhere\n";
@@ -10215,13 +10510,15 @@ async function checkBotOwnership(page, baseUrl) {
     expect((await stored()).endsWith("- draft\n- elsewhere\n"), "save the person's resolution");
   });
   await stageB2Case(page, baseUrl, "documents: sending elsewhere keeps the draft and a conclusion cannot overwrite it", async () => {
-    await page.click("#btn-toggle-inspector");
+    await openCard(page, research);
     await role.fill("unsaved role");
     await page.fill("#memory-facts", "unsaved decision");
     expect((await memory.inputValue()).startsWith("## Confirmed Facts\n- unsaved decision\n"), "plain text belongs under the selected heading");
     await page.fill("#composer-input", "@디자이너 확인");
     await page.click("#btn-send");
     await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs?.bot_id === "bot-reviewer");
+    expect(await page.locator("#active-bot-name").innerText() === "기획봇", "asking another bot leaves the open card where it is");
+    await pick(reviewer);
     await pick(research);
     expect(await role.inputValue() === "unsaved role" && (await memory.inputValue()).includes("unsaved decision"), "mention preserves both unsaved fields");
     const append = page.locator(".bots-btn-memory-save").first();
@@ -10245,7 +10542,7 @@ async function checkBotOwnership(page, baseUrl) {
         await page.click("#btn-submit-bot");
         await page.locator("#bot-modal").waitFor({ state: "hidden" });
       }
-      expect(await page.locator("#room-members .bots-room-chip").count() === members.length, "member count follows the returned roster, not the registry");
+      expect(await page.locator("#room-members > li").count() === members.length, "member count follows the returned roster, not the registry");
       await page.click("#btn-room-settings");
       await page.fill("#room-modal-topic", "Review");
       await page.click("#btn-room-modal-save");
@@ -10399,6 +10696,8 @@ async function main() {
           },
         ],
         max_room_members: query.has("small-roster") ? 2 : 6,
+        approval_limit_ms: 300000,
+        last_lines: {},
         room_modes: ["auto", "free", "everyone", "discuss", "delegate", "review"].map((id) => ({
           id, starts_together: !["auto", "delegate"].includes(id),
           uses_chair: ["auto", "discuss", "delegate"].includes(id),
@@ -10597,6 +10896,11 @@ async function main() {
         { id: "ch-3f9a7c10", display_name: "기획 회의방", topic: null, member_bot_ids: [] },
         { id: "ch-design", display_name: "디자인 리뷰", topic: null, member_bot_ids: ["bot-reviewer"] },
       ];
+    }
+    if (query.has("last-said")) {
+      state.bootstrap.last_lines = {
+        "ch-design": { seq: 40, channel_id: "ch-design", sender_id: "bot-reviewer", kind: "bot", text: "**여백**을 넓혔어요.\n\n- 첫 화면", reply_to_seq: null, created_at_ms: new Date().setHours(9, 25, 0, 0) },
+      };
     }
     state.endpointKeys = new Set();
     state.keyCalls = [];
@@ -11879,7 +12183,7 @@ async function main() {
         ([theme, language]) => {
           const words =
             language === "ko"
-              ? "+ 새 봇 만들기"
+              ? "+ 새 봇"
               : typeof CATALOG === "object"
                 ? CATALOG[language]?.["bots.newBot"]
                 : null;
@@ -11981,20 +12285,22 @@ async function main() {
 
   // The inspector owns no grid width when hidden and remains a toggleable overlay at narrower widths.
   assert(await page.locator("#bots-inspector").isHidden(), "desktop starts with the inspector folded");
-  assert(await page.locator("#btn-toggle-inspector").getAttribute("aria-expanded") === "false", "closed desktop inspector must report collapsed");
+  const firstRow = page.locator("#bots-list .bots-item").first();
+  assert(await firstRow.getAttribute("aria-expanded") === "false", "a bot whose card is closed must report collapsed");
   const rightGap = await page.locator(".bots-stage").evaluate((stage) => window.innerWidth - stage.getBoundingClientRect().right);
   assert(rightGap === 0, `closing the inspector left a ${rightGap}px gap at the stage's right edge`);
   const railGap = await page.locator(".bots-stage").evaluate((stage) => stage.getBoundingClientRect().left - document.getElementById("bots-rail").getBoundingClientRect().right);
   assert(railGap === 0, `the Bots rail and stage must meet without a gap or overlap: ${railGap}px`);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-collapsed-inspector-dark-1440.png"), fullPage: false });
-  await page.click("#btn-toggle-inspector");
+  await firstRow.click();
   await page.setViewportSize({ width: 1000, height: 900 });
   await page.locator("#bots-inspector").waitFor({ state: "hidden" });
-  await page.click("#btn-toggle-inspector");
-  assert(await page.locator("#bots-inspector").isVisible(), "narrow layout must open the inspector overlay");
-  assert(await page.locator("#btn-toggle-inspector").getAttribute("aria-expanded") === "true", "open narrow inspector must report expanded");
-  await page.click("#btn-toggle-inspector");
-  assert(await page.locator("#bots-inspector").isHidden(), "narrow layout must also close the inspector overlay");
+  await firstRow.click();
+  assert(await page.locator("#bots-inspector").isVisible(), "narrow layout must open the card over the talk");
+  assert(await firstRow.getAttribute("aria-expanded") === "true", "a bot whose card is open must report expanded");
+  assert(await page.evaluate(() => document.activeElement.id) === "btn-close-card", "over the talk, the card takes the keyboard");
+  await page.click("#btn-close-card");
+  assert(await page.locator("#bots-inspector").isHidden() && await firstRow.evaluate((row) => row === document.activeElement), "closing it returns to the bot's row");
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.click("#inspector-tab-shared");
   assert(await page.locator("#inspector-shared").isVisible() && await page.locator("#inspector-memory").isHidden(), "Shared settings must replace role and memory");
@@ -12007,7 +12313,6 @@ async function main() {
 
   // Opening the modal reads fresh context, then follows the IDE until the person chooses an account.
   await page.locator("#bots-list").getByRole("button", { name: /^Reviewer Bot/ }).click();
-  await page.click("#room-details > summary");
   const initialContextReads = await page.evaluate(() => {
     const mock = window.__TEST_STATE__;
     mock.context = structuredClone(mock.bootstrap);
@@ -12305,13 +12610,10 @@ async function main() {
   assert(liveHidden === true, "live stream banner should hide on turn_completed");
   assert(await page.locator("#btn-peer-relay").count() === 0 && await page.locator("#relay-status-pill").count() === 0, "removed peer relay clutter stays out of DOM");
 
-  // Test Shared Rooms switching + @mention chip insertion
-  const chipWords = await page.locator(".bots-mention-chip").allTextContents();
-  expect(chipWords.includes("@Research Bot") && chipWords.includes("@Reviewer Bot"), `audit item 7: a mention chip must be the display name, got ${JSON.stringify(chipWords)}`);
-  expect(chipWords.every((words) => !/@bot-|\(bot-/.test(words)), `audit item 7: a mention chip must not show the ID beside the name, got ${JSON.stringify(chipWords)}`);
-  await page.click('.bots-mention-chip:has-text("@Reviewer Bot")');
-  const composerAfterChip = await page.inputValue("#composer-input");
-  assert(composerAfterChip.includes("@Reviewer Bot "), `mention chip click should insert the display name, got ${composerAfterChip}`);
+  // Test Shared Rooms switching + the list's @
+  await page.click('#bots-list [data-bot-ask="bot-reviewer"]');
+  const composerAfterAsk = await page.inputValue("#composer-input");
+  assert(composerAfterAsk === "@Reviewer Bot ", `a bot's @ should insert the display name, got ${composerAfterAsk}`);
   await page.fill("#composer-input", "");
 
   await page.click('.bots-channel-btn[data-channel-id="arch-review"]');
@@ -12503,7 +12805,7 @@ async function main() {
   await page.click(".bots-routine-card .bots-routine-actions .bots-btn-danger");
   await page.waitForFunction(() => document.querySelectorAll("#routines-list > li").length === 0);
   // Stood up from the form, a routine runs with nobody watching: the person's hand saves it (review item 5).
-  await page.click("#routine-create > summary");
+  await page.click("#btn-new-routine");
   await page.fill("#routine-prompt", "Check the nightly build");
   await page.press("#routine-prompt", "Enter");
   await page.waitForFunction(() => document.querySelectorAll("#routines-list > li").length === 1);
@@ -12685,8 +12987,12 @@ async function main() {
   await page.click("#btn-toggle-rail");
   await pause(page, 180);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-mobile-rail-390.png"), fullPage: false });
-  await page.click("#btn-toggle-rail");
-  await pause(page, 120);
+  await page.mouse.click(370, 300);
+  await page.locator("#bots-rail").waitFor({ state: "hidden" });
+  assert(
+    (await page.getAttribute("#btn-toggle-rail", "aria-expanded")) === "false",
+    "the list lies over the button that brought it, so a press beside it puts it away",
+  );
 
   const desktopOverflow = await (async () => {
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -13228,14 +13534,17 @@ async function main() {
   await page.goto(`${baseUrl}?empty`, { waitUntil: "networkidle" });
   assert(await page.locator("#bots-onboard").isVisible(), "onboarding must show when there are no bots");
   assert(await page.locator("#active-bot-wire").isHidden() && await page.locator("#transcript-empty").isHidden(), "the unconfigured stage must not show placeholders intended for a bot");
-  assert(await page.locator("#active-bot-name").textContent() === "#ch-main", "the empty stage must show the active channel");
+  assert(await page.locator("#room-label").textContent() === "#ch-main", "the empty stage must show the active channel");
   assert(await page.locator("#btn-take-control").isHidden(), "the empty stage must hide controls that require a bot");
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-onboarding-dark-1440.png"), fullPage: false });
   await page.click('[data-channel-id="arch-review"]');
-  assert(await page.locator("#active-bot-name").textContent() === "#arch-review", "the empty stage title must follow channel selection");
+  assert(await page.locator("#room-label").textContent() === "#arch-review", "the empty stage title must follow channel selection");
   await page.click('[data-channel-id="ch-main"]');
   await page.click("#btn-view-shared-settings");
   assert(await page.locator("#inspector-shared").isVisible(), "onboarding must link to the shared inspector");
+  await page.click("#btn-close-card");
+  assert(await page.evaluate(() => document.activeElement.id) === "btn-view-shared-settings", "with no bot to go back to, closing it returns to the button that opened it");
+  await page.click("#btn-view-shared-settings");
   await page.evaluate(() => {
     const mock = window.__TEST_STATE__;
     mock.extraReservedBotIds = ["bot-1"];
@@ -13357,7 +13666,7 @@ async function main() {
   assert(await page.locator("#autogen-panel").isHidden() && await page.locator("#form-role-field").isVisible(), "editing a saved bot must hide generation and show the Soul editor");
   await page.keyboard.press("Escape");
   await page.locator("#bot-modal").waitFor({ state: "hidden" });
-  assert(await page.locator("#btn-take-control").isVisible(), "the stage must show bot controls after creation");
+  assert(await page.locator("#btn-take-control").isVisible(), "the card must show bot controls after creation");
 
   await page.click("#btn-new-bot");
   await page.fill("#form-bot-name", "성능 리뷰어");
@@ -13373,7 +13682,7 @@ async function main() {
   await page.keyboard.press("Escape");
   await page.click("#btn-bot-discard-close");
 
-  await page.click("#routine-create > summary");
+  await page.click("#btn-new-routine");
   await page.fill("#routine-prompt", "Check the nightly build");
   await page.press("#routine-prompt", "Enter");
   await page.waitForFunction(() => document.querySelectorAll("#routines-list > li").length === 1);

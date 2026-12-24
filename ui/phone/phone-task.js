@@ -12,13 +12,13 @@ self.phoneTask = function phoneTask(context) {
   const prompt = entry(t("task.prompt"), () => prompt.blur(), 3);
   const run = button("work-primary", t("task.run"), start, "up");
   let catalog;
-  let selected;
-  let agent;
-  let model;
-  let effort = "";
+  // A new task begins with what the last one here was started with. Of its
+  // folder only the names are kept: the PC's key for one ends within minutes.
+  let { selected, agent, model } = phoneTask.last ?? {};
   let busy = false;
   const sub = (s) => node("span", "work-sub", s);
   const location = (root, path) => [root.name, ...path].join(" / ");
+  const named = ({ name, parent }) => (catalog?.roots ?? []).filter((root) => root.name === name && !root.parent === !parent);
   const message = (text = "", error = false) => {
     note.hidden = !text;
     note.textContent = text;
@@ -59,16 +59,21 @@ self.phoneTask = function phoneTask(context) {
       void context.refresh();
       return;
     }
-    if (value?.error === "root-changed") {
-      selected = null;
+    // What the PC no longer has is chosen anew.
+    const refused = value?.error;
+    if (["root-changed", "agent-unavailable", "model-unavailable"].includes(refused)) {
+      if (refused === "root-changed") selected = null;
+      else model = null;
+      if (refused === "agent-unavailable") agent = null;
       catalog = null;
       form();
     }
     const error = {
       "folder-name": "task.invalid", "folder-exists": "task.exists", "folder-unavailable": "task.missing",
-      "root-changed": "task.expired", "real-device-in-use": "instruct.busy",
+      "root-changed": "task.expired", "agent-unavailable": "task.gone", "model-unavailable": "task.gone",
+      "real-device-in-use": "instruct.busy",
       "delivery-unknown": "task.unknown", "duplicate-request": "task.unknown",
-    }[value?.error] || (write && (!status || status >= 500) ? "task.unknown" : "task.failed");
+    }[refused] || (write && (!status || status >= 500) ? "task.unknown" : "task.failed");
     if (error === "task.unknown") show();
     if (!write) catalog = null;
     message(t(error), true);
@@ -83,11 +88,25 @@ self.phoneTask = function phoneTask(context) {
   prompt.addEventListener("input", canStart);
   async function start() {
     if (busy || run.disabled) return;
+    if (!selected.root.id) {
+      catalog = await ask("catalog");
+      if (!catalog) return;
+      const same = named(selected.root);
+      if (same.length !== 1) {
+        selected = null;
+        form();
+        return message(t("task.expired"), true);
+      }
+      selected = { ...selected, root: same[0] };
+    }
     const result = await ask("start", {
-      folder: selected.folder, agent: agent.id, model: model?.id, ...(effort ? { effort } : {}), text: prompt.value.trim(),
+      folder: { root: selected.root.id, path: selected.path }, agent: agent.id, model: model?.id, text: prompt.value.trim(),
       requestId: requestId(),
     });
-    if (result?.pane) opened(result.pane);
+    if (!result?.pane) return;
+    const { name, parent } = selected.root;
+    phoneTask.last = { selected: named(selected.root).length === 1 ? { ...selected, root: { name, parent } } : null, agent, model };
+    opened(result.pane);
   }
 
   function form() {
@@ -96,7 +115,6 @@ self.phoneTask = function phoneTask(context) {
     show(locationRow, agentRow);
     if (agent) panel.append(choice(model?.display_name || model?.id || t("task.default"), model?.provider || t("task.model"),
       agentMark(model?.provider, agent.id), models));
-    if (agent?.efforts?.length) panel.append(choice(t(`effort.${effort || "auto"}`), t("task.effort"), icon("settings"), efforts));
     panel.append(prompt, run);
     canStart();
   }
@@ -117,7 +135,7 @@ self.phoneTask = function phoneTask(context) {
     const folder = { root: root.id, path };
     const label = location(root, path);
     function use(parts) {
-      selected = { folder: { root: root.id, path: parts }, label: location(root, parts) };
+      selected = { root, path: parts, label: location(root, parts) };
       form();
     }
     const up = () => path.length ? browse(root, path.slice(0, -1)) : roots();
@@ -171,10 +189,7 @@ self.phoneTask = function phoneTask(context) {
     if (!catalog.agents.length) return message(t("task.none"), true);
     picker(t("task.agent"), catalog.agents, agent?.id, (row, picked) =>
       choice(row.name, "", agentMark(row.id), () => {
-        if (!picked) {
-          model = null;
-          effort = "";
-        }
+        if (!picked) model = null;
         agent = row;
         form();
       }, picked));
@@ -189,16 +204,6 @@ self.phoneTask = function phoneTask(context) {
         model = row.id ? row : null;
         form();
       }, picked));
-  }
-
-  // Only an agent the PC offers efforts for asks for one; the rest start
-  // as they always did.
-  function efforts() {
-    const rows = ["", ...agent.efforts].map((id) => ({ id, name: t(`effort.${id || "auto"}`) }));
-    picker(t("task.effort"), rows, effort, (row, picked) => choice(row.name, "", icon("settings"), () => {
-      effort = row.id;
-      form();
-    }, picked));
   }
 
   form();

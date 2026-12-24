@@ -1117,6 +1117,7 @@ pub(crate) fn resume_vault_session(
         state.agent_terms().insert(term, kind.slug());
     }
     if let Some(record) = record {
+        crate::conversation_wake::PANE_LAUNCHES.opened_on(term, &record);
         state.pane_sessions().insert(term, record);
     }
     note_pane_account(&state, term, &env);

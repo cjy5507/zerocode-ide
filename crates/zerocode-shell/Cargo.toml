@@ -263,6 +263,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     # above). Both classes are compiled into this binary through wry already.
     "NSApplication",
     "NSResponder",
+    # A helper that gets ready ahead of the ask makes an `NSOpenPanel` it never
+    # shows; the class needs its two parents.
+    "NSOpenPanel",
+    "NSPanel",
+    "NSSavePanel",
     # NSAlert's addButtonWithTitle also needs NSButton and NSControl.
     "NSAlert",
     "NSButton",

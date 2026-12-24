@@ -18,6 +18,7 @@ class _FakeCalendar implements DeviceCalendar {
   List<Event> events = const [];
   Future<void> Function(String? title)? onShowCreateModal;
   final calls = <String>[];
+  Map<String, Object?> draft = const {};
 
   @override
   Future<CalendarPermissionStatus> hasPermissions() async {
@@ -50,6 +51,7 @@ class _FakeCalendar implements DeviceCalendar {
     EventAvailability? availability,
   }) async {
     calls.add('showCreateEventModal');
+    draft = {'title': title, 'start': startDate, 'end': endDate, 'allDay': isAllDay, 'place': location, 'notes': description};
     if (onShowCreateModal != null) await onShowCreateModal!(title);
   }
 
@@ -60,14 +62,6 @@ class _FakeCalendar implements DeviceCalendar {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('an international number needs an explicit country or a usable phone region', () {
-    expect(internationalNumber('2025550101', 'US'), '+12025550101');
-    expect(internationalNumber('+12025550101', null), '+12025550101');
-    expect(internationalNumber('2025550101', null), isNull);
-    expect(internationalNumber('1', 'US'), isNull);
-    expect(internationalNumber('1234', 'XX'), isNull);
-  });
-
   test('only a dialable number survives formatting, not URLs or post-dial codes', () {
     expect(dialNumber('+1 (202) 555-0101'), '+12025550101');
     for (final value in [null, '', '  ', 'tel:123', '*12#', '123;456', '1,2', '1+2', '1' * 16]) {
@@ -77,12 +71,7 @@ void main() {
 
   test('the page cannot pick a number in place of the person', () async {
     final device = DeviceActions();
-    const entered = {'number': '+1 (202) 555-0101'};
-    final normalized = await device.run(DeviceAction.international, entered);
-    expect(normalized.value, '+12025550101');
-    final reply = await device.run(DeviceAction.dial, {'number': normalized.value});
-    expect(reply.status, 409);
-    expect((await device.run(DeviceAction.international, {'number': '*12#'})).status, 503);
+    expect(await device.run(DeviceAction.dial, {'number': '+12025550101'}), (status: 409, value: 'number'));
     await device.dispose();
     expect((await device.run(DeviceAction.listen, {})).status, 503);
   });
@@ -141,22 +130,23 @@ void main() {
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     final device = DeviceActions();
-    const number = {'number': '+12025550101'};
+    // A dial with no number picked is refused by that name, and by none while the phone is busy.
+    Future<Object?> next() async => (await device.run(DeviceAction.dial, {})).value;
     final readying = device.run(DeviceAction.speak, {'text': '첫 문장입니다.'});
-    expect((await device.run(DeviceAction.international, number)).status, 409);
+    expect(await next(), isNull);
     var answered = false;
     final cancelled = device.run(DeviceAction.cancel, {}).whenComplete(() => answered = true);
     await Future<void>.delayed(const Duration(milliseconds: 50));
     expect(answered, isFalse, reason: 'the voice is still being set up for the cancelled piece');
     language.complete();
     expect((await cancelled).status, 200);
-    expect((await device.run(DeviceAction.international, number)).status, 200);
+    expect(await next(), 'number');
     expect((await readying).status, 204);
 
     final speaking = device.run(DeviceAction.speak, {'text': '두 번째 문장입니다.'});
     await Future<void>.delayed(const Duration(milliseconds: 50));
     expect((await device.run(DeviceAction.cancel, {})).status, 200);
-    expect((await device.run(DeviceAction.international, number)).status, 200);
+    expect(await next(), 'number');
     expect((await speaking).status, 204);
     await device.dispose();
   });
@@ -323,6 +313,14 @@ void main() {
       final device = DeviceActions(calendar: modern);
       expect((await device.run(DeviceAction.addEvent, {'title': 'Lunch'})).status, 200);
       expect(modern.calls, ['showCreateEventModal']);
+      expect(modern.draft, {'title': 'Lunch', 'start': null, 'end': null, 'allDay': null, 'place': null, 'notes': null});
+      final noon = DateTime(2026, 12, 30, 12), one = DateTime(2026, 12, 30, 13);
+      final full = {
+        'title': 'Lunch', 'start': noon.millisecondsSinceEpoch, 'end': one.millisecondsSinceEpoch, 'allDay': false, //
+        'place': 'Garam, 1 Example-ro', 'notes': '+1 202 555 0100',
+      };
+      expect((await device.run(DeviceAction.addEvent, full)).status, 200);
+      expect(modern.draft, {...full, 'start': noon, 'end': one});
       await device.dispose();
 
       // Pre-iOS 17 throws permissionDenied from the modal: request once and retry on grant.
@@ -626,6 +624,49 @@ void main() {
       await device.dispose();
     },
   );
+
+  test('hearing nothing is not a blocked microphone', () async {
+    const channel = MethodChannel('plugin.csdcorp.com/speech_to_text');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    void tell(String method, Object? value) => messenger.handlePlatformMessage(
+      channel.name,
+      const StandardMethodCodec().encodeMethodCall(MethodCall(method, value)),
+      (_) {},
+    );
+    void trouble(String error) => tell('notifyError', jsonEncode({'errorMsg': error, 'permanent': true}));
+    late void Function() heard;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'listen') scheduleMicrotask(heard);
+      return true;
+    });
+    DeviceActions.setSpeechForTest(SpeechToText.withMethodChannel());
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      DeviceActions.setSpeechForTest(SpeechToText());
+    });
+
+    final device = DeviceActions();
+    Future<int> listen(void Function() then) async {
+      heard = then;
+      return (await device.run(DeviceAction.listen, {})).status;
+    }
+
+    // iOS says it is done first, and what went wrong right after.
+    void ios(String? error) {
+      tell('notifyStatus', 'doneNoResult');
+      if (error != null) trouble(error);
+    }
+
+    expect(await listen(() => ios(null)), 204);
+    expect(await listen(() => ios('error_no_match')), 204);
+    expect(await listen(() => ios('error_speech_recognizer_disabled')), 503);
+    expect(await listen(() => ios('error_listen_failed')), 503, reason: 'a call holds the microphone');
+    // Android only sends the error.
+    expect(await listen(() => trouble('error_speech_timeout')), 204);
+    expect(await listen(() => trouble('error_network')), 204);
+    expect(await listen(() => trouble('error_permission')), 503);
+    await device.dispose();
+  });
 
   test('speech fails closed when initialize returns true but mic permission is still off', () async {
     const channel = MethodChannel('plugin.csdcorp.com/speech_to_text');

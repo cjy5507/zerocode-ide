@@ -666,6 +666,12 @@ pub(crate) enum Stance {
     /// moves it now — a pane whose landing has no room for it stands here
     /// too until a newer reading has room (t-124254); its move is still owed.
     Left,
+    /// A person's pane left where it is: the model, effort or permission mode
+    /// it runs with could not be read ([`crate::live_account_switch`]).
+    Unread,
+    /// A person's pane left where it is: opened again, it would run under
+    /// another permission mode.
+    Permission,
 }
 
 /// One Claude pane in the plan's census (t-46106): its terminal, the worker

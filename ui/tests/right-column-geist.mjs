@@ -168,10 +168,10 @@ function standRightColumn() {
   window.__ANSWER__.scm_numstat = () => [];
   window.__ANSWER__.upstream_status = () => ({ upstream: "origin/wt/geist", ahead: 2, behind: 0, behind_commits_are_patch_equivalent: null });
   window.__ANSWER__.source_control_compare_context = () => ({ head: "refs/heads/wt/geist", base_ref: "origin/main", source: "repository-default", options: ["origin/main"], error: null, line_total: { added: 132, removed: 50 } });
-  window.__ANSWER__.search_text = () => [
+  window.__ANSWER__.search_text = () => ({ cut: false, hits: [
     { path: "ui/shell.css", line: 4211, text: "  border-radius: var(--radius-md);" },
     { path: "ui/tokens.css", line: 852, text: "  --radius: 12px;" },
-  ];
+  ] });
   window.__ANSWER__.search_files = () => ["ui/shell.css", "ui/tokens.css"];
   const session = (id, agent, title, minutes) => ({ id, agent, session_id: id, title, cwd: activeWorktreePath, branch: "main", model: null,
     file_path: `/tmp/${id}.jsonl`, modified_at: new Date(Date.now() - minutes * 60_000).toISOString(), message_count: 4,

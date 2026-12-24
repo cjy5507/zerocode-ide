@@ -215,6 +215,17 @@ function readCoordinatorSeats() {
 }
 
 const paneLedger = new Map();
+/* The panes whose screen stands on a choice of the agent's own that no hook tells of — Claude Code's question when a
+ * conversation comes back under another login. The whole list every time: pushed as it moves (`pane:choices`), and on
+ * the rows the backend keeps for a window that was not listening (`pane_agents`). Such a pane is shown as one that waits
+ * for the person (`shownPaneState`); its hook's own state stands as it was, since that is what a send asks. */
+const paneChoices = paneLifecycle.set("paneChoices");
+function notePaneChoices(terms) {
+  if (terms.length === paneChoices.size && terms.every((term) => paneChoices.has(term))) return;
+  paneChoices.clear();
+  for (const term of terms) paneChoices.add(term);
+  scheduleAgentPaint(["tabs", "cards"]);
+}
 /* And the work the ledger keeps for a checkout after releasing the worker that
  * did it (t-10993): the pane is gone, so no term names it, but the checkout
  * still stands with the finished work in it — and that checkout's card still
@@ -3234,7 +3245,8 @@ async function openBoardConversation(card) {
   if (kind === "sub") {
     const sub = boardHelperOf(card);
     if (!sub) return;
-    if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return;
+    if (tab.worktree !== activeWorktreePath &&
+        !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return;
     await openHelperPage({ term, agent: paneAgents.get(term) ?? card.agent, worktree: tab.worktree, tab }, sub);
     return;
   }
@@ -3414,8 +3426,10 @@ function closeBoardPeek() {
 async function openPaneFromBoard(term) {
   const tab = tabOfTerm(term);
   if (!tab) return;
-  if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return;
+  if (tab.worktree !== activeWorktreePath &&
+      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return;
   setActiveTab(tab.id);
+  setActivePane(tab, term);
 }
 
 /* A footer door and the inspector's third button wear the same door
@@ -3675,8 +3689,12 @@ function autonomousAgentState(state, autonomy, ledger) {
     ? "paused" : state;
 }
 
+function shownPaneState(term, state = hookStates.get(term)) {
+  return paneChoices.has(term) ? "needs-attention" : state;
+}
+
 function autonomousPaneState(term, state) {
-  return autonomousAgentState(state, paneAutonomyValue(term), paneLedger.get(term)?.ledger);
+  return autonomousAgentState(shownPaneState(term, state), paneAutonomyValue(term), paneLedger.get(term)?.ledger);
 }
 
 listen("pane:autonomy", (event) => {
@@ -10707,6 +10725,7 @@ listen("agents:changed", () => {
   scheduleAgentPaint(["tabs", "cards", "badge", "board"]);
 });
 void refreshInbox();
+listen("pane:choices", (event) => notePaneChoices(event.payload ?? []));
 
 listen("hook:subagent", (event) => {
   const { term, rows } = event.payload ?? {};
@@ -11323,7 +11342,7 @@ function coordinatorCrew(row, drawn = new Set()) {
  * refused reclaim (t-94842's reason rides in the tip), then work going, then a finished pane the window is about
  * to close, then rest. Each in words — the tone only repeats what the word says. */
 function crewMood(term, entry) {
-  const hook = hookStates.get(term);
+  const hook = shownPaneState(term);
   if (entry.asking || hook === "needs-attention") {
     return { rank: 0, tone: "you", word: t("agent.crew.asking", "답 기다림") };
   }
@@ -11778,7 +11797,7 @@ function agentRowPrimary(row, state) {
 /* What a row that is not at work waits for, as the ledger holds it (t-44016): the answer it asked for, a
  * quota wall that still explains its silence (and how long until the reset), the coordinator's review
  * (and how long it has waited), or the verified work that waits to land. A person's turn is the hook's
- * word (`needs-attention`). A wait the ledger does not hold is never invented: "" says nothing. */
+ * word (`needs-attention`). A wait nobody holds is never invented: "" says nothing. */
 function agentWaitWordOf(row, state) {
   const facts = paneLedger.get(row.term);
   if (!facts) return "";
@@ -12979,6 +12998,8 @@ function makeAgentRow(row, gutter = false) {
 const FOCUS_FOLLOW_HOPS = 3;
 
 async function focusAgentPane(worktree, tabId, term, agent = null) {
+  // An agent put aside has no tab that says its workspace: the list of those does.
+  worktree ??= detachedAgents.get(term) ?? null;
   const navigation = beginNavigation(term);
   const pressed = document.activeElement;
   // The tab says where the terminal stands now; the row says where it stood
@@ -13036,7 +13057,7 @@ async function focusAgentPane(worktree, tabId, term, agent = null) {
   }
   tab.activePane = term;
   setActiveTab(tab.id);
-  paintActivePane(tab);
+  showActivePane(tab);
   if (termFloat.hidden) keySink.focus();
 }
 
@@ -13652,7 +13673,7 @@ function hookStateOfTab(tab) {
   if (tab.kind !== "term") return null;
   let worst = null;
   for (const term of paneLeaves(tab.layout)) {
-    const said = hookStates.get(term);
+    const said = shownPaneState(term);
     if (!said) continue;
     if (worst === null || (HOOK_RANK[said] ?? 0) > (HOOK_RANK[worst] ?? 0)) worst = said;
   }
@@ -13830,6 +13851,7 @@ function writeTermTitleLeaves(term) {
  * Done snapshot already in flight must not rewind a newer repeated Working.
  * `hookStamps` remains the state-change clock shown on the row. */
 function reconcilePaneAgentSnapshot(panes) {
+  notePaneChoices((panes ?? []).filter((pane) => pane.choice).map((pane) => pane.term));
   let changed = false;
   for (const pane of panes ?? []) {
     if (!paneAutonomy.has(pane.term) && pane.autonomy) {
@@ -14769,7 +14791,8 @@ async function openHelperPage(row, sub) {
     }
     // Read from its first line (its brief, and a finished helper's report at
     // the top), so it holds from there until the page lets its oldest go.
-    const helper = { id: sub.id, next: first.next ?? 0, turns: [], seq: 0, skipped: first.skipped === true, from: 0 };
+    const helper = { id: sub.id, next: first.next ?? 0, turns: [], seq: 0, skipped: first.skipped === true, from: 0,
+      readingOn: first.more === true };
     holdHelperTurns(helper, first.turns ?? []);
     holdHelperAbout(helper, first.about);
     run = {
@@ -14802,6 +14825,7 @@ async function openHelperPage(row, sub) {
   });
   helperRuns.delete(tabId);
   helperClock.sync();
+  if (run.helper.readingOn) void pollHelperPages();
 }
 
 /* A wire tab shows a fresh chat or takes over a pane's session, history and
@@ -14881,7 +14905,8 @@ function wirePageOf(wire) {
  * (`focusAgentPane`) — a tab chosen behind the checkout in front is a tab
  * nobody sees. */
 async function showWirePage(page) {
-  if (page.worktree && page.worktree !== activeWorktreePath && !(await activateWorktree(page.worktree))) return;
+  if (page.worktree && page.worktree !== activeWorktreePath &&
+      !(await activateWorktree(page.worktree, { navigation: beginNavigation(null, page.id) }))) return;
   setActiveTab(page.id);
 }
 
@@ -16054,14 +16079,17 @@ function paneChatStatus(state) {
 }
 
 /* What a pane's page shows of its hooks, as one key: the agent, its state and
- * that state's stamp (the turn clock counts from it), and the permission mode
- * the status line wears. `paintPaneChat` keeps the key it painted, so a read
+ * that state's stamp (the turn clock counts from it), the permission mode the
+ * status line wears, and the name in its head, which can come after all the
+ * others (`nameCopiedPane`). `paintPaneChat` keeps the key it painted, so a read
  * that brings no new line still repaints once when a hook moved it — the end
  * of a turn whose last words an earlier read already carried, which left the
  * spinner turning after the turn was over — and a resting beat, whose key
  * stands, repaints nothing (t-9741). */
 function paneChatKey(term) {
-  return [paneAgents.get(term), hookStates.get(term), hookStamps.get(term), panePermissionModes.get(term)].join(" ");
+  const agent = paneAgents.get(term);
+  return [agent, hookStates.get(term), hookStamps.get(term), panePermissionModes.get(term),
+    agentPaneName(tabOfTerm(term), term, agent)].join(" ");
 }
 
 function paintPaneChat(term) {
@@ -16658,8 +16686,17 @@ async function pollHelperPages() {
         // the composer read it there), and a change repaints with no new turn.
         const wireMoved = held.id === WIRE_LOG_ID ? holdWireState(tab.worker, more) : { state: false, live: false };
         const wireChanged = wireMoved.state || wireMoved.live;
+        // The file goes on past this chunk (a page opened late on a long
+        // transcript): read on now, chunk after chunk, rather than one chunk a
+        // beat — the history a person asked for must not stream in as if it were
+        // being said. Only while the cursor moves; a chunk that yielded nothing
+        // (one oversized line) waits for the beat like any other. Until the end is
+        // reached no turn is a finished helper's report (`helperReportOf`).
+        const readingOn = more.more === true && (after === null || more.next > after);
+        const endReached = held.readingOn === true && !readingOn;
+        held.readingOn = readingOn;
         const dataMoved = Boolean(more?.turns?.length) || replaced || skippedNow || wireChanged ||
-          usageMoved || modelMoved || aboutMoved || firstAnswer || liveMoved;
+          usageMoved || modelMoved || aboutMoved || firstAnswer || liveMoved || endReached;
         // What a read nobody looks at brought is held and drawn by the next read
         // of a page on screen (`dirtyPaint`), whatever that read brings itself.
         if (dataMoved && (document.hidden || activeHelperPage() !== tab)) held.dirtyPaint = true;
@@ -16685,12 +16722,7 @@ async function pollHelperPages() {
           !usageMoved && !hooksMoved && !aboutMoved && !liveMoved && !dirtyPaint;
         if (wordsOnly) paintHelperWords(tab);
         else paintHelperSurface(tab);
-        // The file goes on past this chunk (a page opened late on a long
-        // transcript): read on now, chunk after chunk, rather than one chunk a
-        // beat — the history a person asked for must not stream in as if it were
-        // being said. Only while the cursor moves; a chunk that yielded nothing
-        // (one oversized line) waits for the beat like any other.
-        if (more.more === true && (after === null || more.next > after)) {
+        if (readingOn) {
           queueMicrotask(() => void pollHelperPages());
         } else if (activeHelperPage() === tab) {
           const term = tab.worker?.term;
@@ -18663,7 +18695,7 @@ function syncHelperTurns(list, run) {
   syncHelperTasks(list, run);
   syncStreamingTurns(list, run);
   // A finished helper's page opens on its report, at the top (t-15682).
-  const reported = syncHelperReport(list, run);
+  const reported = syncHelperReport(list, run, follow);
   // What the person said is cut at the clip when it stands taller — measured
   // once for every new row of this paint, in the frame the rows first stand
   // in and before it is drawn: a row built before the page took it in has no
@@ -21382,7 +21414,7 @@ async function goWithFollowedPane(term, worktree) {
   await paneSaveSettled(worktree);
   if (handMovedSince(began) || tabOfTerm(term)?.worktree !== worktree) return;
   if (worktree !== activeWorktreePath
-    && !(await activateWorktree(worktree, { answering: FOLLOW_EVENT }))) {
+    && !(await activateWorktree(worktree, { answering: FOLLOW_EVENT, navigation: beginNavigation(term) }))) {
     return;
   }
   if (handMovedSince(began)) return;
@@ -23940,6 +23972,7 @@ async function boot() {
     stageError = t("stage.laneStorage", "세션 토큰 저장소를 읽거나 쓸 수 없습니다. 터미널과 설정은 계속 사용할 수 있지만, 레인을 열기 전에 앱 데이터 접근을 복구해 주세요.");
   }
   zoAvailable = report.zo != null;
+  if (report.stored_wake_lanes > 1) storedWakeLanes = report.stored_wake_lanes;
   // Decided here, once, with the real answer. `zoAvailable` is `false` until
   // this line and the settings dialog is already reachable — a language change
   // in that window would otherwise paint "zo is missing" from the placeholder
@@ -23999,8 +24032,11 @@ async function boot() {
   // one yourself.
   await restoreActiveWorktreeTab();
   markBootPhase("panes_restored");
+  // The pane in front has its program: the stage started this wake, and it
+  // settles once the backend holds the pane (t-221555).
+  void Promise.allSettled([waking.get(activeTabId)]).then(() => markBootPhase("front_pane_ready"));
   // And behind it, the workspaces whose conversations were running when the
-  // window went — one at a time, after the front's own wakes, with nobody
+  // window went — a few at a time, after the tab in front, with nobody
   // having to click them (t-14036). Not awaited: the window is usable now.
   // The last of them settling is the boot's last phase.
   restoreStandingWorkspaces()
@@ -24235,6 +24271,7 @@ paintFloatToggleState();
 // The rails' first paint reaches into most parts (the checks' poller, the panel widths, the sidebar's rows, the
 // browser panes), so it waits for the last of them (t-84803 r2); before the boot, so the boot measures the folded window.
 paintWorkbenchRails();
+restoreAsideFold();
 
 // Fonts arriving after the first measurement change the cell box, and a pty
 // sized with the fallback font truncates the TUI mid-screen. Re-measure on

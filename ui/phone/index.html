@@ -28,7 +28,7 @@
 <body>
   <header class="phone-bar">
     <h1 class="phone-title">ZeroCode</h1>
-    <button class="phone-machine" id="phone-machine" type="button" disabled></button>
+    <button class="phone-machine" type="button" disabled><span id="phone-machine"></span></button>
     <div class="phone-cu" id="phone-cu" hidden>
       <button class="phone-button phone-button--halt" id="phone-cu-stop" type="button"
               aria-describedby="phone-cu-help"></button>
@@ -69,8 +69,6 @@
       <p class="phone-error" id="phone-list-error" role="status" hidden></p>
       <p class="phone-note" id="phone-instruct-note" role="status" hidden></p>
       <div id="phone-groups"></div>
-      <p class="phone-empty" id="phone-list-empty" data-i18n="list.empty" hidden></p>
-      <p class="phone-updated" id="phone-updated"></p>
     </section>
   </main>
 </body>

@@ -11,7 +11,6 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:geocoding/geocoding.dart' as geo;
 import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:phone_numbers_parser/phone_numbers_parser.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -30,18 +29,6 @@ String? dialNumber(String? raw) {
   return number != null && RegExp(r'^\+?[0-9]{1,15}$').hasMatch(number) ? number : null;
 }
 
-/// Keep the local spelling for the dialer. For a carrier outside this phone,
-/// require a complete international number and show it before confirmation.
-String? internationalNumber(String number, String? region) {
-  if (!number.startsWith('+') && region == null) return null;
-  try {
-    final parsed = PhoneNumber.parse(number, callerCountry: region == null ? null : IsoCode.fromJson(region));
-    return parsed.isValid() ? parsed.international : null;
-  } on PhoneNumberException {
-    return null;
-  }
-}
-
 /// The recognizer is a process singleton. It installs status listeners only
 /// on its first initialize(). A page loses its pending result on disposal.
 class _Dictation {
@@ -49,11 +36,26 @@ class _Dictation {
   static Completer<String?>? pending;
   static const maxUtterance = Duration(seconds: 30);
 
+  /// The errors that speaking again does not mend: the phone's settings or a
+  /// call hold the microphone.
+  static const _blocked = {
+    'error_permission',
+    'error_audio_error',
+    'error_listen_failed',
+    'error_language_not_supported',
+    'error_language_unavailable',
+    'error_assets_not_installed',
+    'error_speech_recognizer_disabled',
+    'error_speech_recognizer_request_not_authorized',
+  };
+
   static void finish(String? words) {
     final request = pending;
     if (request != null && !request.isCompleted) request.complete(words);
   }
 
+  /// What was said, empty when no words were made out, or null when the phone
+  /// cannot listen at all.
   static Future<String?> listen(
     void Function(String)? preview, {
     required bool allowPrompt,
@@ -69,9 +71,16 @@ class _Dictation {
         onPrompted();
       }
       final ok = await speech.initialize(
-        onError: (_) => finish(null),
+        onError: (error) => finish(_blocked.contains(error.errorMsg) ? null : ''),
         onStatus: (status) {
-          if (status == SpeechToText.doneStatus) finish(speech.lastRecognizedWords);
+          if (status != SpeechToText.doneStatus) return;
+          final words = speech.lastRecognizedWords;
+          if (words.isNotEmpty) return finish(words);
+          // iOS says it is done just before it says what went wrong.
+          final request = pending;
+          Timer(const Duration(milliseconds: 200), () {
+            if (pending == request) finish('');
+          });
         },
         options: [SpeechToText.androidNoBluetooth],
       );
@@ -796,8 +805,8 @@ class DeviceActions {
           allowPrompt: !_speechPrompted,
           onPrompted: () => _speechPrompted = true,
         ))?.trim();
-        if (words == null || words.isEmpty) return _unavailable;
-        return (status: 200, value: {'text': words});
+        if (words == null) return _unavailable;
+        return words.isEmpty ? _cancelled : (status: 200, value: {'text': words});
       case DeviceAction.speak:
         final text = body['text'];
         if (text is! String || text.trim().isEmpty) return _unavailable;
@@ -811,21 +820,7 @@ class DeviceActions {
         if (contact == null || issued != _generation) return _cancelled;
         final number = _number = dialNumber(contact.selectedPhoneNumber);
         if (number == null) return _unavailable;
-        return (
-          status: 200,
-          value: {
-            'name': contact.fullName,
-            'number': number,
-            'international': internationalNumber(number, PlatformDispatcher.instance.locale.countryCode),
-          },
-        );
-      case DeviceAction.international:
-        // Editing a number for a delegated call cannot authorize the dialer.
-        final raw = body['number'];
-        final number = raw is String ? dialNumber(raw) : null;
-        if (number == null) return _unavailable;
-        final value = internationalNumber(number, PlatformDispatcher.instance.locale.countryCode);
-        return value == null ? _unavailable : (status: 200, value: value);
+        return (status: 200, value: {'name': contact.fullName, 'number': number});
       case DeviceAction.dial:
         final number = _number;
         _number = null;
@@ -853,14 +848,22 @@ class DeviceActions {
         );
       case DeviceAction.addEvent:
         final calendar = _deviceCalendar;
-        final title = body['title'] as String?;
+        DateTime? at(Object? ms) => ms is int ? DateTime.fromMillisecondsSinceEpoch(ms) : null;
+        Future<void> open() => calendar.showCreateEventModal(
+          title: body['title'] as String?,
+          startDate: at(body['start']),
+          endDate: at(body['end']),
+          isAllDay: body['allDay'] as bool?,
+          location: body['place'] as String?,
+          description: body['notes'] as String?,
+        );
         try {
-          await calendar.showCreateEventModal(title: title);
+          await open();
         } on DeviceCalendarException catch (error) {
           if (error.errorCode != DeviceCalendarError.permissionDenied) return _unavailable;
           if (!await _calendarAccess.ensureFullAccess(calendar)) return _unavailable;
           if (issued != _generation) return _cancelled;
-          await calendar.showCreateEventModal(title: title);
+          await open();
         }
         return _ok;
       case DeviceAction.photo:

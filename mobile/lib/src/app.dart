@@ -47,6 +47,7 @@ class ZeroIdeApp extends StatelessWidget {
     final direct = controller.direct;
     final chat = page(context, (run) {
       final bridge = controller.attachPage(session, run);
+      if (controller.phase is Paired) bridge.openComputers = () => showComputers(context, controller);
       if (direct != null) {
         bridge.openAccounts = () => DirectConnections.show(context, direct);
         bridge.previewMiniApp = (slug, revision) async {
@@ -84,9 +85,7 @@ class ZeroIdeApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // The drawer too, which the first screen itself holds open.
-    controller.closeOver = () =>
-        _navigator.currentState?.popUntil((route) => route.isFirst && !route.willHandlePopInternally);
+    controller.closeOver = () => _navigator.currentState?.popUntil((route) => route.isFirst);
     return MaterialApp(
       navigatorKey: _navigator,
       debugShowCheckedModeBanner: false,
@@ -127,11 +126,9 @@ class ZeroIdeApp extends StatelessWidget {
           Paired(:final session, :final route, :final incompatible) => PairedScreen(
             key: ValueKey(session),
             route: route,
-            computers: ComputerPicker(controller: controller),
             incompatible: incompatible,
             onForget: controller.forget,
             direct: controller.direct,
-            onShow: controller.showPage,
             page: (context, onReload) => _chat(context, session, onReload),
           ),
           Standalone(:final session, :final startInSettings) => StandaloneScreen(
@@ -298,36 +295,6 @@ String noticeWords(Words words, Notice notice) => words(switch (notice) {
   Notice.storeBusy => 'notice.storeBusy',
 });
 
-/// The words of a PC out of reach. On iPhone a refused Local Network
-/// permission looks the same, so they say where to allow it.
-String unreachableWords(BuildContext context, String key) {
-  final words = Words.of(context);
-  final ios = Theme.of(context).platform == TargetPlatform.iOS;
-  return ios ? '${words(key)} ${words('hint.localNetwork')}' : words(key);
-}
-
-/// Asks before the phone forgets its PC.
-Future<bool> confirmForget(BuildContext context) async {
-  final words = Words.of(context);
-  final palette = Palette.of(context);
-  final forget = await showDialog<bool>(
-    context: context,
-    builder: (context) => AlertDialog(
-      title: Text(words('forget.title')),
-      content: Text(words('forget.body')),
-      actions: [
-        TextButton(onPressed: () => Navigator.of(context).pop(false), child: Text(words('common.cancel'))),
-        FilledButton(
-          style: FilledButton.styleFrom(backgroundColor: palette.halt, foregroundColor: palette.abyss),
-          onPressed: () => Navigator.of(context).pop(true),
-          child: Text(words('forget.confirm')),
-        ),
-      ],
-    ),
-  );
-  return forget == true;
-}
-
 String problemWords(Words words, PairProblem problem) => words('pair.${problem.name}');
 
 class StartScreen extends StatelessWidget {
@@ -363,151 +330,119 @@ class StartScreen extends StatelessWidget {
     final phone = direct;
     final open = onStandalone;
     final settings = onSettings;
-    if (phone != null && open != null && notice == null) {
-      // Put both paths on the first screen. A saved account is a direct
-      // way back into chat, and the camera only opens on the QR action.
-      return Scaffold(
-        body: _Sheet(
-          intro: Column(
+    // Put both paths on the first screen. A saved account is a direct
+    // way back into chat, and the camera only opens on the QR action.
+    final assistant = [
+      if (phone != null && open != null) ...[
+        Semantics(header: true, child: Text(phone.displayName, style: Theme.of(context).textTheme.titleSmall)),
+        const SizedBox(height: 8),
+        // Accounts a locked keychain kept back would look signed out.
+        if (notice == Notice.storeBusy)
+          OutlinedButton.icon(
+            key: const Key('start-direct'),
+            onPressed: open,
+            icon: const Icon(Icons.chat_bubble_outline),
+            label: Text(words('start.direct')),
+          )
+        else
+          Material(
+            color: palette.deck,
+            borderRadius: const BorderRadius.all(Radius.circular(16)),
+            clipBehavior: Clip.antiAlias,
+            child: DirectConnections(
+              direct: phone,
+              openChat: (provider) {
+                if (context.mounted && phone.select(provider.id).status == 200) open();
+              },
+            ),
+          ),
+      ],
+    ];
+    final pc = [
+      Semantics(header: true, child: Text(words('pc.link'), style: Theme.of(context).textTheme.titleSmall)),
+      const SizedBox(height: 8),
+      if (notice case final notice?) ...[
+        Note(text: noticeWords(words, notice), problem: notice == Notice.eraseFailed || notice == Notice.storeBusy),
+        if (notice == Notice.storeBusy)
+          Wrap(
+            alignment: WrapAlignment.end,
             children: [
-              SizedBox(
-                width: double.infinity,
-                child: Stack(
-                  alignment: Alignment.center,
-                  children: [
-                    DecoratedBox(
-                      key: const Key('start-emblem'),
-                      decoration: BoxDecoration(color: palette.chalk, shape: BoxShape.circle),
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Icon(Icons.graphic_eq_rounded, size: 32, color: palette.abyss),
-                      ),
-                    ),
-                    if (settings != null)
-                      Align(
-                        alignment: AlignmentDirectional.centerEnd,
-                        child: IconButton(
-                          key: const Key('start-settings'),
-                          onPressed: settings,
-                          tooltip: words('start.settings'),
-                          constraints: const BoxConstraints(
-                            minWidth: kMinInteractiveDimension,
-                            minHeight: kMinInteractiveDimension,
-                          ),
-                          icon: Icon(Icons.settings_outlined, color: palette.chalk),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 16),
-              _Heading(words('app.title')),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                child: Text(
-                  words('start.intro'),
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: palette.mist, fontSize: 15, height: 1.45),
-                ),
+              TextButton(onPressed: onRetryLoad, child: Text(words('common.retry'))),
+              TextButton(
+                onPressed: () async {
+                  if (await confirmForget(context)) await onErase();
+                },
+                child: Text(words('forget.action')),
               ),
             ],
           ),
+        if (notice == Notice.eraseFailed)
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(onPressed: onErase, child: Text(words('common.retry'))),
+          ),
+        const SizedBox(height: 8),
+      ],
+      ?computers,
+      OutlinedButton.icon(onPressed: onScan, icon: const Icon(Icons.qr_code_scanner), label: Text(words('start.scan'))),
+      const SizedBox(height: 8),
+      Text(
+        words('start.help'),
+        textAlign: TextAlign.center,
+        style: TextStyle(color: palette.mist, fontSize: 13, height: 1.45),
+      ),
+    ];
+    return Scaffold(
+      body: _Sheet(
+        intro: Column(
           children: [
-            Semantics(
-              header: true,
-              child: Text(phone.displayName, style: Theme.of(context).textTheme.titleSmall),
-            ),
-            const SizedBox(height: 8),
-            Material(
-              color: palette.deck,
-              borderRadius: const BorderRadius.all(Radius.circular(16)),
-              clipBehavior: Clip.antiAlias,
-              child: DirectConnections(
-                direct: phone,
-                openChat: (provider) {
-                  if (context.mounted && phone.select(provider.id).status == 200) open();
-                },
+            SizedBox(
+              width: double.infinity,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  DecoratedBox(
+                    key: const Key('start-emblem'),
+                    decoration: BoxDecoration(color: palette.chalk, shape: BoxShape.circle),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Icon(Icons.graphic_eq_rounded, size: 32, color: palette.abyss),
+                    ),
+                  ),
+                  if (settings != null)
+                    Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: IconButton(
+                        key: const Key('start-settings'),
+                        onPressed: settings,
+                        tooltip: words('start.settings'),
+                        constraints: const BoxConstraints(
+                          minWidth: kMinInteractiveDimension,
+                          minHeight: kMinInteractiveDimension,
+                        ),
+                        icon: Icon(Icons.settings_outlined, color: palette.chalk),
+                      ),
+                    ),
+                ],
               ),
             ),
-            const SizedBox(height: 20),
-            Semantics(header: true, child: Text(words('drawer.pc'), style: Theme.of(context).textTheme.titleSmall)),
-            const SizedBox(height: 8),
-            ?computers,
-            OutlinedButton.icon(
-              onPressed: onScan,
-              icon: const Icon(Icons.qr_code_scanner),
-              label: Text(words('start.scan')),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              words('start.help'),
-              textAlign: TextAlign.center,
-              style: TextStyle(color: palette.mist, fontSize: 13, height: 1.45),
+            const SizedBox(height: 16),
+            _Heading(words('app.title')),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              child: Text(
+                words('start.intro'),
+                textAlign: TextAlign.center,
+                style: TextStyle(color: palette.mist, fontSize: 15, height: 1.45),
+              ),
             ),
           ],
         ),
-      );
-    }
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(words('app.title')),
-        actions: [
-          if (settings != null)
-            IconButton(
-              key: const Key('start-settings'),
-              onPressed: settings,
-              tooltip: words('start.settings'),
-              constraints: const BoxConstraints(
-                minWidth: kMinInteractiveDimension,
-                minHeight: kMinInteractiveDimension,
-              ),
-              icon: const Icon(Icons.settings_outlined),
-            ),
-        ],
-      ),
-      body: _Sheet(
+        // What happened to the PC comes first while there is something to say.
         children: [
-          _Heading(words('start.heading')),
-          const SizedBox(height: 12),
-          Text(words('start.help'), style: TextStyle(color: palette.mist, fontSize: 14, height: 1.5)),
-          if (notice case final notice?) ...[
-            const SizedBox(height: 16),
-            Note(text: noticeWords(words, notice), problem: notice == Notice.eraseFailed || notice == Notice.storeBusy),
-            if (notice == Notice.storeBusy)
-              Wrap(
-                alignment: WrapAlignment.end,
-                children: [
-                  TextButton(onPressed: onRetryLoad, child: Text(words('common.retry'))),
-                  TextButton(
-                    onPressed: () async {
-                      if (await confirmForget(context)) await onErase();
-                    },
-                    child: Text(words('forget.action')),
-                  ),
-                ],
-              ),
-            if (notice == Notice.eraseFailed)
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton(onPressed: onErase, child: Text(words('common.retry'))),
-              ),
-          ],
-          const SizedBox(height: 24),
-          ?computers,
-          FilledButton.icon(
-            onPressed: onScan,
-            icon: const Icon(Icons.qr_code_scanner),
-            label: Text(words('start.scan')),
-          ),
-          if (open != null) ...[
-            const SizedBox(height: 8),
-            OutlinedButton.icon(
-              key: const Key('start-direct'),
-              onPressed: open,
-              icon: const Icon(Icons.chat_bubble_outline),
-              label: Text(words('start.direct')),
-            ),
-          ],
+          ...notice == null ? assistant : pc,
+          const SizedBox(height: 20),
+          ...notice == null ? pc : assistant,
         ],
       ),
     );
@@ -637,22 +572,18 @@ class PairedScreen extends StatefulWidget {
   const PairedScreen({
     super.key,
     required this.route,
-    this.computers,
     this.incompatible = false,
     required this.onForget,
     this.direct,
-    this.onShow,
     required this.page,
   });
 
   final PcRoute route;
-  final Widget? computers;
   final bool incompatible;
   final Future<void> Function() onForget;
 
-  /// The phone's own AI connections, in the side drawer; none without.
+  /// The phone's own assistant, which goes on without the PC; none without.
   final DirectAssistantService? direct;
-  final ValueChanged<String>? onShow;
   final Widget Function(BuildContext context, VoidCallback onReload) page;
 
   @override
@@ -696,102 +627,17 @@ class _PairedScreenState extends State<PairedScreen> {
           ),
         ),
     ];
-    final palette = Palette.of(context);
-    final direct = widget.direct;
-    final typing = keyboardUp(context);
     return Scaffold(
-      drawer: direct == null
-          ? null
-          : AppDrawer(
-              direct: direct,
-              onShow: widget.onShow ?? (_) {},
-              pc: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  RouteBadge(route: widget.route),
-                  if (widget.route == PcRoute.offline) Text(unreachableWords(context, 'offline.help')),
-                  TextButton.icon(
-                    onPressed: () {
-                      Navigator.of(context).pop();
-                      _confirmForget();
-                    },
-                    icon: const Icon(Icons.link_off),
-                    label: Text(words('forget.action')),
-                  ),
-                ],
-              ),
-            ),
-      drawerEdgeDragWidth: 40,
-      // A thin strip in the page's own colour, with no rule under it: the
-      // page below carries on from it. It steps aside while the keyboard is
-      // up, so the conversation keeps that room.
-      appBar: typing
-          ? null
-          : AppBar(
-              centerTitle: false,
-              toolbarHeight: kMinInteractiveDimension,
-              backgroundColor: palette.abyss,
-              shape: const Border(),
-              automaticallyImplyLeading: false,
-              titleSpacing: 12,
-              title: Row(
-                children: [
-                  Flexible(
-                    child: direct == null
-                        ? RouteBadge(route: widget.route)
-                        : Builder(
-                            builder: (context) => Semantics(
-                              button: true,
-                              hint: words('drawer.open'),
-                              child: InkWell(
-                                customBorder: const StadiumBorder(),
-                                onTap: () => Scaffold.of(context).openDrawer(),
-                                child: ConstrainedBox(
-                                  constraints: const BoxConstraints(
-                                    minWidth: kMinInteractiveDimension,
-                                    minHeight: kMinInteractiveDimension,
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Icon(Icons.menu),
-                                      if (widget.route != PcRoute.offline) ...[
-                                        const SizedBox(width: 6),
-                                        Flexible(child: RouteBadge(route: widget.route)),
-                                      ],
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                  ),
-                  if (widget.computers != null) Flexible(child: widget.computers!),
-                ],
-              ),
-              actions: [
-                if (direct == null)
-                  IconButton(
-                    onPressed: _confirmForget,
-                    tooltip: words('forget.action'),
-                    icon: const Icon(Icons.link_off),
-                  )
-                else
-                  IconButton(
-                    onPressed: () => DirectConnections.show(context, direct),
-                    tooltip: words('drawer.ai'),
-                    icon: const Icon(Icons.manage_accounts_outlined),
-                  ),
-              ],
-            ),
+      // The page has the one header. What is left of a bar here keeps the
+      // clock above readable in light and dark.
+      appBar: AppBar(toolbarHeight: 0, backgroundColor: Palette.of(context).abyss, shape: const Border()),
       body: SafeArea(
-        top: typing,
         child: LayoutBuilder(
           builder: (context, constraints) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // A long warning scrolls within half of the height the app bar
-              // and the keyboard leave, and the page under it keeps the rest.
+              // A long warning scrolls within half of the height the keyboard
+              // leaves, and the page under it keeps the rest.
               if (warnings.isNotEmpty)
                 ConstrainedBox(
                   constraints: BoxConstraints(maxHeight: constraints.maxHeight / 2),
@@ -862,9 +708,6 @@ class StandaloneScreen extends StatelessWidget {
     );
   }
 }
-
-/// The keyboard is up on a phone: the screens give its bar's room to the page.
-bool keyboardUp(BuildContext context) => MediaQuery.viewInsetsOf(context).bottom > 80;
 
 /// A page that a reload builds anew.
 class _Reloading extends StatefulWidget {
@@ -969,64 +812,6 @@ class ReapprovalScreen extends StatelessWidget {
             child: Text(words('forget.action')),
           ),
         ],
-      ),
-    );
-  }
-}
-
-/// Which road the last answer from the PC came by, in words and an icon, or
-/// why none came.
-class RouteBadge extends StatelessWidget {
-  const RouteBadge({super.key, required this.route});
-
-  final PcRoute route;
-
-  @override
-  Widget build(BuildContext context) {
-    final words = Words.of(context);
-    final palette = Palette.of(context);
-    final warned = route == PcRoute.offline || route == PcRoute.untrusted;
-    final tone = switch (route) {
-      PcRoute.untrusted => palette.halt,
-      PcRoute.offline => palette.wait,
-      _ => palette.mist,
-    };
-    final Widget mark = switch (route) {
-      PcRoute.connecting => SizedBox.square(
-        dimension: 12,
-        child: CircularProgressIndicator(strokeWidth: 1.5, color: tone),
-      ),
-      PcRoute.direct => Icon(Icons.wifi, size: 14, color: tone),
-      PcRoute.tailnet => Icon(Icons.vpn_lock, size: 14, color: tone),
-      PcRoute.relay => Icon(Icons.public, size: 14, color: tone),
-      PcRoute.offline => Icon(Icons.cloud_off, size: 14, color: tone),
-      PcRoute.untrusted => Icon(Icons.gpp_bad, size: 14, color: tone),
-    };
-    return Semantics(
-      liveRegion: true,
-      container: true,
-      child: Container(
-        key: const Key('route-badge'),
-        margin: const EdgeInsets.symmetric(vertical: 6),
-        padding: const EdgeInsets.symmetric(horizontal: 8),
-        decoration: BoxDecoration(
-          borderRadius: const BorderRadius.all(Radius.circular(999)),
-          border: Border.all(color: warned ? tone : palette.edge),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ExcludeSemantics(child: mark),
-            const SizedBox(width: 4),
-            Flexible(
-              child: Text(
-                words('route.${route.name}'),
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: tone, fontSize: 12),
-              ),
-            ),
-          ],
-        ),
       ),
     );
   }

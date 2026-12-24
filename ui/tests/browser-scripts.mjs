@@ -199,7 +199,8 @@ export const namedScript = ({ words, near = null, nth = null }, held = undefined
     + `${need("BROWSER_NAMED_HELPERS", rustText(DOOR, "BROWSER_NAMED_HELPERS"))}\n${need("CLICK_BODY", CLICK_BODY)}`);
 };
 /* What a read of the whole page ends with (`read_aside`): the fields, and the buttons and links that show no words. */
-export const asideScript = () => formScript({ ...FORM_REQUEST, markable: MARKS_REQUEST.selectors, labelCap: NAMED_REQUEST.labelCap },
+export const asideScript = () => formScript({ ...FORM_REQUEST, markable: MARKS_REQUEST.selectors, labelCap: NAMED_REQUEST.labelCap,
+  pictureCap: need("the longest words of a picture", rustNumber(FORM, "BROWSER_PICTURE_CHARS")), pictureCount: need("the most pictures", rustNumber(FORM, "BROWSER_PICTURES")) },
   `${need("BROWSER_NAMED_HELPERS", rustText(DOOR, "BROWSER_NAMED_HELPERS"))}\n${need("BROWSER_ASIDE_BODY", rustText(FORM, "BROWSER_ASIDE_BODY"))}`);
 /* `type`: the keys road, or — for `--value-stdin` — the setter road. */
 export const typeScript = (selector, text, road, expect = null) => {

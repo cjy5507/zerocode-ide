@@ -33,7 +33,7 @@
 use std::borrow::Cow;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use sha2::{Digest, Sha256};
+use sha2_11::{Digest, Sha256};
 use zerocode_core::orchestration::room::RoomMark;
 use zerocode_core::orchestration::{
     AckedRow, AttachmentRow, Auto, BoundRow, CHECK_RENDERER, CheckV1, Closure, CoordinatorSeat,

@@ -5293,6 +5293,14 @@ function paintAsk() {
   paintAskCount();
   if (kind.clock) askClockTimer = setInterval(paintAskClock, ASK_CLOCK_TICK_MS);
   const changed = ask !== askPainted;
+  // A question that comes up while a hand is typing starts on its frame: the sentence's own Enter or Space was
+  // pressing 「한 번 허용」. A field asked for by the very pane they type in does not: what comes next is the password.
+  // Nor does one asked for right after the last one was sent: `passwd` asks three times in a row.
+  const typing = midSentence() || typingRunHolds(typingRun);
+  const theirs = Boolean(view.focus) &&
+    (sameInputTarget(typingRun?.target ?? null, { kind: "term", term: ask.term }) ||
+      (handSentLast && askFrame.contains(typingRun?.field ?? null)));
+  if (changed && !docked && backendEventNow && typing && !theirs) askFocus = askFrame;
   askPainted = ask;
   if (docked) {
     // Out of the modal stack first: a docked card has no focus trap and no
@@ -6366,22 +6374,24 @@ function spokenTitleOf(term) {
 /* Claude Code goes on in a copy of a conversation when the login changed, and titles the copy with this
  * mark alone: every pane a restart brought back said 「Branched session (Branch 4)」. It names nothing, so
  * the pane keeps the name it wore and its conversation is asked for its own, once — by the hook that names
- * the conversation (`hook:agent`) when the title came first. */
+ * the conversation (`hook:agent`) when the title came first. A branch a person asked for (`/branch try-b`)
+ * wears the mark too, and its conversation answers with it: that is its name. */
 const COPY_TITLE = / \(Branch(?: \d+)?\)$/;
-const copiedPanes = new Map(); // term → the conversation asked about
+const copiedPanes = new Map(); // term → { id: the conversation asked about, name: what it answered }
 
 async function nameCopiedPane(term) {
   const id = paneSessions.get(term)?.session?.id ?? null;
-  if (copiedPanes.get(term) === id) return;
-  copiedPanes.set(term, id);
+  if (copiedPanes.get(term)?.id === id) return;
+  const asked = { id, name: null };
+  copiedPanes.set(term, asked);
   if (id === null) return;
-  const title = await invoke("conversation_title", { term }).catch(() => null);
-  if (title && copiedPanes.get(term) === id) noteTermTitle(term, title);
+  asked.name = await invoke("conversation_title", { term }).catch(() => null);
+  if (asked.name && copiedPanes.get(term) === asked) noteTermTitle(term, asked.name);
 }
 
 function noteTermTitle(term, title) {
   const said = String(title ?? "").trim();
-  if (COPY_TITLE.test(said)) return void nameCopiedPane(term);
+  if (COPY_TITLE.test(said) && copiedPanes.get(term)?.name !== said) return void nameCopiedPane(term);
   if (!said || termTitles.get(term) === said) return;
   termTitles.set(term, said);
   // The strip and the card's session row (1-g68b) both wear this word, and
@@ -7355,7 +7365,7 @@ function setActivePane(tab, term) {
   if (handNow() === "person") notePanePick(tab, term);
   if (tab.activePane === term) return;
   tab.activePane = term;
-  paintActivePane(tab);
+  showActivePane(tab);
   paintViewToggle();
   paintStatusModel();
   // The sidebar's focused-row fill follows the stage — same beat as a tab
@@ -7365,6 +7375,14 @@ function setActivePane(tab, term) {
   // keyboard lands in a different pane than it left is a restore that moved
   // somebody's hands.
   persistPaneLayouts(tab.worktree);
+}
+
+/* The keyboard never goes to a pane an enlarged one hides: the enlarged one gives its room back, as in `focusPane`. */
+function showActivePane(tab) {
+  const grown = expandedPaneOf(tab);
+  if (grown === null || grown === activePaneOf(tab)) return paintActivePane(tab);
+  tab.expandedPane = null;
+  renderPanes(tab);
 }
 
 /* Which slot wears the active mark. Repainted on its own rather than through
@@ -8595,8 +8613,8 @@ async function restoreStageLayout(worktree) {
           const seen = visit?.seen.has(id);
           if (ready && !seen && (!held || (held.worktree !== worktree && !isDirty(held)))) {
             if (tab.path || tab.kind === "artifacts") {
-              // A saved preview must not displace a newer preview.
-              if (tab.path && tabs.some((one) => one.worktree === worktree && one.preview)) ready.preview = false;
+              // A saved preview must not displace a newer preview of its own family.
+              if (tab.path && tabs.some((one) => one.worktree === worktree && one.preview && previewReplaceable(one.kind) === previewReplaceable(tab.kind))) ready.preview = false;
               if (tab.kind === "artifacts") artifactAskedAt = 0;
               openTab({ ...ready, pane: ids[at] }, { focus: false });
             } else if (tab.kind === "changes") {
@@ -9648,19 +9666,32 @@ function putRestoredEyeInFront(eye, road) {
  *
  * Bounded on purpose. Only the tabs given, only the ones holding a
  * conversation — a stored plain shell is a shape and stays lazy, which is what
- * keeps opening a project of nine terminals cheap. One at a time and off the
- * critical path, so the stage settles at the same moment it did before and
+ * keeps opening a project of nine terminals cheap. A few at a time and off
+ * the critical path, so the stage settles at the same moment it did before and
  * the spawns arrive behind it. `staged` is the tab the stage itself wakes. */
-/* How many stored conversations wake at once behind the one in front. One:
- * t-14036 put them back one at a time on purpose, so the front's own wakes
- * settle first and a conversation that cannot come back says so in its own
- * pane. The number is named so a measurement can move it and a pin can hold it
- * (t-20078 measured 1, 2 and 3 on the synthetic profile). */
-const STORED_WAKE_CONCURRENCY = 1;
+/* How many stored conversations wake at once behind the tab in front, in the
+ * whole window: what this machine carries, as `boot_report` answers it
+ * (`low_memory.rs`), and one until it has. */
+let storedWakeLanes = 1;
+/* The conversations waiting for a lane, one line for every workspace (t-221555):
+ * a workspace somebody steps into stands at its head, the boot's put-back
+ * behind the front at its end. */
+const storedWakeLine = [];
+let storedWakesRunning = 0;
+
+function runStoredWakes() {
+  while (storedWakesRunning < storedWakeLanes && storedWakeLine.length > 0) {
+    storedWakesRunning += 1;
+    void storedWakeLine.shift()().finally(() => {
+      storedWakesRunning -= 1;
+      runStoredWakes();
+    });
+  }
+}
 
 function wakeStoredConversations(worktree, sleeping, staged) {
   // The turns, said where each tab waits: the front tab wakes through the
-  // stage, and the rest follow one at a time in the order they stand.
+  // stage, and the rest follow in the order they stand.
   const turns = sleeping.filter(
     (tab) => tab.id !== staged?.id && tab.asleep && storedLayoutsHoldProgram([tab.asleep]),
   );
@@ -9688,13 +9719,17 @@ function wakeStoredConversations(worktree, sleeping, staged) {
       renderTabs();
     }
   };
-  let next = 0;
-  const wakeLane = async () => {
-    while (next < turns.length) await wakeTurn(turns[next++]);
-  };
-  const eager = Promise.all(Array.from({ length: STORED_WAKE_CONCURRENCY }, wakeLane)).then(
-    () => {},
-  );
+  const eager = new Promise((settled) => {
+    let left = turns.length;
+    if (left === 0) settled();
+    const line = turns.map((tab) => () => wakeTurn(tab).finally(() => {
+      left -= 1;
+      if (left === 0) settled();
+    }));
+    storedWakeLine.splice(staged ? 0 : storedWakeLine.length, 0, ...line);
+  });
+  // The tab in front has the machine to itself until its program stands.
+  void Promise.allSettled([waking.get(staged?.id)]).then(runStoredWakes);
   // Held until it settles, for a door that opened this workspace to reach one
   // of these conversations (`storedWakesSettled`).
   eagerWakes.set(worktree, eager);
@@ -9707,14 +9742,15 @@ function wakeStoredConversations(worktree, sleeping, staged) {
  * when the window went, put back without anybody clicking them (t-14036).
  *
  * Asked for in so many words after the 2026-09-29 07:08 restart: the panes
- * that were open come back the same. The front goes first and its own wakes
- * settle before anything behind it starts; then one workspace at a time, each
- * waiting for the last one's wakes, through the same restore and the same
- * wake a click takes — so a conversation that cannot come back says so in its
- * own pane (t-12063), and a workspace the person has already stepped into is
- * theirs and is left alone. The backend names the workspaces: the ones whose
- * sets the exit found running a conversation. */
+ * that were open come back the same. The tab in front goes first; then every
+ * workspace's tabs go on the strip, and their conversations wake behind the
+ * front's in one line (`storedWakeLine`), through the same restore and the
+ * same wake a click takes — so a conversation that cannot come back says so in
+ * its own pane (t-12063), and a workspace the person has already stepped into
+ * is theirs and is left alone. The backend names the workspaces: the ones
+ * whose sets the exit found running a conversation. */
 async function restoreStandingWorkspaces() {
+  const woken = [activeWorktreePath];
   let standing = [];
   try {
     // The front is named so a machine with little memory can count its
@@ -9723,12 +9759,13 @@ async function restoreStandingWorkspaces() {
   } catch {
     return;
   }
-  await storedWakesSettled(activeWorktreePath);
+  await Promise.allSettled([waking.get(activeTabId)]);
   for (const worktree of Array.isArray(standing) ? standing : []) {
     if (worktree === activeWorktreePath || restoredWorkspaces.has(worktree)) continue;
     await restoreWorktreeLayouts(worktree, null, { behind: true });
-    await storedWakesSettled(worktree);
+    woken.push(worktree);
   }
+  await Promise.all(woken.map((worktree) => storedWakesSettled(worktree)));
 }
 
 /* ---- idle sleep (low-spec 6, in session) ----

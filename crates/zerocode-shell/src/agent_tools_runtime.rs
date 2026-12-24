@@ -3061,6 +3061,7 @@ pub(super) async fn federation_loop(
     app: AppHandle,
     mut calls: tokio::sync::mpsc::UnboundedReceiver<zerocode_hookd::FederationRequest>,
 ) {
+    orchestration::ledger_opens().await;
     while let Some(call) = calls.recv().await {
         let window = TeamWindow { app: app.clone() };
         let answered = tauri::async_runtime::spawn_blocking(move || {
@@ -3078,6 +3079,9 @@ pub(super) async fn teams_loop(
     app: AppHandle,
     mut requests: tokio::sync::mpsc::Receiver<zerocode_hookd::TeamRequest>,
 ) {
+    // A verb takes the team table before it asks the ledger, so it is not
+    // taken up until the ledger can answer.
+    orchestration::ledger_opens().await;
     let budget = TeamWorkBudget::new();
     while let Some(request) = requests.recv().await {
         let app = app.clone();
@@ -11273,6 +11277,12 @@ pub(super) async fn answer_browser_command(
     *control = operation
         .as_ref()
         .and_then(crate::browser_workspace::Operation::step_control);
+    #[cfg(target_os = "macos")]
+    if operation.is_some()
+        && let Some(label) = label
+    {
+        cmd::browser::keep_awake(app, label);
+    }
     let actor_app = app.clone();
     let actor_operation = match state.shell_runtime().browser_workspaces.begin_actor_target(
         pane,
@@ -11313,12 +11323,23 @@ pub(super) async fn answer_browser_command(
         {
             cmd::browser::await_last_act(app, &state, label).await;
         }
+        // The page may open one window for what its agent does there, and none
+        // for what was not sent.
+        let pressed = label.filter(|_| matches!(verb, "click" | "type" | "press" | "fill"));
+        if let Some(label) = pressed {
+            cmd::browser::note_press(label);
+        }
         let sent_at = epoch_ms_now().unsigned_abs();
         let answer = computer_use::confirm::behind_unread(
             unseen.filter(|_| matches!(verb, "click" | "press")),
             dispatch_browser_command(app, argv, pane, expected_revision, &mut dispatched),
         )
         .await;
+        if let Some(label) = pressed
+            && dispatched == crate::browser_workspace::Dispatch::NotSent
+        {
+            cmd::browser::spend_press(label);
+        }
         let acted_on = match verb {
             "open" => opened_browser_label(&answer.stdout),
             _ if sets_off(verb) && dispatched != crate::browser_workspace::Dispatch::NotSent => {
@@ -11644,6 +11665,8 @@ async fn dispatch_browser_command(
                 );
             }
             pending.completed = true;
+            #[cfg(target_os = "macos")]
+            cmd::browser::keep_awake(app, &label);
             browser_said(cmd::browser::open_answer(&label, opened))
         }
         ("close", 2) => {

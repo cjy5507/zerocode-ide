@@ -329,28 +329,37 @@ void main() {
         expect(pasted['text'], good);
       }
 
-      for (final bad in <String?>[
-        null,
-        '',
-        '   \n\t  ',
-        '${exactAscii}x',
-        '${exactHangul}x',
-        '$exactEmoji😀',
-        'nul\u0000byte',
-        'bell\u0007char',
-        'bidi\u202eoverride',
-        'line\u2028sep',
-      ]) {
-        nextNative = bad == null ? null : {'text': bad};
+      for (final long in ['${exactAscii}x', '${exactHangul}x', '$exactEmoji😀']) {
+        nextNative = {'text': long};
         expect((await direct.apply({'key': direct.key, 'action': 'takeAppInput'})).status, 409);
 
-        phone.clipboard = bad;
+        phone.clipboard = long;
         expect((await direct.apply({'key': direct.key, 'action': 'pasteAppText'})).status, 409);
       }
 
-      // Malformed native payloads, both text+photo, bad JPEGs, and channel errors fail generically with 409.
+      // Marks no one sees are left out, and do not stop the words around them.
+      for (final (copied, clean) in [
+        ('\u202d010-0000-0000\u202c', '010-0000-0000'),
+        ('line\u2028sep', 'line\nsep'),
+        ('nul\u0000 bell\u0007 bidi\u202e', 'nul bell bidi'),
+      ]) {
+        nextNative = {'text': copied};
+        expect((await post(direct, {'action': 'takeAppInput'}))['text'], clean);
+
+        phone.clipboard = copied;
+        expect((await post(direct, {'action': 'pasteAppText'}))['text'], clean);
+      }
+
+      // Nothing there is said as such.
+      nextNative = null;
+      expect((await post(direct, {'action': 'takeAppInput'}))['empty'], isTrue);
+      for (final nothing in [null, '', '   \n\t  ', '\u2069']) {
+        phone.clipboard = nothing;
+        expect((await post(direct, {'action': 'pasteAppText'}))['empty'], isTrue);
+      }
+
+      // Malformed native payloads, both text+photo and bad JPEGs fail generically with 409.
       for (final malformed in <Object?>[
-        null,
         'plain string',
         42,
         <Object>[],
@@ -375,11 +384,11 @@ void main() {
 
       nextError = PlatformException(code: 'INTERNAL', message: 'sensitive internal detail');
       final platformErr = await direct.apply({'key': direct.key, 'action': 'takeAppInput'});
-      expect(platformErr.status, 409);
+      expect(platformErr.value, containsPair('empty', true));
       expect(jsonEncode(platformErr.value), isNot(contains('sensitive internal detail')));
 
       nextError = MissingPluginException('missing');
-      expect((await direct.apply({'key': direct.key, 'action': 'takeAppInput'})).status, 409);
+      expect((await post(direct, {'action': 'takeAppInput'}))['empty'], isTrue);
       nextError = null;
     });
   });
@@ -588,9 +597,9 @@ void main() {
           for (final opened in [true, false]) {
             phone.launched.clear();
             phone.onLaunch = (uri) async => opened;
-            final reply = await direct.apply({'key': direct.key, 'action': 'openApp', 'app': app.id});
-            expect(reply.status, opened ? 200 : 409);
-            if (opened) expect((reply.value as Map)['web'], isTrue);
+            final reply = await post(direct, {'action': 'openApp', 'app': app.id});
+            expect(reply['opened'], opened);
+            if (opened) expect(reply['web'], isTrue);
             expect(phone.launched, [noQuery.app]);
           }
           continue;
@@ -612,9 +621,9 @@ void main() {
         expect(phone.launched, [noQuery.app, noQuery.web], reason: app.id);
       }
 
-      // Neither app nor browser opens -> 409.
+      // Neither app nor browser opens.
       phone.onLaunch = (_) async => false;
-      expect((await direct.apply({'key': direct.key, 'action': 'openApp', 'app': 'gmail'})).status, 409);
+      expect((await post(direct, {'action': 'openApp', 'app': 'gmail'}))['opened'], isFalse);
 
       // Explicit search query via AppEntry.launch(query) still works for search-capable apps.
       expect(appById('googlemaps')!.launch('Seoul Station').web.toString(),
@@ -673,10 +682,10 @@ void main() {
       expect((await post(direct, {'action': 'runShortcut', 'name': maxName}))['opened'], isTrue);
       expect(phone.launched, hasLength(1));
 
-      // Launch failure returns 409 and never falls back to a browser URL.
+      // One that does not open never falls back to a browser URL.
       phone.launched.clear();
       phone.onLaunch = (uri) async => uri.scheme == 'https';
-      expect((await direct.apply({'key': direct.key, 'action': 'runShortcut', 'name': 'Missing'})).status, 409);
+      expect((await post(direct, {'action': 'runShortcut', 'name': 'Missing'}))['opened'], isFalse);
       expect(phone.launched, [shortcutLaunch('Missing', null).app]);
     });
 

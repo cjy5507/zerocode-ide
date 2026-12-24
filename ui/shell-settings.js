@@ -100,8 +100,7 @@ const PANE_OF = {
   "confirm-close-pinned": "permissions",
   "ask-before-delete-worktree": "permissions",
   "ask-before-delete-automation": "permissions",
-  "show-automations": "appearance",
-  "show-tasks": "appearance",
+  "sidebar-icons": "appearance",
   "worktree-prefix": "git",
   "source-control-group-order": "git",
   "source-control-compare-base": "git",
@@ -6221,7 +6220,7 @@ function accountUsedPercent(provider, id) {
 const PANE_STANCE_WORDS = Object.freeze({
   turn_end: {
     said: { key: "usage.paneTurnEnd", word: "턴 끝에 옮김" },
-    tip: { key: "usage.paneTurnEndTip", word: "일하는 중이라 이 턴이 끝나면 같은 워커·같은 대화로 새 기본 계정에 옮깁니다" },
+    tip: { key: "usage.paneTurnEndTip", word: "턴이 끝나면 같은 대화로 새 기본 계정에 옮깁니다" },
   },
   moving: {
     said: { key: "usage.paneMoving", word: "옮기는 중" },
@@ -6239,7 +6238,21 @@ const PANE_STANCE_WORDS = Object.freeze({
     said: { key: "usage.paneLeft", word: "옛 계정에 남음" },
     tip: { key: "usage.paneLeftTip", word: "새 기본 계정으로 옮길 수 없어 이 계정에 남았습니다 — 까닭은 창의 로그에 있습니다" },
   },
+  unread: {
+    said: { key: "usage.paneUnread", word: "설정 확인 못 함" },
+    tip: { key: "usage.paneUnreadTip", word: "모델 · 노력 · 권한 모드를 확인하지 못해 그대로 두었습니다 — 닫고 다시 열면 새 계정으로 이어집니다" },
+  },
+  permission: {
+    said: { key: "usage.panePermission", word: "권한 모드가 다름" },
+    tip: { key: "usage.panePermissionTip", word: "지금 권한 모드 그대로는 다시 열 수 없어 두었습니다 — 닫고 다시 열면 새 계정과 설정한 권한 모드로 이어집니다" },
+  },
 });
+
+/* 기본 계정이 아닌 계정으로 도는 판: 상태 막대가 세고, 사용량 판이 하나씩 말한다. */
+function panesOnOldAccount({ state }) {
+  const { plan } = state.usage;
+  return plan?.active ? (plan.panes ?? []).filter((pane) => pane.account && pane.account !== plan.active) : [];
+}
 
 /* 판 하나가 도는 계정과 그 몫(t-46106): 「a…0554 12%」, 기본이 아닌 계정이면
  * 「옛 계정 a…6252 98% — 턴 끝에 옮김」. 행은 그 판의 로그인을, 막대는 기본 계정을
@@ -6526,7 +6539,7 @@ function accountNextWords(provider) {
   if (moves.length > 0) parts.push(t("usage.nextWalled", "한도에 닿은 판 {{count}}", { count: moves.length }));
   // Panes still on another account than the default (t-46106): the ones a
   // switch moves at their turn's end, the person's, and the ones left.
-  const away = (plan.panes ?? []).filter((pane) => pane.account && pane.account !== plan.active).length;
+  const away = panesOnOldAccount(provider).length;
   if (away > 0) parts.push(t("usage.nextAway", "옛 계정 판 {{count}}", { count: away }));
   parts.push({
     off: t("settings.accounts.autoSwitchOff", "끔"),
@@ -6556,6 +6569,7 @@ async function refreshAccountUsage(provider, force = false) {
   // only where their words moved. The page's first reading can answer before the
   // script that draws them has loaded.
   if (typeof paintWorktreeAgents === "function") paintWorktreeAgents();
+  if (typeof paintUsagePanel === "function") paintUsagePanel();
   // While a reading is out, ask again — the backend's floor makes the asking free.
   clearTimeout(state.usageAsk.handle);
   if (fetching) {
@@ -9058,34 +9072,22 @@ function routerSaveRefusal(error) {
     : failure.message;
 }
 
-/* ---- which shortcut rows the column shows ----
+/* ---- which marks the strip shows ----
  *
- * Orca's two are settings — `showTasksButton !== false` and
- * `showAutomationsButton !== false`, both on unless somebody turned them off —
- * and its row menu offers `Hide from sidebar`
- * (`App-BaqTRjaA.js:8683-8807`, docs/reverse/orca-ui-inventory.md 1-k).
- *
- * Both halves ship together, deliberately. A hide with no way back is not a
- * preference, it is a control that removes a destination for good — so the
- * gesture that puts a row away and the switch that brings it back are one
- * change. The answer is kept by the backend rather than here, for the reason
- * the theme is: it arrives in the boot report, so a row that was put away
- * never paints at all instead of vanishing a frame later. */
-const SHORTCUT_ROWS = [
-  { name: "tasks", id: "nav-tasks" },
-  { name: "automations", id: "nav-automations" },
-];
+ * Every mark can be put away, and all stand until somebody does. One menu holds
+ * them all, a tick for each that stands (VS Code's activity bar has the same):
+ * a right click on the strip raises it, and so does the setting's button, so the
+ * gesture that puts a mark away and the one that brings it back are one change.
+ * The answer is the backend's and comes with the boot report, so a mark that was
+ * put away never paints at all instead of vanishing a frame later. */
+const SHORTCUT_ROWS = navMarks.map((row) => ({ name: row.id.slice("nav-".length), row }));
 const hiddenShortcuts = new Set();
 
 function paintShortcuts() {
-  for (const row of SHORTCUT_ROWS) {
-    const away = hiddenShortcuts.has(row.name);
-    el(row.id).hidden = away;
-    el(`show-${row.name}`).checked = !away;
+  for (const { name, row } of SHORTCUT_ROWS) {
+    if (name !== "knowledge") writeHidden(row, hiddenShortcuts.has(name));
   }
-  // The strip itself never goes: it carries the search and every other
-  // destination too, so putting both shortcut rows away only closes their two
-  // cells (it used to hide the whole nav — inbox and search with it).
+  paintKnowledgeEntry();
 }
 
 function setShortcutHidden(name, away) {
@@ -9098,20 +9100,27 @@ function setShortcutHidden(name, away) {
   });
 }
 
-for (const row of SHORTCUT_ROWS) {
-  el(row.id).addEventListener("contextmenu", (event) => {
-    event.preventDefault();
-    openSidebarMenu(event.clientX, event.clientY, [
-      {
-        label: t("sidebar.hideFromSidebar", "사이드바에서 숨기기"),
-        run: () => setShortcutHidden(row.name, true),
-      },
-    ]);
-  });
-  el(`show-${row.name}`).addEventListener("change", (event) => {
-    setShortcutHidden(row.name, !event.target.checked);
-  });
+function openShortcutMenu(x, y, opener = null) {
+  openSidebarMenu(x, y, [
+    { caption: t("settings.sidebar.icons", "사이드바 아이콘") },
+    ...SHORTCUT_ROWS.filter(({ name }) => name !== "knowledge" || secondBrainVault !== "").map(({ name, row }) => ({
+      check: true,
+      label: navName(row),
+      checked: !hiddenShortcuts.has(name),
+      run: () => setShortcutHidden(name, !hiddenShortcuts.has(name)),
+    })),
+  ], opener);
 }
+
+navRows.addEventListener("contextmenu", (event) => {
+  if (event.target !== navRows && !event.target.closest(".nav-row")) return;
+  event.preventDefault();
+  openShortcutMenu(event.clientX, event.clientY);
+});
+el("sidebar-icons").addEventListener("click", (event) => {
+  const box = event.currentTarget.getBoundingClientRect();
+  openShortcutMenu(box.left, box.bottom + 4, event.currentTarget);
+});
 
 /* ---- how wide the columns are ----
  *
@@ -14086,13 +14095,15 @@ async function adoptAutomationRun(run, { focus }) {
   // The stage only draws the active workspace's tabs, so watching a run in
   // another checkout means going there first — the same order the board's own
   // door uses (`openPaneFromBoard`), for the same reason.
-  if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return tab;
+  if (tab.worktree !== activeWorktreePath &&
+      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return tab;
   setActiveTab(tab.id);
   // A division got this shell in as a pane, and the ask was to WATCH it: the
   // keyboard follows into the run's own pane — the other half of the
   // asymmetry whose background side leaves hands exactly where they were.
   if (tab.activePane !== term && paneLeaves(tab.layout).includes(term)) {
     tab.activePane = term;
+    tab.expandedPane = null;
     renderPanes(tab);
     updateStage();
     keySink.focus();

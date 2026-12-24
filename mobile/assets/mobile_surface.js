@@ -5,8 +5,12 @@
   "use strict";
   const result = data => JSON.stringify(data);
   const stale = () => result({ state: "changed" });
-  if (!document.body || document.visibilityState !== "visible" || location.href !== command.page) return stale();
-  const clean = (value, length = 96) => String(value || "").replace(/\s+/gu, " ").trim().slice(0, length);
+  // An iPhone escapes more of an address than the page itself does.
+  const escaped = url => encodeURI(url).replace(/%25/g, "%");
+  if (!document.body || document.visibilityState !== "visible" || escaped(location.href) !== escaped(command.page)) return stale();
+  // Cut to length, never through the middle of an emoji.
+  const clean = (value, length = 96) =>
+    String(value || "").replace(/\s+/gu, " ").trim().slice(0, length).replace(/[\uD800-\uDBFF]$/, "");
   const hidden = "[hidden],[inert],[aria-hidden=true],iframe,script,style,noscript";
   const fields = "input,textarea,select,[contenteditable],[role=textbox]";
   function visible(el) {
@@ -40,22 +44,27 @@
         if (option.selected || option.matches(":disabled,[hidden]")) continue;
         const name = clean(option.label, 52);
         if (name) controls.push({ el, option, target: option.value,
-          title: [label(el).slice(0,40), name].filter(Boolean).join(" · "), kind: "option" });
+          title: [clean(label(el), 40), name].filter(Boolean).join(" · "), kind: "option" });
       }
       continue;
     }
-    const title = label(el);
-    if (!title) continue;
+    // A link to another site names it, so the person sees where a tap leads.
+    const away = el.protocol === "https:" && el.host !== location.host ? ` · ${el.host}` : "";
+    const name = clean(label(el), 96 - away.length);
+    if (!name || away.length > 80) continue;
+    const title = name + away;
     if (el.matches("input[type=radio],[role=radio],[role=option]")) {
       if (!el.matches(":checked,[aria-checked=true],[aria-selected=true]")) {
         controls.push({ el, title, kind: "option", target: el.value });
       }
       continue;
     }
-    if (el.matches("a") && (el.origin !== location.origin || el.target || el.hasAttribute("download"))) continue;
+    // A link that runs the page's own code is a button. One that opens an app,
+    // a call or a file is left to the person.
+    if (el.matches("a[href]") && (!["https:", "javascript:"].includes(el.protocol) || el.hasAttribute("download"))) continue;
     const field = el.matches("textarea") || el.matches("input") && ["text","search","date","time","number"].includes(el.type);
     if (el.matches("input") && !field && !["button","submit"].includes(el.type)) continue;
-    const kind = field ? (el.type === "search" && !el.value ? "search" : "field")
+    const kind = field ? (el.type === "search" && !el.value ? "search" : "field") : away ? "link"
       : el.matches("summary,[role=tab][aria-controls]") && !el.closest("form,a") ? "expand" : "button";
     const target = el.href || (el.hasAttribute("formaction") ? el.formAction : el.form?.action);
     controls.push({ el, title, kind, target });

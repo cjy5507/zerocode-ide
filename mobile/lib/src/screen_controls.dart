@@ -13,11 +13,13 @@ import 'words.dart';
 /// Visible controls over an unprivileged web view. No page has a JavaScript
 /// bridge. No model can navigate by URL or supply selectors or executable code.
 class ScreenControls extends StatefulWidget {
-  const ScreenControls({super.key, required this.task, required this.web, required this.loading, required this.failed});
+  const ScreenControls({super.key, required this.task, required this.web, required this.page, required this.failed});
 
   final ScreenTask task;
   final WebViewController web;
-  final bool loading;
+
+  /// The page that is showing, null while one is on its way.
+  final Uri? page;
   final bool failed;
 
   @override
@@ -37,12 +39,25 @@ class ScreenControlsState extends State<ScreenControls> {
   bool _tapped = false;
   bool _sentPress = false;
   String? _page;
+  // The site the person last pressed Start on. No other one is read or acted
+  // on: a move to another asks them again, with that one's name above.
+  String? _site;
   ScreenStep? _proposed;
+
+  bool get _unasked => _site == null || widget.page != null && widget.page!.origin != _site;
 
   @override
   void initState() {
     super.initState();
     _lifecycle = AppLifecycleListener(onInactive: pause);
+  }
+
+  @override
+  void didUpdateWidget(ScreenControls oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // The page went on by itself: what was proposed is not there.
+    final page = oldWidget.page == null ? widget.page : null;
+    if (page != null && page != parseAnswerLink(_page)?.uri) _proposed = null;
   }
 
   @override
@@ -99,9 +114,9 @@ class ScreenControlsState extends State<ScreenControls> {
     final script = await _script;
     final current = await widget.web.currentUrl();
     if (!_current(generation) ||
-        widget.loading ||
+        widget.page == null ||
         current == null ||
-        parseAnswerLink(current)?.uri.origin != widget.task.start.origin) {
+        parseAnswerLink(current)?.uri.origin != _site) {
       return null;
     }
     if (action['action'] == 'read') {
@@ -125,9 +140,11 @@ class ScreenControlsState extends State<ScreenControls> {
   }
 
   Future<void> _run() async {
-    if (_busy || widget.failed || widget.loading) return;
+    final page = widget.page;
+    if (_busy || widget.failed || page == null) return;
     final generation = ++_generation;
     var step = _proposed;
+    if (step == null) _site = page.origin;
     setState(() {
       _busy = true;
       _proposed = null;
@@ -138,7 +155,7 @@ class ScreenControlsState extends State<ScreenControls> {
         if (step == null) {
           final screen = await _read(generation);
           if (screen == null || !_current(generation)) break;
-          step = await widget.task.next(screen, List.unmodifiable(_history));
+          step = await widget.task.next(screen, List.unmodifiable(_history), Uri.parse(_site!).host);
           if (!_current(generation)) break;
           if (step.action == 'manual') break;
           if (step.action == 'done') {
@@ -169,7 +186,7 @@ class ScreenControlsState extends State<ScreenControls> {
         // A site may replace controls asynchronously. Never replay a tap if
         // navigation fails or a new document arrives during the action.
         await Future<void>.delayed(const Duration(milliseconds: 500));
-        for (var i = 0; i < 40 && _current(generation) && widget.loading; i++) {
+        for (var i = 0; i < 40 && _current(generation) && widget.page == null; i++) {
           await Future<void>.delayed(const Duration(milliseconds: 150));
         }
         if (widget.task.reviewEach && _current(generation)) return;
@@ -186,9 +203,10 @@ class ScreenControlsState extends State<ScreenControls> {
   Widget build(BuildContext context) {
     final words = Words.of(context);
     final proposed = _proposed;
-    final message = widget.failed
+    final over = !_busy && _history.length >= _maxActions;
+    final message = widget.failed || over
         ? words('screen.blocked')
-        : _manual
+        : _manual && !_unasked
         ? words('screen.takeOver')
         : _busy
         ? words('screen.reading')
@@ -203,7 +221,7 @@ class ScreenControlsState extends State<ScreenControls> {
         ? words('screen.select')
         : proposed != null
         ? words('screen.tap')
-        : _history.isEmpty
+        : _unasked
         ? words('screen.begin')
         : words('screen.continue');
     return PopScope<ScreenReport>(
@@ -229,8 +247,8 @@ class ScreenControlsState extends State<ScreenControls> {
             Wrap(
               spacing: 10,
               children: [
-                if (!_busy && !widget.failed && _history.length < _maxActions)
-                  FilledButton(onPressed: widget.loading ? null : _run, child: Text(label)),
+                if (!_busy && !widget.failed && !over)
+                  FilledButton(onPressed: widget.page == null ? null : _run, child: Text(label)),
                 if (!widget.failed && (_busy || proposed != null))
                   OutlinedButton(onPressed: pause, child: Text(words('screen.takeControl'))),
                 TextButton(onPressed: _leave, child: Text(words('screen.stop'))),

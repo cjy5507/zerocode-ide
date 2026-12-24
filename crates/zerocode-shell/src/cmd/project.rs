@@ -83,6 +83,7 @@ pub(crate) async fn project_catalog(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ProjectEntry>, String> {
+    crate::boot_timeline::step("project_catalog_asked");
     let here = state.active();
     let active_root = here.root;
     let active_project = here.orchestrator.map_or_else(
@@ -232,6 +233,7 @@ pub(crate) async fn project_catalog(
             },
         ))
     };
+    crate::boot_timeline::step("project_catalog_settings_read");
     let gathered: Vec<Option<(PathBuf, Vec<Owner>, ProjectEntry)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = paths
             .iter()
@@ -258,6 +260,7 @@ pub(crate) async fn project_catalog(
     }
     *state.catalog_owners() = owners;
     spawn_landing_jobs(&app, landing_jobs.into_inner().unwrap_or_default());
+    crate::boot_timeline::step("project_catalog_answered");
     Ok(projects)
 }
 
@@ -362,7 +365,7 @@ pub(crate) async fn search_text(
     state: State<'_, AppState>,
     query: String,
     options: Option<project_search::SearchOptions>,
-) -> Result<Vec<project_search::TextHit>, String> {
+) -> Result<project_search::TextHits, String> {
     let root = state.active_root();
     let policy = explorer_policy::ExplorerPolicy::overlay(
         &load_settings(state.settings())?.document.explorer,

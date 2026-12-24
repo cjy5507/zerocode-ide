@@ -27,7 +27,6 @@ enum DeviceAction {
   cancel,
   speak,
   contact,
-  international,
   dial,
   today,
   addEvent,
@@ -91,9 +90,6 @@ class PhoneBridge {
   /// worst), with room for the envelope around it.
   static const maxMessage = maxRequestBody + maxPhotoBase64 + maxAssistantTextWire + 1024;
 
-  /// The largest body excluding an optional photo, in UTF-8 bytes.
-  static const maxBody = maxRequestBody;
-
   static const _maxId = 9007199254740991;
 
   final Send _send;
@@ -124,6 +120,9 @@ class PhoneBridge {
   /// Opens native account management. The page cannot choose a provider,
   /// pass credentials or see the result of a login.
   Future<void> Function()? openAccounts;
+
+  /// The saved computers, in a sheet of the app: the page never hears of them.
+  Future<void> Function()? openComputers;
   Future<void> Function()? openPersonalization;
   Future<void> Function()? openMemories;
   Future<void> Function(String jpeg)? previewFigure;
@@ -134,8 +133,8 @@ class PhoneBridge {
   /// Only a standalone page can return to the start screen.
   void Function()? onHome;
 
-  /// Hears whether the person went to the assistant or to the PC's work.
-  void Function(bool atAssistant)? onPlace;
+  /// Hears the tab the person went to: `assistant`, `list` or `settings`.
+  void Function(String tab)? onPlace;
   bool _panelOpen = false;
 
   bool get isClosed => _closed;
@@ -145,6 +144,7 @@ class PhoneBridge {
     onDevice = null;
     _listening = null;
     openAccounts = null;
+    openComputers = null;
     openPersonalization = null;
     openMemories = null;
     previewFigure = null;
@@ -186,9 +186,9 @@ class PhoneBridge {
     }
     if (known && method == 'DEVICE' && path == 'place' && onPlace != null) {
       final tab = body is Map && body.length == 1 ? body['tab'] : null;
-      final heard = tab == 'assistant' || tab == 'list';
+      final heard = const {'assistant', 'list', 'settings'}.contains(tab);
       _answer(id, heard ? 204 : 0, null);
-      if (heard) onPlace!(tab == 'assistant');
+      if (heard) onPlace!(tab as String);
       return;
     }
     // These panels are local. Only the native app can retrieve saved code.
@@ -208,6 +208,7 @@ class PhoneBridge {
           when devicePanel && preview != null && (body as Map).length == 1 && isValidJpegBase64(jpeg) =>
         () => preview(jpeg),
       ('accounts', null) when localControl => openAccounts,
+      ('computers', null) when localControl => openComputers,
       ('personalization', null) when localControl => openPersonalization,
       ('memories', null) when localControl => openMemories,
       _ => null,
@@ -297,13 +298,6 @@ class PhoneBridge {
     } else {
       _answer(id, reply.status, reply.value);
     }
-  }
-
-  /// Shows one of the page's own places, `list` or `assistant`, as the
-  /// app's drawer asks.
-  void show(String tab) {
-    if (_closed || !const {'list', 'assistant', 'new'}.contains(tab)) return;
-    _run('typeof window.zeroideShow==="function"&&window.zeroideShow("$tab");').catchError((Object _) {});
   }
 
   /// Goes to the conversation a pressed notification was set in, which

@@ -313,6 +313,38 @@ fn a_read_ends_with_the_fields_and_the_wordless_buttons_its_text_leaves_out() {
     assert_eq!(aside_lines(&ReadAside::default(), text), "");
 }
 
+/// A page that draws its answer (a formula, a chart, a calculation's result)
+/// says it in the picture's own words and in no others: a read tells them
+/// before all else it adds, with the last words drawn before the picture, each
+/// once, and none the text says already.
+#[test]
+fn a_read_tells_the_words_a_page_draws_as_a_picture() {
+    let aside: ReadAside = serde_json::from_value(json!({
+        "pictures": [
+            { "after": "Result:", "words": "235 W/(m K)" },
+            { "after": "Result:", "words": "235  W/(M K)" },
+            { "after": "", "words": "Boats on a canal" },
+            { "after": "News", "words": "A harbour at night" },
+        ],
+        "wordless": [{ "name": "Menu", "times": 1 }],
+    }))
+    .expect("the page's answer");
+    assert_eq!(
+        aside_lines(&aside, "Result:\nUnit conversions:\nA  harbour at\nnight\n"),
+        "\n그림에 딸린 글:\n  Result: → 235 W/(m K)\n  Boats on a canal\n\n\
+         글자 없는 버튼·링크 — click --text로: Menu\n"
+    );
+    let many: Vec<_> = (0..13)
+        .map(|n| json!({ "words": format!("chart {n}") }))
+        .collect();
+    let aside: ReadAside = serde_json::from_value(json!({ "pictures": many })).expect("read");
+    let said = aside_lines(&aside, "");
+    assert!(
+        said.contains("chart 9\n(+3장)\n") && !said.contains("chart 10"),
+        "{said}"
+    );
+}
+
 /// What it adds keeps small whatever the page holds: a long form is for
 /// `fields`, a long list of choices for the one who asks, and of many buttons
 /// the short names come first, for a pager's arrow says less than a picture.

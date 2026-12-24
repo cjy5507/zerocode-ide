@@ -51,95 +51,6 @@ String? _displayServerHost(String? baseUrl) {
   return path.isNotEmpty && path != '/v1' ? '$authority$path' : authority;
 }
 
-/// The side drawer of the page: the phone-first assistant, Work on the PC,
-/// the phone's AI connections, and the PC link. It opens by a swipe from the
-/// left edge or a tap on the route badge, and takes nothing from the bar above
-/// the page.
-class AppDrawer extends StatelessWidget {
-  const AppDrawer({super.key, required this.direct, required this.onShow, required this.pc});
-
-  final DirectAssistantService direct;
-
-  /// Shows `list` or `assistant` of the page, or `new`: the list with a new task begun.
-  final ValueChanged<String> onShow;
-
-  /// The PC section shows its route and the way to forget it.
-  final Widget pc;
-
-  @override
-  Widget build(BuildContext context) {
-    final words = Words.of(context);
-    final palette = Palette.of(context);
-    void show(String tab) {
-      Navigator.of(context).pop();
-      onShow(tab);
-    }
-
-    return Drawer(
-      key: const Key('app-drawer'),
-      width: MediaQuery.sizeOf(context).width * 0.82,
-      backgroundColor: palette.abyss,
-      child: SafeArea(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(child: _rows(context, words, show)),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-              child: FilledButton.icon(
-                key: const Key('drawer-new'),
-                style: FilledButton.styleFrom(shape: const StadiumBorder()),
-                onPressed: () => show('new'),
-                icon: const Icon(Icons.add),
-                label: Text(words('drawer.newTask')),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _rows(BuildContext context, Words words, void Function(String) show) => ListView(
-    padding: const EdgeInsets.symmetric(vertical: 8),
-    children: [
-      ListTile(
-        leading: const Icon(Icons.chat_bubble_outline),
-        title: Text(
-          direct.displayName,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          semanticsLabel: '${direct.displayName} · ${words('drawer.assistant')}',
-        ),
-        onTap: () => show('assistant'),
-      ),
-      ListTile(
-        leading: const Icon(Icons.view_list_outlined),
-        title: Text(words('drawer.work')),
-        onTap: () => show('list'),
-      ),
-      _Section(words('drawer.aiAlone')),
-      DirectConnections(direct: direct),
-      _Section(words('drawer.pc')),
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              words('drawer.pcWork'),
-              key: const Key('drawer-pc-work'),
-              style: TextStyle(color: Palette.of(context).mist, fontSize: 13, height: 1.45),
-            ),
-            const SizedBox(height: 8),
-            pc,
-          ],
-        ),
-      ),
-    ],
-  );
-}
-
 class _Section extends StatelessWidget {
   const _Section(this.text);
 
@@ -165,7 +76,7 @@ class DirectConnections extends StatefulWidget {
   const DirectConnections({super.key, required this.direct, this.openChat});
 
   final DirectAssistantService direct;
-  // On the welcome screen, picking an account enters chat. In a drawer
+  // On the welcome screen, picking an account enters chat. In a sheet
   // the same row opens its settings and leaves the current chat alone.
   final ValueChanged<DirectProvider>? openChat;
 
@@ -179,7 +90,7 @@ class DirectConnections extends StatefulWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _Section(Words.of(context)('drawer.ai')),
+            _Section(Words.of(context)('direct.accounts')),
             DirectConnections(direct: direct),
           ],
         ),

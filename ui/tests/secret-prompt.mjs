@@ -248,6 +248,70 @@ async function raised(browser, origin, ok) {
   });
 }
 
+/* The command that asks for a password was typed in its pane a moment ago, so its field takes the keyboard at once,
+ * also when the password's first letter came before the card, and when the person had only just left a field: the
+ * finder, or the card before (`passwd` asks three times in a row). A sentence typed in another pane goes on: none of
+ * it is the password. */
+async function raisedAfterTyping(browser, origin, ok) {
+  await scenario(browser, origin, "password question after typing", ok, async (page) => {
+    const pane = await page.evaluate(() => openTermTab({ placement: "tab" }));
+    const askedAfter = async (keys, term, since, leaveAField = async () => {}) => {
+      await page.evaluate(() => keySink.focus());
+      await leaveAField();
+      for (const key of keys) await page.keyboard.press(key);
+      await page.waitForTimeout(400);
+      return page.evaluate(async (wait) => {
+        const T = window.__ST__;
+        T.say([wait]);
+        await T.settle(300);
+        const { shown, focused } = T.look();
+        T.fire("term:secret", { term: wait.term, question: null });
+        await T.settle(300);
+        return { shown, focused };
+      }, { ...WAIT, term, since });
+    };
+    const sent = await askedAfter(["Enter"], pane, 31_000);
+    const ahead = await askedAfter(["Enter", "a"], pane, 32_000);
+    const elsewhere = await askedAfter(["a"], pane + 1000, 33_000);
+    const finder = await askedAfter(["Enter"], pane, 34_000, async () => {
+      await page.evaluate(() => {
+        window.__ANSWER__.search_files = () => [];
+        openPalette("file");
+      });
+      for (const key of ["a", "Escape"]) await page.keyboard.press(key);
+    });
+    const next = await askedAfter(["b"], pane, 36_000, async () => {
+      await page.evaluate((wait) => window.__ST__.say([wait]), { ...WAIT, term: pane, since: 35_000 });
+      for (const key of ["a", "Enter"]) await page.keyboard.press(key);
+      await page.waitForFunction(() => !window.__ST__.look().shown);
+    });
+    const seen = JSON.stringify({ sent, ahead, elsewhere, finder, next });
+    ok("a password field takes the keyboard when its pane was typed in a moment ago", sent.shown && sent.focused && ahead.shown && ahead.focused, seen);
+    ok("a password field takes no key of a sentence typed in another pane", elsewhere.shown && !elsewhere.focused, seen);
+    ok("a password field takes the keyboard when the person left a field themselves and then typed in its pane",
+      finder.shown && finder.focused && next.shown && next.focused, seen);
+  });
+}
+
+/* 「새 대화」's box sends with Enter too: a second later nobody is in the middle of a sentence. */
+async function raisedAfterSending(browser, origin, ok) {
+  await scenario(browser, origin, "password question after a sent prompt", ok, async (page) => {
+    const seen = await page.evaluate(async (wait) => {
+      const box = document.createElement("textarea");
+      box.className = "newchat-box";
+      document.body.append(box);
+      box.focus();
+      box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await new Promise((done) => setTimeout(done, 1200));
+      const T = window.__ST__;
+      T.say([wait]);
+      await T.settle(300);
+      return T.look();
+    }, WAIT);
+    ok("a password field takes the keyboard a second after a new conversation was sent", seen.shown && seen.focused, JSON.stringify(seen));
+  });
+}
+
 async function typedOnce(browser, origin, ok) {
   await scenario(browser, origin, "typed once", ok, async (page) => {
     const sent = await page.evaluate(async ([wait, value]) => {
@@ -416,22 +480,33 @@ async function emptyRefused(browser, origin, ok) {
 
 async function answeredThenAskedAgain(browser, origin, ok) {
   await scenario(browser, origin, "wrong password asked again", ok, async (page) => {
-    const result = await page.evaluate(async ([wait, value]) => {
-      const T = window.__ST__;
-      T.say([wait]);
-      await T.settle();
-      T.type(value);
-      T.enter();
-      await T.settle(300);
-      // The pane printed "Sorry, try again." and asks once more: its output moved.
-      T.say([{ ...wait, since: wait.since + 2000 }]);
-      await T.settle();
-      return { again: T.look(), calls: T.calls("answer_secret").length };
-    }, [WAIT, SENTINEL]);
+    const tries = [];
+    for (const [round, sends] of ["Enter", "Shift+Enter"].entries()) {
+      const since = WAIT.since + round * 10_000;
+      await page.evaluate(async ([wait, value]) => {
+        const T = window.__ST__;
+        T.say([wait]);
+        await T.settle();
+        T.type(value);
+      }, [{ ...WAIT, since }, SENTINEL]);
+      await page.keyboard.press(sends);
+      tries.push(await page.evaluate(async (wait) => {
+        const T = window.__ST__;
+        await T.settle(300);
+        // The pane printed "Sorry, try again." and asks once more: its output moved. The next try is typed at once.
+        T.say([wait]);
+        await T.settle();
+        const { shown, focused } = T.look();
+        const calls = T.calls("answer_secret").length;
+        T.fire("term:secret", { term: wait.term, question: null });
+        await T.settle(300);
+        return { shown, focused, calls };
+      }, { ...WAIT, since: since + 2000 }));
+    }
     ok(
-      "a wrong password the pane asks for again raises the card again",
-      result.again.shown === true && result.calls === 1,
-      JSON.stringify(result),
+      "a wrong password the pane asks for again raises the card again, its field ready, whichever Enter sent it",
+      tries.every((one, round) => one.shown && one.focused && one.calls === round + 1),
+      JSON.stringify(tries),
     );
   });
 }
@@ -506,6 +581,8 @@ async function timing(browser, origin, ok) {
 
 export async function testSecretPrompt(browser, origin, ok) {
   await raised(browser, origin, ok);
+  await raisedAfterTyping(browser, origin, ok);
+  await raisedAfterSending(browser, origin, ok);
   await typedOnce(browser, origin, ok);
   await typedByKeyboard(browser, origin, ok);
   await cancelled(browser, origin, ok);

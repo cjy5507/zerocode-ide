@@ -158,7 +158,18 @@ fn managed_popups_use_one_deferred_backend_route_with_the_captured_revision() {
     // A popup CEF builds answers to the same reservation and captured revision.
     let hook = block_after(CEF, "fn on_before_popup(");
     assert!(hook.contains("crate::cmd::browser::admit_popup("));
+    // Chromium asks it about every window, as its own blocker would stop the ones
+    // an agent's press opens; a page that nobody pressed still opens none.
+    let line = block_after(CEF, "fn on_before_command_line_processing(");
+    assert!(line.contains("CEF_SWITCH_DISABLE_POPUP_BLOCKING"));
+    assert!(hook.contains("user_gesture != 0,"));
     let admit = block_after(BROWSER, "fn admit_popup(");
+    assert!(
+        admit
+            .find("!opens_for_a_press(&route, by_person, opener)")
+            .unwrap()
+            < admit.find(".reserve_popup(").unwrap()
+    );
     assert!(admit.find("browsable(").unwrap() < admit.find(".reserve_popup(").unwrap());
     assert!(admit.find(".reserve_popup(").unwrap() < admit.find("reserve_label(").unwrap());
     let settle = block_after(BROWSER, "fn settle_agent_popup(");

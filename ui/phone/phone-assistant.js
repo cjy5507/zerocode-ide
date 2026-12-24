@@ -4,7 +4,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   "use strict";
 
   const { t, lang, node, button, entry, issue, sheet, dismiss, empty, device, request,
-    isOffline, pace, seeWork, permissions, clock, when, refresh, icon, place, prose, smooth, follower, haptic, once } = context;
+    isOffline, pace, seeWork, seeChat, permissions, clock, when, refresh, icon, place, prose, smooth, follower, haptic, once } = context;
   // A spoken chunk fits well under the native bridge's byte limit and
   // finishes before its reply timeout, including on slow system voices.
   const SPOKEN_CHARS = 140;
@@ -14,6 +14,11 @@ self.phoneAssistant = function phoneAssistant(context) {
   // it, so 1.1.217 is never cut.
   const CLAUSE = /[.!?,;:](?=\s)|[。？！，、；：\n]/g;
   const SENTENCE = /[.!?](?=\s)|[。？！\n]/g;
+  // Where a written answer makes its point: its first paragraph, with the
+  // heading that may stand over it.
+  const OPENING = /^\s*(?:#{1,6} .*\n\s*)*[^]*?(?=\n\s*\n|$)/;
+  // What went wrong with the voice matters only until the person moves on.
+  const VOICE_NOTES = ["assistant.noAudio", "assistant.unheard", "assistant.unread"];
   const endpoint = "/api/assistant";
   // The installed page carries the same limits as its Dart bridge. A
   // partial binding must never turn a local chat into a PC instruction.
@@ -25,7 +30,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     const limit = binding?.maxTextBytes ?? (direct ? inputLimit ?? Infinity : undefined);
     return issue(words, limit, { allowSlash: direct, multiline: direct });
   };
-  const CALL_REFRESH_MS = 5000; // OpenClaw batches final utterances at this cadence.
   const SHORTCUT_MAX = 100;
   const GMAIL_PREVIEW_BYTES = 8000;
   // Matches DirectAssistantService._send and phone.js CONTROL.
@@ -61,16 +65,12 @@ self.phoneAssistant = function phoneAssistant(context) {
   };
   // A deleted conversation can come back this long.
   const UNDO_MS = 5000;
-  // Manual actions still go through the OS picker and never send a draft.
-  // A local override belongs to this conversation, not the next assistant.
-  let quick = null;
-  let pairedAccess = false;
   let pcOffline = false;
   const isDirectId = (id) => String(id ?? "").startsWith("direct:");
   const isPairedIdeId = (id) => String(id ?? "").startsWith("ide:");
   const isPairedIde = (target = binding) => !!(target?.pairedIde === true && !target?.direct);
   const pcUnavailable = () => isOffline() || pcOffline;
-  const automated = () => isPairedIde() ? false : (binding?.direct ? binding.automation === true : quick ?? pairedAccess);
+  const automated = () => !!binding?.direct && binding.automation === true;
   let photo;
   let attachment;
   let binding;
@@ -106,8 +106,11 @@ self.phoneAssistant = function phoneAssistant(context) {
   // Whether the conversation's first read came back: until then the page
   // does not know that nothing was said in it.
   let seen = false;
+  // The generation whose last read this view has drawn.
+  let caughtUp = -1;
   let activityList = null;
   let activitySteps = [];
+  let usedTools = new Set();
   let accessBanner;
   let ideHint;
   let skillBar;
@@ -118,11 +121,6 @@ self.phoneAssistant = function phoneAssistant(context) {
   let hubBtn;
   let cursor = 0;
   let timer;
-  let callTimer;
-  let call;
-  let callView;
-  let checking = "";
-  let callRead = 0;
   let picking = false;
   let waiting = false;
   let reading = false;
@@ -150,6 +148,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   let asking = false;
   let learnedStyle = null;
   let noted = null;
+  // When the question was sent that the phone first searched for.
+  let searched = 0, searchNote = null;
   let unanswered = false;
   // The question whether to remember the person, or the line its answer left;
   // whether it waits for a later answer or was passed over on this visit.
@@ -226,7 +226,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   const gmailState = () => {
     if (isPairedIde()) return "";
     const state = binding?.gmail;
-    return state === "connected" || state === "off" || state === "unconfigured" ? state : "";
+    return state === "connected" || state === "off" ? state : "";
   };
   // The installed app owns the catalog. Older bindings expose labels only.
   const appIdsFor = platform => {
@@ -239,7 +239,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   const named = (value) => typeof value?.name === "string" ? value.name : binding?.name;
   // The phone's own assistant answers with the PC out of reach.
   const ready = () => !!chosen() && !!binding.key && (!!binding.direct || !pcUnavailable());
-  const canTalk = () => visible && ready() && !photo && !binding.inCall && checking !== "call" && !document.hidden;
+  const canTalk = () => visible && ready() && !photo && !document.hidden;
   const say = (key) => {
     if (!note) return;
     const words = key ? t(key) : "";
@@ -249,6 +249,27 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (key === "assistant.auth" && device) note.append(button("work-link", t("assistant.accounts"), accounts));
     note.hidden = !key;
   };
+  // What one press could not do stays written until the person does the next
+  // thing in the conversation: a sheet and the team's home cover the note.
+  // A `failure` set elsewhere is the conversation's own and stays longer.
+  // Under such a cover a press clears only the note about the same thing: `by`.
+  let missed = "", missedBy;
+  const fail = (key, by = key) => {
+    if (!visible) return;
+    failure = missed = key;
+    missedBy = by;
+    paintInput();
+  };
+  const forget = (by = missedBy) => {
+    if (!missed || by !== missedBy) return;
+    if (failure === missed) failure = "";
+    missed = "";
+    paintInput();
+  };
+  addEventListener("click", (event) => {
+    if (visible && event.target.closest?.("button, a, input, select, summary") &&
+        !document.querySelector("dialog[open], .work-house-screen")) forget();
+  }, true);
 
   // What the phone learned by itself, with the press that takes it back.
   function learningReceipts() {
@@ -260,6 +281,14 @@ self.phoneAssistant = function phoneAssistant(context) {
       ...noted ? [learningReceipt("notes", [...say("memory.noted", kept), ...say("memory.dropped", dropped)],
         { action: "undoNoted", id }, "memory.restored")] : [],
     ];
+  }
+
+  // Where the words of a search go: once for all conversations, under the
+  // question the phone first searched for.
+  function searchReceipt() {
+    const receipt = node("aside", "work-learned", icon("search"), node("span", "work-body", t("web.sent")));
+    receipt.setAttribute("role", "status");
+    return receipt;
   }
 
   function learningReceipt(glyph, words, body, undone) {
@@ -309,11 +338,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     for (const one of buttons) one.disabled = false;
     if (start !== generation || key !== binding?.key) return;
     if (status !== 200 || value?.remember !== on) {
-      say("memory.openFailed");
+      fail("memory.openFailed");
       void refresh();
       return;
     }
-    say("");
+    forget();
     binding.remember = on;
     binding.memories = value.memories;
     memoryNode = node("aside", "work-learned", icon("notes"), node("span", "work-body", t(on ? "memory.on" : "memory.later")),
@@ -364,6 +393,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     listening = liveVoice = false;
     clearCaption();
     spoken = false;
+    // With the voice goes the promise to read the answer aloud.
+    if (failure === "assistant.review") failure = "";
     queue = [];
     reply = null;
     return stopping;
@@ -371,8 +402,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function pause(leaving = false) {
     clearTimeout(timer);
-    clearTimeout(callTimer);
-    timer = callTimer = null;
+    timer = null;
     if (picking && !leaving) return;
     generation++;
     osPermSeq++;
@@ -383,7 +413,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     pickerSeq++;
     voiceSeq++;
     reading = false;
-    checking = "";
     pending = choosing = false;
     stopAudio(leaving && visible && !!chosen());
   }
@@ -396,11 +425,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     closePickerSheet();
     closeHubSheet();
     dismissToast?.();
+    if (VOICE_NOTES.includes(failure)) failure = "";
     visible = false;
     storageNode = null;
     syncSheetStorage = null;
     appSheet = null;
-    root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = callView = optionsPill = turnStatus = expandDraft = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
+    root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = optionsPill = turnStatus = expandDraft = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
     skillDismissed = false;
     pickedSkill = "";
   }
@@ -409,8 +439,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     home?.close();
     pause(true);
     dismissToast?.();
-    call = null;
-    quick = null;
     photo = attachment = null;
     cursor = 0;
     seen = false;
@@ -424,12 +452,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     liveVia = null;
     compacting = false;
     activitySteps = [];
+    usedTools = new Set();
     activityList = null;
     skillDismissed = false;
     pickedSkill = "";
     card = null;
     asking = false;
     learnedStyle = noted = null;
+    searched = 0;
+    searchNote = null;
     unanswered = false;
     memoryNode = null;
     teamReport = null;
@@ -458,7 +489,6 @@ self.phoneAssistant = function phoneAssistant(context) {
   function sync(board) {
     standalone = !!board.standalone;
     pcOffline = board.pcOffline === true;
-    pairedAccess = board.mobileAccess === true && !board.pcOffline;
     const next = board.assistant;
     const wasName = displayName();
     const wasAlias = alias(chosen());
@@ -476,9 +506,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (visible) {
         render();
         void read();
-        if (binding?.hasCall && !isPairedIde()) void callAction("callStatus");
       }
-    } else if (!pending && !checking && next?.key) {
+    } else if (!pending && next?.key) {
       const moved = next.key !== binding?.key;
       const providersChanged = JSON.stringify(next.providers) !== JSON.stringify(binding?.providers);
       const hadChosen = !!chosen();
@@ -487,7 +516,6 @@ self.phoneAssistant = function phoneAssistant(context) {
         next.appAccess !== binding?.appAccess || next.gmail !== binding?.gmail ||
         next.direct !== binding?.direct || next.screenTarget !== binding?.screenTarget ||
         JSON.stringify(next.screenTargets) !== JSON.stringify(binding?.screenTargets);
-      const hubChanged = appChanged || next.mcpCount !== binding?.mcpCount || next.imapEmail !== binding?.imapEmail;
       const memoryChanged = next.remember !== binding?.remember;
       const hadStorage = canShowStorage();
       binding = next;
@@ -517,7 +545,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       }
       if (visible && memoryChanged && turns.length) draw();
       if (visible && (providersChanged || moved) && chosen()) paintIdeHint();
-      if (visible && hubChanged) updateHubBadge();
       if (moved && visible && ready()) void read();
     }
     if (told) {
@@ -537,7 +564,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       // The phone may note something while nothing is being asked.
       const news = !!binding?.direct && (binding.noted ?? null) !== (noted?.id ?? null);
       if (ready() && (waiting || news || (asking && !binding.direct)) && !reading && !timer) void read();
-      if (ready() && binding.inCall && !checking && !callTimer && !isPairedIde()) void callAction("callStatus");
     }
   }
 
@@ -545,16 +571,17 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!device) return;
     const start = generation;
     dismiss();
+    forget("assistant.accountsFailed");
     stopAudio();
     paintInput();
     const { status } = await device("accounts");
-    if (start === generation && visible && status !== 200) say("assistant.accountsFailed");
+    if (start === generation && visible && status !== 200) fail("assistant.accountsFailed");
     void refresh();
   }
 
   const accountChoice = () => button("work-choice", t("assistant.accounts"), accounts, "plus");
 
-  const hasUnsentInput = () => !!(text.trim() || photo || pending || waiting || binding?.inCall || stream ||
+  const hasUnsentInput = () => !!(text.trim() || photo || pending || waiting || stream ||
     (card?.draft && context.hasDraftAnswer(card.draft)));
 
   // Each AI on the phone keeps its own chat, so going from one to another
@@ -585,7 +612,7 @@ self.phoneAssistant = function phoneAssistant(context) {
             isPairedIde() !== snap.pairedIde ||
             !(binding.providers ?? []).some((one) => one.id === provider.id)) {
           closePickerSheet();
-          say("assistant.changed");
+          fail("assistant.changed");
           return;
         }
         if (provider.id === binding.agent) {
@@ -603,7 +630,6 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function picker(options = null) {
-    if (binding?.inCall || checking === "call") return say("call.active");
     const snap = {
       key: binding?.key,
       agent: binding?.agent,
@@ -650,7 +676,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           isPairedIde() !== snap.pairedIde ||
           (provider && !(binding.providers ?? []).some((one) => one.id === provider.id))) {
         closePickerSheet();
-        say("assistant.changed");
+        fail("assistant.changed");
         return;
       }
       void select(provider?.id ?? null, snap, resume);
@@ -675,12 +701,12 @@ self.phoneAssistant = function phoneAssistant(context) {
         binding.agent !== snapshot.agent || binding.scope !== snapshot.scope ||
         isPairedIde() !== snapshot.pairedIde)) {
       closePickerSheet();
-      say("assistant.changed");
+      fail("assistant.changed");
       return;
     }
     if (!local && pcUnavailable()) {
       closePickerSheet();
-      say("assistant.unavailable");
+      fail("assistant.unavailable");
       return;
     }
     closePickerSheet();
@@ -689,14 +715,14 @@ self.phoneAssistant = function phoneAssistant(context) {
     const expectedKey = binding.key;
     const expectedAgent = binding.agent;
     const expectedScope = binding.scope;
+    const giveBack = holdPill();
     pending = true;
     paintInput();
     const { status, value } = await request(endpoint, { action: resume ? "resume" : "select", key: expectedKey, agent });
     if (start !== generation) return;
     pending = false;
     if (!binding || binding.key !== expectedKey || binding.agent !== expectedAgent || binding.scope !== expectedScope) {
-      say("assistant.changed");
-      paintInput();
+      fail("assistant.changed");
       return;
     }
     if (status === 200 && value?.agent === agent) {
@@ -715,17 +741,17 @@ self.phoneAssistant = function phoneAssistant(context) {
       render();
       if (goesOn) void read();
     } else {
-      say(value?.error === "action-changed" ? "answer.changed" : "assistant.changed");
-      paintInput();
+      fail(value?.error === "action-changed" ? "answer.changed" : "assistant.changed");
     }
+    giveBack();
     void refresh();
   }
 
   // Whether the assistant names any model or effort to pick from.
   const some = (values) => Array.isArray(values) && values.length > 0;
   const hasModelId = (value) => typeof value === "string" && value.trim().length > 0;
-  const validModelListState = (value) => MODEL_LIST_STATES.has(value) ? value : "";
-  const isPhoneDirectOpenAI = (target = binding) => !!(device && target?.direct && target?.agent === "direct:openai");
+  // What the phone's own AI says of its live model list; a PC's AI says nothing.
+  const listState = () => binding?.direct && MODEL_LIST_STATES.has(binding.modelListState) ? binding.modelListState : "";
   const modelChoicesOf = (values) => {
     const seen = new Set();
     const out = [];
@@ -748,7 +774,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
   const offersOptions = () => some(binding?.models) || some(binding?.efforts)
-    || (isPhoneDirectOpenAI() && (!!validModelListState(binding?.modelListState) || hasModelId(binding?.model)));
+    || !!listState();
 
   // An effort in words; a rung this page has no word for shows as it is named.
   function effortLabel(effort) {
@@ -774,18 +800,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     if ("agent" in value && value.agent !== undefined && value.agent !== binding.agent) return false;
     if ("scope" in value && value.scope !== undefined && value.scope !== binding.scope) return false;
-    const phoneOpenAI = isPhoneDirectOpenAI();
-    const state = phoneOpenAI ? validModelListState(value.modelListState) : "";
-    const hasLists = Array.isArray(value.models) || Array.isArray(value.efforts);
-    const hasDirectModel = phoneOpenAI && "model" in value && hasModelId(value.model);
-    if (!hasLists && !state && !hasDirectModel) return false;
-    if ("model" in value) binding.model = value.model;
-    if (Array.isArray(value.models)) binding.models = value.models;
-    if ("effort" in value) binding.effort = value.effort;
-    if (Array.isArray(value.efforts)) binding.efforts = value.efforts;
-    if (phoneOpenAI && "modelListState" in value) {
-      if (state) binding.modelListState = state;
-      else delete binding.modelListState;
+    if (!Array.isArray(value.models) && !Array.isArray(value.efforts)) return false;
+    for (const field of ["model", "models", "effort", "efforts", "modelListState"]) {
+      if (field in value) binding[field] = value[field];
     }
     return true;
   }
@@ -801,11 +818,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       direct: !!binding.direct,
     };
     const start = generation;
-    const phoneOpenAI = isPhoneDirectOpenAI();
-    const list = node("div", phoneOpenAI ? "work-options-body" : "");
     let dialog = null;
     let loading = false;
-    let viewState = phoneOpenAI ? (validModelListState(binding.modelListState) || "idle") : "";
+    let failed = false;
     let activeSeq = 0;
 
     const sameContext = () => !!(binding && start === generation &&
@@ -822,72 +837,43 @@ self.phoneAssistant = function phoneAssistant(context) {
       void setOptions({ [field]: value });
     };
 
-    const fillPlain = () => {
-      const choices = (field, values, label) => values.map((one) => button("work-choice", label(one),
-        () => pickOption(field, one), one === binding[field] ? "ok" : null));
-      list.replaceChildren(
-        ...(some(binding.models) ? [node("p", "work-sub", t("assistant.model")),
-          ...choices("model", binding.models, (model) => model)] : []),
-        ...(some(binding.efforts) ? [node("p", "work-sub", t("assistant.effort")),
-          ...choices("effort", ["auto", ...binding.efforts], effortLabel)] : []),
-      );
+    const heading = node("p", "work-group", t("assistant.model"));
+    heading.id = `work-models-heading-${optionsSeq + 1}`;
+    const statusLine = node("p", "work-sub work-model-status");
+    statusLine.setAttribute("role", "status");
+    statusLine.setAttribute("aria-live", "polite");
+    const modelHost = node("div");
+    const modelSection = node("section", "work-options-section", heading, statusLine, modelHost);
+    const effortSection = node("section", "work-options-section");
+    const list = node("div", "work-options-body", modelSection, effortSection);
+
+    const choice = (field, value, name) => {
+      const chosen = value === (binding[field] || "auto");
+      const btn = button("work-choice", name, () => pickOption(field, value), chosen ? "ok" : null);
+      btn.setAttribute("aria-pressed", String(chosen));
+      return btn;
     };
 
-    const modelSection = phoneOpenAI ? node("section", "work-options-section") : null;
-    const modelHeadingId = phoneOpenAI ? `work-models-heading-${optionsSeq + 1}` : "";
-    const modelHeading = phoneOpenAI ? node("p", "work-group", t("assistant.model")) : null;
-    if (modelHeading) modelHeading.id = modelHeadingId;
-    const statusLine = phoneOpenAI ? node("p", "work-sub work-model-status") : null;
-    if (statusLine) {
-      statusLine.setAttribute("role", "status");
-      statusLine.setAttribute("aria-live", "polite");
-    }
-    const modelListHost = phoneOpenAI ? node("div") : null;
-    const effortSection = phoneOpenAI ? node("section", "work-options-section") : null;
-    if (phoneOpenAI) {
-      modelSection.append(modelHeading, statusLine, modelListHost);
-      list.append(modelSection, effortSection);
-    }
-
-    const fillPhoneOpenAI = () => {
+    const fill = () => {
+      const state = loading ? "loading" : failed ? "unavailable" : listState();
       const listed = modelChoicesOf(binding.models);
-      const shownModels = listed.length ? listed : (hasModelId(binding.model) ? [binding.model] : []);
-      const state = loading ? "loading" : viewState;
-      modelSection.dataset.modelListState = state;
+      const models = listed.length || !state || !hasModelId(binding.model) ? listed : [binding.model];
+      modelSection.hidden = !models.length && !state;
+      modelSection.dataset.modelListState = statusLine.dataset.state = state;
       modelSection.setAttribute("aria-busy", String(loading));
+      statusLine.textContent = !state || state === "live" && models.length ? ""
+        : t(loading ? "assistant.modelsLoading" : !models.length ? "assistant.modelsEmpty"
+          : state === "cached" ? "assistant.modelsCached" : "assistant.modelsUnavailable");
+      statusLine.hidden = !statusLine.textContent;
 
-      let statusText = "";
-      if (loading) {
-        statusText = t("assistant.modelsLoading");
-      } else if (state === "live") {
-        statusText = shownModels.length ? "" : t("assistant.modelsEmpty");
-      } else if (state === "cached") {
-        statusText = shownModels.length ? t("assistant.modelsCached") : t("assistant.modelsEmpty");
-      } else {
-        statusText = shownModels.length ? t("assistant.modelsUnavailable") : t("assistant.modelsEmpty");
-      }
-      statusLine.dataset.state = state;
-      statusLine.textContent = statusText;
-      statusLine.hidden = !statusText;
-
-      if (shownModels.length) {
-        const ul = node("ul", "work-model-list");
-        ul.setAttribute("aria-labelledby", modelHeadingId);
-        for (const modelId of shownModels) {
-          const selected = modelId === binding.model;
-          const label = node("span", "work-model-id", modelId);
-          const btn = button("work-choice work-model-option", label, () => pickOption("model", modelId));
-          btn.dataset.modelId = modelId;
-          btn.setAttribute("aria-pressed", String(selected));
-          if (selected) btn.append(icon("ok"));
-          ul.append(node("li", "", btn));
-        }
-        modelListHost.replaceChildren(ul);
-      } else {
-        modelListHost.replaceChildren();
-      }
-
-      if (!loading && (state !== "live" || !shownModels.length)) {
+      const rows = node("ul", "work-model-list", ...models.map((id) => {
+        const row = choice("model", id, node("span", "work-model-id", id));
+        row.dataset.modelId = id;
+        return node("li", "", row);
+      }));
+      rows.setAttribute("aria-labelledby", heading.id);
+      modelHost.replaceChildren(...(models.length ? [rows] : []));
+      if (state && !loading && (state !== "live" || !models.length)) {
         const retry = button("work-choice work-model-retry", t("assistant.modelsRetry"), () => {
           if (loading) return;
           if (!sameContext()) {
@@ -897,53 +883,30 @@ self.phoneAssistant = function phoneAssistant(context) {
           void fetchOptions();
         });
         retry.dataset.modelRetry = "true";
-        modelListHost.append(retry);
+        modelHost.append(retry);
       }
 
-      if (some(binding.efforts)) {
-        effortSection.hidden = false;
-        const effortButtons = ["auto", ...binding.efforts].map((one) => {
-          const selected = one === (binding.effort || "auto");
-          const btn = button("work-choice", effortLabel(one), () => pickOption("effort", one), selected ? "ok" : null);
-          btn.setAttribute("aria-pressed", String(selected));
-          return btn;
-        });
-        effortSection.replaceChildren(node("p", "work-group", t("assistant.effort")), ...effortButtons);
-      } else {
-        effortSection.hidden = true;
-        effortSection.replaceChildren();
-      }
+      effortSection.hidden = !some(binding.efforts);
+      effortSection.replaceChildren(...(some(binding.efforts) ? [node("p", "work-group", t("assistant.effort")),
+        ...["auto", ...binding.efforts].map((one) => choice("effort", one, effortLabel(one)))] : []));
     };
-
-    const fill = phoneOpenAI ? fillPhoneOpenAI : fillPlain;
 
     async function fetchOptions() {
       if (!sameContext()) return;
       const seq = ++optionsSeq;
       activeSeq = seq;
-      if (phoneOpenAI) {
-        loading = true;
-        fill();
-      }
+      const known = listState();
+      // A list already read stays as it is while the phone looks again.
+      loading = !!known && known !== "live";
+      fill();
       const { status, value } = await request(endpoint, { action: "options", key: expected.key });
       if (seq !== optionsSeq || !sameContext() || !isSheetLive()) return;
-      if (phoneOpenAI) {
-        loading = false;
-        if (status === 200 && adopt(value, expected)) {
-          const nextState = validModelListState(value?.modelListState);
-          viewState = nextState || (modelChoicesOf(binding.models).length ? "live" : "unavailable");
-          fill();
-          paintInput();
-        } else {
-          viewState = "unavailable";
-          fill();
-        }
-        return;
-      }
-      if (status === 200 && adopt(value, expected)) {
-        fill();
-        paintInput();
-      }
+      loading = false;
+      const read = status === 200 && adopt(value, expected);
+      // The phone answers once it has asked: a list still not read did not come.
+      failed = !!known && (!read || listState() === "idle");
+      fill();
+      if (read) paintInput();
     }
 
     if (hasHome()) picker(list);
@@ -955,7 +918,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (activeSeq && activeSeq === optionsSeq) optionsSeq++;
     }, { once: true });
 
-    if (!phoneOpenAI) fill();
     void fetchOptions();
   }
 
@@ -968,6 +930,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       direct: !!binding.direct,
     };
     closeOptionsSheet();
+    const giveBack = holdPill();
     const start = generation;
     const seq = ++optionsSeq;
     choosing = true;
@@ -983,6 +946,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     failure = status === 200 && adopt(value, expected) ? "" : "assistant.optionsFailed";
     paintInput();
+    giveBack();
+  }
+
+  // The pill loses the keyboard while it is off, and takes it back.
+  function holdPill() {
+    const held = document.activeElement === optionsPill;
+    return () => {
+      if (held && document.activeElement === document.body) optionsPill?.focus({ preventScroll: true });
+    };
   }
 
   // Only the installed assistant owns local names and relationships. PC
@@ -1055,23 +1027,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     return node("div", "work-line work-nameplate", title, node("div", "work-nameplate-words", node("h2", "work-subheading", label)));
   }
 
-  function updateHubBadge() {
-    if (!hubBtn) return;
-    const active = (binding?.mcpCount ?? 0) > 0 || !!binding?.imapEmail;
-    hubBtn.dataset.hubActive = active ? "true" : "false";
-    let badge = hubBtn.querySelector(".work-hub-badge");
-    if (active && !badge) {
-      badge = node("span", "work-hub-badge");
-      badge.setAttribute("aria-hidden", "true");
-      hubBtn.append(badge);
-    } else if (!active && badge) {
-      badge.remove();
-    }
-  }
-
   function render() {
     home?.close();
     if (turns.length && sticky && log?.isConnected) readingPosition = sticky.position();
+    // Drawn anew, the header leaves the keyboard on the same control, if it still has that one.
+    const held = [...root.querySelectorAll(".work-chat-head button")].find((one) => one === document.activeElement);
     root.replaceChildren();
     title = null;
     context.renameTab(displayName());
@@ -1116,30 +1076,26 @@ self.phoneAssistant = function phoneAssistant(context) {
         sheet(t("team.actions"), row(first), ...memoryRow(),
           ...[["team.edit", chooseTeam, "people"], ["team.profiles", home.edit, "edit"], ...rest].map(row));
       };
-      hubBtn = button("work-icon work-hub-btn work-chat-more", t("team.actions"), menu, "more", true);
+      hubBtn = button("work-icon work-chat-more", t("team.actions"), menu, "more", true);
       header.append(hubBtn);
     } else {
       for (const [word, run, glyph] of shortcuts) {
         const item = button("work-icon", t(word), run, glyph, true);
         if (glyph === "hub") {
           hubBtn = item;
-          item.classList.add("work-hub-btn");
           item.dataset.openHub = "true";
         }
         header.append(item);
       }
     }
-    updateHubBadge();
     root.append(header);
     accessBanner = node("div", "");
     accessBanner.hidden = true;
     ideHint = null;
-    callView = node("section", "work-call");
-    callView.hidden = true;
     log = node("div", "work-log");
     log.tabIndex = 0;
     log.setAttribute("aria-label", displayName());
-    sticky = follower(log);
+    sticky = follower(log, opening);
     note = node("p", "work-sub");
     note.setAttribute("role", "status");
     caption = node("p", "work-caption");
@@ -1159,19 +1115,19 @@ self.phoneAssistant = function phoneAssistant(context) {
     requests = node("section", "work-requests");
     requests.setAttribute("aria-live", "polite");
     requests.setAttribute("aria-label", t("answer.pending"));
-    root.append(accessBanner, callView, node("div", "work-log-wrap", log, sticky.down), requests, caption, ...(liveBar ? [liveBar] : []), note);
+    root.append(accessBanner, node("div", "work-log-wrap", log, sticky.down), requests, caption, ...(liveBar ? [liveBar] : []), note);
     if (!chosen()) {
       editor = send = mic = talk = null;
       const available = !!binding?.providers?.length;
       const explanation = binding
         ? t(available ? "assistant.separate" : binding.direct ? "assistant.phoneNone" : "assistant.none")
-        : device ? t("assistant.phoneNone") : context.accessHint("assistant.grant");
+        : device ? t("assistant.phoneNone") : context.accessHint("work.pcGrant");
       // Offer each account directly and keep sign-in local to the phone.
       log.append(node("div", "work-greeting", robot(),
         node("h3", "", t("assistant.pick")), empty(explanation)),
         node("div", "work-choices", ...providerChoices(), ...device ? [accountChoice()] : [],
           ...!device && !available ? [button("work-primary", t("work.permissions"), permissions, "settings")] : []));
-      say("");
+      paintInput();
       return;
     }
     // Enter sends; it never stops a reply being written.
@@ -1237,21 +1193,11 @@ self.phoneAssistant = function phoneAssistant(context) {
         return;
       }
       event.preventDefault();
-      if (photo) {
-        failure = "apps.photoExists";
-        paintInput();
-        return;
-      }
+      if (photo) return fail("apps.photoExists");
       const start = generation;
       const expectedKey = binding?.key;
       void encodePastedImage(file).then((base64) => {
-        if (start !== generation || !visible || !editor || binding?.key !== expectedKey) return;
-        if (!base64) {
-          failure = "assistant.noPhoto";
-          paintInput();
-          return;
-        }
-        attach("photo", base64);
+        if (start === generation && visible && editor && binding?.key === expectedKey) attach("photo", base64);
       });
     });
     send = button("work-send", t("assistant.send"), once(submit), "up", true);
@@ -1279,6 +1225,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     attachment = node("div", "work-line work-attachment");
     optionsPill = button("work-options", "", () => offersOptions() ? chooseOptions() : picker());
     turnStatus = node("div", "work-turn-status", button("work-activity-open", "", showActivity));
+    // They take turns in one place: a sheet opened from one may close onto the other.
+    optionsPill.dataset.setting = turnStatus.firstChild.dataset.setting = "model";
     turnStatus.setAttribute("role", "status");
     turnStatus.setAttribute("aria-atomic", "true");
     turnStatus.hidden = true;
@@ -1305,7 +1253,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     root.append(ideHint, attachment, ...(choiceChip ? [choiceChip] : []), ...(hasHome() ? [] : [optionsPill, turnStatus]), skillBar, compose);
     paintPhoto();
-    paintCall();
     paintAccess();
     paintIdeHint();
     draw();
@@ -1314,6 +1261,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       sticky.restore(readingPosition);
       readingPosition = null;
     }
+    [...root.querySelectorAll(".work-chat-head button")]
+      .find((one) => one.className === held?.className && one.title === held.title)?.focus({ preventScroll: true });
   }
 
   function paintIdeHint() {
@@ -1330,7 +1279,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (target) void select(target.id);
     }));
     switchBtn.dataset.switchPhone = directPhone.id;
-    switchBtn.disabled = pending || !!binding?.inCall;
+    switchBtn.disabled = pending;
     ideHint.replaceChildren(node("p", "work-sub", t("assistant.ideToolsNote")), switchBtn);
   }
 
@@ -1350,11 +1299,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       accessBanner.replaceChildren(allow);
       return;
     }
-    const allow = button("work-primary", t("device.allow"), once(() => applyAccess(true, [allow, later])), "ok");
-    const later = button("work-choice", t("device.notNow"), once(() => applyAccess(false, [allow, later])));
+    const allow = button("work-primary", t("device.allow"), once(() => switchAccess(true, [allow, later], fail)), "ok");
+    const later = button("work-choice", t("device.notNow"), once(() => switchAccess(false, [allow, later], fail)));
     const box = node("section", "work-call",
       node("p", "", node("strong", "", t("device.grantTitle"))),
-      node("p", "work-sub", t("device.grantBody")),
+      node("p", "work-sub", grantBody()),
       node("div", "work-line work-ask-actions", allow, later));
     box.dataset.access = "prompt";
     accessBanner.replaceChildren(box);
@@ -1374,39 +1323,35 @@ self.phoneAssistant = function phoneAssistant(context) {
     const grantedAccess = on ? validAppPlatform(value.appAccess) : "";
     if (grantedAccess) binding.appAccess = grantedAccess;
     else delete binding.appAccess;
-    if ("gmail" in value) {
-      if (value.gmail === "connected" || value.gmail === "off" || value.gmail === "unconfigured") {
-        binding.gmail = value.gmail;
-      } else {
-        delete binding.gmail;
-      }
-    }
+    if ("gmail" in value) binding.gmail = value.gmail;
   }
 
-  async function applyAccess(on, buttons) {
-    if (!binding || buttons.some((one) => one.disabled)) return;
-    const start = generation;
+  // Phone access, switched on the card over the chat or in the sheet. `tell`
+  // puts a word where it was pressed, "" when there is none. True once it has
+  // changed.
+  async function switchAccess(on, buttons, tell) {
+    if (!binding?.direct || buttons.some((one) => one.disabled)) return false;
+    const was = automated();
     storageSeq++;
     appSeq++;
     haptic?.();
+    const start = generation, key = binding.key;
     for (const one of buttons) {
       one.disabled = true;
       one.setAttribute("aria-busy", "true");
     }
-    const key = binding.key;
-    const answer = await request(endpoint, { action: "setAutomation", key, on });
+    const { status, value } = await request(endpoint, { action: "setAutomation", key, on });
     for (const one of buttons) {
       one.disabled = false;
       one.removeAttribute("aria-busy");
     }
-    if (start !== generation || !binding) return;
-    const value = answer.value;
-    if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
+    if (start !== generation || !binding) return false;
+    if (status !== 200 || value?.key !== key || key !== binding.key ||
         value.automation !== on || !Array.isArray(value.tools)) {
-      say("device.changeFailed");
+      tell("device.changeFailed");
       syncSheetStorage?.(true);
       void refresh();
-      return;
+      return false;
     }
     // One question at a time: the next one waits for another answer.
     if (binding.automation == null) memoryAsk ||= "later";
@@ -1416,14 +1361,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     syncSheetStorage?.();
     appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
     paintAccess();
-    if (value.saved === false) say("device.unsaved");
-    if (!on) {
+    tell(value.saved === false ? "device.unsaved" : "");
+    if (was && !on) {
       stopAudio(true);
       if (photo) removePhoto();
       if (card) void read();
     }
     if (!turns.length) draw();
     paintInput();
+    return true;
   }
 
   const CHART_EXCHANGES = Object.freeze(["NASDAQ", "NYSE", "AMEX", "KRX"]);
@@ -1530,7 +1476,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const host = new URL(url).hostname;
       const title = typeof row.title === "string" ? row.title.trim() : "";
       const open = button("work-team-source work-web-source", "", (event) =>
-        void context.openLink(url, event, say));
+        void context.openLink(url, event, (key) => key ? fail(key, url) : forget(url)));
       const badge = t(row.kind === "page" ? "web.read" : "web.result");
       open.append(node("span", "", node("strong", "", title || host),
         node("small", "", title ? `${host} · ${badge}` : badge)), icon("next"));
@@ -1545,6 +1491,21 @@ self.phoneAssistant = function phoneAssistant(context) {
     return panel;
   }
 
+  // The places an answer names, on the phone's own map.
+  function placesUnder(item, index) {
+    const send = async (body) => {
+      if (turns[index] !== item) return null;
+      const { status, value } = await request(endpoint, { key: binding.key, index, ...body });
+      return status === 200 ? value : null;
+    };
+    return self.phonePlaces(item.places.length, context, {
+      ask: async (size) => (await send({ action: "placeMap", ...size }))?.map,
+      open: async (how, place) => {
+        if (!await send({ action: "openPlace", how, place })) fail("apps.error");
+      },
+    });
+  }
+
   // Explicit lookups keep the chat, any team draft and model context apart.
   function checkWeb() {
     const { key, scope } = binding;
@@ -1552,7 +1513,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const sites = searchSites();
     const where = node("select", "work-entry");
     where.setAttribute("aria-label", t("web.where"));
-    if (canUseTool("web_search") || canUseTool("web_fetch")) where.append(new Option(t("web.title"), ""));
+    where.append(new Option(t("web.title"), ""));
     for (const id of sites) where.append(new Option(t("app." + id), id));
     const field = entry(t("web.query"), () => submit.click());
     field.type = "search";
@@ -1570,10 +1531,9 @@ self.phoneAssistant = function phoneAssistant(context) {
         notice.textContent = t("web.siteHint");
         return;
       }
-      const type = wire();
-      submit.textContent = t("tool.name." + type);
-      submit.disabled = !field.value.trim() || !canUseTool(type);
-      notice.textContent = field.value.trim() && !canUseTool(type) ? t("device.off") : t("web.private");
+      submit.textContent = t("tool.name." + wire());
+      submit.disabled = !field.value.trim();
+      notice.textContent = t("web.private");
     }
     const submit = button("work-primary", "", async () => {
       if (submit.disabled || start !== generation || key !== binding?.key) return;
@@ -1597,7 +1557,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       where.disabled = field.disabled = false;
       refreshButton();
       if (status !== 200 || value?.key !== key || value.scope !== scope) {
-        notice.textContent = t(status === 400 ? "web.invalid" : value?.error === "phone-access-off" ? "device.off" : "web.failed");
+        notice.textContent = t(status === 400 ? "web.invalid" : "web.failed");
         return;
       }
       if (app) {
@@ -1643,7 +1603,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const draft = text.trim();
     if (draftIssue(draft)) return paintInput();
     void device("imageStudio", { key, text: draft, ...(photo ? { photo: photo.data } : {}) }).then(({ status }) => {
-      if (binding?.key === key && status !== 200) say("apps.unavailable");
+      if (binding?.key === key && status !== 200) fail("apps.unavailable");
     });
   }
 
@@ -1694,8 +1654,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   function deviceMenu() {
     if (!device) return sheet(t("assistant.actions"), empty(t("assistant.appOnly")));
     const pictures = node("div", "work-attach", choice("photo"), choice("camera"));
-    const items = [pictures, ...["pasteImage", "location", "today", "addEvent"].map(choice), ...numbers()];
-    if (searchSites().length || canUseTool("web_search") || canUseTool("web_fetch")) {
+    const items = [pictures, ...["pasteImage", "location", "today", "addEvent"].map(choice), choice("contact")];
+    if (binding?.direct) {
       const search = button("work-choice", t("web.title"), checkWeb, "search");
       search.dataset.webAction = "open";
       items.push(search);
@@ -1703,16 +1663,16 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (binding?.direct && !isPairedIde() && !activeTeam()) {
       const document = button("work-choice", t("web.document"), async (event) => {
         if (!event.isTrusted || !ready() || pending || waiting || asking || activeTeam()) return;
-        if (photo) return say("apps.photoExists");
+        dismiss();
+        if (photo) return fail("apps.photoExists");
         const start = generation;
         const key = binding.key;
-        dismiss();
         if (listening || liveVoice) stopAudio();
         const { status, value } = await device("pickDocument", {});
         if (start !== generation || !visible || !ready() || binding?.key !== key || activeTeam() || status === 204) return;
-        if (status !== 200) return say("web.fileError");
+        if (status !== 200) return fail("web.fileError");
         if (value?.photo) attach("document", value.photo);
-        else if (!value?.text || !insertDraftText(value.text).ok) say("web.fileError");
+        else if (!value?.text || !insertDraftText(value.text).ok) fail("web.fileError");
       }, "folder");
       document.dataset.fileAction = "open";
       pictures.append(document);
@@ -1885,64 +1845,20 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
 
-  async function setAutomation(toggle, status, details) {
-    if (!binding || toggle.disabled) return;
-    const start = generation;
-    const on = !automated();
-    let saved = true;
-    storageSeq++;
-    appSeq++;
-    haptic();
-    if (binding.direct) {
-      toggle.disabled = true;
-      toggle.setAttribute("aria-busy", "true");
-      const key = binding.key;
-      const answer = await request(endpoint, { action: "setAutomation", key, on });
-      toggle.disabled = false;
-      toggle.removeAttribute("aria-busy");
-      if (start !== generation || !binding) return;
-      const value = answer.value;
-      if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
-          value.automation !== on || !Array.isArray(value.tools)) {
-        status.textContent = t("device.changeFailed");
-        syncSheetStorage?.(true);
-        void refresh();
-        return;
-      }
-      applyAutomationState(value, on);
-      saved = value.saved !== false;
-      details.replaceChildren(toolList(details.firstChild?.open));
-      if (!canShowStorage()) clearStorage(true);
-      else storageSeq++;
-      syncSheetStorage?.();
-      appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
-      paintAccess();
-    } else quick = on;
-    toggle.setAttribute("aria-checked", String(on));
-    status.textContent = saved ? policy() : t("device.unsaved");
-    if (!on) {
-      stopAudio(true);
-      if (photo) removePhoto();
-      if (card) void read();
-    }
-    if (!turns.length) draw();
-    paintInput();
-  }
-
-  function policy() {
-    if (!binding.direct) return t("device.policy");
-    if (binding.automation == null) return t("device.defaults");
-    return t(automated() ? "device.toolsNote" : "device.off");
-  }
+  // A model on the person's own server searches the web only once allowed.
+  const grantBody = () => t((binding?.tools ?? []).some((group) =>
+    group.tools.some((row) => row.wire === "web_search" && !row.on)) ? "device.grantBodyWeb" : "device.grantBody");
+  const policy = () => automated() ? t("device.toolsNote") : grantBody();
 
   // The phone's own screens for the soul and the memories: the page is told
   // how many memories there are, never what they say.
   async function openPersonal(path) {
     if (!device) return;
     dismiss();
+    forget("memory.openFailed");
     const start = generation;
     const { status } = await device(path);
-    if (start === generation && status !== 200) say("memory.openFailed");
+    if (start === generation && status !== 200) fail("memory.openFailed");
   }
   const personalize = () => openPersonal("personalization");
   const memories = () => openPersonal("memories");
@@ -2014,8 +1930,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function openAssistantView() {
     if (visible && editor) return true;
-    if (typeof self.zeroideShow === "function") self.zeroideShow("assistant");
-    else document.querySelector('.work-nav button[data-tab="assistant"]')?.click();
+    seeChat();
     return !!(visible && editor);
   }
 
@@ -2056,22 +1971,12 @@ self.phoneAssistant = function phoneAssistant(context) {
   ]);
 
   const MCP_PRESETS = Object.freeze([
-    { slug: "exa", label: "Exa", url: "https://mcp.exa.ai/mcp", keyless: true },
     { slug: "context7", label: "Context7", url: "https://mcp.context7.com/mcp", keyless: true },
     { slug: "deepwiki", label: "DeepWiki", url: "https://mcp.deepwiki.com/mcp", keyless: true },
     { slug: "huggingface", label: "Hugging Face", url: "https://huggingface.co/mcp", keyless: true },
     { slug: "github", label: "GitHub", url: "https://api.githubcopilot.com/mcp/", keyless: false },
     { slug: "notion", label: "Notion", url: "https://mcp.notion.com/mcp", keyless: false },
     { slug: "linear", label: "Linear", url: "https://mcp.linear.app/mcp", keyless: false },
-  ]);
-
-  const STARTER_SKILLS_FALLBACK = Object.freeze([
-    { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "현재 위치 기준 근처 영업 중인 장소 추천" },
-    { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림·주요 뉴스 요약" },
-    { slug: "market", name: "주식·시장 빠른 체크", trigger: "주요 지수·종목 뉴스와 차트 확인" },
-    { slug: "brief", name: "뉴스·웹 3줄 요약", trigger: "웹 문서나 최신 뉴스 핵심 3줄 요약" },
-    { slug: "plan", name: "말로 일정·루틴 정리", trigger: "말한 계획을 일정과 루틴으로 등록" },
-    { slug: "miniapp", name: "미니앱 바로 만들기", trigger: "오프라인 단일 파일 미니앱 코딩 및 저장" },
   ]);
 
   const MINIAPP_STARTER_HTML = [
@@ -2105,12 +2010,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     const seq = ++hubSeq;
     const body = node("div", "work-hub");
     body.dataset.hub = "true";
-    const sub = node("p", "work-sub", t("hub.sub"));
     const tabBar = node("div", "work-hub-tabs");
     tabBar.setAttribute("role", "tablist");
     const panel = node("div", "work-hub-panel");
     panel.setAttribute("role", "tabpanel");
-    body.append(sub, tabBar, panel);
+    body.append(tabBar, panel);
 
     let activeTab = ["mcp", "skills", "miniapps", "email"].includes(initialTab) ? initialTab : "mcp";
     let dialog = null;
@@ -2146,6 +2050,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     let miniappsError = "";
     let miniApps = [];
     let miniappEditorOpen = false;
+    let miniappEditing = "";
     let miniappSlug = "";
     let miniappName = "";
     let miniappDesc = "";
@@ -2166,9 +2071,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     let emailInbox = null;
     let emailPreview = null;
 
-    let appsBusy = false;
-    let appsStatus = null;
-
     const skillsEndpoint = "/api/assistant/skills";
     const skillsDeleteEndpoint = "/api/assistant/skills/delete";
     const miniappsEndpoint = "/api/assistant/miniapps";
@@ -2178,13 +2080,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     const isHubLive = () => !!(dialog && hubDialog === dialog && dialog.isConnected &&
       dialog.open && !dialog.classList.contains("work-leaving") && body.isConnected);
     const sameHub = (s) => s === seq && isHubLive();
-
-    const syncCounts = ({ mcpCount, imapEmail }) => {
-      if (!binding) return;
-      if (typeof mcpCount === "number") binding.mcpCount = mcpCount;
-      if (typeof imapEmail === "string") binding.imapEmail = imapEmail;
-      if (visible) updateHubBadge();
-    };
 
     const syncBindingSkills = (list) => {
       if (!binding || !binding.direct || !Array.isArray(list)) return;
@@ -2205,16 +2100,29 @@ self.phoneAssistant = function phoneAssistant(context) {
       ? srv.tools.map((one) => typeof one === "string" ? one : (one?.name || "")).filter(Boolean)
       : [];
 
-    const mcpErrorMessage = (code) => {
-      if (code === "invalid-url" || code === "mcp-invalid-url") return t("hub.mcpErrInvalidUrl");
-      if (code === "lan-consent" || code === "mcp-lan-consent") return t("hub.mcpErrLanConsent");
-      if (code === "auth-https" || code === "mcp-auth-https") return t("hub.mcpErrAuthHttps");
-      return t("hub.mcpErrConnect");
+    // Nothing brings these back: the first press only asks.
+    const deleteButton = (run) => {
+      const press = button("work-choice", t("hub.mcpDelete"), once(() => {
+        if (press.dataset.sure) return run();
+        press.dataset.sure = "true";
+        press.className = "work-primary work-halt";
+        press.textContent = t("hub.deleteSure");
+      }));
+      return press;
     };
 
-    const emailErrorMessage = (code) => {
-      if (code === "invalid" || code === "imap-invalid") return t("hub.emailErrInvalid");
-      if (code === "auth-failed" || code === "imap-auth-failed") return t("hub.emailErrAuth");
+    const saveError = (value, words) => value?.error === "full" ? t("hub.full", { most: value.most }) : t(words);
+
+    const mcpErrorMessage = (value) => {
+      if (value?.error === "invalid-url") return t("hub.mcpErrInvalidUrl");
+      if (value?.error === "lan-consent") return t("hub.mcpErrLanConsent");
+      if (value?.error === "auth-https") return t("hub.mcpErrAuthHttps");
+      return saveError(value, "hub.mcpErrConnect");
+    };
+
+    const emailErrorMessage = (value) => {
+      if (value?.error === "invalid") return t("hub.emailErrInvalid");
+      if (value?.error === "auth-failed") return t("hub.emailErrAuth");
       return t("hub.emailErrConnect");
     };
 
@@ -2230,6 +2138,8 @@ self.phoneAssistant = function phoneAssistant(context) {
         const tabBtn = button("work-hub-tab", t(labelKey), () => {
           if (activeTab === id) return;
           activeTab = id;
+          // A list that was not read is asked for again. The inbox is not.
+          mcpError = skillsError = miniappsError = "";
           renderHub();
         });
         tabBtn.setAttribute("role", "tab");
@@ -2240,381 +2150,121 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     async function loadMcp() {
-      if (mcpLoading) return;
       mcpLoading = true;
       mcpError = "";
       renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "mcpList", key: hubKey() });
-      } catch {
-        res = { status: 0, value: null };
-      }
+      const res = await request(endpoint, { action: "mcpList", key: hubKey() });
       if (!sameHub(seq)) return;
       mcpLoading = false;
-      if (res.status === 200 && Array.isArray(res.value?.servers)) {
-        mcpLoaded = true;
+      mcpLoaded = res.status === 200;
+      if (mcpLoaded) mcpServers = res.value.servers;
+      else mcpError = mcpErrorMessage(res.value);
+      renderPanel();
+    }
+
+    // Each of these answers with the servers as they are after it.
+    async function changeMcp(change, done) {
+      if (mcpBusy) return;
+      mcpBusy = true;
+      mcpError = "";
+      renderPanel();
+      const res = await request(endpoint, { ...change, key: hubKey() });
+      if (!sameHub(seq)) return;
+      mcpBusy = false;
+      if (res.status === 200) {
         mcpServers = res.value.servers;
-        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
+        done?.();
       } else {
-        mcpLoaded = true;
-        mcpError = mcpErrorMessage(res.value?.error);
+        mcpError = mcpErrorMessage(res.value);
       }
       renderPanel();
     }
 
-    async function saveMcp() {
-      if (mcpBusy) return;
+    function saveMcp() {
       const url = mcpUrl.trim();
-      const name = mcpName.trim();
       const token = mcpAuth.trim();
       if (!url) {
         mcpError = t("hub.mcpErrInvalidUrl");
         renderPanel();
         return;
       }
-      mcpBusy = true;
-      mcpError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, {
-          action: "mcpSave",
-          key: hubKey(),
-          name,
-          url,
-          allowLanHttp: mcpAllowLan,
-          ...(token ? { authToken: token } : {}),
-        });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      mcpBusy = false;
-      if (res.status === 200 && res.value) {
-        mcpLoaded = true;
-        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
-        else if (res.value.server) mcpServers = [...mcpServers.filter((s) => s.id !== res.value.server.id), res.value.server];
-        mcpName = "";
-        mcpUrl = "";
-        mcpAuth = "";
-        mcpAllowLan = false;
-        mcpFormOpen = false;
-        mcpError = "";
-        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
-      } else {
-        mcpError = mcpErrorMessage(res.value?.error);
-      }
-      renderPanel();
-    }
-
-    async function toggleMcp(srv) {
-      if (mcpBusy || !srv?.id) return;
-      const nextEnabled = srv.enabled === false;
-      mcpBusy = true;
-      mcpError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "mcpToggle", key: hubKey(), id: srv.id, enabled: nextEnabled });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      mcpBusy = false;
-      if (res.status === 200 && res.value) {
-        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
-        else mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, ...(res.value.server || {}), enabled: nextEnabled } : one);
-        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
-      } else {
-        mcpError = mcpErrorMessage(res.value?.error);
-      }
-      renderPanel();
-    }
-
-    async function refreshMcp(srv) {
-      if (mcpBusy || !srv?.id) return;
-      mcpBusy = true;
-      mcpError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "mcpRefresh", key: hubKey(), id: srv.id });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      mcpBusy = false;
-      if (res.status === 200 && res.value) {
-        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
-        else if (res.value.server) mcpServers = mcpServers.map((one) => one.id === srv.id ? res.value.server : one);
-        else if (Array.isArray(res.value.tools)) mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, tools: res.value.tools } : one);
-        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
-      } else {
-        mcpError = mcpErrorMessage(res.value?.error);
-      }
-      renderPanel();
-    }
-
-    async function deleteMcp(srv) {
-      if (mcpBusy || !srv?.id) return;
-      mcpBusy = true;
-      mcpError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "mcpDelete", key: hubKey(), id: srv.id });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      mcpBusy = false;
-      if (res.status === 200) {
-        if (Array.isArray(res.value?.servers)) mcpServers = res.value.servers;
-        else mcpServers = mcpServers.filter((one) => one.id !== srv.id);
-        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
-      } else {
-        mcpError = mcpErrorMessage(res.value?.error);
-      }
-      renderPanel();
+      void changeMcp({ action: "mcpSave", name: mcpName.trim(), url, allowLanHttp: mcpAllowLan,
+        ...(token ? { authToken: token } : {}) }, () => {
+        mcpName = mcpUrl = mcpAuth = "";
+        mcpAllowLan = mcpFormOpen = false;
+      });
     }
 
     async function loadImapStatus() {
-      if (emailLoading) return;
       emailLoading = true;
       emailError = "";
       renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "imapStatus", key: hubKey() });
-      } catch {
-        res = { status: 0, value: null };
-      }
+      const res = await request(endpoint, { action: "imapStatus", key: hubKey() });
       if (!sameHub(seq)) return;
       emailLoading = false;
       emailLoaded = true;
-      if (res.status === 200 && res.value) {
-        const connected = !!(res.value.connected ?? res.value.email);
-        imapState = connected
-          ? {
-              connected: true,
-              email: typeof res.value.email === "string" ? res.value.email : "",
-              host: typeof res.value.host === "string" ? res.value.host : "",
-              port: typeof res.value.port === "number" ? res.value.port : 993,
-            }
-          : { connected: false, email: "", host: "", port: 993 };
-        syncCounts({ imapEmail: imapState.connected ? imapState.email : "" });
-      } else {
-        emailError = emailErrorMessage(res.value?.error);
-      }
+      if (res.status === 200) imapState = res.value;
+      else emailError = emailErrorMessage(res.value);
       renderPanel();
     }
 
-    async function connectImap() {
+    async function askMail(ask, done) {
       if (emailBusy) return;
+      emailBusy = true;
+      emailError = "";
+      renderPanel();
+      const res = await request(endpoint, { ...ask, key: hubKey() });
+      if (!sameHub(seq)) return;
+      emailBusy = false;
+      if (res.status === 200) done(res.value);
+      else emailError = emailErrorMessage(res.value);
+      renderPanel();
+    }
+
+    function connectImap() {
       const presetObj = EMAIL_PRESETS.find((p) => p.id === emailPreset) || EMAIL_PRESETS[0];
       const rawAddr = emailAddress.trim();
-      const addr = (!rawAddr || rawAddr.includes("@") || !presetObj.domain) ? rawAddr : `${rawAddr}@${presetObj.domain}`;
-      const pass = (emailPreset === "gmail" || emailPreset === "icloud")
+      const email = (!rawAddr || rawAddr.includes("@") || !presetObj.domain) ? rawAddr : `${rawAddr}@${presetObj.domain}`;
+      const password = (emailPreset === "gmail" || emailPreset === "icloud")
         ? emailPassword.replace(/\s+/g, "").trim()
         : emailPassword;
       const host = emailPreset === "custom" ? emailHost.trim() : presetObj.host;
       const port = emailPreset === "custom" ? (parseInt(emailPort, 10) || 993) : presetObj.port;
-      if (!addr || !pass || !host) {
+      if (!email || !password || !host) {
         emailError = t("hub.emailErrInvalid");
         renderPanel();
         return;
       }
-      emailBusy = true;
-      emailError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, {
-          action: "imapConnect",
-          key: hubKey(),
-          preset: emailPreset,
-          email: addr,
-          password: pass,
-          host,
-          port,
-        });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      emailBusy = false;
-      if (res.status === 200) {
-        const connectedEmail = typeof res.value?.email === "string" && res.value.email ? res.value.email : addr;
-        const connectedHost = typeof res.value?.host === "string" && res.value.host ? res.value.host : host;
-        const connectedPort = typeof res.value?.port === "number" ? res.value.port : port;
-        imapState = { connected: true, email: connectedEmail, host: connectedHost, port: connectedPort };
+      void askMail({ action: "imapConnect", preset: emailPreset, email, password, host, port }, (state) => {
+        imapState = state;
         emailPassword = "";
         emailView = "status";
-        emailError = "";
-        syncCounts({ imapEmail: connectedEmail });
-      } else {
-        emailError = emailErrorMessage(res.value?.error);
-      }
-      renderPanel();
+      });
     }
 
-    async function disconnectImap() {
-      if (emailBusy) return;
-      emailBusy = true;
-      emailError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "imapDisconnect", key: hubKey() });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      emailBusy = false;
-      if (res.status === 200) {
-        imapState = { connected: false, email: "", host: "", port: 993 };
+    function disconnectImap() {
+      void askMail({ action: "imapDisconnect" }, (state) => {
+        imapState = state;
         emailView = "status";
-        emailInbox = null;
-        emailPreview = null;
-        emailError = "";
-        syncCounts({ imapEmail: "" });
-      } else {
-        emailError = emailErrorMessage(res.value?.error);
-      }
-      renderPanel();
+        emailInbox = emailPreview = null;
+      });
     }
 
-    async function loadImapInbox() {
-      if (emailBusy) return;
-      emailBusy = true;
-      emailError = "";
+    function loadImapInbox() {
       emailView = "inbox";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "imapInbox", key: hubKey() });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      emailBusy = false;
-      if (res.status === 200 && Array.isArray(res.value?.messages)) {
-        emailInbox = res.value.messages
-          .filter((m) => m && typeof m === "object")
-          .map((m) => {
-            const msgId = typeof m.uid === "string" && m.uid ? m.uid : (typeof m.id === "string" ? m.id : "");
-            return {
-              id: msgId,
-              uid: msgId,
-              from: typeof m.from === "string" ? m.from : "",
-              subject: typeof m.subject === "string" ? m.subject : "",
-              date: typeof m.date === "string" ? m.date : "",
-            };
-          })
-          .filter((m) => m.id);
-      } else {
-        emailInbox = [];
-        emailError = emailErrorMessage(res.value?.error);
-      }
-      renderPanel();
+      void askMail({ action: "imapInbox" }, ({ messages }) => { emailInbox = messages; });
     }
 
-    async function readImapMessage(msg) {
-      const msgUid = msg?.uid || msg?.id;
-      if (emailBusy || !msgUid) return;
-      emailBusy = true;
-      emailError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(endpoint, { action: "imapRead", key: hubKey(), uid: msgUid, id: msgUid });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      emailBusy = false;
-      if (res.status === 200 && typeof res.value?.text === "string") {
-        const bounded = truncateUtf8(res.value.text.replace(/\r\n?/g, "\n"), GMAIL_PREVIEW_BYTES);
-        emailPreview = {
-          text: bounded.text,
-          truncated: bounded.truncated || res.value.truncated === true,
-          meta: msg,
-        };
+    function readImapMessage(meta) {
+      void askMail({ action: "imapRead", uid: meta.uid }, (mail) => {
+        const { text, truncated } = truncateUtf8(mail.text.replace(/\r\n?/g, "\n"), GMAIL_PREVIEW_BYTES);
+        emailPreview = { text, truncated: truncated || mail.truncated, meta };
         emailView = "read";
-      } else {
-        emailError = emailErrorMessage(res.value?.error);
-      }
-      renderPanel();
-    }
-
-    function appendQuickDeviceActions(targetNodes) {
-      if (!device) return;
-      const pasteImgBtn = button("work-choice", t("assistant.pasteImage"), once(async () => {
-        if (appsBusy) return;
-        appsBusy = true;
-        appsStatus = null;
-        renderPanel();
-        await pasteClipboardImage((msg, isErr) => {
-          if (!sameHub(seq)) return;
-          appsStatus = { text: msg, error: isErr };
-        });
-        if (!sameHub(seq)) return;
-        appsBusy = false;
-        renderPanel();
-      }), "photo");
-      pasteImgBtn.dataset.hubAction = "pasteImage";
-      pasteImgBtn.disabled = appsBusy;
-      targetNodes.push(pasteImgBtn);
-
-      if (binding?.direct && binding?.automation === true && !isPairedIde()) {
-        const pasteTextBtn = button("work-choice", t("apps.pasteText"), once(async () => {
-          if (appsBusy) return;
-          appsBusy = true;
-          appsStatus = null;
-          renderPanel();
-          let res;
-          try {
-            res = await request(endpoint, { action: "pasteAppText", key: hubKey() });
-          } catch {
-            res = { status: 0, value: null };
-          }
-          if (!sameHub(seq)) return;
-          appsBusy = false;
-          if (res.status === 200 && typeof res.value?.text === "string" && res.value.text.trim()) {
-            const out = insertDraftText(res.value.text);
-            if (!out.ok) appsStatus = { text: out.error, error: true };
-            else return;
-          } else if (res.status === 204 || res.value?.empty === true || res.value?.text === "") {
-            appsStatus = { text: t("apps.emptyResult"), error: false };
-          } else {
-            appsStatus = { text: t("apps.error"), error: true };
-          }
-          renderPanel();
-        }), "edit");
-        pasteTextBtn.dataset.hubAction = "pasteText";
-        pasteTextBtn.disabled = appsBusy;
-        targetNodes.push(pasteTextBtn);
-      }
-
-      if (appPlatform()) {
-        const appsBtn = button("work-choice", t("apps.connect"), () => openAppSheet(), "work");
-        appsBtn.dataset.hubAction = "openApps";
-        appsBtn.disabled = appsBusy;
-        targetNodes.push(appsBtn);
-      }
-
-      if (appsStatus) {
-        const statusEl = node("p", "work-sub", appsStatus.text);
-        statusEl.setAttribute("role", "status");
-        statusEl.dataset.hubAppsStatus = "true";
-        if (appsStatus.error) statusEl.dataset.error = "true";
-        targetNodes.push(statusEl);
-      }
+      });
     }
 
     function renderMcpTab() {
-      if (!mcpLoaded && !mcpLoading) void loadMcp();
+      if (!mcpLoaded && !mcpLoading && !mcpError) void loadMcp();
       const nodes = [];
       if (binding?.screenTargets?.[binding.screenTarget] && canUseTool("phone_screen_read")) {
         const statusPill = node("span", "work-tier work-hub-status-connected", t("settings.connected"));
@@ -2634,7 +2284,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         err.dataset.mcpError = "true";
         nodes.push(err);
       }
-      if (mcpLoaded && !mcpServers.length && !mcpLoading) {
+      if (mcpLoaded && !mcpServers.length) {
         const emptyNote = node("p", "work-sub", t("hub.mcpEmpty"));
         emptyNote.dataset.mcpEmpty = "true";
         nodes.push(emptyNote);
@@ -2648,17 +2298,17 @@ self.phoneAssistant = function phoneAssistant(context) {
         const head = node("div", "work-hub-card-head", node("strong", "", srv.name || srv.url || ""), countPill);
         const urlEl = node("p", "work-sub work-hub-url", srv.url || "");
         const toggleBtn = button("work-choice", t(enabled ? "work.on" : "work.off"),
-          () => void toggleMcp(srv));
+          () => void changeMcp({ action: "mcpToggle", id: srv.id, enabled: !enabled }));
         toggleBtn.setAttribute("role", "switch");
         toggleBtn.setAttribute("aria-checked", String(enabled));
         toggleBtn.dataset.mcpAction = "toggle";
         toggleBtn.dataset.mcpId = String(srv.id || "");
         toggleBtn.disabled = mcpBusy;
-        const refreshBtn = button("work-choice", t("hub.mcpRefresh"), () => void refreshMcp(srv));
+        const refreshBtn = button("work-choice", t("hub.mcpRefresh"), () => void changeMcp({ action: "mcpRefresh", id: srv.id }));
         refreshBtn.dataset.mcpAction = "refresh";
         refreshBtn.dataset.mcpId = String(srv.id || "");
         refreshBtn.disabled = mcpBusy;
-        const deleteBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteMcp(srv));
+        const deleteBtn = deleteButton(() => void changeMcp({ action: "mcpDelete", id: srv.id }));
         deleteBtn.dataset.mcpAction = "delete";
         deleteBtn.dataset.mcpId = String(srv.id || "");
         deleteBtn.disabled = mcpBusy;
@@ -2697,7 +2347,7 @@ self.phoneAssistant = function phoneAssistant(context) {
             mcpFormOpen = true;
             if (preset.keyless) {
               mcpAuth = "";
-              void saveMcp();
+              saveMcp();
             } else {
               mcpFocusAuth = true;
               renderPanel();
@@ -2756,7 +2406,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         lanSwitch.dataset.mcpField = "allowLanHttp";
         lanSwitch.disabled = mcpBusy;
 
-        const saveBtn = button("work-primary", t("hub.mcpSave"), once(() => void saveMcp()), "ok");
+        const saveBtn = button("work-primary", t("hub.mcpSave"), once(saveMcp), "ok");
         saveBtn.dataset.mcpAction = "save";
         saveBtn.disabled = mcpBusy;
 
@@ -2765,7 +2415,6 @@ self.phoneAssistant = function phoneAssistant(context) {
         nodes.push(form);
       }
 
-      appendQuickDeviceActions(nodes);
       panel.replaceChildren(...nodes);
       if (mcpFocusAuth && authInputToFocus) {
         mcpFocusAuth = false;
@@ -2773,76 +2422,44 @@ self.phoneAssistant = function phoneAssistant(context) {
       }
     }
 
+    // Every answer about the skills carries the installed ones and the starters.
+    function takeSkills({ installed, catalog }) {
+      skillsInstalled = installed;
+      skillsCatalog = catalog;
+      syncBindingSkills(installed);
+    }
+
     async function loadSkills() {
-      if (skillsLoading) return;
       skillsLoading = true;
       skillsError = "";
       renderPanel();
-      let res;
-      try {
-        res = await request(skillsEndpoint, undefined, "GET");
-      } catch {
-        res = { status: 0, value: null };
-      }
+      const res = await request(skillsEndpoint, undefined, "GET");
       if (!sameHub(seq)) return;
       skillsLoading = false;
-      skillsLoaded = true;
-      if (res.status === 200 && res.value && typeof res.value === "object") {
-        skillsInstalled = Array.isArray(res.value.installed)
-          ? res.value.installed
-          : (Array.isArray(res.value.skills) ? res.value.skills : []);
-        skillsCatalog = Array.isArray(res.value.catalog)
-          ? res.value.catalog
-          : [...STARTER_SKILLS_FALLBACK];
-        syncBindingSkills(skillsInstalled);
-      } else {
-        skillsInstalled = Array.isArray(binding?.skills) ? [...binding.skills] : [];
-        skillsCatalog = [...STARTER_SKILLS_FALLBACK];
-      }
+      skillsLoaded = res.status === 200;
+      if (skillsLoaded) takeSkills(res.value);
+      else skillsError = t("apps.error");
       renderPanel();
     }
 
-    function applySkillsPayload(val, fallbackAdded = null, removedSlug = "") {
-      if (Array.isArray(val?.installed)) {
-        skillsInstalled = val.installed;
-      } else if (Array.isArray(val?.skills)) {
-        skillsInstalled = val.skills;
-      } else if (removedSlug) {
-        skillsInstalled = skillsInstalled.filter((s) => s?.slug !== removedSlug);
-      } else {
-        const item = (val?.skill && typeof val.skill === "object") ? val.skill : fallbackAdded;
-        if (item?.slug) {
-          skillsInstalled = [...skillsInstalled.filter((s) => s?.slug !== item.slug), item];
-        }
-      }
-      if (Array.isArray(val?.catalog)) skillsCatalog = val.catalog;
-      syncBindingSkills(skillsInstalled);
-    }
-
-    async function installStarterSkill(slug) {
-      if (skillsBusy || !slug) return;
+    async function changeSkills(path, change, done) {
+      if (skillsBusy) return;
       skillsBusy = true;
       skillsError = "";
       renderPanel();
-      let res;
-      try {
-        res = await request(skillsEndpoint, { starterSlug: slug });
-      } catch {
-        res = { status: 0, value: null };
-      }
+      const res = await request(path, change);
       if (!sameHub(seq)) return;
       skillsBusy = false;
       if (res.status === 200) {
-        const catItem = skillsCatalog.find((c) => c?.slug === slug) || { slug, name: slug, trigger: "" };
-        applySkillsPayload(res.value, catItem);
+        takeSkills(res.value);
+        done?.();
       } else {
-        skillsError = t("hub.skillErrSave");
+        skillsError = saveError(res.value, "hub.skillErrSave");
       }
       renderPanel();
     }
 
-    async function saveCustomSkill() {
-      if (skillsBusy) return;
+    function saveCustomSkill() {
       const slug = skillSlug.trim().toLowerCase();
       const name = skillName.trim();
       const trigger = skillTrigger.trim();
@@ -2852,49 +2469,10 @@ self.phoneAssistant = function phoneAssistant(context) {
         renderPanel();
         return;
       }
-      skillsBusy = true;
-      skillsError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(skillsEndpoint, { slug, name, trigger, steps });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      skillsBusy = false;
-      if (res.status === 200) {
-        applySkillsPayload(res.value, { slug, name, trigger, steps });
-        skillSlug = "";
-        skillName = "";
-        skillTrigger = "";
-        skillSteps = "";
+      void changeSkills(skillsEndpoint, { slug, name, trigger, steps }, () => {
+        skillSlug = skillName = skillTrigger = skillSteps = "";
         skillCreateOpen = false;
-      } else {
-        skillsError = t("hub.skillErrSave");
-      }
-      renderPanel();
-    }
-
-    async function deleteSkill(slug) {
-      if (skillsBusy || !slug) return;
-      skillsBusy = true;
-      skillsError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(skillsDeleteEndpoint, { slug });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      skillsBusy = false;
-      if (res.status === 200) {
-        applySkillsPayload(res.value, null, slug);
-      } else {
-        skillsError = t("hub.skillErrSave");
-      }
-      renderPanel();
+      });
     }
 
     function useSkillInComposer(slug) {
@@ -2909,14 +2487,15 @@ self.phoneAssistant = function phoneAssistant(context) {
       const prefix = `/${clean} `;
       pickedSkill = prefix;
       skillDismissed = true;
-      text = editor.value = prefix;
+      // What is typed already is what the skill is for.
+      text = editor.value = prefix + text.replace(/^\/\S*\s*/, "");
       failure = "";
       paintInput();
       editor.focus();
     }
 
     function renderSkillsTab() {
-      if (!skillsLoaded && !skillsLoading) void loadSkills();
+      if (!skillsLoaded && !skillsLoading && !skillsError) void loadSkills();
       const nodes = [];
       if (skillsLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
       if (skillsError) {
@@ -2931,13 +2510,15 @@ self.phoneAssistant = function phoneAssistant(context) {
         skillsInstalled.map((s) => String(s?.slug || "").trim()).filter(Boolean),
       );
 
+      // Only an AI of the phone's own reads them.
+      const usable = binding?.direct && chosen();
       const installedTitle = node("p", "work-group", t("hub.skillsInstalled"));
-      const voiceHint = node("p", "work-sub", t("hub.skillsVoiceHint"));
+      const voiceHint = node("p", "work-sub", t(usable ? "hub.skillsVoiceHint" : "hub.skillsPhoneOnly"));
       voiceHint.dataset.skillsVoiceHint = "true";
       const installedBox = node("div", "work-hub-list");
       installedBox.dataset.skillsInstalled = "true";
 
-      if (!skillsInstalled.length && !skillsLoading) {
+      if (skillsLoaded && !skillsInstalled.length) {
         installedBox.append(node("p", "work-sub", t("hub.skillsEmpty")));
       } else {
         for (const sk of skillsInstalled) {
@@ -2950,14 +2531,14 @@ self.phoneAssistant = function phoneAssistant(context) {
           useBtn.dataset.skillUse = slug;
           useBtn.dataset.skillAction = "use";
           useBtn.disabled = skillsBusy;
-          const delBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteSkill(slug));
+          const delBtn = deleteButton(() => void changeSkills(skillsDeleteEndpoint, { slug }));
           delBtn.dataset.skillDelete = slug;
           delBtn.dataset.skillAction = "delete";
           delBtn.disabled = skillsBusy;
           const card = node("section", "work-hub-card",
             head,
             ...(sk.trigger ? [node("p", "work-sub", sk.trigger)] : []),
-            node("div", "work-hub-card-actions", useBtn, delBtn));
+            node("div", "work-hub-card-actions", ...(usable ? [useBtn] : []), delBtn));
           card.dataset.skillCard = slug;
           installedBox.append(card);
         }
@@ -2981,7 +2562,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         const cardChildren = [head, ...(descText ? [node("p", "work-sub", descText)] : [])];
         if (!isInstalled) {
           const installBtn = button("work-choice", t("hub.skillInstall"),
-            () => void installStarterSkill(slug));
+            () => void changeSkills(skillsEndpoint, { starterSlug: slug }));
           installBtn.dataset.skillInstall = slug;
           installBtn.dataset.skillAction = "install";
           installBtn.disabled = skillsBusy;
@@ -3022,7 +2603,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       stepsField.disabled = skillsBusy;
       stepsField.addEventListener("input", () => { skillSteps = stepsField.value; });
 
-      const saveSkillBtn = button("work-primary", t("hub.skillSave"), once(() => void saveCustomSkill()), "ok");
+      const saveSkillBtn = button("work-primary", t("hub.skillSave"), once(saveCustomSkill), "ok");
       saveSkillBtn.dataset.skillAction = "save";
       saveSkillBtn.disabled = skillsBusy;
 
@@ -3039,29 +2620,42 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     async function loadMiniapps() {
-      if (miniappsLoading) return;
       miniappsLoading = true;
       miniappsError = "";
       renderPanel();
-      let res;
-      try {
-        res = await request(miniappsEndpoint, undefined, "GET");
-      } catch {
-        res = { status: 0, value: null };
-      }
+      const res = await request(miniappsEndpoint, undefined, "GET");
       if (!sameHub(seq)) return;
       miniappsLoading = false;
-      miniappsLoaded = true;
-      if (res.status === 200 && Array.isArray(res.value?.apps)) {
+      miniappsLoaded = res.status === 200;
+      if (miniappsLoaded) miniApps = res.value.apps;
+      else miniappsError = t("apps.error");
+      renderPanel();
+    }
+
+    async function changeMiniapps(path, change, done) {
+      if (miniappsBusy) return;
+      miniappsBusy = true;
+      miniappsError = "";
+      renderPanel();
+      const res = await request(path, change);
+      if (!sameHub(seq)) return;
+      miniappsBusy = false;
+      if (res.status === 200) {
         miniApps = res.value.apps;
+        done?.();
       } else {
-        miniApps = [];
+        miniappsError = saveError(res.value, "hub.miniappErrSave");
       }
       renderPanel();
     }
 
+    const keptMiniapp = (slug) => miniApps.some((app) => app?.slug === slug);
+
     function openNewMiniapp() {
+      // A new one never takes the place of a kept one.
+      miniappEditing = "";
       miniappSlug = "quick-counter";
+      for (let n = 2; keptMiniapp(miniappSlug); n += 1) miniappSlug = `quick-counter-${n}`;
       miniappName = "Quick Counter";
       miniappDesc = "Interactive offline counter";
       miniappHtml = MINIAPP_STARTER_HTML;
@@ -3072,7 +2666,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     function editMiniapp(app) {
-      miniappSlug = String(app?.slug || "");
+      miniappEditing = miniappSlug = String(app?.slug || "");
       miniappName = String(app?.name || "");
       miniappDesc = String(app?.description || "");
       miniappHtml = String(app?.html || MINIAPP_STARTER_HTML);
@@ -3095,8 +2689,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       }
     }
 
-    async function saveAndRunMiniapp() {
-      if (miniappsBusy) return;
+    function saveAndRunMiniapp() {
       const slug = miniappSlug.trim().toLowerCase();
       const name = miniappName.trim();
       const description = miniappDesc.trim() || name;
@@ -3106,52 +2699,19 @@ self.phoneAssistant = function phoneAssistant(context) {
         renderPanel();
         return;
       }
-      miniappsBusy = true;
-      miniappsError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(miniappsEndpoint, { slug, name, description, html });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      miniappsBusy = false;
-      if (res.status !== 200 || !Array.isArray(res.value?.apps)) {
-        miniappsError = t("hub.miniappErrSave");
+      if (slug !== miniappEditing && keptMiniapp(slug)) {
+        miniappsError = t("hub.miniappTaken");
         renderPanel();
         return;
       }
-      miniApps = res.value.apps;
-      miniappEditorOpen = false;
-      renderPanel();
-      await runMiniapp(miniApps.find(app => app.slug === slug));
-    }
-
-    async function deleteMiniapp(slug) {
-      if (miniappsBusy || !slug) return;
-      miniappsBusy = true;
-      miniappsError = "";
-      renderPanel();
-      let res;
-      try {
-        res = await request(miniappsDeleteEndpoint, { slug });
-      } catch {
-        res = { status: 0, value: null };
-      }
-      if (!sameHub(seq)) return;
-      miniappsBusy = false;
-      if (res.status === 200) {
-        if (Array.isArray(res.value?.apps)) miniApps = res.value.apps;
-        else miniApps = miniApps.filter((a) => a?.slug !== slug);
-      } else {
-        miniappsError = t("hub.miniappErrSave");
-      }
-      renderPanel();
+      void changeMiniapps(miniappsEndpoint, { slug, name, description, html }, () => {
+        miniappEditorOpen = false;
+        void runMiniapp(miniApps.find((app) => app.slug === slug));
+      });
     }
 
     function renderMiniappsTab() {
-      if (!miniappsLoaded && !miniappsLoading) void loadMiniapps();
+      if (!miniappsLoaded && !miniappsLoading && !miniappsError) void loadMiniapps();
       const nodes = [];
 
       if (miniappsError) {
@@ -3170,7 +2730,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
       const listBox = node("div", "work-hub-list");
       listBox.dataset.miniappsList = "true";
-      if (!miniApps.length && !miniappsLoading) {
+      if (miniappsLoaded && !miniApps.length) {
         listBox.append(node("p", "work-sub", t("hub.miniappsEmpty")));
       } else {
         for (const app of miniApps) {
@@ -3187,7 +2747,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           const editBtn = button("work-choice", t("hub.miniappEdit"), () => editMiniapp(app));
           editBtn.dataset.miniappEdit = slug;
           editBtn.disabled = miniappsBusy;
-          const delBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteMiniapp(slug));
+          const delBtn = deleteButton(() => void changeMiniapps(miniappsDeleteEndpoint, { slug }));
           delBtn.dataset.miniappDelete = slug;
           delBtn.disabled = miniappsBusy;
           const card = node("section", "work-hub-card",
@@ -3248,7 +2808,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         codeAreaToFocus = codeField;
 
         const saveRunBtn = button("work-primary", t("hub.miniappSaveRun"),
-          once(event => { if (event.isTrusted) void saveAndRunMiniapp(); }), "ok");
+          once(event => { if (event.isTrusted) saveAndRunMiniapp(); }), "ok");
         saveRunBtn.dataset.miniappAction = "saveRun";
         saveRunBtn.disabled = miniappsBusy;
 
@@ -3370,7 +2930,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           const errNode = makeEmailAlert();
           if (errNode) formChildren.push(errNode);
 
-          const connectBtn = button("work-primary", t("hub.emailConnect"), once(() => void connectImap()), "ok");
+          const connectBtn = button("work-primary", t("hub.emailConnect"), once(connectImap), "ok");
           connectBtn.dataset.emailAction = "connect";
           connectBtn.disabled = emailBusy;
           formChildren.push(connectBtn);
@@ -3389,24 +2949,24 @@ self.phoneAssistant = function phoneAssistant(context) {
           backBtn.dataset.emailAction = "backStatus";
           nodes.push(backBtn);
 
-          if (Array.isArray(emailInbox) && emailInbox.length) {
+          if (emailInbox?.length) {
             const list = node("div", "work-app-inbox");
             list.dataset.emailInbox = "list";
             for (const msg of emailInbox) {
               const subject = msg.subject.trim() || t("apps.gmailNoSubject");
               const meta = [msg.from.trim(), msg.date.trim()].filter(Boolean).join(" · ");
               const row = button("work-choice work-app-mail", node("span", "", subject),
-                () => void readImapMessage(msg));
+                () => readImapMessage(msg));
               if (meta) row.append(node("span", "work-sub", meta));
-              row.dataset.emailMsgId = msg.id;
+              row.dataset.emailMsgId = msg.uid;
               row.disabled = emailBusy;
               list.append(row);
             }
             nodes.push(list);
-          } else if (!emailBusy) {
+          } else if (emailInbox && !emailBusy) {
             nodes.push(node("p", "work-sub", t("hub.emailEmpty")));
           }
-          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), () => void disconnectImap(), "close");
+          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), disconnectImap, "close");
           disconnectBtn.dataset.emailAction = "disconnect";
           disconnectBtn.disabled = emailBusy;
           nodes.push(disconnectBtn);
@@ -3446,10 +3006,10 @@ self.phoneAssistant = function phoneAssistant(context) {
             ...(hostLine ? [node("p", "work-sub", hostLine)] : []),
             node("p", "work-sub", t("hub.emailConnectedNote")));
           statusCard.dataset.emailConnected = "true";
-          const inboxBtn = button("work-primary", t("hub.emailInbox"), () => void loadImapInbox(), "next");
+          const inboxBtn = button("work-primary", t("hub.emailInbox"), loadImapInbox, "next");
           inboxBtn.dataset.emailAction = "inbox";
           inboxBtn.disabled = emailBusy;
-          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), () => void disconnectImap(), "close");
+          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), disconnectImap, "close");
           disconnectBtn.dataset.emailAction = "disconnect";
           disconnectBtn.disabled = emailBusy;
           nodes.push(statusCard, inboxBtn, disconnectBtn);
@@ -3572,12 +3132,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       busy = true;
       status = null;
       renderView();
-      let answer;
-      try {
-        answer = await request(endpoint, { action, key, ...payload });
-      } catch {
-        answer = { status: 0, value: null };
-      }
+      const answer = await request(endpoint, { action, key, ...payload });
       const isCurrent = activeRequestSeq === seq;
       if (isCurrent) activeRequestSeq = 0;
       const stillValid = start === generation && seq === appSeq && isSheetLive() &&
@@ -3593,29 +3148,18 @@ self.phoneAssistant = function phoneAssistant(context) {
         return { ignored: true };
       }
       busy = false;
-      if (answer.status === 204) return { state: "cancelled" };
-      if (answer.status === 409 &&
-          (answer.value?.error === "cancelled" || answer.value?.error === "gmail-cancelled")) {
-        return { state: "cancelled" };
-      }
-      if (answer.status === 501 || answer.status === 503) return { state: "unavailable" };
-      if (answer.status !== 200 || !answer.value || typeof answer.value !== "object") {
-        return { state: "error" };
-      }
+      if (answer.value?.error === "cancelled") return { state: "cancelled" };
+      if (answer.status !== 200) return { state: "error" };
       if (answer.value.key !== key) return { state: "stale" };
-      if (answer.value.cancelled === true || answer.value.canceled === true) return { state: "cancelled" };
-      if (answer.value.unavailable === true) return { state: "unavailable" };
       return { state: "ok", value: answer.value, key, scope, agent };
     }
 
     function handleOutcome(res, retryFn) {
       if (res.ignored) return false;
       if (res.state === "ok") return true;
-      const messageKey = res.state === "cancelled" ? "apps.cancelled"
-        : res.state === "unavailable" ? "apps.unavailable" : "apps.error";
       status = {
         kind: res.state,
-        text: t(messageKey),
+        text: t(res.state === "cancelled" ? "apps.cancelled" : "apps.error"),
         tone: res.state === "cancelled" ? "info" : "error",
         retry: retryFn,
       };
@@ -3623,75 +3167,38 @@ self.phoneAssistant = function phoneAssistant(context) {
       return false;
     }
 
+    // What was read waits for a look before it goes into the draft.
+    function reviewImport({ value, key, scope, agent }, retry) {
+      const photo = validPhotoData(value.photo);
+      if (photo || value.text) {
+        previewData = photo ? { kind: "photo", photo, key, scope, agent }
+          : { kind: "text", text: value.text.replace(/\r\n?/g, "\n"), truncated: false, key, scope, agent };
+        status = null;
+        view = "preview";
+      } else {
+        status = value.empty ? { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry }
+          : { kind: "error", text: t("apps.error"), tone: "error", retry };
+      }
+      renderView();
+    }
+
     async function doTakeAppInput() {
       const res = await runAppRequest("takeAppInput");
-      if (!handleOutcome(res, doTakeAppInput)) return;
-      const { value, key, scope, agent } = res;
-      const img = validPhotoData(value.photo);
-      if (img) {
-        previewData = { kind: "photo", photo: img, key, scope, agent };
-        status = null;
-        view = "preview";
-        renderView();
-        return;
-      }
-      if (typeof value.text === "string" && value.text.trim()) {
-        previewData = { kind: "text", text: value.text.replace(/\r\n?/g, "\n"), truncated: false, key, scope, agent };
-        status = null;
-        view = "preview";
-        renderView();
-        return;
-      }
-      if (value.empty === true || value.text === "" || (value.text == null && value.photo == null)) {
-        status = { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry: doTakeAppInput };
-        renderView();
-        return;
-      }
-      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doTakeAppInput };
-      renderView();
+      if (handleOutcome(res, doTakeAppInput)) reviewImport(res, doTakeAppInput);
     }
 
     async function doPasteAppText() {
       const res = await runAppRequest("pasteAppText");
-      if (!handleOutcome(res, doPasteAppText)) return;
-      const { value, key, scope, agent } = res;
-      if (typeof value.text === "string" && value.text.trim()) {
-        previewData = { kind: "text", text: value.text.replace(/\r\n?/g, "\n"), truncated: false, key, scope, agent };
-        status = null;
-        view = "preview";
-        renderView();
-        return;
-      }
-      if (value.empty === true || value.text === "" || value.text == null) {
-        status = { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry: doPasteAppText };
-        renderView();
-        return;
-      }
-      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doPasteAppText };
-      renderView();
+      if (handleOutcome(res, doPasteAppText)) reviewImport(res, doPasteAppText);
     }
 
     async function doOpenApp(appId) {
       if (!appIdsFor(initialPlatform).includes(appId)) return;
       const res = await runAppRequest("openApp", { app: appId });
       if (!handleOutcome(res, () => doOpenApp(appId))) return;
-      const { value } = res;
-      if (value.opened === true) {
-        const appName = t(`app.${appId}`);
-        status = {
-          kind: "ok",
-          text: t(value.web === true ? "apps.openedWeb" : "apps.openedApp", { app: appName }),
-          tone: "info",
-        };
-        renderView();
-        return;
-      }
-      if (value.opened === false) {
-        status = { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doOpenApp(appId) };
-        renderView();
-        return;
-      }
-      status = { kind: "error", text: t("apps.error"), tone: "error", retry: () => doOpenApp(appId) };
+      status = res.value.opened
+        ? { kind: "ok", text: t(res.value.web ? "apps.openedWeb" : "apps.openedApp", { app: t(`app.${appId}`) }), tone: "info" }
+        : { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doOpenApp(appId) };
       renderView();
     }
 
@@ -3700,19 +3207,10 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!exactName || exactName.length > SHORTCUT_MAX || [...exactName].length > SHORTCUT_MAX || HAS_CTRL.test(exactName)) return;
       const res = await runAppRequest("runShortcut", { name: exactName });
       if (!handleOutcome(res, () => doRunShortcut(exactName))) return;
-      const { value } = res;
-      if (value.opened === true) {
-        shortcutPending = "";
-        status = { kind: "ok", text: t("apps.shortcutOpened", { name: exactName }), tone: "info" };
-        renderView();
-        return;
-      }
-      if (value.opened === false) {
-        status = { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doRunShortcut(exactName) };
-        renderView();
-        return;
-      }
-      status = { kind: "error", text: t("apps.error"), tone: "error", retry: () => doRunShortcut(exactName) };
+      if (res.value.opened) shortcutPending = "";
+      status = res.value.opened
+        ? { kind: "ok", text: t("apps.shortcutOpened", { name: exactName }), tone: "info" }
+        : { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doRunShortcut(exactName) };
       renderView();
     }
 
@@ -3847,10 +3345,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!state) return null;
       const section = node("section", "work-app-section", node("h3", "work-group", t("apps.sectionGmail")));
       section.dataset.appGmail = state;
-      if (state === "unconfigured") {
-        section.append(node("p", "work-sub", t("apps.gmailUnconfigured")));
-        return section;
-      }
       if (!accessOn) {
         if (state === "connected") {
           section.append(node("p", "work-sub", t("apps.gmailConnectedOff")));
@@ -4238,8 +3732,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     return word !== key ? word : String(status || "");
   }
 
-  function osPermissionsPanel({ autoLoad = false } = {}) {
-    if (!device) return empty(t("device.osPermissionsEmpty"));
+  function osPermissionsPanel() {
     const block = node("section", "work-os-perm-block");
     block.dataset.osPermBlock = "1";
     const summary = node("p", "work-sub", "");
@@ -4248,8 +3741,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     const requestAll = button("work-primary", t("device.requestAllPermissions"),
       once(() => void runRequest(null)), "ok");
     requestAll.dataset.osPermRequestAll = "1";
-    requestAll.hidden = !!autoLoad;
-    requestAll.disabled = !!autoLoad;
     const settingsBtn = button("work-choice", t("device.openSystemSettings"),
       once(() => void openDeviceSettings()), "settings");
     settingsBtn.dataset.osPermSettings = "1";
@@ -4266,7 +3757,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     let busy = false;
     let requesting = false;
     let loaded = false;
-    let interacted = !!autoLoad;
+    let interacted = false;
     let rows = [];
 
     const getDialog = () => block.closest("dialog");
@@ -4276,7 +3767,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     };
 
     function syncRequestAll() {
-      const show = loaded ? rows.some((one) => one.status === "notDetermined") : !autoLoad;
+      const show = !loaded || rows.some((one) => one.status === "notDetermined");
       requestAll.hidden = !show;
       requestAll.disabled = busy || !show;
     }
@@ -4386,18 +3877,9 @@ self.phoneAssistant = function phoneAssistant(context) {
         osPermSeq++;
         if (osPermRefresh === refreshList) osPermRefresh = null;
       }, { once: true });
-      if (autoLoad && isLive()) void loadPermissions();
     });
 
     return block;
-  }
-
-  function openOsPermissions() {
-    if (!device) {
-      sheet(t("device.osPermissions"), empty(t("device.osPermissionsEmpty")));
-      return;
-    }
-    sheet(t("device.osPermissions"), osPermissionsPanel({ autoLoad: true }));
   }
 
   function onResume() {
@@ -4646,7 +4128,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         if (selected) return access();
         dismiss();
         if (!appAccessPlatform() || stamp !== teamStamp() || (target && !binding.screenTargets?.[target])) {
-          return say("assistant.changed");
+          return fail("assistant.changed");
         }
         const value = await threadAction({ action: "selectScreenTarget", target });
         if (!value || !binding?.direct || value.scope !== binding.scope || value.key !== binding.key) return;
@@ -4664,7 +4146,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function access() {
-    if (isPairedIde()) return;
+    if (!device || !binding?.direct || !chosen()) return;
     storageSeq++;
     const details = node("div");
     const note = node("p", "work-sub", policy());
@@ -4719,33 +4201,22 @@ self.phoneAssistant = function phoneAssistant(context) {
         checkButton.removeAttribute("aria-busy");
       }
     };
-    const toggle = button("work-choice", t(binding.direct ? "device.automation" : "device.quick"),
-      once(() => setAutomation(toggle, note, details)));
+    const toggle = button("work-choice", t("device.automation"),
+      once(async () => {
+        const tell = (key) => { note.textContent = key ? t(key) : policy(); };
+        if (!await switchAccess(!automated(), [toggle], tell)) return;
+        toggle.setAttribute("aria-checked", String(automated()));
+        details.replaceChildren(toolList(details.firstChild?.open));
+      }));
     toggle.setAttribute("role", "switch");
     toggle.setAttribute("aria-checked", String(automated()));
-    const rows = [toggle, note];
-    if (device) {
-      if (binding.direct) rows.push(button("work-choice",
-        node("span", "work-body", t("memory.title"), node("span", "work-sub", t("memory.sub"))),
-        personalize, "assistant"));
-      if (hasHome()) rows.push(button("work-choice", t("team.profiles"), home.edit, "people"));
-      const voiceRow = button("work-choice",
-        node("span", "work-body", t("voice.settings"), node("span", "work-sub", t("voice.settingsSub"))),
-        () => openVoiceSettings(), "voice");
-      voiceRow.dataset.voiceSettingsOpen = "true";
-      rows.push(voiceRow);
-    }
-    if (binding.direct) {
-      if (device) rows.push(osPermissionsPanel({ autoLoad: false }));
-      rows.push(appBox, screenBox, storageBox);
-      if (Array.isArray(binding.tools)) {
-        details.append(toolList());
-        rows.push(details);
-
-      }
-    }
-    if (!standalone && !binding.direct) rows.push(button("work-choice", t("work.permissions"), permissions, "settings"));
-    sheet(t("device.settings"), ...rows);
+    const voiceRow = button("work-choice",
+      node("span", "work-body", t("voice.settings"), node("span", "work-sub", t("voice.settingsSub"))),
+      () => openVoiceSettings(), "voice");
+    voiceRow.dataset.voiceSettingsOpen = "true";
+    if (Array.isArray(binding.tools)) details.append(toolList());
+    sheet(t("device.settings"), toggle, note,
+      voiceRow, osPermissionsPanel(), appBox, screenBox, storageBox, details);
     syncSheetStorage = syncStorage;
     syncStorage();
   }
@@ -4797,8 +4268,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     return value;
   }
 
-  // On a PC, a new conversation is the PC's own reset: the agent and its
-  // voice-call grant stay.
+  // On a PC, a new conversation is the PC's own reset: the agent stays.
   async function newChat() {
     if (pending) return;
     haptic?.("light");
@@ -4937,6 +4407,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintInput();
   }
 
+  // What a microphone, a picture or a place is for is told once for each,
+  // for as long as the app stays open.
+  const told = new Set();
   function use(name, run = actions[name][2]) {
     if (liveVoice) {
       stopAudio();
@@ -4950,11 +4423,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       await stopping;
       if (start === generation && ready()) void run(name);
     };
-    if (automated() || name === "listen" && listening) return proceed();
     const live = run === startLive;
-    sheet(t(live ? "assistant.liveVoice" : label), node("p", "work-sub",
-      t(live ? "device.live" : `device.${name === "camera" ? "photo" : name}`)),
-      button("work-primary", t("device.once"), proceed, symbol),
+    const notice = live ? "device.live" : `device.${name === "camera" ? "photo" : name}`;
+    if (automated() || told.has(notice) || name === "listen" && listening) return proceed();
+    sheet(t(live ? "assistant.liveVoice" : label), node("p", "work-sub", t(notice)),
+      button("work-primary", t("device.go"), once(() => { told.add(notice); void proceed(); }), symbol),
       isPairedIde()
         ? button("work-choice", t("work.cancel"), dismiss)
         : button("work-choice", t("device.settings"), access, "settings"));
@@ -4973,7 +4446,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   async function applyTeam(choice, stamp) {
     dismiss();
-    if (!binding?.direct || stamp !== teamStamp()) return say("assistant.changed");
+    if (!binding?.direct || stamp !== teamStamp()) return fail("assistant.changed");
     const value = await threadAction({ action: "setTeam", ...(choice ? teamPayload(choice) : { team: null }) });
     if (!value || !binding?.direct || value.scope !== binding.scope || value.key !== binding.key) return;
     binding.teamPreset = value.teamPreset ?? null;
@@ -4995,8 +4468,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const stamp = teamStamp();
     const selected = roster();
     const included = new Set(selected?.ids ?? []);
-    const canSearch = canUseTool("web_search");
-    let search = canSearch && selected?.search === true;
+    let search = selected?.search === true;
     // A saved team keeps the participation the person chose before Auto existed.
     let mode = !selected || selected.adaptive ? "auto" : selected.discuss ? "debate" : "all";
     const modes = node("div", "work-tabs work-team-modes");
@@ -5043,9 +4515,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     web.setAttribute("role", "switch");
     web.setAttribute("aria-checked", String(search));
     refreshApply();
-    sheet(t("team.title"), title, ...choices, modes, hint,
-      canSearch ? web : node("p", "work-sub", t("team.noSearch")),
-      node("p", "work-sub", t("team.notice")), apply);
+    sheet(t("team.title"), title, ...choices, modes, hint, web, node("p", "work-sub", t("team.notice")), apply);
   }
 
   // Keep each speaker's node across deltas. Only the spoken text streams.
@@ -5167,9 +4637,13 @@ self.phoneAssistant = function phoneAssistant(context) {
   function moment(at, before) {
     const day = new Date(at).toDateString() !== new Date(before || 0).toDateString();
     if (!at || !day && at - before < 3_600_000) return null;
-    const date = day && new Date(at).toLocaleDateString(lang, { month: "long", day: "numeric", weekday: "short",
+    return node("time", "work-moment", day ? dayAndTime(at) : clock(at));
+  }
+
+  function dayAndTime(at) {
+    const day = new Date(at).toLocaleDateString(lang, { month: "long", day: "numeric", weekday: "short",
       year: new Date(at).getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
-    return node("time", "work-moment", date ? `${date} ${clock(at)}` : clock(at));
+    return `${day} ${clock(at)}`;
   }
 
   // Under a question no answer came to, or a reply that broke off. Only the
@@ -5177,6 +4651,19 @@ self.phoneAssistant = function phoneAssistant(context) {
   function unansweredRow() {
     return node("aside", "work-learned", ...(hasHome() ? [robot(binding.agent)] : []), node("span", "work-body", t(unanswered)),
       button("work-link", t("assistant.again"), once(askAgain)));
+  }
+
+  // A long answer is read from its question on; under a long question, or
+  // while a team's work stands open between them, from its own first line.
+  // What the log has `stopped` at holds until the next question: the question,
+  // the team's work, or the answer, whose first line may have a new box by now.
+  function opening(stopped) {
+    const asked = drawn.get(turns.findLast((turn) => turn.role === "user"));
+    const report = teamReport?.node;
+    if (stopped && (stopped === asked || stopped === report)) return stopped;
+    const past = (box) => !!stopped && box?.compareDocumentPosition(stopped) === Node.DOCUMENT_POSITION_FOLLOWING;
+    if (report?.open || past(report)) return report.nextElementSibling;
+    return asked && (past(asked) || asked.offsetHeight * 3 > log.clientHeight) ? asked.nextElementSibling : asked;
   }
 
   function draw() {
@@ -5202,8 +4689,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           }, row.icon));
         }
       } else if (device) {
-        shortcuts.append(button("work-choice", t(binding.direct ? "assistant.dial" : "call.choose"),
-          () => sheet(t("call.choose"), ...numbers()), "call"), choice("today"));
+        shortcuts.append(choice("contact"), choice("today"));
       }
       if (!standalone && !starters.length) shortcuts.append(button("work-choice", t("assistant.work"), seeWork, "work"));
       log.replaceChildren(hero, shortcuts, ...learningReceipts());
@@ -5230,7 +4716,7 @@ self.phoneAssistant = function phoneAssistant(context) {
             const { status } = await request(endpoint, { action: "copyReply", key: binding.key, index });
             if (!copy.isConnected) return;
             copy.disabled = false;
-            if (status !== 200) return say("apps.error");
+            if (status !== 200) return fail("apps.error");
             copy.replaceChildren(icon("ok"));
             copy.setAttribute("aria-label", t("work.copied"));
             setTimeout(() => {
@@ -5244,6 +4730,8 @@ self.phoneAssistant = function phoneAssistant(context) {
         if (stream && !waiting && !live && index === turns.length - 1) {
           // Commit the streamed answer in place, keeping table scroll and selected text.
           message = stream;
+          // What was written before the reader's eyes is not news.
+          if (message.getBoundingClientRect().top < log.getBoundingClientRect().bottom) arrived--;
           stream = null;
           message.classList.remove("work-stream");
           message.firstElementChild.replaceWith(head);
@@ -5253,11 +4741,12 @@ self.phoneAssistant = function phoneAssistant(context) {
           message = node("article", "work-message", head, prose(node("div", "work-prose"), item.text));
         }
         attachComparison(message, item);
+        if (item.places?.length && self.phonePlaces) message.append(placesUnder(item, index));
       }
       if (!mine && Array.isArray(item.activities)) {
         const compacted = item.activities.includes(t("assistant.compacted"));
         message.append(node("details", "work-turn-log", node("summary", "", icon("clock"),
-          t(compacted ? "assistant.compacted" : "assistant.activity"), icon("down")),
+          compacted ? t("assistant.compacted") : item.used || t("assistant.activity"), icon("down")),
           activityRows(item.activities)));
       }
       if (!mine && Array.isArray(item.sources)) {
@@ -5275,10 +4764,13 @@ self.phoneAssistant = function phoneAssistant(context) {
       teamReport.update(teamReport.next);
       teamReport.next = null;
     }
+    // From the last one up: a card put in above would shift the places below it.
+    if (teamReport) parts.splice(teamReport.turn + 1, 0, teamReport.node);
     for (let i = turns.length - 1; i >= 0; i--) {
       if (turns[i].teamNode) parts.splice(i + 1, 0, turns[i].teamNode);
     }
-    if (teamReport) parts.splice(teamReport.turn + 1, 0, teamReport.node);
+    const searcher = searched && drawn.get(turns.find((item) => item.role === "user" && item.at === searched));
+    if (searcher) parts.splice(parts.indexOf(searcher) + 1, 0, searchNote ??= searchReceipt());
     if (live || (waiting && !teamReport)) {
       if (!stream) {
         stream = node("article", "work-message work-stream", replyHeading(liveVia),
@@ -5316,20 +4808,23 @@ self.phoneAssistant = function phoneAssistant(context) {
     const asked = spot === null ? null : drawn.get(turns[spot]);
     if (asked) {
       spot = null;
-      // As the first turn stands at the top: clear of the fade there.
-      const top = (moments.get(asked) ?? asked).getBoundingClientRect().top - log.getBoundingClientRect().top;
-      sticky.restore({ top: log.scrollTop + top - parseFloat(getComputedStyle(log).paddingTop), unread: 0 });
+      sticky.restore({ top: sticky.topOf(moments.get(asked) ?? asked), unread: 0 });
     }
+  }
+
+  // A phone tool's name in words, empty when this page has none for it.
+  function toolName(wire) {
+    const key = toolRows().find((one) => one.wire === wire)?.label || `tool.name.${wire}`;
+    const name = t(key);
+    return name !== key ? name : wire === "device_storage" ? t("device.storageTitle") : "";
   }
 
   // What a phone tool is doing, in words: its row's own, else its name.
   function progress(wire) {
     const row = toolRows().find((one) => one.wire === wire);
     if (row?.progress) return t(row.progress);
-    const key = row?.label || `tool.name.${wire}`;
-    const name = t(key);
-    const resolved = name !== key ? name : wire === "device_storage" ? t("device.storageTitle") : name;
-    return resolved.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: resolved });
+    const name = toolName(wire);
+    return name ? t("tool.working", { tool: name }) : t("assistant.thinking");
   }
 
   // Listen for a direct address, not a provider discussed as a topic. All
@@ -5549,7 +5044,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   // The model control is unavailable during a turn. Use its space for
   // progress, independent of the transcript's scroll and team disclosure.
   function activityLabel() {
-    if (!waiting || asking || binding?.inCall || !ready() || failure === "assistant.unknown") return "";
+    if (!waiting || asking || !ready() || failure === "assistant.unknown") return "";
     if (pending) return t("assistant.stopping");
     if (compacting) return t("assistant.compacting");
     if (tool) return progress(tool);
@@ -5558,7 +5053,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function paintInput() {
-    if (!editor) return;
+    if (!editor) return say(failure);
     const address = addressDraft(text);
     paintAddresses(address);
     paintPlaceholder();
@@ -5573,7 +5068,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     optionsPill.hidden = !!activity || !hasHome() && !offersOptions();
     if (!optionsPill.hidden) {
-      const label = [hasHome() && teamName(chosen()), offersOptions() && optionsLabel(hasHome())].filter(Boolean).join(" · ");
+      const model = offersOptions() && optionsLabel(hasHome());
+      // "Claude · claude-…" names one thing twice, and a phone cuts off the end.
+      const twice = model && model.toLowerCase().startsWith(chosen().name.toLowerCase());
+      const who = hasHome() && (twice ? alias(chosen()) : teamName(chosen()));
+      const label = [who, model].filter(Boolean).join(" · ");
       if (optionsPill.firstChild?.textContent !== label) {
         optionsPill.replaceChildren(node("span", "work-options-label", label), icon("down"));
       }
@@ -5608,7 +5107,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const recipient = t("assistant.photoTo", { name: address?.targets[0]?.name || chosen().name });
       if (label && label.textContent !== recipient) label.textContent = recipient;
     }
-    const busy = pending || asking || binding?.inCall || checking === "call";
+    const busy = pending || asking;
     if (card) card.node.inert = pending || !ready() || card.key !== binding?.key;
     const delegated = binding?.direct && !asking && !pcUnavailable() && isPairedIdeId(binding.pendingProvider)
       && binding.providers?.find((agent) => agent.id === binding.pendingProvider);
@@ -5681,9 +5180,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       note.hidden = false;
     } else say(failure || (!binding.direct && pcUnavailable() ? "list.offline"
       : liveVoice ? "assistant.liveReady" : listening ? "assistant.listening" : pending && !waiting ? "instruct.sending"
-      : checking === "call" ? "call.starting" : learnedStyle === "" && !text.trim() && !waiting ? "memory.learned" : ""));
+      : learnedStyle === "" && !text.trim() && !waiting ? "memory.learned" : ""));
     const switchBtn = ideHint?.querySelector("[data-switch-phone]");
-    if (switchBtn) switchBtn.disabled = pending || !!binding?.inCall;
+    if (switchBtn) switchBtn.disabled = pending;
   }
 
   function submit() {
@@ -5725,6 +5224,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           ![binding.agent, ...(activeTeam()?.ids || [])].includes(address.targets[0].id))) {
       stopAudio();
       text = editor.value = words;
+      spoken = "reply";
       failure = "assistant.review";
       paintInput();
       return;
@@ -5772,6 +5272,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       nextChoice = "";
       removePhoto();
       draw();
+      // Wherever they were reading, what they sent is what they see.
+      sticky?.end();
       void read();
     } else {
       failure = options.screenUrl ? "screen.failed" : address ? "mention.changed" : choice ? "team.failed" : value?.error === "photo-unsupported" ? "assistant.photoUnsupported"
@@ -5793,6 +5295,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     teamReport = null;
     compacting = false;
     activitySteps = [];
+    usedTools = new Set();
     activityList = null;
     waiting = true;
   }
@@ -5818,6 +5321,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       turns.length = kept;
       onItsWay();
       draw();
+      sticky?.end();
       void read();
     } else {
       failure = value?.error === "assistant-unavailable" ? "assistant.phoneUnavailable" : "assistant.againGone";
@@ -5838,9 +5342,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     const start = generation;
     const key = binding.key;
     reading = true;
-    // The phone's own assistant holds a read for the next piece a moment.
+    // The phone's own assistant holds a read until there is news, once this
+    // view has drawn all there was: just opened, or after a reply it dropped,
+    // it asks for what there is.
+    const held = binding.direct && caughtUp === start;
+    caughtUp = -1;
     const { status, value } = await request(endpoint,
-      { action: "read", key, after: cursor, ...(binding.direct ? { waitMs: pace.directWaitMs } : {}) });
+      { action: "read", key, after: cursor, ...(held ? { waitMs: pace.directWaitMs } : {}) });
     if (start !== generation) return;
     reading = false;
     if (binding?.key !== key || pending) return;
@@ -5854,11 +5362,13 @@ self.phoneAssistant = function phoneAssistant(context) {
       return;
     }
     if (status === 200 && value?.page) {
+      caughtUp = generation;
       if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
-      const wasLearned = learnedStyle, wasNoted = noted?.id, wasUnanswered = unanswered;
+      const wasLearned = learnedStyle, wasNoted = noted?.id, wasUnanswered = unanswered, wasSearched = searched;
       unanswered = page.unanswered === true && (page.cut === true ? "assistant.cut" : "assistant.unanswered");
       noted = binding.direct && page.noted || null;
+      searched = binding.direct && page.searched || 0;
       learnedStyle = binding.direct && page.styleUpdated === true && page.status === "idle"
         ? (Array.isArray(page.styleChanges) ? page.styleChanges.join(" · ") : "") : null;
       const team = binding.direct && Array.isArray(page.team?.jobs) && page.team.jobs.some(job => job.task) ? page.team : null;
@@ -5879,7 +5389,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const nextStorage = canShowStorage() && (value.key == null || value.key === key)
         ? parseStorage(page.storage) : null;
       const changed = first || teamChanged || learnedStyle !== wasLearned || noted?.id !== wasNoted ||
-        unanswered !== wasUnanswered || page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
+        unanswered !== wasUnanswered || searched !== wasSearched || page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
         || asking !== isAsking || (card && card.key !== binding.key)
         || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "")
         || storageKey(storage) !== storageKey(nextStorage);
@@ -5895,6 +5405,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (waiting && page.status === "idle") recordActivity(t("team.done"));
       if (waiting && ["failed", "ended"].includes(page.status)) recordActivity(t("team.failed"));
       tool = page.tool || "";
+      if (tool) usedTools.add(toolName(tool));
       asking = isAsking;
       if (!ask) card = null;
       else if (card?.action.actionId !== ask.actionId || card.key !== binding.key) {
@@ -5917,6 +5428,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (page.status === "idle" && final?.role === "assistant" && activitySteps.length &&
           (page.summarized || !team && activitySteps.some(label => ![t("assistant.preparing"), t("assistant.writing"), t("team.done")].includes(label)))) {
         final.activities = activitySteps.slice();
+        final.used = [...usedTools].filter(Boolean).join(" · ");
       }
       turns.push(...page.events);
       if (binding.direct && final?.role === "user") liveVia = final.via || final.mentions?.[0];
@@ -5946,11 +5458,17 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (first) draw();
       paintInput();
     }
-    const again = binding?.direct ? pace.directPollMs : reply ? Math.min(pace.pcPollMs, pace.voicePollMs) : pace.pcPollMs;
+    const again = binding?.direct ? pace.directPollMs : pace.pcPollMs;
     // A paired PC can resolve a request independently while this page is open.
     if (visible && (waiting || (asking && !binding?.direct))) {
       timer = setTimeout(() => { timer = null; void read(); }, asking ? pace.retryMs : again);
     }
+  }
+
+  // When a reminder or a notification comes: once, each day or each week.
+  function due({ at, repeat }) {
+    if (!repeat) return dayAndTime(at);
+    return t(`tool.${repeat}`, { time: clock(at), day: new Date(at).toLocaleDateString(lang, { weekday: "long" }) });
   }
 
   // Something the phone's own assistant asks to do — a call, an app, a PC
@@ -5989,7 +5507,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       node("p", "", node("strong", "", what)));
     box.dataset.role = "ask";
     box.dataset.tool = action.tool;
-    if (action.reason) box.append(node("p", "work-sub", action.reason));
+    const about = [action.at && due(action), action.reason].filter(Boolean).join(" · ");
+    if (about) box.append(node("p", "work-sub", about));
     const actions = node("div", "work-line work-ask-actions");
     const screenHost = binding.direct && action.screenHost;
     if (screenHost) {
@@ -6053,11 +5572,15 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   // Reads a reply aloud as it arrives, and what is left once the turn ends.
+  // Live voice asks for a short one and reads it all. A dictated question gets
+  // a written answer, so only its opening is read, to its last word as soon as
+  // more follows; the rest is there to see.
   function follow(status) {
-    const said = turns.slice(reply.from).filter((turn) => turn.role === "assistant").map((turn) => turn.text);
-    if (live) said.push(live);
+    const heard = (text) => liveVoice ? text : OPENING.exec(text)[0];
+    const said = turns.slice(reply.from).filter((turn) => turn.role === "assistant").map((turn) => heard(turn.text));
+    if (live) said.push(heard(live));
     const idle = status === "idle";
-    const next = pieces(said.join("\n"), reply, idle);
+    const next = pieces(said.join("\n"), reply, idle || heard(live) !== live);
     const ok = reply.spoke;
     if (status !== "working") {
       reply = null;
@@ -6086,8 +5609,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       rest = rest.slice(end);
       if (words) out.push(words);
     }
+    if (final && !state.spoke && !out.length && state.code) out.push(t("assistant.codeShown"));
     state.spoke ||= out.length > 0;
-    if (final && !state.spoke && state.code) out.push(t("assistant.codeShown"));
     return out;
   }
 
@@ -6138,7 +5661,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     while (queue.length && run === audio) {
       const result = await device("speak", { text: queue.shift() });
       if (run === audio && result.status !== 200) {
-        failure = "assistant.noAudio";
+        failure = "assistant.unread";
         ok = false;
         queue = [];
         reply = null;
@@ -6166,6 +5689,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     await stopped;
     if (run !== audio) return;
     queue = pieces(words, { said: 0, spoke: false, fenced: false, code: false }, true);
+    failure = "";
     void drain();
   }
 
@@ -6206,6 +5730,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     return answer;
   }
 
+  // Silence is no fault of the microphone: the person just speaks again.
+  const unheard = (status) => status === 503 ? "assistant.noAudio" : "assistant.unheard";
+
   // Only the final result of a live turn is sent. A stop, a new
   // assistant or a change of screen discards both partial and final words.
   async function hear() {
@@ -6221,7 +5748,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!words || draftIssue(words) || !canTalk() || pending || waiting) {
       stopAudio();
       if (words) text = editor.value = words;
-      else if (status === 503) failure = "assistant.noAudio";
+      else failure = unheard(status);
       paintInput();
       return;
     }
@@ -6235,7 +5762,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function dictate() {
-    if (!device || !ready() || waiting || pending || binding.inCall || checking === "call") return;
+    if (!device || !ready() || waiting || pending) return;
     if (listening) {
       await device("finish");
       return;
@@ -6252,7 +5779,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       spoken = "reply";
       failure = "assistant.review";
       editor.focus();
-    } else failure = "assistant.noAudio";
+    } else failure = unheard(status);
     paintInput();
   }
 
@@ -6357,14 +5884,8 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function attach(source, data) {
     const clean = validPhotoData(data);
-    if (!clean) {
-      failure = "assistant.noPhoto";
-      paintInput();
-      return false;
-    }
-    if (photo) {
-      failure = "apps.photoExists";
-      paintInput();
+    if (!clean || photo) {
+      fail(clean ? "apps.photoExists" : "assistant.noPhoto");
       return false;
     }
     if (liveVoice) stopAudio();
@@ -6376,69 +5897,30 @@ self.phoneAssistant = function phoneAssistant(context) {
     return true;
   }
 
-  async function pasteClipboardImage(report = null) {
-    if (!device) return;
-    if (photo) {
-      failure = "apps.photoExists";
-      paintInput();
-      report?.(t("apps.photoExists"), true);
-      return;
-    }
+  async function pasteClipboardImage() {
+    if (photo) return fail("apps.photoExists");
     const start = generation;
-    const expectedKey = binding?.key;
     const { status, value } = await device("pasteImage", {});
-    if (start !== generation || (expectedKey !== undefined && binding?.key !== expectedKey)) return;
-    if (status === 204) {
-      failure = "assistant.noClipboardImage";
-      paintInput();
-      report?.(t("assistant.noClipboardImage"), true);
-      return;
-    }
-    if (status !== 200) {
-      failure = "assistant.noPhoto";
-      paintInput();
-      report?.(t("assistant.noPhoto"), true);
-      return;
-    }
-    const clean = validPhotoData(value?.photo);
-    if (!clean) {
-      failure = "assistant.noPhoto";
-      paintInput();
-      report?.(t("assistant.noPhoto"), true);
-      return;
-    }
-    if (!binding || !chosen() || !ready()) {
-      report?.(t("settings.assistantAccessPick"), true);
-      return;
-    }
-    if (!visible || !editor) {
-      if (!openAssistantView()) {
-        report?.(t("apps.routeAssistantFailed"), true);
-        return;
-      }
-    }
-    if (attach("photo", clean)) dismiss();
-    else if (failure) report?.(t(failure), true);
+    if (start !== generation) return;
+    if (status === 204) return fail("assistant.noClipboardImage");
+    attach("photo", status === 200 ? value?.photo : "");
   }
 
   async function addPhoto(source) {
+    if (photo) return fail("apps.photoExists");
     const start = generation;
     picking = true;
     const { status, value } = await device(source);
     picking = false;
     if (start !== generation || status === 204) return;
-    if (status !== 200 || !value) return say("assistant.noPhoto");
-    photo = { source, data: value };
-    paintPhoto();
-    paintInput();
-    editor.focus();
+    attach(source, status === 200 ? value : "");
   }
 
   async function addLocation() {
     const start = generation;
     const { status, value } = await device("location");
     if (start !== generation) return;
-    if (status !== 200 || !value) return say("assistant.noLocation");
+    if (status !== 200 || !value) return fail("assistant.noLocation");
     preview(t("assistant.approx", { where: value }));
   }
 
@@ -6448,7 +5930,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const start = generation;
     const { status, value } = await device("today");
     if (start !== generation) return;
-    if (status !== 200) return say("assistant.noCalendar");
+    if (status !== 200) return fail("assistant.noCalendar");
     const list = value.map((event) => {
       const summary = [event.at ? clock(event.at) : t("assistant.allDay"), event.title].join(" · ");
       return button("work-choice", summary, () => preview(summary), "calendar");
@@ -6461,41 +5943,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     dismiss();
     const start = generation;
     const reply = await device("addEvent", { title: text });
-    if (start === generation && reply.status !== 200) say("assistant.noCalendar");
-  }
-
-  function numbers() {
-    return [
-      choice("contact"),
-      ...(binding.direct || isPairedIde()) ? [] : [button("work-choice", t("call.type"), typeNumber, "edit")],
-    ];
-  }
-
-  function typeNumber() {
-    if (isPairedIde()) return;
-    if (!binding?.voice || binding.inCall) return callUnavailable();
-    // Nothing heard while a number is typed may be sent.
-    if (liveVoice) {
-      stopAudio();
-      paintInput();
-    }
-    const start = generation;
-    const field = entry(t("call.phone"), () => next.click());
-    field.type = "tel";
-    const problem = node("p", "work-sub");
-    problem.setAttribute("role", "status");
-    const next = button("work-primary", t("call.review"), async () => {
-      next.disabled = true;
-      await stopping;
-      if (start !== generation) return;
-      const result = await device("international", { number: field.value });
-      if (start !== generation || !field.closest("dialog[open]")) return;
-      next.disabled = false;
-      if (result.status === 200 && result.value) confirmCall("", result.value);
-      else problem.textContent = t("call.number");
-    });
-    sheet(t("call.type"), field, problem, next);
-    field.focus();
+    if (start === generation && reply.status !== 200) fail("assistant.noCalendar");
   }
 
   async function pickContact() {
@@ -6506,153 +5954,17 @@ self.phoneAssistant = function phoneAssistant(context) {
     const { status, value } = await device("contact");
     picking = false;
     if (start !== generation || status === 204) return;
-    if (status !== 200) return say("assistant.noContact");
-    const { name, number, international } = value;
+    if (status !== 200) return fail("assistant.noContact");
+    const { name, number } = value;
     sheet(name || t("assistant.dial"), node("p", "work-number", number),
       node("p", "work-sub", t("assistant.phoneHint")),
       button("work-primary", t("assistant.phoneApp"), async () => {
         dismiss();
         if (start !== generation || !ready()) return;
         const reply = await device("dial", { number });
-        if (start === generation && reply.status !== 200) say("assistant.noDial");
+        if (start === generation && reply.status !== 200) fail("assistant.noDial");
       }, "call"),
-      ...(binding.direct || isPairedIde()) ? [] : [button("work-choice", t("call.delegate"), () => confirmCall(name, international), "voice")],
       button("work-choice", t("assistant.planCall"), () => preview(t("assistant.callDraft")), "assistant"));
-  }
-
-  function callUnavailable() {
-    sheet(t("call.delegate"), empty(t(binding?.inCall ? "call.active" : "call.grant")),
-      button("work-choice", t("work.close"), dismiss));
-  }
-
-  // Selecting a contact never transmits it. The number, service and exact
-  // purpose must all be visible at the press that spends a single PC grant.
-  function confirmCall(name, number) {
-    if (isPairedIde()) return;
-    if (!binding?.voice || binding.inCall) return callUnavailable();
-    if (!number) return typeNumber();
-    const key = binding.key;
-    const field = entry(t("call.purpose"), () => field.blur(), 3);
-    field.value = text;
-    const problem = node("p", "work-sub");
-    const dial = button("work-primary", t("call.confirm"), () => {
-      const task = field.value.trim();
-      if (dial.disabled || !task || issue(task) || !ready()) return;
-      if (key !== binding.key) {
-        dismiss();
-        say("assistant.changed");
-        return;
-      }
-      dial.disabled = true;
-      dismiss();
-      void callAction("call", { number, task, language: lang });
-    }, "call");
-    const validate = () => {
-      problem.textContent = issue(field.value.trim());
-      dial.disabled = !field.value.trim() || !!problem.textContent;
-    };
-    field.addEventListener("input", validate);
-    validate();
-    const last = turns.at(-1);
-    const draft = !field.value && last?.role === "assistant" ? [
-      button("work-link", t("call.lastReply"), () => {
-        field.value = last.text.replace(/\s+/gu, " ").trim();
-        validate();
-        field.focus();
-      }),
-    ] : [];
-    sheet(t("call.delegate"), node("h3", "", name || ""), node("p", "work-number", number),
-      node("p", "work-sub", t("call.provider", { name: binding.voice })),
-      node("p", "work-sub", t("call.disclosure")), ...draft, field, problem, dial,
-      button("work-choice", t("work.cancel"), dismiss));
-  }
-
-  function callState(state) {
-    if (["initiated", "ringing"].includes(state)) return "call.pending";
-    if (["answered", "active", "speaking", "listening"].includes(state)) return "call.talking";
-    if (["error", "failed", "busy", "no-answer", "timeout"].includes(state)) return "call.unanswered";
-    if (state === "voicemail") return "call.voicemail";
-    return "";
-  }
-
-  function paintCall() {
-    if (!visible || !callView) return;
-    callView.hidden = !call;
-    if (!call) return;
-    const title = call.error ? "call.unknown" : call.inCall ? "call.active" : "call.finished";
-    callView.classList.toggle("work-ongoing", !!call.inCall);
-    const row = node("div", "work-line", node("strong", "", t(title)));
-    const details = node("div", "work-call-log");
-    const previous = callView.querySelector(".work-call-log");
-    const follow = !previous || previous.scrollHeight - previous.scrollTop - previous.clientHeight < 32;
-    const state = callState(call.state);
-    if (state) details.append(node("p", "work-sub", t(state)));
-    const notes = call.notes;
-    if (notes?.report) details.append(node("p", "", notes.report));
-    if (notes?.live?.length) {
-      for (const line of notes.live.join("\n").split("\n")) {
-        const match = /^(Assistant|Callee): (.*)/.exec(line);
-        if (match) details.append(node("p", "", node("strong", "work-sub",
-          t(match[1] === "Assistant" ? "call.robot" : "call.other")), "\n", match[2]));
-        else details.append(node("p", "", line));
-      }
-    } else if (!notes?.report) details.append(node("p", "work-sub", t("call.noReport")));
-    if (binding?.inCall || call.inCall) {
-      row.append(button("work-end", t("call.end"), () => callAction("hangUp"), "stop"));
-    }
-    if (binding?.hasCall) row.append(button("work-link", t("call.check"), () => callAction("callStatus")));
-    else row.append(button("work-icon", t("work.close"), () => { call = null; paintCall(); }, "close", true));
-    const meta = [call.destination, call.provider && t("call.provider", { name: call.provider })]
-      .filter(Boolean).join(" · ");
-    callView.replaceChildren(row, ...(meta ? [node("p", "work-sub", meta)] : []), details);
-    if (call.inCall) details.scrollTop = follow ? details.scrollHeight : previous.scrollTop;
-  }
-
-  async function callAction(action, data = {}) {
-    if (isPairedIde()) return;
-    const ending = action === "hangUp" && binding?.inCall;
-    if ((!ready() && !ending) || (checking && !(ending && checking === "callStatus")) || pending || !visible) return;
-    const start = generation;
-    const seq = ++callRead;
-    clearTimeout(callTimer);
-    callTimer = null;
-    checking = action;
-    if (action === "call") {
-      stopAudio();
-      call = null;
-      paintCall();
-      failure = "";
-      paintInput();
-    }
-    const { status, value } = await request(endpoint, { ...data, action, key: binding.key });
-    if (start !== generation || seq !== callRead) return;
-    checking = "";
-    if (status === 200 && value?.scope === binding.scope) {
-      binding.key = value.key;
-      binding.hasCall = true;
-      binding.inCall = value.page.inCall;
-      if (action === "call") {
-        binding.voice = null;
-        editor.value = text = "";
-      }
-      // Keep the approved destination only on this page. The PC does not
-      // echo a number or contact from gateway messages.
-      call = { ...value.page, notes: value.page.notes ?? call?.notes, destination: data.number || call?.destination };
-      paintInput();
-    } else {
-      // An uncertain initiation is never repeated. Only ask for the PC's
-      // current state, which may already have an active call.
-      call = { ...call, error: true };
-      say("call.unknown");
-      void refresh();
-    }
-    paintCall();
-    if (binding.inCall || action === "hangUp" && status === 200) {
-      callTimer = setTimeout(() => {
-        callTimer = null;
-        void callAction("callStatus");
-      }, CALL_REFRESH_MS);
-    }
   }
 
   function open(mount) {
@@ -6662,14 +5974,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     mount(root);
     render();
     void read();
-    if (binding?.hasCall && !isPairedIde()) void callAction("callStatus");
   }
 
   function resume() {
     if (visible) {
       paintInput();
       void read();
-      if (binding?.inCall && !isPairedIde()) void callAction("callStatus");
     }
   }
 
@@ -6677,14 +5987,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     open, hide, sync, pause, resume, reset, displayName,
     backToChat: () => home?.close(),
     hasUnsentInput,
-    inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),
-    openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },
-    openVoiceSettings,
+    openAccess: access,
     osPermissionsPanel: device ? osPermissionsPanel : null,
-    openOsPermissions,
     openConnectionsHub,
-    openToolsHub: openConnectionsHub,
     onResume,
     isAutomated: () => automated(),
   };

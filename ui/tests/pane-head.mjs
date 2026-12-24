@@ -328,6 +328,7 @@ export async function testPaneHead(browser, origin, ok) {
  *
  *  - The mark is no name: a pane keeps the one it wore, and a pane that never had one is asked once for its
  *    conversation's — also when the title came before the hook that names the conversation.
+ *  - A branch a person asked for (`/branch try-b`) wears the mark too, and its conversation answers with it.
  *  - A conversation another pane holds too says so with the way to that pane.
  *
  *   WINDOW_SUITES=pane-copied node ui/tests/window.mjs */
@@ -375,6 +376,32 @@ export async function testCopiedConversation(browser, origin, ok) {
       title(back, "✳ Merge (Branch protection)");
       seen.own = label(back);
 
+      const late = await openTermTab({ placement: "tab" });
+      const said = () => paneChats.get(late).host.querySelector(".worker-name").textContent;
+      window.__ANSWER__.pane_log = () => ({ found: true, turns: [], next: 0, start: 0 });
+      let answer;
+      names.set(late, new Promise((done) => { answer = done; }));
+      title(late, "✳ Branched session (Branch 2)");
+      report(late, "s-copy-0006");
+      await settle();
+      seen.nameless = said();
+      answer("Release notes");
+      await settle();
+      await pollHelperPages();
+      seen.head = said();
+
+      const branch = await openTermTab({ placement: "tab" });
+      report(branch, "s-copy-0004");
+      title(branch, "✳ Slow folder picker");
+      names.set(branch, "try-b (Branch)");
+      report(branch, "s-copy-0005");
+      for (const mark of ["✳", "⠂"]) {
+        title(branch, `${mark} try-b (Branch)`);
+        await settle();
+      }
+      seen.branch = label(branch);
+      setActiveTab(tabOfTerm(back).id);
+
       seen.front = tabOfTerm(back).id === activeTabId;
       tell("pane:conversation", { term: back, word: "held", session: "s-copy-0001", holder: worn });
       await settle();
@@ -391,6 +418,12 @@ export async function testCopiedConversation(browser, origin, ok) {
         seen.found === "Release lane" && seen.asked === 1 && seen.own === "Merge (Branch protection)",
       JSON.stringify(seen),
     );
+    ok(
+      "a name that comes after its page was drawn is the page's name too",
+      seen.nameless === "Claude" && seen.head === "Release notes",
+      JSON.stringify(seen),
+    );
+    ok("a branch the person named keeps the name they gave it", seen.branch === "try-b (Branch)", JSON.stringify(seen));
     ok(
       "a conversation another pane holds too says which, and one press goes there",
       seen.front && seen.says.includes(seen.number) && seen.went,

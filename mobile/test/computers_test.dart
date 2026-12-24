@@ -75,6 +75,23 @@ void main() {
     expect(jsonEncode(reopened.controller.computers.map((e) => e.name).toList()), isNot(contains(otherToken)));
   });
 
+  test('two PCs of one name are told apart by a piece of their id', () {
+    const desk = (id: 'aabbccddee', name: 'Desk', selected: true);
+    expect(desk.label([desk, (id: 'bbccddeeff', name: 'Desk', selected: false)]), 'AABBCC · Desk');
+    expect(desk.label([desk, (id: 'bbccddeeff', name: 'Studio', selected: false)]), 'Desk');
+  });
+
+  test('the only PC goes by its name from the first start after it gave one', () async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()});
+    await rig.controller.start();
+    attach(rig).receive(statusRequest);
+    rig.links.single.calls.single.answer.complete((status: 200, value: status()));
+    await settle();
+    final next = Rig(saved: rig.vault.data);
+    await next.controller.start();
+    expect(next.controller.computers.single.name, 'Desk');
+  });
+
   test('the wrong PC never receives work during switching or a delayed reconnect', () async {
     final rig = await two();
     final c = rig.controller;

@@ -1226,6 +1226,8 @@ const PICKERS = `<!doctype html><html lang="ko"><meta charset="utf-8"><title>pic
   <div><label for="b">Return</label> <input id="b" readonly></div>
   <div><label for="c">체크인</label> <input id="c" readonly></div>
   <div><label for="d">생일</label> <input id="d" placeholder="YYYY.MM.DD"></div>
+  <div><label for="f">From</label> <input id="f" placeholder="YYYY[-MM[-DD]]"></div>
+  <div><label for="g">마감일</label> <input id="g" placeholder="예) MM/DD/YYYY"></div>
   <div><label for="e">기타일</label> <input id="e" readonly></div>
   <div>방문일 <select id="vy"><option value="">년</option><option>2026</option><option>2027</option></select>
     <select id="vm"><option value="">월</option></select> <select id="vd"><option value="">일</option></select></div>
@@ -1299,12 +1301,12 @@ await test("a_date_is_filled_on_the_pages_own_calendar_and_in_the_fields_own_for
   try {
     await pickers.setContent(PICKERS);
     const filled = await fillBundle(pickers, { "#a": "2026-12-30", "#b": "2027-01-05", "#c": "2026-12-09", "#d": "2026-11-28",
-      "#vy": "2026", "#vm": "11", "#vd": "04" });
+      "#f": "2026-12-23", "#g": "2026-12-24", "#vy": "2026", "#vm": "11", "#vd": "04" });
     const said = Object.fromEntries(filled.results.map((result) => [result.handle, result.status]));
     assert(Object.values(said).every((status) => status === "set"), "every date took", filled.results);
-    const held = await pickers.evaluate(() => ["a", "b", "c", "d", "vy", "vm", "vd"].map((id) => document.getElementById(id).value));
-    assert(JSON.stringify(held) === JSON.stringify(["2026-12-30", "2027-01-05", "2026-12-09", "2026.11.28", "2026", "11", "4"]),
-      "each field holds the asked date: paged two months past a closer, a month's name across a year, a day that says its date, the field's own format, three selects", held);
+    const held = await pickers.evaluate(() => ["a", "b", "c", "d", "f", "g", "vy", "vm", "vd"].map((id) => document.getElementById(id).value));
+    assert(JSON.stringify(held) === JSON.stringify(["2026-12-30", "2027-01-05", "2026-12-09", "2026.11.28", "2026-12-23", "12/24/2026", "2026", "11", "4"]),
+      "each field holds the asked date: paged two months past a closer, a month's name across a year, a day that says its date, the field's own format, without the words before it and the brackets of a part that may be left out, three selects", held);
     return JSON.stringify(said);
   } finally { await pickers.close(); }
 });
@@ -4169,6 +4171,27 @@ await test("a_read_tells_the_fields_and_the_buttons_that_show_no_words", async (
   } finally { await shown.close(); }
 });
 
+/* A page that draws its answer says it in the picture's own words and in no others: one number of Wolfram's cost an
+ * agent five looks at pictures of the screen (2026-12-24). A read tells the words of each picture that is no control,
+ * with the last words drawn before it. */
+await test("a_read_tells_the_words_of_the_pictures_a_page_answers_with", async () => {
+  const shown = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  const drawn = `width="80" height="20" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='20'/%3E"`;
+  try {
+    await shown.setContent(`<!doctype html><title>answer</title>
+      <a href="/"><img ${drawn} alt="The logo"></a> <button><img ${drawn} alt="Go"></button>
+      <section><h2>Result:</h2><span style="display:none">unseen words</span><div><img ${drawn} alt="235 W/(m K)"></div></section>
+      <section><h2>Plot</h2><div role="img" aria-label="A rising line" style="width:80px;height:20px"></div></section>
+      <img ${drawn} alt=""><img ${drawn} alt="Folded" style="display:none"><x-deep></x-deep>
+      <script>document.querySelector("x-deep").attachShadow({ mode: "open" }).innerHTML = "<p>Deep</p><img width=80 height=20 alt='Deep words'>";</script>`);
+    const { pictures, wordless } = (await evalJson(shown, twin.asideScript())).value;
+    const told = pictures.map(({ after, words }) => `${after}|${words}`);
+    assert(JSON.stringify(told) === JSON.stringify(["Result:|235 W/(m K)", "Plot|A rising line", "Deep|Deep words"]), "the words of the pictures", told);
+    assert(JSON.stringify(wordless.map(({ name }) => name)) === JSON.stringify(["The logo", "Go"]), "a control's picture is told as the control", wordless);
+    return told.join(" · ");
+  } finally { await shown.close(); }
+});
+
 /* A title whose fold opens by a button beside it was pressed in vain, and the agent read the help twice to learn how to
  * press the button (a small-body database, 2026-12-23): a press on plain words names the few controls of the smallest
  * box around them, and none where there are many — a paragraph's links are not what its words do. */
@@ -4326,8 +4349,10 @@ const pagePress = (spec) => {
 };
 const keyScript = (spec, selector = null) => {
   const { writes, ...press } = pagePress(spec);
-  return script({ selector, writes, press }, rustBody("KEY_PRESS_BODY"));
+  return keyRequest({ selector, writes, press });
 };
+/* As `automate_press` asks: with the words a search field is known by. */
+const keyRequest = (request) => script({ ...request, search: MARKS_REQUEST.field.search }, `${MARK_HELPERS}\n${rustBody("KEY_PRESS_BODY")}`);
 const pointScript = (x, y) => script({ x, y }, rustBody("POINT_PRESS_BODY"));
 const typeInto = (selector, text) => script({ selector, text, road: "keys" }, TYPE_BODY);
 const timed = async (target, source) => {
@@ -4462,6 +4487,9 @@ await test("enter_in_a_field_sends_the_form_a_persons_enter_sends_and_a_walks_is
       <form id="away"></form><input id="far" form="away"><button id="farther" form="away">Go</button>
       <input id="loose">
       <form id="till"><input id="card"><button id="pay">결제하기</button></form>
+      <form id="seek"><input id="asked" placeholder="Search"><button id="find" aria-label="Submit search"></button></form>
+      <form id="mail"><input id="people" placeholder="Search people"><button id="post">Send</button></form>
+      <form id="paid"><input id="wanted" placeholder="Search"><button id="buy">Search and 결제</button></form>
       <script>
         window.sent = []; window.keys = 0;
         document.addEventListener("keydown", (event) => { window.keys += 1; if (event.target.id === "mine") event.preventDefault(); }, true);
@@ -4485,12 +4513,19 @@ await test("enter_in_a_field_sends_the_form_a_persons_enter_sends_and_a_walks_is
 
     // On a walk nobody is watching: held before the page hears a key, as a press on that button is.
     const { writes, ...press } = pagePress("enter");
-    const walk = (selector) => script({ selector, writes, press, held: [{ kind: "payment", words: ["결제"] }] }, rustBody("KEY_PRESS_BODY"));
+    const walk = (selector) => keyRequest({ selector, writes, press, held: [{ kind: "payment", words: ["결제"] }, { kind: "commit", words: ["submit", "send"] }] });
     const held = await sentBy("card", () => evalJson(forms, walk(null)));
     assert(!held.answer.ok && held.answer.code === "held_press" && held.answer.kind === "payment" && held.keys === 0 && held.sent === "",
       "an Enter paid on a walk nobody is watching", held);
     const free = await sentBy("only", () => evalJson(forms, walk("#q")));
     assert(free.answer.ok && free.sent === "search by go", "a walk's Enter that pays nothing was held", free);
+    // Asking a site to look is no sending, whatever its button is called; a message to a person looked up is.
+    const asked = await sentBy("asked", () => evalJson(forms, walk(null)));
+    assert(asked.answer.ok && asked.sent === "seek by find", "a search was held for its button's 「Submit search」", asked);
+    for (const [id, kind] of [["people", "commit"], ["wanted", "payment"]]) {
+      const kept = await sentBy(id, () => evalJson(forms, walk(null)));
+      assert(!kept.answer.ok && kept.answer.kind === kind && kept.sent === "", "a search field's Enter sent more than a search", { id, kept });
+    }
     return said.join(" · ");
   } finally { await forms.close(); }
 });
@@ -4508,7 +4543,7 @@ await test("a_recordings_enter_is_its_keys_alone_and_the_button_it_presses_next_
         document.addEventListener("submit", (event) => { event.preventDefault(); window.sent += 1; }, true);
       </script>`);
     const { writes, ...press } = pagePress("enter");
-    const enter = await evalJson(page, script({ selector: "#amount", writes, press, keysOnly: true }, rustBody("KEY_PRESS_BODY")));
+    const enter = await evalJson(page, keyRequest({ selector: "#amount", writes, press, keysOnly: true }));
     const afterEnter = await page.evaluate(() => ({ sent: window.sent, keys: window.keys }));
     assert(enter.ok && afterEnter.sent === 0, "a recording's Enter sent the form", { enter, afterEnter });
     assert(JSON.stringify(afterEnter.keys) === JSON.stringify(["keydown Enter", "keypress Enter", "keyup Enter"]), "its keys went unheard", afterEnter);

@@ -158,6 +158,11 @@ class MainActivity : FlutterActivity() {
                         result.success(battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1)
                     }
                     "storageOverview" -> storageOverview(result)
+                    "decodeText" -> result.success(
+                        runCatching {
+                            String(call.argument<ByteArray>("bytes")!!, charset(call.argument<String>("charset")!!))
+                        }.getOrNull(),
+                    )
                     "pasteImage" -> pasteImage(result)
                     "takeAppInput" -> takeAppInput(result)
                     "discardAppInput" -> {
@@ -173,11 +178,15 @@ class MainActivity : FlutterActivity() {
                         result,
                     )
                     "beginBackgroundTask" -> result.success(true)
-                    "endBackgroundTask" -> result.success(true)
+                    "endBackgroundTask" -> {
+                        // What it says is being done is over.
+                        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager?)
+                            ?.cancel(STATUS_BANNER_NOTIFICATION_ID)
+                        result.success(true)
+                    }
                     "scheduleAlert" -> result.success("refused")
                     "listReminders" -> result.success(null)
                     "createReminder" -> result.success(false)
-                    "cancelAlerts" -> result.success(null)
                     else -> result.notImplemented()
                 }
             }

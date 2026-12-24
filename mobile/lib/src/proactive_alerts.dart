@@ -13,6 +13,7 @@ import 'gmail_preview.dart';
 import 'native_google.dart';
 import 'oauth_flow.dart' show OAuthError;
 import 'store.dart';
+import 'web_search.dart';
 
 export 'gmail_preview.dart' show gmailPreviewMaxInbox, gmailPreviewMaxUtf8Bytes, gmailReadOnlyScope;
 
@@ -24,13 +25,16 @@ enum AlertResult { scheduled, full, refused }
 /// by a version that did not say.
 typedef AlertOrigin = ({String? thread, int? asked});
 
+/// One that still waits: once, or `daily` or `weekly`. When a single one set
+/// by an earlier version comes is not known.
+typedef WaitingAlert = ({String id, String title, String text, DateTime? at, String? repeat});
+
 const osPermissionIds = {
   'calendar',
   'reminders',
   'notifications',
   'contacts',
   'location',
-  'photos',
   'camera',
   'microphone',
   'speech',
@@ -46,8 +50,8 @@ const osPermissionStatuses = {
 
 /// The app's own native calls for the assistant (AppDelegate.swift,
 /// MainActivity.kt), with no plugin: local notifications, Reminders, the
-/// share sheet, the battery and local storage. A call the platform does not
-/// answer is a refusal, never an error the model sees raw.
+/// share sheet, Apple Maps, the battery and local storage. A call the
+/// platform does not answer is a refusal, never an error the model sees raw.
 class AssistantNative {
   const AssistantNative([this._channel = const MethodChannel('zeroide/assistant_native')]);
 
@@ -70,24 +74,16 @@ class AssistantNative {
   Future<AlertResult> scheduleAlert(
     String title,
     DateTime at, {
-    String? id,
-    String? body,
+    String body = '',
     String? repeat,
-    int? hour,
-    int? minute,
-    int? weekday,
     AlertOrigin? origin,
   }) async {
     final answer = await _call<String>('scheduleAlert', {
-      'id': ?id,
       'title': title,
-      'body': ?body,
+      'body': body,
       'at': at.millisecondsSinceEpoch,
       'max': maxAlerts,
       'repeat': ?repeat,
-      'hour': ?hour,
-      'minute': ?minute,
-      'weekday': ?weekday,
       'thread': ?origin?.thread,
       'asked': ?origin?.asked,
     });
@@ -98,7 +94,44 @@ class AssistantNative {
     };
   }
 
-  Future<void> cancelAlerts() => _call<void>('cancelAlerts');
+  /// The notifications of this app that still wait. iOS keeps the one list of
+  /// them; null when the phone does not say.
+  Future<List<WaitingAlert>?> waitingAlerts() async {
+    final list = await _call<List<Object?>>('waitingAlerts');
+    return list == null
+        ? null
+        : [
+            for (final one in list)
+              if (one case {'id': final String id, 'title': final String title, 'body': final String text})
+                (
+                  id: id,
+                  title: title,
+                  text: text,
+                  at: one['at'] is int ? DateTime.fromMillisecondsSinceEpoch(one['at'] as int) : null,
+                  repeat: one['repeat'] as String?,
+                ),
+          ];
+  }
+
+  /// False when it no longer waits.
+  Future<bool> deleteAlert(String id) async => await _call<bool>('deleteAlert', {'id': id}) ?? false;
+
+  // Who names one of these uses letters that Windows added to it later.
+  static const _grownInto = {'euc-kr': 'windows-949', 'gb2312': 'gb18030', 'shift_jis': 'windows-31j'};
+
+  /// The words in [bytes]. What reads as UTF-8 is UTF-8, whatever [charset]
+  /// says; an older set, such as EUC-KR, the phone reads itself.
+  Future<String> words(List<int> bytes, String? charset) async {
+    try {
+      return utf8.decode(bytes);
+    } on FormatException {
+      final set = charset?.toLowerCase();
+      final text = set == null
+          ? null
+          : await _call<String>('decodeText', {'bytes': Uint8List.fromList(bytes), 'charset': _grownInto[set] ?? set});
+      return text ?? utf8.decode(bytes, allowMalformed: true);
+    }
+  }
 
   /// Hears that the person pressed one of the notifications while the app
   /// runs; [takeAlertTap] says which.
@@ -233,6 +266,70 @@ class AssistantNative {
   Future<List<Map<String, Object>>?> searchContacts(String query) async =>
       validateContacts(await _call<Object?>('searchContacts', {'query': query}));
 
+  /// Up to ten places for [query] around [near], a name or "lat, long", from
+  /// Apple Maps. For a name that many towns have, the map may lean on about
+  /// where the phone is, but not with [anywhere]. `near` is what the map took
+  /// that name for, empty when it has no such spot; null when it gave no
+  /// answer, as before iOS 18 and on Android.
+  Future<({String near, List<Map<String, Object>> places})?> findPlaces(
+    String query,
+    String near, {
+    required bool anywhere,
+  }) async {
+    final raw = await _call<Object?>('placeSearch', {'query': query, 'near': near, 'anywhere': anywhere});
+    if (raw is! Map || raw['places'] is! List) return null;
+    return (
+      near: _boundContactText(raw['near'], 200),
+      places: [
+        for (final one in (raw['places'] as List).whereType<Map>().take(10))
+          if ((_boundContactText(one['id'], 128), _boundContactText(one['name'], 120)) case (final id, final name)
+              when id.isNotEmpty && name.isNotEmpty)
+            {
+              'id': id,
+              'name': name,
+              if (one['distance_m'] case final int metres) 'distance_m': metres,
+              for (final (key, max) in const [('kind', 40), ('address', 200), ('phone', 40), ('url', 300)])
+                if (_boundContactText(one[key], max) case final text when text.isNotEmpty) key: text,
+            },
+      ],
+    );
+  }
+
+  /// A picture of the map around the places [ids] name, and each of them as
+  /// the card lists it: its number in [ids], its name and address, whether it
+  /// can be called, and where it stands on the picture.
+  Future<Map<String, Object>?> placeMap(
+    List<String> ids, {
+    required int width,
+    required int height,
+    required bool dark,
+  }) async {
+    final raw = await _call<Object?>('placeMap', {'ids': ids, 'width': width, 'height': height, 'dark': dark});
+    if (raw is! Map || raw['places'] is! List) return null;
+    final image = raw['image'];
+    if (image is! String || !isValidJpegBase64(image)) return null;
+    final places = [
+      for (final one in (raw['places'] as List).whereType<Map>())
+        if (one case {'place': final int place, 'x': final int x, 'y': final int y}
+            when place >= 0 && place < ids.length && _boundContactText(one['name'], 120).isNotEmpty)
+          {
+            'place': place,
+            'name': _boundContactText(one['name'], 120),
+            'address': _boundContactText(one['address'], 200),
+            'call': one['call'] == true,
+            'x': x,
+            'y': y,
+          },
+    ];
+    return places.isEmpty ? null : {'image': image, 'places': places};
+  }
+
+  /// Opens the places [ids] name: `card` is Apple's own card for one of
+  /// them, `call` its number, which the phone asks about first, and `maps`
+  /// the Maps app with all of them.
+  Future<bool> openPlaces(List<String> ids, String how) async =>
+      await _call<bool>('placeOpen', {'ids': ids, 'how': how}) ?? false;
+
   /// Reads an image from the system clipboard as a bounded JPEG base64 string,
   /// or returns null when absent or invalid.
   Future<String?> pasteImage() async {
@@ -362,9 +459,6 @@ class SystemPhoneServices implements PhoneServices {
 /// The only hosts a tool reads from besides the model providers, and only
 /// over HTTPS on 443.
 const lookupHosts = {
-  'api.duckduckgo.com',
-  'html.duckduckgo.com',
-  'news.google.com',
   'gmail.googleapis.com',
   'registry.modelcontextprotocol.io',
 };
@@ -380,58 +474,34 @@ class SafeHttp {
     bool Function(Uri uri)? allowFetch,
     this.timeout = const Duration(seconds: 10),
     this.maxBytes = 256 * 1024,
+    WebSearch? search,
+    AssistantNative native = const AssistantNative(),
   }) : _allow = allow ?? isLookupUri,
-       _allowFetch = allowFetch;
+       _allowFetch = allowFetch,
+       _native = native,
+       _search = search ?? WebSearch();
 
-  static const _maxLookupChars = 6000;
-  static const maxFetchBytes = 512 * 1024;
+  static const maxFetchBytes = 2 * 1024 * 1024;
   static const maxFetchChars = 12000;
-  static const _maxItems = 5;
-  static const _htmlHeaders = {
-    'User-Agent':
-        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml',
-  };
   static const _fetchHeaders = {
     'User-Agent':
         'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Accept': 'text/html, text/plain, application/json;q=0.9',
   };
-  static const _rssHeaders = {'Accept': 'application/rss+xml, application/xml, text/xml'};
 
-  static final _hangul = RegExp(r'[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3]');
-  static final _cdata = RegExp(r'<!\[CDATA\[([\s\S]*?)\]\]>');
-  static final _rssItem = RegExp(r'<item(?:\s[^>]*)?>([\s\S]*?)</item>', caseSensitive: false);
-  static final _rssTitle = RegExp(r'<title(?:\s[^>]*)?>([\s\S]*?)</title>', caseSensitive: false);
-  static final _rssPubDate = RegExp(r'<pubDate(?:\s[^>]*)?>([\s\S]*?)</pubDate>', caseSensitive: false);
-  static final _rssSource = RegExp(r'<source(?:\s[^>]*)?>([\s\S]*?)</source>', caseSensitive: false);
-  static final _rssLink = RegExp(r'<link(?:\s[^>]*)?>([\s\S]*?)</link>', caseSensitive: false);
-  static final _ddgResultAnchor = RegExp(
-    r'''<a\b([^>]*\bclass=["'][^"']*\bresult__a\b[^"']*["'][^>]*)>([\s\S]*?)</a>''',
-    caseSensitive: false,
-  );
-  static final _ddgResultDiv = RegExp(
-    r'''<div\b[^>]*\bclass=["']([^"']*\bresult\b[^"']*)["'][^>]*>''',
-    caseSensitive: false,
-  );
-  static final _ddgSnippet = RegExp(
-    r'''<(a|div|span|p)\b[^>]*\bclass=["'][^"']*\bresult__snippet\b[^"']*["'][^>]*>([\s\S]*?)</\1>''',
-    caseSensitive: false,
-  );
-  static final _hrefAttr = RegExp(
-    r'''\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))''',
-    caseSensitive: false,
-  );
   static final _scriptOrStyle = RegExp(r'<(script|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false);
   static final _noiseBlock = RegExp(
-    r'<(script|style|noscript|svg|nav|footer)\b[^>]*>[\s\S]*?</\1>',
+    r'<(head|script|style|noscript|svg|nav|footer)\b[^>]*>[\s\S]*?</\1>',
     caseSensitive: false,
   );
   static final _htmlComment = RegExp(r'<!--[\s\S]*?-->');
   static final _htmlTitle = RegExp(r'<title\b[^>]*>([\s\S]*?)</title>', caseSensitive: false);
   static final _blockBreak = RegExp(r'</?(?:h[1-6]|p|li|tr)\b[^>]*>|<br\s*/?>', caseSensitive: false);
+  static final _tableRow = RegExp(r'<tr\b[\s\S]*?(?=<tr\b|</tr\b|</table\b|$)', caseSensitive: false);
+  static final _tableCell = RegExp(r'<t[dh]\b', caseSensitive: false);
   static final _htmlTag = RegExp(r'</?[a-zA-Z!][^>]*>');
   static final _whitespace = RegExp(r'\s+');
+  static final _charset = RegExp(r'''<meta\b[^>]*\bcharset=["']?([\w-]+)''', caseSensitive: false);
   static final _entity = RegExp(r'&([a-zA-Z]+|#\d+|#[xX][0-9a-fA-F]+);');
 
   static const _namedEntities = {
@@ -456,6 +526,8 @@ class SafeHttp {
 
   final bool Function(Uri uri) _allow;
   final bool Function(Uri uri)? _allowFetch;
+  final AssistantNative _native;
+  final WebSearch _search;
   final Duration timeout;
   final int maxBytes;
 
@@ -505,58 +577,58 @@ class SafeHttp {
     return false;
   }
 
-  Future<({int status, List<int>? bytes, String? mimeType})> _getRaw(
+  static const _nothing = (status: 0, bytes: null, type: null, moved: null);
+
+  Future<({int status, List<int>? bytes, ContentType? type, String? moved})> _getRaw(
     Uri uri, {
     Map<String, String> headers = const {},
     bool Function(Uri uri)? allowCheck,
     int? maxBytesLimit,
   }) async {
     final allowFn = allowCheck ?? _allow;
-    if (!allowFn(uri)) return (status: 0, bytes: null, mimeType: null);
+    if (!allowFn(uri)) return _nothing;
     final limit = maxBytesLimit ?? maxBytes;
     final deadline = DateTime.now().add(timeout);
     Duration remaining() => deadline.difference(DateTime.now());
     final client = HttpClient()..connectionTimeout = timeout;
     try {
       final connectLeft = remaining();
-      if (connectLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
+      if (connectLeft <= Duration.zero) return _nothing;
       final request = await client.getUrl(uri).timeout(connectLeft);
       request.followRedirects = false;
       headers.forEach(request.headers.set);
       final responseLeft = remaining();
-      if (responseLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
+      if (responseLeft <= Duration.zero) return _nothing;
       final response = await request.close().timeout(responseLeft);
-      if (response.statusCode != 200) return (status: response.statusCode, bytes: null, mimeType: null);
-      if (response.contentLength > limit) return (status: 0, bytes: null, mimeType: null);
+      if (response.statusCode != 200) {
+        final moved = response.isRedirect ? response.headers.value('location') : null;
+        return (status: response.statusCode, bytes: null, type: null, moved: moved);
+      }
+      if (response.contentLength > limit) return _nothing;
       final bytes = <int>[];
       final iter = StreamIterator<List<int>>(response);
       try {
         while (true) {
           final chunkLeft = remaining();
-          if (chunkLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
+          if (chunkLeft <= Duration.zero) return _nothing;
           if (!await iter.moveNext().timeout(chunkLeft)) break;
           bytes.addAll(iter.current);
-          if (bytes.length > limit) return (status: 0, bytes: null, mimeType: null);
+          if (bytes.length > limit) return _nothing;
         }
       } finally {
         unawaited(iter.cancel().catchError((_) {}));
       }
-      return (status: 200, bytes: bytes, mimeType: response.headers.contentType?.mimeType.toLowerCase());
+      return (status: 200, bytes: bytes, type: response.headers.contentType, moved: null);
     } catch (_) {
-      return (status: 0, bytes: null, mimeType: null);
+      return _nothing;
     } finally {
       client.close(force: true);
     }
   }
 
-  Future<({int status, List<int>? bytes})> _getBytes(Uri uri, {Map<String, String> headers = const {}}) async {
-    final raw = await _getRaw(uri, headers: headers);
-    return (status: raw.status, bytes: raw.bytes);
-  }
-
   /// The status and the JSON body: status 0 when nothing usable came back.
   Future<({int status, Object? value})> getJson(Uri uri, {Map<String, String> headers = const {}}) async {
-    final reply = await _getBytes(uri, headers: headers);
+    final reply = await _getRaw(uri, headers: headers);
     final bytes = reply.bytes;
     if (bytes == null) return (status: reply.status, value: null);
     try {
@@ -566,20 +638,30 @@ class SafeHttp {
     }
   }
 
-  /// The status and decoded UTF-8 text body: status 0 when nothing usable came back.
-  Future<({int status, String? text})> getText(Uri uri, {Map<String, String> headers = const {}}) async {
-    final reply = await _getBytes(uri, headers: headers);
-    final bytes = reply.bytes;
-    if (bytes == null) return (status: reply.status, text: null);
-    return (status: 200, text: utf8.decode(bytes, allowMalformed: true));
-  }
-
   /// SSRF-guarded fetch of one public web page, returning JSON
   /// `{ "url", "title", "text", "truncated" }` or null on refusal/failure.
+  /// A page that moved is read where it is now, if the guard lets that pass.
   Future<String?> fetchPage(
     Uri uri, {
     Future<List<InternetAddress>> Function(String host)? lookupHost,
-  }) async {
+  }) => _fetchPage(uri, lookupHost, 3);
+
+  /// [fetchPage], or what the search service holds of a page that it found: a
+  /// script writes the words of many, and the phone reads no PDF.
+  Future<String?> readPage(Uri uri) async {
+    final page = await fetchPage(uri);
+    if (page != null && !page.contains(_unfilled)) return page;
+    return await _search.read(uri, maxFetchChars) ?? page;
+  }
+
+  /// Where a script is yet to write, such as `{{Title}}`.
+  static final _unfilled = RegExp(r'\{\{[^{}]+\}\}');
+
+  Future<String?> _fetchPage(
+    Uri uri,
+    Future<List<InternetAddress>> Function(String host)? lookupHost,
+    int moves,
+  ) async {
     final allowFetch = _allowFetch;
     if (allowFetch != null) {
       if (!allowFetch(uri)) return null;
@@ -622,9 +704,14 @@ class SafeHttp {
       maxBytesLimit: maxFetchBytes,
     );
     final bytes = raw.bytes;
-    if (raw.status != 200 || bytes == null) return null;
-    final body = utf8.decode(bytes, allowMalformed: true);
-    final mime = raw.mimeType ?? '';
+    if (bytes == null) {
+      final moved = raw.moved == null || moves == 0 ? null : Uri.tryParse(raw.moved!);
+      return moved == null ? null : _fetchPage(uri.resolveUri(moved), lookupHost, moves - 1);
+    }
+    final charset =
+        raw.type?.charset ?? _charset.firstMatch(latin1.decode(bytes.take(4096).toList()))?.group(1);
+    final body = await _native.words(bytes, charset);
+    final mime = raw.type?.mimeType.toLowerCase() ?? '';
     // A binary document isn't a successfully read page. Keep the original
     // link for the system viewer and never put raw bytes in a prompt.
     if (mime == 'application/pdf' || mime.startsWith('image/') || body.startsWith('%PDF-') || body.contains('\x00')) {
@@ -646,6 +733,8 @@ class SafeHttp {
       extracted = body.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
     }
 
+    // Scripts write the rest of a page that holds only its title: nothing was read.
+    if (extracted.isEmpty || extracted == title) return null;
     final truncated = extracted.length > maxFetchChars;
     final text = truncated ? _truncateText(extracted, maxFetchChars) : extracted;
     return jsonEncode({
@@ -663,13 +752,18 @@ class SafeHttp {
       if (next == work) break;
       work = next;
     }
+    // A row of a table is one line, so that a price keeps its column.
+    work = work.replaceAllMapped(
+      _tableRow,
+      (row) => row[0]!.replaceAll(_whitespace, ' ').replaceAll(_tableCell, '| <td'),
+    );
     work = work.replaceAll(_blockBreak, '\n');
     work = work.replaceAll(_htmlTag, ' ');
     work = _decodeEntities(work);
     final lines = <String>[];
     var blankRun = 0;
     for (final rawLine in work.split('\n')) {
-      final cleaned = rawLine.replaceAll(RegExp(r'[ \t\r\f\v]+'), ' ').trim();
+      final cleaned = rawLine.replaceAll(_whitespace, ' ').trim();
       if (cleaned.isEmpty) {
         if (lines.isNotEmpty && blankRun == 0) {
           lines.add('');
@@ -686,50 +780,8 @@ class SafeHttp {
     return lines.join('\n');
   }
 
-  /// Searches the live web, latest news headlines, and instant answers for
-  /// [query]; null when no source yields results. When a custom [base] is
-  /// given without [htmlBase] or [newsBase], keeps the legacy instant-answer
-  /// JSON shape.
-  Future<String?> lookup(
-    String query, {
-    String base = 'https://api.duckduckgo.com/',
-    String? htmlBase,
-    String? newsBase,
-  }) async {
-    final trimmed = query.trim();
-    if (trimmed.isEmpty) return null;
-
-    if (base != 'https://api.duckduckgo.com/' && htmlBase == null && newsBase == null) {
-      final instant = await _lookupInstant(trimmed, base);
-      if (instant == null) return null;
-      return jsonEncode({
-        'answer': instant.answer.isEmpty ? null : instant.answer,
-        'related': instant.related,
-        'source': instant.source,
-      });
-    }
-
-    final newsFuture = _lookupNews(trimmed, newsBase ?? 'https://news.google.com/rss/search');
-    final htmlFuture = _lookupHtml(trimmed, htmlBase ?? 'https://html.duckduckgo.com/html/');
-    final instantFuture = _lookupInstant(trimmed, base);
-    final (news, results, instant) = await (newsFuture, htmlFuture, instantFuture).wait;
-
-    final answer = instant?.answer ?? '';
-    final related = instant?.related ?? const <String>[];
-    if (answer.isEmpty && results.isEmpty && news.isEmpty && related.isEmpty) {
-      return null;
-    }
-
-    final payload = <String, Object?>{
-      'query': trimmed,
-      if (answer.isNotEmpty) 'answer': answer,
-      if (instant?.source?.isNotEmpty ?? false) 'source': instant!.source,
-      if (results.isNotEmpty) 'results': results,
-      if (news.isNotEmpty) 'news': news,
-      if (related.isNotEmpty) 'related': related,
-    };
-    return _encodeLookupPayload(payload);
-  }
+  /// Searches the public web, as [WebSearch.lookup] tells it.
+  Future<String?> lookup(String query) => _search.lookup(query);
 
   /// Searches the official MCP server registry v0.1 for [query], returning a
   /// compact JSON list of up to 8 server entries or null when empty/unreachable.
@@ -790,157 +842,6 @@ class SafeHttp {
     return jsonEncode(out);
   }
 
-  Future<({String answer, List<String> related, String? source})?> _lookupInstant(String query, String base) async {
-    try {
-      final uri = Uri.parse(base).replace(
-        queryParameters: {'q': query, 'format': 'json', 'no_html': '1', 'skip_disambig': '1', 't': 'zeroide'},
-      );
-      final reply = await getJson(uri);
-      final value = reply.value;
-      if (value is! Map) return null;
-      final text = [value['Answer'], value['AbstractText'], value['Definition']]
-          .whereType<String>()
-          .firstWhere((one) => one.trim().isNotEmpty, orElse: () => '')
-          .trim();
-      final related = value['RelatedTopics'] is List
-          ? [
-              for (final topic in (value['RelatedTopics'] as List).take(3))
-                if (topic is Map && topic['Text'] is String && (topic['Text'] as String).trim().isNotEmpty)
-                  (topic['Text'] as String).trim(),
-            ]
-          : const <String>[];
-      if (text.isEmpty && related.isEmpty) return null;
-      final source = [
-        value['AbstractURL'],
-        value['AbstractSource'],
-      ].whereType<String>().map((one) => one.trim()).where((one) => one.isNotEmpty).firstOrNull;
-      return (answer: text, related: related, source: source);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<List<Map<String, String>>> _lookupNews(String query, String base) async {
-    try {
-      final hasHangul = _hangul.hasMatch(query);
-      final uri = Uri.parse(base).replace(
-        queryParameters: {
-          'q': query,
-          'hl': hasHangul ? 'ko' : 'en-US',
-          'gl': hasHangul ? 'KR' : 'US',
-          'ceid': hasHangul ? 'KR:ko' : 'US:en',
-        },
-      );
-      final reply = await getText(uri, headers: _rssHeaders);
-      final xml = reply.text;
-      if (reply.status != 200 || xml == null || xml.isEmpty) return const [];
-      return _parseNewsRss(xml);
-    } catch (_) {
-      return const [];
-    }
-  }
-
-  Future<List<Map<String, String>>> _lookupHtml(String query, String base) async {
-    try {
-      final uri = Uri.parse(base).replace(queryParameters: {'q': query});
-      final reply = await getText(uri, headers: _htmlHeaders);
-      final html = reply.text;
-      if (reply.status != 200 || html == null || html.isEmpty) return const [];
-      return _parseDuckDuckGoHtml(html);
-    } catch (_) {
-      return const [];
-    }
-  }
-
-  static List<Map<String, String>> _parseNewsRss(String xml) {
-    final items = <Map<String, String>>[];
-    for (final match in _rssItem.allMatches(xml)) {
-      if (items.length >= _maxItems) break;
-      final block = match.group(1) ?? '';
-      final title = _cleanXmlText(_rssTitle.firstMatch(block)?.group(1) ?? '');
-      if (title.isEmpty) continue;
-      final source = _cleanXmlText(_rssSource.firstMatch(block)?.group(1) ?? '');
-      final date = _cleanXmlText(_rssPubDate.firstMatch(block)?.group(1) ?? '');
-      final rawUrl = _cleanXmlText(_rssLink.firstMatch(block)?.group(1) ?? '');
-      final parsedUrl = Uri.tryParse(rawUrl);
-      final url = parsedUrl != null && (parsedUrl.scheme == 'https' || parsedUrl.scheme == 'http') && parsedUrl.host.isNotEmpty
-          ? parsedUrl.toString()
-          : '';
-      items.add({
-        'title': title,
-        if (source.isNotEmpty) 'source': source,
-        if (date.isNotEmpty) 'date': date,
-        if (url.isNotEmpty) 'url': url,
-      });
-    }
-    return items;
-  }
-
-  static List<Map<String, String>> _parseDuckDuckGoHtml(String html) {
-    final anchors = _ddgResultAnchor.allMatches(html).toList();
-    if (anchors.isEmpty) return const [];
-    final results = <Map<String, String>>[];
-    var prevEnd = 0;
-    for (var i = 0; i < anchors.length && results.length < _maxItems; i++) {
-      final match = anchors[i];
-      final before = html.substring(prevEnd, match.start);
-      prevEnd = match.end;
-      final divMatches = _ddgResultDiv.allMatches(before);
-      if (divMatches.isNotEmpty && (divMatches.last.group(1) ?? '').contains('result--ad')) {
-        continue;
-      }
-
-      final attrs = match.group(1) ?? '';
-      final hrefMatch = _hrefAttr.firstMatch(attrs);
-      final rawHref = hrefMatch?.group(1) ?? hrefMatch?.group(2) ?? hrefMatch?.group(3) ?? '';
-      final url = _unwrapDuckDuckGoUrl(rawHref);
-      final title = _cleanHtmlText(match.group(2) ?? '');
-      if (title.isEmpty || url.isEmpty) continue;
-
-      final nextStart = i + 1 < anchors.length ? anchors[i + 1].start : html.length;
-      final tail = html.substring(match.end, nextStart);
-      final snippetMatch = _ddgSnippet.firstMatch(tail);
-      final snippet = snippetMatch == null ? '' : _cleanHtmlText(snippetMatch.group(2) ?? '');
-      results.add({
-        'title': title,
-        if (snippet.isNotEmpty) 'snippet': snippet,
-        'url': url,
-      });
-    }
-    return results;
-  }
-
-  static String _unwrapDuckDuckGoUrl(String rawHref) {
-    final decoded = _decodeEntities(rawHref).trim();
-    if (decoded.isEmpty) return '';
-    final normalized = decoded.startsWith('//')
-        ? 'https:$decoded'
-        : decoded.startsWith('/')
-            ? 'https://duckduckgo.com$decoded'
-            : decoded;
-    final uri = Uri.tryParse(normalized);
-    if (uri == null) return '';
-    final uddg = uri.queryParameters['uddg'];
-    if (uddg != null && uddg.isNotEmpty) {
-      final target = Uri.tryParse(uddg.trim());
-      if (target != null && (target.scheme == 'https' || target.scheme == 'http') && target.host.isNotEmpty) {
-        return target.toString();
-      }
-      return '';
-    }
-    if (uri.host == 'duckduckgo.com' && uri.path == '/y.js') return '';
-    if ((uri.scheme == 'https' || uri.scheme == 'http') && uri.host.isNotEmpty) {
-      return uri.toString();
-    }
-    return '';
-  }
-
-  static String _cleanXmlText(String raw) {
-    final unwrapped = raw.replaceAllMapped(_cdata, (m) => m.group(1) ?? '');
-    final noTags = unwrapped.replaceAll(_htmlTag, ' ');
-    return _decodeEntities(noTags).replaceAll(_whitespace, ' ').trim();
-  }
-
   static String _cleanHtmlText(String raw) {
     final noBlocks = raw.replaceAll(_scriptOrStyle, ' ');
     final noTags = noBlocks.replaceAll(_htmlTag, ' ');
@@ -975,99 +876,12 @@ class SafeHttp {
     }
     return '${text.substring(0, end)}…';
   }
-
-  static String _encodeLookupPayload(Map<String, Object?> payload) {
-    var encoded = jsonEncode(payload);
-    if (encoded.length <= _maxLookupChars) return encoded;
-
-    if (payload['answer'] is String) {
-      payload['answer'] = _truncateText(payload['answer'] as String, 1000);
-    }
-    if (payload['results'] is List<Map<String, String>>) {
-      payload['results'] = [
-        for (final row in payload['results'] as List<Map<String, String>>)
-          {
-            ...row,
-            if (row['title'] != null) 'title': _truncateText(row['title']!, 180),
-            if (row['snippet'] != null) 'snippet': _truncateText(row['snippet']!, 280),
-          },
-      ];
-    }
-    if (payload['news'] is List<Map<String, String>>) {
-      payload['news'] = [
-        for (final row in payload['news'] as List<Map<String, String>>)
-          {
-            ...row,
-            if (row['title'] != null) 'title': _truncateText(row['title']!, 180),
-          },
-      ];
-    }
-    if (payload['related'] is List<String>) {
-      payload['related'] = [for (final item in payload['related'] as List<String>) _truncateText(item, 180)];
-    }
-
-    encoded = jsonEncode(payload);
-    if (encoded.length <= _maxLookupChars) return encoded;
-
-    final related = payload['related'] as List<String>?;
-    while (related != null && related.isNotEmpty && encoded.length > _maxLookupChars) {
-      related.removeLast();
-      if (related.isEmpty) payload.remove('related');
-      encoded = jsonEncode(payload);
-    }
-
-    final results = payload['results'] as List<Map<String, String>>?;
-    final news = payload['news'] as List<Map<String, String>>?;
-    while (encoded.length > _maxLookupChars) {
-      final resultsCount = results?.length ?? 0;
-      final newsCount = news?.length ?? 0;
-      if (resultsCount <= 1 && newsCount <= 1) break;
-      if (resultsCount >= newsCount && results != null && results.isNotEmpty) {
-        results.removeLast();
-        if (results.isEmpty) payload.remove('results');
-      } else if (news != null && news.isNotEmpty) {
-        news.removeLast();
-        if (news.isEmpty) payload.remove('news');
-      } else {
-        break;
-      }
-      encoded = jsonEncode(payload);
-    }
-
-    if (encoded.length > _maxLookupChars && payload['answer'] is String) {
-      payload['answer'] = _truncateText(payload['answer'] as String, 400);
-      encoded = jsonEncode(payload);
-    }
-    if (encoded.length > _maxLookupChars && results != null && results.isNotEmpty) {
-      results[0] = {
-        ...results[0],
-        if (results[0]['snippet'] != null) 'snippet': _truncateText(results[0]['snippet']!, 120),
-      };
-      encoded = jsonEncode(payload);
-    }
-    return encoded;
-  }
 }
 
-/// One unread mail as the assistant may see it: never its text.
-class MailSummary {
-  const MailSummary({required this.from, required this.subject, required this.date});
-
-  final String from;
-  final String subject;
-  final String date;
-
-  Map<String, String> toJson() => {'from': from, 'subject': subject, 'date': date};
-}
-
-/// The phone's Gmail access:
-/// 1. Separate native Google read-only preview grant (`previewKey`, local-only):
-///    explicitly requests only `gmail.readonly` through its own [NativeGoogleAuth],
-///    never signs out Gemini, never exposes `mail_recent` to the model, and never
-///    persists mail data.
-/// 2. Isolated legacy unread-mail cursor (`key`, used by `mail_recent` tests):
-///    keeps only the mailbox's last `historyId` and seen ids; no mail text ever
-///    reaches disk.
+/// The phone's Gmail access: a native Google read-only preview grant of its own
+/// (`previewKey`, local-only). It asks only for `gmail.readonly` through its own
+/// [NativeGoogleAuth], never signs out Gemini, never reaches a model, and never
+/// persists mail data.
 class GmailSync {
   GmailSync(
     this._vault, {
@@ -1079,11 +893,8 @@ class GmailSync {
        _google = google ?? NativeGoogleAuth(),
        _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch);
 
-  static const key = 'zeroide.gmail_sync.v1';
   static const previewKey = 'zeroide.gmail_preview.v1';
   static const _revokedTombstone = '{"v":0,"revoked":true}';
-  static const maxSeen = 50;
-  static const maxNew = 10;
   static const maxInbox = gmailPreviewMaxInbox;
   static const maxPreviewBytes = gmailPreviewMaxUtf8Bytes;
 
@@ -1093,11 +904,9 @@ class GmailSync {
   final int Function() _nowMs;
   final String base;
 
-  bool _legacyConnected = false;
   GmailPreviewGrant? _preview;
   final Set<String> _selectableIds = <String>{};
 
-  int _legacyEpoch = 0;
   int _previewAuthEpoch = 0;
   int _opEpoch = 0;
   int _inboxEpoch = 0;
@@ -1106,14 +915,6 @@ class GmailSync {
 
   /// Whether the native Gmail read-only preview account is connected (local-only).
   bool get previewConnected => _preview != null;
-
-  /// Whether a legacy `mail_recent` token is stored in [key].
-  bool get legacyConnected => _legacyConnected;
-
-  /// Legacy `mail_recent` connection state only (never true for native Gmail
-  /// preview, so `DirectAssistantService` does not offer `mail_recent` for
-  /// preview accounts).
-  bool get connected => _legacyConnected;
 
   /// Signed-in Google account email for the native Gmail preview grant, or null.
   String? get accountEmail => _preview?.accountEmail;
@@ -1183,18 +984,7 @@ class GmailSync {
     return done.future;
   }
 
-  Future<Map<String, dynamic>> _record(int legacyEpoch) async {
-    final text = await _vault.read(key);
-    final record = text == null ? null : jsonDecode(text);
-    final usable = record is Map<String, dynamic> && record['v'] == 1;
-    if (legacyEpoch == _legacyEpoch) {
-      _legacyConnected = usable && record['token'] is String;
-    }
-    return usable ? record : {'v': 1};
-  }
-
   Future<void> load() async {
-    final legacyEpoch = ++_legacyEpoch;
     final previewEpoch = ++_previewAuthEpoch;
     _opEpoch++;
     _inboxEpoch++;
@@ -1203,14 +993,6 @@ class GmailSync {
     _google.cancelPending();
 
     await _vaultOp(() async {
-      if (legacyEpoch == _legacyEpoch) {
-        try {
-          await _record(legacyEpoch);
-        } catch (_) {
-          if (legacyEpoch == _legacyEpoch) _legacyConnected = false;
-        }
-      }
-
       if (previewEpoch == _previewAuthEpoch) {
         try {
           final raw = await _vault.read(previewKey);
@@ -1221,16 +1003,6 @@ class GmailSync {
           if (previewEpoch == _previewAuthEpoch) _preview = null;
         }
       }
-    });
-  }
-
-  /// Legacy opt-in with [token]; the mailbox's place is read on the first check.
-  Future<void> connect(String token) async {
-    final legacyEpoch = ++_legacyEpoch;
-    await _vaultOp(() async {
-      if (legacyEpoch != _legacyEpoch) return;
-      await _vault.write(key, jsonEncode({'v': 1, 'token': token, 'seen': <String>[]}));
-      if (legacyEpoch == _legacyEpoch) _legacyConnected = true;
     });
   }
 
@@ -1307,27 +1079,21 @@ class GmailSync {
     _google.cancelPending();
   }
 
-  /// Clears local state and Vault records immediately (falling back to a
+  /// Clears local state and the Vault record immediately (falling back to a
   /// non-secret tombstone if deletion fails), then best-effort evicts only the
   /// Gmail access token without SDK-wide `signOut` or `disconnect`. Throws a
   /// generic [StateError] if Vault revocation cannot be persisted.
   Future<void> disconnect() async {
     final previous = _preview;
     _previewAuthEpoch++;
-    _legacyEpoch++;
     _opEpoch++;
     _inboxEpoch++;
     _preview = null;
-    _legacyConnected = false;
     _selectableIds.clear();
     _cancelOps();
     _google.cancelPending();
 
-    final revoked = await _vaultOp(() async {
-      final previewCleared = await _purgeKey(previewKey);
-      final legacyCleared = await _purgeKey(key);
-      return previewCleared && legacyCleared;
-    });
+    final revoked = await _vaultOp(() => _purgeKey(previewKey));
 
     if (previous != null && previous.accessToken.isNotEmpty) {
       await _google.clearToken(accountId: previous.accountId, accessToken: previous.accessToken);
@@ -1545,88 +1311,5 @@ class GmailSync {
     final text = extractGmailPlainTextPreview(reply.value, maxBytes: maxPreviewBytes);
     if (text == null) throw StateError('plain text unavailable');
     return text;
-  }
-
-  /// Legacy unread mail that came since the last check, newest Gmail lists first.
-  Future<List<MailSummary>> recent() async {
-    final legacyEpoch = _legacyEpoch;
-    final record = await _vaultOp(() => _record(legacyEpoch));
-    if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-    final token = record['token'];
-    if (token is! String) throw StateError('not connected');
-    final seen = [for (final id in record['seen'] is List ? record['seen'] as List : const []) '$id'];
-    var ids = <String>[];
-    String? historyId = record['historyId'] is String ? record['historyId'] as String : null;
-    var fresh = historyId == null;
-    if (historyId != null) {
-      final history = await _get('/history', token, {
-        'startHistoryId': historyId,
-        'historyTypes': 'messageAdded',
-        'labelId': 'UNREAD',
-      });
-      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-      final value = history.value;
-      if (history.status == 404) {
-        fresh = true;
-      } else if (history.status != 200 || value is! Map) {
-        throw StateError('history ${history.status}');
-      } else {
-        historyId = '${value['historyId'] ?? historyId}';
-        for (final change in value['history'] is List ? value['history'] as List : const []) {
-          for (final added in change is Map && change['messagesAdded'] is List ? change['messagesAdded'] as List : const []) {
-            final id = added is Map && added['message'] is Map ? (added['message'] as Map)['id'] : null;
-            if (id is String && !ids.contains(id)) ids.add(id);
-          }
-        }
-      }
-    }
-    if (fresh) {
-      final profile = await _get('/profile', token);
-      final list = await _get('/messages', token, {'q': 'is:unread newer_than:1d', 'maxResults': '$maxNew'});
-      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-      final listed = list.value;
-      if (list.status != 200 || listed is! Map) throw StateError('messages ${list.status}');
-      final place = profile.value;
-      if (place is Map && place['historyId'] != null) historyId = '${place['historyId']}';
-      ids = [
-        for (final one in listed['messages'] is List ? listed['messages'] as List : const [])
-          if (one is Map && one['id'] is String) one['id'] as String,
-      ];
-    }
-    final out = <MailSummary>[];
-    for (final id in ids.where((id) => !seen.contains(id)).take(maxNew)) {
-      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-      final message = await _get('/messages/${Uri.encodeComponent(id)}', token, {
-        'format': 'metadata',
-        'metadataHeaders': ['From', 'Subject', 'Date'],
-      });
-      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-      final value = message.value;
-      if (message.status != 200 || value is! Map) continue;
-      final headers = value['payload'] is Map && (value['payload'] as Map)['headers'] is List
-          ? (value['payload'] as Map)['headers'] as List
-          : const [];
-      String header(String name) =>
-          headers.whereType<Map>().where((one) => '${one['name']}'.toLowerCase() == name.toLowerCase()).firstOrNull?['value']
-              as String? ??
-          '';
-      out.add(MailSummary(from: header('From'), subject: header('Subject'), date: header('Date')));
-      seen.add(id);
-    }
-    if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-    await _vaultOp(() async {
-      if (legacyEpoch != _legacyEpoch) return;
-      await _vault.write(
-        key,
-        jsonEncode({
-          'v': 1,
-          'token': token,
-          'historyId': ?historyId,
-          'seen': seen.sublist(seen.length > maxSeen ? seen.length - maxSeen : 0),
-        }),
-      );
-    });
-    if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
-    return out;
   }
 }

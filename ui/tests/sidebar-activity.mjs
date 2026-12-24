@@ -189,6 +189,30 @@ export async function testSidebarActivity({ browser, origin, ok, faults }) {
       JSON.stringify({ saying, of: PANES.length, rows: rows.map((one) => ({ term: one.term, want: one.want, aria: one.got?.aria ?? null })) }),
     );
 
+    // A choice on the screen of a pane at rest, one the ledger holds nothing of and one it does.
+    const choice = await page.evaluate(async (terms) => {
+      const told = async (standing) => {
+        for (const handler of window.__LISTENERS__["pane:choices"] ?? []) handler({ payload: standing });
+        await window.__PAINTED__();
+        const waiting = chatListGroups().get("waiting").map((row) => row.term);
+        return terms.map((term) => ({
+          row: document.querySelector(`.wt-agent[data-term="${term}"]`)?.classList.contains("is-waiting") ?? null,
+          list: waiting.includes(term),
+          tab: hookStateOfTab(tabOfTerm(term)),
+          hook: hookStates.get(term) ?? null,
+        }));
+      };
+      return { before: await told([]), stands: await told(terms), left: await told([]) };
+    }, [9306, 9203]);
+    ok(
+      "a pane that stands on its agent's own choice waits for the person in its row, its tab and the list of conversations, until the choice is gone",
+      choice.stands.every((one, at) =>
+        one.row && one.list && one.tab === "needs-attention" && one.hook === choice.before[at].hook) &&
+        choice.before.every((one) => !one.row && !one.list && one.tab === one.hook) &&
+        JSON.stringify(choice.left) === JSON.stringify(choice.before),
+      JSON.stringify(choice),
+    );
+
     /* ② — the worktree rows. */
     const wt = await page.evaluate((path) => window.__WT__(path), FINISHED);
     const empty = await page.evaluate((path) => window.__WT__(path), "/r/empty-wt");

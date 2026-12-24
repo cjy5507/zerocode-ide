@@ -17,7 +17,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
-import 'package:zeroide_mobile/src/answer_choices.dart' show comparisonArt;
 import 'package:zeroide_mobile/src/protocol.dart' show maxAssistantTextBytes, maxPhotoBase64;
 
 class BundleError implements Exception {
@@ -35,6 +34,7 @@ const pageFiles = {
   '/phone-home.css': 'phone/phone-home.css',
   '/phone-home.js': 'phone/phone-home.js',
   '/phone-comparison.js': 'phone/phone-comparison.js',
+  '/phone-places.js': 'phone/phone-places.js',
   '/tokens.css': 'tokens.css',
   '/phone.css': 'phone/phone.css',
   '/phone-i18n.js': 'phone/phone-i18n.js',
@@ -178,13 +178,6 @@ String bundleCheckout({required String ui, bool requireBridge = false}) {
   final tags = StringBuffer()..writeln('<!-- ${read("marks/LICENSE-lobe-icons.txt")} -->');
   final room = File('$ui/phone/room.webp').readAsBytesSync();
   tags.writeln(read('phone/installed.html').replaceFirst('{{room}}', base64Encode(room)));
-  for (final entry in comparisonArt.entries) {
-    final image = File('$ui/phone/art/${entry.key}.webp').readAsBytesSync();
-    tags.writeln(
-      '<meta name="comparison-art" data-id="${entry.key}" data-state="${entry.value}" '
-      'content="data:image/webp;base64,${base64Encode(image)}">',
-    );
-  }
   for (final script in pageFiles.values.where((file) => file.startsWith('vendor/'))) {
     tags.writeln('<!-- ${read(script.replaceFirst('.js', '-LICENSE'))} -->');
   }

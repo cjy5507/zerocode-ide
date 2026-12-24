@@ -56,9 +56,9 @@ use zerocode_core::agent::{Injected, agent_spec, prompt_injection};
 use zerocode_core::agent_teams::{Effect, capture_reply};
 use zerocode_core::launch::{LaunchOverride, join_command_line, launch_plan};
 use zerocode_core::orchestration::{
-    CONVERSATION_FILE_GONE, Decided, Launcher, Ledger, NO_SESSION_RECORDED, PANE_ADDRESS_PREFIX,
-    RESEAT_GRACE_MS, RESUME_UNSUPPORTED, RestCause, Restarted, SummonObservation, VERBS,
-    WAIT_SECONDS, Worker, WorkerState, summon_arguments,
+    CONVERSATION_FILE_GONE, Decided, Launcher, Ledger, LedgerProjectionV1, NO_SESSION_RECORDED,
+    PANE_ADDRESS_PREFIX, RESEAT_GRACE_MS, RESUME_UNSUPPORTED, RestCause, Restarted,
+    SummonObservation, VERBS, WAIT_SECONDS, Worker, WorkerState, summon_arguments,
 };
 use zerocode_orchestrator::effect_journal::{
     BeginEffect, EffectPermit, EffectRequest, EffectSettlement, HostEffectFailure, HostEffectKind,
@@ -222,10 +222,10 @@ type LiveRuntime = Arc<RuntimeSeat>;
 /// The one runtime this window drives, and the overrides cell beside it.
 ///
 /// A `static` for the same reason the team table is one: a run belongs to no
-/// workspace and outlives no window. Set at boot by [`open`], and left empty
-/// in a window whose boot could not stand the authority up — every road asks
-/// [`runtime`] and answers the boot's own sentence when there is nothing
-/// behind it.
+/// workspace and outlives no window. Set at boot by
+/// [`open_behind_the_window`], and left empty in a window whose boot could not
+/// stand the authority up — every road asks [`runtime`] and answers the boot's
+/// own sentence when there is nothing behind it.
 ///
 /// An `Arc` in a mutex rather than a `OnceLock`: production installs exactly
 /// one and never looks back, and the tests — which share this process — get
@@ -250,8 +250,109 @@ pub(crate) fn actor_serving() -> Option<Option<zerocode_orchestrator::runtime_ac
         .map_or(Some(None), |seat| seat.actor.serving().peek())
 }
 
-/// The runtime, if this window has one.
+/// Whether the ledger is still being opened behind the window (t-221555).
+///
+/// The store of a long-lived machine takes about two seconds to open, and
+/// while the setup hook stood on it the page could neither load nor paint. It
+/// is opened on a thread of its own now, and who asks for it meanwhile waits
+/// here. Nobody is told "there is no ledger" by a ledger that is only late:
+/// that answer wakes a conversation a second time.
+///
+/// Open unless somebody shut it, so a window that never opens a ledger — and
+/// every test — passes at once.
+struct LedgerGate {
+    opening: Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl LedgerGate {
+    const fn new() -> Self {
+        Self {
+            opening: Mutex::new(false),
+            opened: std::sync::Condvar::new(),
+        }
+    }
+
+    fn shut(&self) {
+        *self.opening.lock().unwrap_or_else(|held| held.into_inner()) = true;
+    }
+
+    fn open(&self) {
+        *self.opening.lock().unwrap_or_else(|held| held.into_inner()) = false;
+        self.opened.notify_all();
+    }
+
+    /// Whether the asker may read what the opening left: at once when nothing
+    /// is being opened, after the wait when something is, and `false` for one
+    /// that `may_wait` keeps out of the line.
+    fn pass(&self, may_wait: bool) -> bool {
+        let opening = self.opening.lock().unwrap_or_else(|held| held.into_inner());
+        if !*opening {
+            return true;
+        }
+        if !may_wait {
+            return false;
+        }
+        drop(opening);
+        // The async runtime's own threads ask too, and there are as many of
+        // them as cores: one that waits hands its queue to another, or a few
+        // early questions would hold back the commands the first paint needs.
+        tokio::task::block_in_place(|| {
+            let opening = self.opening.lock().unwrap_or_else(|held| held.into_inner());
+            drop(
+                self.opened
+                    .wait_while(opening, |opening| *opening)
+                    .unwrap_or_else(|held| held.into_inner()),
+            );
+        });
+        true
+    }
+}
+
+static LEDGER_GATE: LedgerGate = LedgerGate::new();
+
+/// What the main thread is told while the ledger is being opened: it draws the
+/// window and waits for nobody.
+const STILL_OPENING: &str =
+    "orchestration is not ready in this window yet: its ledger is still being opened";
+
+/// Wait until the ledger is open or has said why it is not. `false` is the
+/// main thread's answer while neither has happened.
+///
+/// The team table may be held while waiting here — the opening does not take
+/// it before the gate is open — but nothing the opening itself needs may be.
+fn ledger_opened() -> bool {
+    let passed = LEDGER_GATE.pass(!crate::crumbs::is_main_thread());
+    if !passed {
+        crate::boot_timeline::step("ledger_asked_on_main_thread");
+    }
+    passed
+}
+
+/// [`ledger_opened`] for an async road that takes no request before then, so
+/// nothing it holds while it answers one is held through the opening.
+pub(crate) async fn ledger_opens() {
+    let _ = tauri::async_runtime::spawn_blocking(ledger_opened).await;
+}
+
+/// The runtime, if this window has one — asked after the opening is over.
 fn runtime() -> Option<LiveRuntime> {
+    // The actor may be waiting for the team table: a thread that asks it with
+    // the table held can wait for ever, and the ledger with it (2026-12-24).
+    #[cfg(test)]
+    assert!(
+        !crate::agent_teams::table_is_held_by_current_thread(),
+        "the ledger was asked with the team table held"
+    );
+    if !ledger_opened() {
+        return None;
+    }
+    seated_runtime()
+}
+
+/// The runtime as it stands this moment, for a reader that takes "not yet" as
+/// its answer.
+fn seated_runtime() -> Option<LiveRuntime> {
     runtime_cell()
         .lock()
         .unwrap_or_else(|held| held.into_inner())
@@ -2932,8 +3033,11 @@ pub(crate) struct BoardLedgerSnapshot {
     pub(crate) desks: desk::Desks,
 }
 
+/// The last published view, and the empty one until the ledger is open: a
+/// picture is drawn again when the beat says the ledger moved, so it never
+/// waits for the opening.
 pub(crate) fn board_ledger_snapshot() -> Arc<BoardLedgerSnapshot> {
-    let Some(held) = runtime() else {
+    let Some(held) = seated_runtime() else {
         return Arc::default();
     };
     Arc::clone(&held.board.read().unwrap_or_else(|held| held.into_inner()))
@@ -3383,6 +3487,12 @@ fn ledger_states_for_seats(
     found
 }
 
+/// The opening is over, one way or the other: everybody waiting may read.
+fn ledger_is_open() {
+    crate::boot_timeline::mark(crate::boot_timeline::Phase::LedgerReady);
+    LEDGER_GATE.open();
+}
+
 /// Put a booted runtime where every road finds it.
 fn install_runtime(actor: RuntimeActor, overrides: LiveOverrides, usage: UsageSource) {
     *runtime_cell()
@@ -3397,7 +3507,9 @@ fn install_runtime(actor: RuntimeActor, overrides: LiveOverrides, usage: UsageSo
         stalls: Arc::default(),
         moves: Arc::default(),
     }));
-    // Boot seeds the first answer before any webview can restore worker seats.
+    // The first picture reads the team table, which somebody waiting for this
+    // runtime may hold: they are let through before it is drawn.
+    ledger_is_open();
     refresh_board_ledger();
 }
 
@@ -3413,7 +3525,7 @@ pub(crate) fn host_epoch() -> Option<&'static str> {
     HOST_EPOCH.get().map(String::as_str)
 }
 
-/// Where the window's black box lives — the data root `open` was given.
+/// Where the window's black box lives — the data root [`prepare`] was given.
 ///
 /// One writer, one sentence, and only for the settlements that have no
 /// second chance in this window: `terminal_gone` runs once, right before
@@ -3443,11 +3555,13 @@ static TERMINAL_EXITS: OnceLock<zerocode_orchestrator::terminal_exit::TerminalEx
 
 pub(crate) fn terminal_exit_journal()
 -> Option<&'static zerocode_orchestrator::terminal_exit::TerminalExitJournal> {
+    ledger_opened();
     TERMINAL_EXITS.get()
 }
 
 /// Where this window's authority store is, when it has one.
 pub(crate) fn authority_store_path() -> Option<std::path::PathBuf> {
+    ledger_opened();
     AUTHORITY_STORE.get().cloned()
 }
 
@@ -4569,7 +4683,7 @@ enum Loaded {
 
 /// Read the ledger file, without deciding anything about it.
 ///
-/// Split out from [`open`] so the three answers can be tested without a window
+/// Split out from [`prepare`] so the three answers can be tested without a window
 /// around them, and — the reason it exists at all — so that "the file is
 /// missing" and "the file is damaged" stop being the same answer.
 ///
@@ -4632,10 +4746,10 @@ struct StoodDown {
 
 /// Why orchestration is unavailable in this window, or `None` if it is not.
 ///
-/// Set once at boot by [`open`] and never cleared, because nothing this window
-/// can do repairs the file — the person has to fix or move it and start again,
-/// and a window that quietly recovered halfway through would be a window with
-/// half a ledger.
+/// Set once at boot by [`open_behind_the_window`] and never cleared, because
+/// nothing this window can do repairs the file — the person has to fix or move
+/// it and start again, and a window that quietly recovered halfway through
+/// would be a window with half a ledger.
 static UNAVAILABLE: Mutex<Option<StoodDown>> = Mutex::new(None);
 
 /// The boot's word, if it stood down.
@@ -4648,6 +4762,13 @@ fn stood_down() -> Option<StoodDown> {
     #[cfg(test)]
     if let Some(here) = tests::stood_down_here() {
         return Some(here);
+    }
+    if !ledger_opened() {
+        // A ledger on the disk that this asker cannot read now — never "none".
+        return Some(StoodDown {
+            said: STILL_OPENING.to_string(),
+            unread: Some(STILL_OPENING.to_string()),
+        });
     }
     UNAVAILABLE
         .lock()
@@ -4742,7 +4863,7 @@ const ORCHESTRATION_DATA_ROOT_ENV: &str = "ZEROCODE_ORCHESTRATION_DATA_ROOT";
 /// names another directory. The override is for a harness that runs more
 /// than one window, or more than one test process, on one machine: each
 /// gets a ledger of its own instead of writing into the same one. Every
-/// other reader of these paths goes through `BLACKBOX`, which `open` sets
+/// other reader of these paths goes through `BLACKBOX`, which [`prepare`] sets
 /// from this answer, so the override cannot be honoured here and missed
 /// there. With the variable unset or empty the answer is the root given,
 /// byte for byte — the product's behaviour is unchanged. The window's own
@@ -4785,11 +4906,89 @@ fn resolve_orchestration_data_root(
 /// [`read_ledger`] for what that used to cost. A store or an actor that
 /// cannot come up stops it the same way, with its own sentence — the file
 /// has still not been touched.
-pub(crate) fn open(local_data_root: &Path, now_ms: i64) -> Restarted {
-    open_with_headroom(local_data_root, now_ms, HeadroomSource::Measured)
+///
+/// Everything slow in it runs on a thread of its own (t-221555, [`LedgerGate`]):
+/// what other roads read without asking the runtime — the black box's folder,
+/// this window's epoch, when it booted — is set before this returns, and the
+/// store is opened behind the window. `then` runs on that thread once the
+/// ledger is open or has said why it is not.
+pub(crate) fn open_behind_the_window(
+    local_data_root: &Path,
+    now_ms: i64,
+    then: impl FnOnce(Restarted) + Send + 'static,
+) {
+    let Some(prepared) = prepare(local_data_root, now_ms) else {
+        ledger_is_open();
+        return;
+    };
+    let mut opening = StillOpening::begin(&LEDGER_GATE, &prepared);
+    // A thread that cannot start drops the closure, and `opening` with it.
+    let _ = std::thread::Builder::new()
+        .name("zerocode-ledger-open".to_string())
+        .spawn(move || {
+            let swept = stand_up(prepared, now_ms, HeadroomSource::Measured);
+            opening.settled = true;
+            drop(opening);
+            then(swept);
+        });
 }
 
+/// The same opening on the caller's own thread, on a disk the test names.
+#[cfg(test)]
 fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSource) -> Restarted {
+    prepare(local_data_root, now_ms).map_or_else(Restarted::default, |prepared| {
+        stand_up(prepared, now_ms, headroom)
+    })
+}
+
+/// What [`prepare`] leaves for [`stand_up`].
+struct Prepared {
+    local_data_root: std::path::PathBuf,
+    root: std::path::PathBuf,
+    vault: std::path::PathBuf,
+    legacy: Option<Box<(LedgerProjectionV1, String)>>,
+}
+
+/// An opening under way. However it ends, the gate opens behind it: an opening
+/// that panicked, or never got its thread, stands the window down first, so
+/// who waited is refused in words instead of being told there is no ledger.
+struct StillOpening {
+    gate: &'static LedgerGate,
+    local_data_root: std::path::PathBuf,
+    root: std::path::PathBuf,
+    settled: bool,
+}
+
+impl StillOpening {
+    fn begin(gate: &'static LedgerGate, prepared: &Prepared) -> Self {
+        gate.shut();
+        Self {
+            gate,
+            local_data_root: prepared.local_data_root.clone(),
+            root: prepared.root.clone(),
+            settled: false,
+        }
+    }
+}
+
+impl Drop for StillOpening {
+    fn drop(&mut self) {
+        if !self.settled {
+            stand_down(
+                &self.local_data_root,
+                &self.root,
+                authority_is_unavailable("its opening ended before it was done"),
+            );
+        }
+        crate::boot_timeline::mark(crate::boot_timeline::Phase::LedgerReady);
+        self.gate.open();
+    }
+}
+
+/// The part of the opening that costs nothing and that other roads read
+/// without waiting: the folders, the black box and this window's epoch.
+/// `None` is a window that has stood down.
+fn prepare(local_data_root: &Path, now_ms: i64) -> Option<Prepared> {
     let root = orchestration_data_root(local_data_root);
     let path = root.join(LEDGER_FILE);
     let legacy = match read_ledger(&path) {
@@ -4799,7 +4998,7 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
             stand_down(local_data_root, &root, ledger_is_unavailable(&why));
             // And nothing else — nothing is written over a file this window
             // refuses to trust.
-            return Restarted::default();
+            return None;
         }
     };
     let Some(epoch_seed) = crate::hooks::random_token() else {
@@ -4808,7 +5007,7 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
             &root,
             authority_is_unavailable("this window could not mint a host epoch"),
         );
-        return Restarted::default();
+        return None;
     };
     let _ = BLACKBOX.set(root.clone());
     let _ = BOOTED_AT_MS.set(now_ms);
@@ -4826,7 +5025,7 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
             &root,
             authority_is_unavailable(&format!("its directory could not be made ({why})")),
         );
-        return Restarted::default();
+        return None;
     }
     #[cfg(unix)]
     {
@@ -4839,18 +5038,35 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
                     "its directory could not be made private ({why})"
                 )),
             );
-            return Restarted::default();
+            return None;
         }
     }
+    Some(Prepared {
+        local_data_root: local_data_root.to_path_buf(),
+        root,
+        vault,
+        legacy,
+    })
+}
+
+/// Open the store and boot the runtime on what [`prepare`] left.
+fn stand_up(prepared: Prepared, now_ms: i64, headroom: HeadroomSource) -> Restarted {
+    let Prepared {
+        local_data_root,
+        root,
+        vault,
+        legacy,
+    } = prepared;
     let authority = vault.join(AUTHORITY_STORE_FILE);
     let store = match WorkflowStore::open(&authority) {
         Ok(store) => {
+            crate::boot_timeline::step("ledger_store_open");
             let _ = AUTHORITY_STORE.set(authority);
             store
         }
         Err(why) => {
             stand_down(
-                local_data_root,
+                &local_data_root,
                 &root,
                 authority_is_unavailable(&format!("its SQLite store could not be opened ({why})")),
             );
@@ -4859,7 +5075,7 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
     };
     let overrides = Arc::new(Mutex::new(Vec::new()));
     let usage = UsageSource::Cached {
-        local_data_root: local_data_root.to_path_buf(),
+        local_data_root: local_data_root.clone(),
     };
     let actor = match RuntimeActor::start(
         &store,
@@ -4869,8 +5085,8 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
         Box::new(ShellPaneTable),
         Box::new(LiveCatalog {
             overrides: Arc::clone(&overrides),
-            limits_root: local_data_root.to_path_buf(),
-            ledger_dir: vault.clone(),
+            limits_root: local_data_root.clone(),
+            ledger_dir: vault,
             headroom,
             usage: usage.clone(),
         }),
@@ -4878,13 +5094,14 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
         Ok(actor) => actor,
         Err(why) => {
             stand_down(
-                local_data_root,
+                &local_data_root,
                 &root,
                 authority_is_unavailable(&format!("its runtime could not start ({why})")),
             );
             return Restarted::default();
         }
     };
+    crate::boot_timeline::step("ledger_runtime_started");
     let _ = TERMINAL_EXITS
         .set(zerocode_orchestrator::terminal_exit::TerminalExitJournal::new(store.clone()));
     /* An effect the last window died inside of is reconciled FIRST — the
@@ -4897,13 +5114,13 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
     let recoveries = match actor.view() {
         Ok(image) => {
             for note in image.repairs() {
-                crate::note_window_event(local_data_root, &format!("orchestration: {note}"));
+                crate::note_window_event(&local_data_root, &format!("orchestration: {note}"));
             }
             image.recoveries().len()
         }
         Err(why) => {
             stand_down(
-                local_data_root,
+                &local_data_root,
                 &root,
                 authority_is_unavailable(&format!("its runtime could not be read ({why})")),
             );
@@ -4926,7 +5143,7 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
             settled_at_ms: now_ms,
         }) {
             stand_down(
-                local_data_root,
+                &local_data_root,
                 &root,
                 authority_is_unavailable(&format!(
                     "an effect from the last window could not be reconciled ({why})"
@@ -4939,7 +5156,7 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
         Ok((swept, _)) => swept,
         Err(why) => {
             stand_down(
-                local_data_root,
+                &local_data_root,
                 &root,
                 authority_is_unavailable(&format!(
                     "the last window's terminals could not be settled ({why})"
@@ -4948,6 +5165,7 @@ fn open_with_headroom(local_data_root: &Path, now_ms: i64, headroom: HeadroomSou
             return Restarted::default();
         }
     };
+    crate::boot_timeline::step("ledger_last_window_settled");
     install_runtime(actor, overrides, usage);
     /* The federation heartbeat starts with the authority it relays for —
      * in production. The test binary shares one process across a thousand
@@ -6762,7 +6980,7 @@ pub(crate) fn resumed_pane_never_started(worker: &str) -> bool {
 /// When this window booted, on the ledger's clock — the moment from which
 /// a sleeper's grace ([`RESEAT_GRACE_MS`]) is measured (t-3058).
 ///
-/// Set once by [`open`]. A test binary never opens the production window,
+/// Set once by [`prepare`]. A test binary never opens the production window,
 /// so a test that drives the grace names its own boot on its own thread.
 static BOOTED_AT_MS: OnceLock<i64> = OnceLock::new();
 
@@ -7565,6 +7783,9 @@ struct Stalled {
     /// the silence is a silence again. Told as waiting, not as stalled, and
     /// asked of nobody.
     waiting: bool,
+    /// Whether some of that work is a build line job: the line tells the
+    /// worker its end, by the job's cap at the latest, so its wait is no news.
+    on_the_line: bool,
 }
 
 /// The addresses the build line's open jobs will tell their ends to
@@ -7719,6 +7940,11 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
                     .get(worker.pane.as_str())
                     .copied()?;
                 let since_ms = host.quiet_since(term, worker.started_ms, now_ms)?;
+                let on_the_line = line_waiters.contains(&format!(
+                    "{}{}",
+                    zerocode_core::orchestration::WORKER_ADDRESS_PREFIX,
+                    worker.id
+                ));
                 let failure = TurnFailed::standing(run, &dispatch.id);
                 // The coordinator already knows why this turn stopped. A
                 // generic stall notice would replace that failure and let
@@ -7760,12 +7986,8 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
                     task: dispatch.task.clone(),
                     checkout: worker.checkout.clone(),
                     awaiting_reply: run.awaiting_reply(&worker.id),
-                    waiting: host.background_running(term)
-                        || line_waiters.contains(&format!(
-                            "{}{}",
-                            zerocode_core::orchestration::WORKER_ADDRESS_PREFIX,
-                            worker.id
-                        )),
+                    waiting: on_the_line || host.background_running(term),
+                    on_the_line,
                 })
             })
         })
@@ -7949,6 +8171,7 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
         });
         match transient {
             Some(marker) => stopped.push((one, marker)),
+            None if one.on_the_line => {}
             // What it waits on is the window's fact, not a guess (t-158340).
             None if one.waiting => waiting.push(zerocode_core::orchestration::StallJudged {
                 worker: one.worker,
