@@ -128,7 +128,7 @@ pub const WORKING: &str = "Working";
 pub const COMPACTING: &str = "Compacting conversation";
 
 /// `/rewind` (t-19459): the popup row, and what the person is told.
-pub const REWIND_COMMAND_DESCRIPTION: &str = "preview and recover a turn, list checkpoints or restore files";
+pub const REWIND_COMMAND_DESCRIPTION: &str = "recover a turn, list checkpoints or restore files";
 pub const REWIND_USAGE: &str = "rewind: /rewind opens recovery · /rewind list lists checkpoints · /rewind N [force] restores files · /rewind turn drops the last turn";
 pub const REWIND_NOTHING: &str = "Nothing to rewind — the conversation has no finished turn to drop";
 pub const REWIND_BLOCKED: &str = "Nothing was rewound — the last record is a summary or system notice, which a rewind does not remove";

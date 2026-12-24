@@ -270,7 +270,18 @@ mod tests {
                 assert!(said.contains(command.description()), "{} at {width}: {said}", command.name());
             }
         }
-        assert!(plain(&card(80, false)).iter().any(|row| row.ends_with('…')), "the `?` card cuts");
+        assert!(plain(&card(40, false)).iter().any(|row| row.ends_with('…')), "the `?` card cuts");
+    }
+
+    /// The `?` card has one row a command, so its words are kept to what a
+    /// terminal of the usual width shows.
+    #[test]
+    fn no_row_of_the_card_is_cut_at_80_columns() {
+        for running in [false, true] {
+            let mut rows = super::rows(80, running);
+            rows.retain(|row| row.width() > 80);
+            assert!(rows.is_empty(), "{:#?}", plain(&rows));
+        }
     }
 
     #[test]

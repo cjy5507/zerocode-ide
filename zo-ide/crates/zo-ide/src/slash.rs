@@ -328,9 +328,9 @@ impl Slash {
             Self::Copy => "copy the last answer as markdown",
             Self::Compact => "compact the conversation to free context",
             Self::Rewind => crate::tui::strings::REWIND_COMMAND_DESCRIPTION,
-            Self::Goal => "persist a goal and run bounded autonomous checks · read-only without --allow-writes unless Full Access",
-            Self::Loop => "repeat a prompt by count, interval or file watch · read-only without --allow-writes unless Full Access",
-            Self::Status => "model, effort, permissions, account, limits, session and context",
+            Self::Goal => "work on a goal · writes: --allow-writes or Full Access",
+            Self::Loop => "repeat a prompt · writes: --allow-writes or Full Access",
+            Self::Status => "model, effort, permissions, account, limits and context",
             Self::Context => "what fills the context window and when it compacts",
             Self::Harness => "show model roles, permissions and fixed request input",
             Self::Result => "inspect the last tool turn and its original result",
@@ -357,7 +357,8 @@ impl Slash {
             Self::Export => "<new-file>",
             Self::Compact => "[focus]",
             Self::Rewind => "[list|N|turn]",
-            Self::Goal | Self::Loop => "[command]",
+            Self::Goal => "[command]",
+            Self::Loop => "[N|every|watch]",
             _ => "",
         }
     }

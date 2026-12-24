@@ -2898,7 +2898,7 @@ pub fn shortcut_card() -> Vec<String> {
         })
         .chain([
             row("//text", "send a literal leading slash"),
-            row("@name", "mention a file, skill or vault page — ↑↓ pick · tab/enter insert · esc close"),
+            row("@name", "mention a file, skill or vault page · tab/enter inserts"),
         ])
         .collect()
 }
