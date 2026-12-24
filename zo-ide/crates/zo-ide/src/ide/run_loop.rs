@@ -718,7 +718,9 @@ async fn run_frontend(
             channel.shells_left(session.background_shells().load());
         }
         let next_wakeup = session.next_autonomy_wakeup();
-        match next_idle_event(
+        // The turn this event asks for, if any. What only speaks to the person
+        // goes straight back to waiting.
+        let turn = match next_idle_event(
             ctrl_c.wait(),
             &mut input_rx,
             input_open,
@@ -738,9 +740,13 @@ async fn run_frontend(
                 last_interrupt = Some(now);
                 note(&mut renderer, "Ctrl-C 한 번 더 누르면 종료합니다 (또는 /exit)");
                 renderer.idle_marker();
+                continue;
             }
             IdleEvent::Input(event) => match consume_stale_prompt_input(event, &mut stale_prompt) {
-                ControlFlow::Break(()) => renderer.idle_marker(),
+                ControlFlow::Break(()) => {
+                    renderer.idle_marker();
+                    continue;
+                }
                 ControlFlow::Continue(Some(InputEvent::Submit {
                     text: line,
                     continue_reading,
@@ -773,57 +779,35 @@ async fn run_frontend(
                             spec.config.allow_writes,
                         )?);
                         allow_continue(continue_reading);
+                        None
                     } else if headless_loop.is_some() {
                         allow_continue(continue_reading);
                         note(&mut renderer, "headless loop ignores stdin after its first prompt");
+                        None
                     } else if let Some(command) = trimmed.strip_prefix('/').filter(|_| !literal_prompt) {
                         match handle_slash(&mut session, command, &mut renderer, reporter.as_ref()) {
-                            SlashOutcome::Continue => allow_continue(continue_reading),
+                            SlashOutcome::Continue => {
+                                allow_continue(continue_reading);
+                                None
+                            }
                             SlashOutcome::Exit => {
                                 drop(continue_reading);
                                 break ExitReason::UserExit;
                             }
                             SlashOutcome::Turn(prompt) => {
                                 allow_continue(continue_reading);
-                                last_interrupt = None;
-                                let completion = run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
-                                if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
-                                    break reason;
-                                }
-                                stale_prompt = completion.stale_prompt;
+                                Some(prompt)
                             }
                             SlashOutcome::Compact(focus) => {
                                 allow_continue(continue_reading);
                                 run_compaction(&mut session, focus, &mut renderer, &mut ctrl_c).await;
+                                None
                             }
                         }
                     } else {
                         allow_continue(continue_reading);
-                        last_interrupt = None;
-                        let completion = run_one_turn(&mut session, trimmed, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
-                        if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
-                            break reason;
-                        }
-                        stale_prompt = completion.stale_prompt;
+                        Some(trimmed.to_string())
                     }
-                    if drive_autonomy(
-                        &mut session,
-                        &mut renderer,
-                        &mut input_rx,
-                        &mut ctrl_c,
-                        reporter.as_ref(),
-                        headless_loop.as_ref().and_then(HeadlessLoopRun::id),
-                    )
-                    .await
-                        == Drive::Leaving
-                    {
-                        break ExitReason::UserExit;
-                    }
-                    if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
-                        break reason;
-                    }
-                    // 턴이든 슬래시든 여기가 유휴 복귀 지점이다.
-                    renderer.idle_marker();
                 }
                 ControlFlow::Continue(Some(InputEvent::Eof) | None) => {
                     input_open = false;
@@ -837,91 +821,58 @@ async fn run_frontend(
                             ExitReason::UserExit
                         };
                     }
+                    continue;
                 }
             },
-            IdleEvent::Wakeup => {
-                if drive_autonomy(
-                    &mut session,
-                    &mut renderer,
-                    &mut input_rx,
-                    &mut ctrl_c,
-                    reporter.as_ref(),
-                    headless_loop.as_ref().and_then(HeadlessLoopRun::id),
-                )
-                .await
-                    == Drive::Leaving
-                {
-                    break ExitReason::UserExit;
-                }
-                if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
-                    break reason;
-                }
-                renderer.idle_marker();
-            }
+            IdleEvent::Wakeup => None,
             IdleEvent::Command(command) => match command {
-                Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
-                    Command::AccountSwitch { label } => {
+                Command::ConversationAction { ticket, .. } => {
+                    crate::ide::events::refuse_conversation_action(ticket);
+                    continue;
+                }
+                Command::AccountSwitch { label } => {
                     note(
                         &mut renderer,
                         &crate::status_format::account_switch_notice(&label),
                     );
                     renderer.idle_marker();
+                    continue;
                 }
                 // The window's mail notice opens the next turn (t-75726).
                 Command::Notice { text } => {
                     session.mark_notice_turn();
-                    last_interrupt = None;
-                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
-                    if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
-                        break reason;
-                    }
-                    stale_prompt = completion.stale_prompt;
-                    if drive_autonomy(
-                        &mut session,
-                        &mut renderer,
-                        &mut input_rx,
-                        &mut ctrl_c,
-                        reporter.as_ref(),
-                        headless_loop.as_ref().and_then(HeadlessLoopRun::id),
-                    )
-                    .await
-                        == Drive::Leaving
-                    {
-                        break ExitReason::UserExit;
-                    }
-                    if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
-                        break reason;
-                    }
-                    renderer.idle_marker();
+                    Some(text)
                 }
-                Command::Steer { text } => {
-                    last_interrupt = None;
-                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
-                    if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
-                        break reason;
-                    }
-                    stale_prompt = completion.stale_prompt;
-                    if drive_autonomy(
-                        &mut session,
-                        &mut renderer,
-                        &mut input_rx,
-                        &mut ctrl_c,
-                        reporter.as_ref(),
-                        headless_loop.as_ref().and_then(HeadlessLoopRun::id),
-                    )
-                    .await
-                        == Drive::Leaving
-                    {
-                        break ExitReason::UserExit;
-                    }
-                    if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
-                        break reason;
-                    }
-                    renderer.idle_marker();
-                }
-                _ => {}
+                Command::Steer { text } => Some(text),
+                _ => continue,
             },
+        };
+        if let Some(prompt) = turn {
+            last_interrupt = None;
+            let completion = run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
+            if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
+                break reason;
+            }
+            stale_prompt = completion.stale_prompt;
         }
+        if drive_autonomy(
+            &mut session,
+            &mut renderer,
+            &mut input_rx,
+            &mut ctrl_c,
+            reporter.as_ref(),
+            headless_loop.as_ref().and_then(HeadlessLoopRun::id),
+        )
+        .await
+            == Drive::Leaving
+        {
+            break ExitReason::UserExit;
+        }
+        if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
+            break reason;
+        }
+        // 턴이든 슬래시든 여기가 유휴 복귀 지점이다.
+        renderer.idle_marker();
     };
 
     session.fire_session_end(reason.hook_reason());
