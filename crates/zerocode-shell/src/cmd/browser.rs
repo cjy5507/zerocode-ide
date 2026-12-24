@@ -4169,7 +4169,7 @@ pub(crate) async fn automate_read(
     state: &AppState,
     label: &str,
     selector: Option<&str>,
-) -> Result<BrowserReadReport, String> {
+) -> Result<BrowserReadReport, BrowserRefusal> {
     let pane = browser_pane_of(app, state, label)?;
     read_pane_with_cap(&pane, selector, BROWSER_READ_CAP).await
 }
@@ -4180,7 +4180,7 @@ pub(crate) async fn automate_read_with_cap(
     label: &str,
     selector: Option<&str>,
     cap: usize,
-) -> Result<BrowserReadReport, String> {
+) -> Result<BrowserReadReport, BrowserRefusal> {
     let pane = browser_pane_of(app, state, label)?;
     read_pane_with_cap(&pane, selector, cap).await
 }
@@ -4189,9 +4189,9 @@ async fn read_pane_with_cap(
     pane: &BrowserPane,
     selector: Option<&str>,
     cap: usize,
-) -> Result<BrowserReadReport, String> {
+) -> Result<BrowserReadReport, BrowserRefusal> {
     if let Some(selector) = selector {
-        checked_selector(selector)?;
+        checked_selector(selector).map_err(BrowserRefusal::Unsent)?;
     }
     let script = automation_script(
         &serde_json::json!({ "selector": selector }),
@@ -4232,15 +4232,19 @@ return zcEncode({{ ok: true, value }});
     }
 }
 
-pub(crate) fn parse_read_reply(reply: serde_json::Value) -> Result<BrowserReadReport, String> {
-    parse_read_value(page_value(reply)?, BROWSER_READ_CAP)
+/// A read's answer. A selector its page has nothing for is refused as an act's
+/// is ([`input_value`]): the page answered, so what its agent saw last stands.
+pub(crate) fn parse_read_reply(
+    reply: serde_json::Value,
+) -> Result<BrowserReadReport, BrowserRefusal> {
+    parse_read_reply_with_cap(reply, BROWSER_READ_CAP)
 }
 
 pub(crate) fn parse_read_reply_with_cap(
     reply: serde_json::Value,
     cap: usize,
-) -> Result<BrowserReadReport, String> {
-    parse_read_value(page_value(reply)?, cap)
+) -> Result<BrowserReadReport, BrowserRefusal> {
+    Ok(parse_read_value(input_value(reply)?, cap)?)
 }
 
 fn parse_read_value(

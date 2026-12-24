@@ -11397,6 +11397,7 @@ pub(super) async fn answer_browser_command(
                 stamp_browser_change(&mut answer, revision);
             }
         } else if answered
+            && dispatched == crate::browser_workspace::Dispatch::Uncertain
             && zerocode_core::agent_browser::observes(verb)
             && let Some(label) = label
             && let Some(next) = state.shell_runtime().browser_workspaces.after_failed_look(
@@ -11838,7 +11839,9 @@ async fn dispatch_browser_command(
         ("read", 2) | ("read", 3) => {
             let read = match zerocode_core::agent_browser::parse_read(argv) {
                 Ok(read) => read,
-                Err(why) => return browser_refused(format!("zerocode-browser: {why}\n")),
+                Err(why) => {
+                    return refused_unsent(dispatched, format!("zerocode-browser: {why}\n"));
+                }
             };
             let answered = if read.full {
                 cmd::browser::automate_read_with_cap(
@@ -11870,7 +11873,7 @@ async fn dispatch_browser_command(
                     }
                     page_said(&read.label, read_words(report) + &aside)
                 }
-                Err(why) => browser_refused(format!("zerocode-browser: {why}\n")),
+                Err(refusal) => executor_refused(dispatched, refusal),
             }
         }
         // `click <label> <css>` presses the first element a selector names;
@@ -12101,7 +12104,10 @@ async fn dispatch_browser_command(
         ("marks", _) => {
             let command = match zerocode_core::agent_browser::parse_marks(argv) {
                 Ok(command) => command,
-                Err(why) => return door_refused(argv, &why),
+                Err(why) => {
+                    *dispatched = crate::browser_workspace::Dispatch::NotSent;
+                    return door_refused(argv, &why);
+                }
             };
             if command.ax {
                 return match cmd::browser::automate_marks_ax(app, &state, &command.label).await {
@@ -12139,7 +12145,9 @@ async fn dispatch_browser_command(
         ("fields", _) => {
             let command = match zerocode_core::agent_browser::parse_fields(argv) {
                 Ok(command) => command,
-                Err(why) => return browser_refused(format!("zerocode-browser: {why}\n")),
+                Err(why) => {
+                    return refused_unsent(dispatched, format!("zerocode-browser: {why}\n"));
+                }
             };
             match cmd::browser::automate_fields(app, &state, &command.label).await {
                 Ok(read) if command.json => browser_said(format!(
@@ -12183,7 +12191,10 @@ async fn dispatch_browser_command(
             let wants_json = argv.iter().any(|word| word == "--json");
             let command = match zerocode_core::agent_browser::parse_screenshot(argv) {
                 Ok(command) => command,
-                Err(why) => return browser_screenshot_refused(wants_json, &why),
+                Err(why) => {
+                    *dispatched = crate::browser_workspace::Dispatch::NotSent;
+                    return browser_screenshot_refused(wants_json, &why);
+                }
             };
             match cmd::fs::browser_snapshot_png(app, &state, &command.label).await {
                 Ok(bytes) => {

@@ -7261,8 +7261,11 @@ fn a_key_press_in_a_page_leaves_a_line_and_a_frame() {
 /// (1-g4 리뷰 발견 5·6).
 #[test]
 fn a_page_report_is_parsed_without_being_believed() {
-    let parse =
-        |raw: &str| cmd::browser::decode_page_json(raw).and_then(cmd::browser::parse_read_reply);
+    let parse = |raw: &str| {
+        cmd::browser::decode_page_json(raw)
+            .map_err(cmd::browser::BrowserRefusal::from)
+            .and_then(cmd::browser::parse_read_reply)
+    };
     let honest =
         r#"{"ok":true,"value":{"title":"Docs","url":"https://a/","text":"body","dom":null}}"#;
     let report = parse(honest).expect("honest page");
