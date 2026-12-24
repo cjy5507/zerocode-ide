@@ -2840,6 +2840,15 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, desk([pane], [bot]));
         ok("the waiting count includes the bot and the request under a closed folder",
           (await open.innerText()).includes("2") && !await page.locator(".work-card").first().isVisible());
+        await open.press("Enter");
+        const asked = await page.locator(".work-request-list").isVisible();
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([pane], [bot, { ...bot, id: "bot-2" }]));
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        ok("one more request puts the open list away and leaves the keyboard on its button", asked && (await open.innerText()).includes("3") &&
+          await open.evaluate((el) => document.activeElement === el));
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([pane], [bot]));
         await page.locator(`.work-list button[aria-label="${await said(page, "work.search")}"]`).click();
         await page.locator(".work-list input[type=search]").fill("no-matching-task");
         ok("the waiting count keeps the bot and request even when the task is filtered out",
@@ -4954,6 +4963,30 @@ export async function testPhonePage(browser, ok) {
             (await looks())[".work-chat-name"] === change.look && !phone.faults.length, phone.faults.join("\n"));
         } finally { await phone.close(); }
       }
+
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const screen = page.locator(".work-house-screen"), sheet = page.locator("dialog.work-house-sheet[open]");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: agent });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(path, 200, { ...agent, page: { events: talk, next: 2, status: "idle", live: "" } });
+        await page.locator(".work-chat-name").press("Enter");
+        const ways = [screen.getByRole("button", { name: await said(page, "team.profiles"), exact: true }), screen.locator(".work-house-member").first()];
+        const back = [];
+        for (const [at, look] of ["lilac.cat", "lilac.fox"].entries()) {
+          await ways[at].press("Enter");
+          await sheet.locator(".work-house-looks button[aria-pressed='false']").first().press("Enter");
+          await answer(path, 200, { ...agent, key: "looks-2", saved: true, page: null, teamProfiles: { names: {}, links: [], looks: { [agent.agent]: look } } });
+          await page.keyboard.press("Escape");
+          await sheet.waitFor({ state: "detached" });
+          back.push(await ways[at].evaluate((el) => document.activeElement === el));
+        }
+        await page.keyboard.press("Escape");
+        ok("by key, a saved look leads back to where it was asked for, and from there to the chat", back.join() === "true,true" &&
+          !await screen.count() && !phone.faults.length, JSON.stringify({ back, faults: phone.faults }));
+      } finally { await phone.close(); }
     });
 
     await scene(ok, "The assistant's header holds its AI, model and team, and leaves the chat the row above the composer", async () => {
@@ -4994,8 +5027,12 @@ export async function testPhonePage(browser, ok) {
           const chosen = (await sent()).filter((one) => one.body?.action === "setOptions").at(-1)?.body;
           ok(width + " and a model is chosen there as before", chosen?.model === "gpt-5.6-mini", JSON.stringify(chosen));
           await answer(path, 200, { ...agent, model: "gpt-5.6-mini", key: "head-2", page: null });
-          await page.keyboard.press("Escape");
           await sheet.waitFor({ state: "detached" });
+          await line.press("Enter");
+          await answer(path, 200, { ...agent, model: "gpt-5.6-mini", key: "head-2", page: null });
+          await sheet.getByRole("button", { name: await said(page, "effort.high") }).press("Enter");
+          await answer(path, 200, { ...agent, model: "gpt-5.6-mini", effort: "high", key: "head-2", page: null });
+          ok(width + " and by key the choice ends where it began", await line.evaluate((el) => document.activeElement === el) && !await sheet.count());
 
           const team = page.locator(".work-team-pick");
           ok(width + " lit faces and their number say the team answers", await team.getAttribute("aria-pressed") === "true" &&
@@ -5012,6 +5049,19 @@ export async function testPhonePage(browser, ok) {
           const busy = await fits();
           ok(width + " while it works the header keeps its size", busy.side <= 0 && !busy.small.length && Math.abs(busy.gap - idle.gap) < 1 &&
             await line.isHidden() && !phone.faults.length, JSON.stringify({ busy, faults: phone.faults }));
+          await page.locator(".work-activity-open").press("Enter");
+          await page.clock.runFor(250);
+          await answer(path, 200, { ...agent, key: "head-4", page: { events: [{ role: "assistant", text: "끝.", at: NOW }], next: 4, status: "idle", live: "" } });
+          await page.keyboard.press("Escape");
+          await sheet.waitFor({ state: "detached" });
+          ok(width + " and what it did, closed after the answer, leaves the keyboard on the model that is back there",
+            await line.evaluate((el) => document.activeElement === el));
+          await line.press("Enter");
+          await answer(path, 200, { ...agent, key: "head-4", page: null });
+          await sheet.getByRole("button", { name: "Gemini" }).press("Enter");
+          await answer(path, 200, { ...agent, agent: providers[1].id, key: "other", page: null });
+          ok(width + " and so does the choice of another AI", (await line.getAttribute("aria-label")).includes("Gemini") &&
+            await line.evaluate((el) => document.activeElement === el));
         } finally { await phone.close(); }
       }
 
@@ -5207,6 +5257,7 @@ export async function testPhonePage(browser, ok) {
           teamPreset:{lead:lead.id,ids:[first.id,second.id],discuss:true,enabled:true,search:false}};
         const team={turn:0,leadId:lead.id,lead:names[lead.id],phase:"done",discuss:true,jobs:[
           {id:first.id,name:names[first.id],task:"치수를 비교해 주세요.",state:"done",report:"펼친 지폐보다 입구가 좁아요.",
+            sources:["https://example.com/a","https://example.com/b"],
             reviewState:"done",replyTo:names[second.id],review:"모모, 안쪽 깊이도 확인해 볼까요?"},
           {id:second.id,name:names[second.id],task:"사용감을 확인해 주세요.",state:"done",report:"지폐를 자주 꺼내면 긴 지갑이 편해요.",
             reviewState:"done",replyTo:names[first.id],review:"루카, 안쪽 깊이는 더 확인해야 해요."}
@@ -5244,6 +5295,18 @@ export async function testPhonePage(browser, ok) {
         await page.locator('.work-nav [data-tab="assistant"]').click();
         ok("a setting that did not open from the home is told in the chat, also to one who leaves by the tab below",!await screen.count() &&
           await page.locator(".work-private").getByText(await said(page,"memory.openFailed"),{exact:true}).isVisible());
+        await page.locator(".work-chat-name").click();
+        const link=screen.locator(".work-web-source"), unopened=page.locator(".work-private").getByText(await said(page,"link.failed"),{exact:true});
+        await screen.locator(".work-web-sources summary").click();
+        await link.first().click();
+        await answer("openLink",503,null);
+        await link.last().click();
+        await answer("openLink",204,null);
+        await screen.locator('.work-house-tabs [data-place="memory"]').click();
+        await screen.locator(".work-choice").first().click();
+        await answer("personalization",200,null);
+        await page.locator('.work-nav [data-tab="assistant"]').click();
+        ok("a link that did not open from the home is told there too, whatever else was pressed since",await unopened.isVisible());
         const past=await page.locator(".work-chat-head .work-past").isVisible();
         await page.locator(".work-chat-more").click();
         ok("history, tools, access and new chat stay reachable, no provider is called by the room",
@@ -6427,6 +6490,15 @@ export async function testPhonePage(browser, ok) {
         const typed = await page.locator(".work-private .work-entry").inputValue();
         ok("a choice that writes in the message leaves the keyboard there", typed === "@Ge" && !phone.faults.length,
           JSON.stringify({ typed, faults: phone.faults }));
+        await page.locator("[data-open-hub]").press("Enter");
+        await answer("/api/assistant", 200, { servers: [] });
+        await page.locator('[data-hub-action="pasteImage"]').click();
+        await answer("pasteImage", 200, { photo: "/9j/AAAA" });
+        await page.keyboard.type("m");
+        const after = await page.locator(".work-private .work-entry").inputValue();
+        ok("so does a picture pasted from the connections", after === "@Gem" &&
+          await page.locator(".work-private .work-attachment img").isVisible() && !phone.faults.length,
+          JSON.stringify({ after, faults: phone.faults }));
       } finally { await phone.close(); }
     });
 
@@ -8114,6 +8186,23 @@ export async function testPhonePage(browser, ok) {
           await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
           ok(`${width}: the one on screen just closes the list`, !(await sent()).some((m) => m.body?.action === "openThread"));
 
+          const keyed = (at) => page.locator(at).evaluate((el) => document.activeElement === el);
+          const turnTo = async (key) => {
+            await answer(endpoint, 200, { ...mine, key, scope: key, page: null });
+            await answer(endpoint, 200, { ...mine, key, scope: key, page: quiet() });
+          };
+          await page.locator(".work-past").press("Enter");
+          await answer(endpoint, 200, { ...mine, threads: rows, page: null });
+          await list.locator('[data-thread="t1"] .work-choice').press("Enter");
+          await turnTo("t1");
+          const opened = await keyed(".work-past");
+          await page.locator(".work-chat-more").press("Enter");
+          await page.locator("dialog.work-sheet[open] .work-choice").first().press("Enter");
+          await turnTo("t5");
+          ok(`${width}: by key, another conversation and a new one leave the keyboard on the button that led there`,
+            opened && await keyed(".work-chat-more") && (await sent()).filter((m) => /^(open|new)Thread$/.test(m.body?.action)).length === 2,
+            JSON.stringify({ opened }));
+
           await press("team.actions");
           const menu = page.locator("dialog.work-sheet[open] .work-choice");
           const listed = await menu.allInnerTexts();
@@ -9049,18 +9138,23 @@ export async function testPhonePage(browser, ok) {
           await page.locator(".work-settings-note").isHidden(), JSON.stringify({ acctMsgs, acctFailed }));
 
         // Assistant phone access reuses existing access() sheet and updates state on close.
-        await row("assistant-access").click();
+        await row("assistant-access").press("Enter");
         const toggle = page.locator("dialog.work-sheet [role='switch']");
         ok("assistant phone access opens the existing consent sheet without granting on open",
           await toggle.isVisible() && await toggle.getAttribute("aria-checked") === "true");
         // It comes up under the finger, where a tap this soon is a double tap.
         await page.clock.runFor(300);
         await toggle.click();
-        await answer(endpoint, 200, { ...direct, key: "m1", automation: false, tools: mobileTools() });
+        const off = { ...direct, key: "m1", automation: false, tools: mobileTools() };
+        await answer(endpoint, 200, off);
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, { ...instructList(NOW + 5000, [running(12)]), workVersion: 2, canReview: true, mobileAccess: true, assistant: off });
         await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
         ok("toggling phone access in the sheet immediately updates the Settings state badge on close",
           (await stateOf("assistant-access")).trim() === await said(page, "work.off"), await stateOf("assistant-access"));
+        ok("and leaves the keyboard on its row, though the list was drawn anew meanwhile",
+          await row("assistant-access").evaluate((el) => document.activeElement === el));
 
         // PC work connection row opens existing permissions() sheet without posting to PC.
         const beforePerms = (await sent()).length;
@@ -11512,7 +11606,7 @@ export async function testPhonePage(browser, ok) {
           staleSheetGone && (await actions("select")).length === 1);
 
         // Now explicitly open picker and switch to ide:claude.
-        await page.locator(".work-private .work-picker").click();
+        await page.locator(".work-private .work-picker").press("Enter");
         const pickerPhone = sheet.locator('[data-provider-id="direct:anthropic"]');
         const pickerIde = sheet.locator('[data-provider-id="ide:claude"]');
         const pickerHasAccounts = await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.accounts") }).isVisible();
@@ -11548,6 +11642,8 @@ export async function testPhonePage(browser, ok) {
           ideStarters === 0 && !ideSmall.length && !ideWide &&
           (await actions("send")).length === 0,
           JSON.stringify({ switchTitle, ideHeaderTitle, ideRenameButtons, idePickerText, idePlaceholder, ideControlsLabel, ideStarters, ideSmall, ideWide }));
+        ok("by key, the switch leaves the keyboard on the choice of an AI, though the IDE's header holds other controls",
+          await page.locator(".work-private .work-picker").evaluate((el) => document.activeElement === el));
 
         // Verify device menu in pairedIde has no App Connect/Gmail and no call.type delegate, and manual actions require opt-in without auto-send.
         await page.locator(".work-private .work-editor .work-icon").first().click();

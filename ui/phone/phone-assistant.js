@@ -260,14 +260,16 @@ self.phoneAssistant = function phoneAssistant(context) {
   // What one press could not do stays written until the person does the next
   // thing in the conversation: a sheet and the team's home cover the note.
   // A `failure` set elsewhere is the conversation's own and stays longer.
-  let missed = "";
-  const fail = (key) => {
+  // Under such a cover a press clears only the note about the same thing: `by`.
+  let missed = "", missedBy;
+  const fail = (key, by = key) => {
     if (!visible) return;
     failure = missed = key;
+    missedBy = by;
     paintInput();
   };
-  const forget = () => {
-    if (!missed) return;
+  const forget = (by = missedBy) => {
+    if (!missed || by !== missedBy) return;
     if (failure === missed) failure = "";
     missed = "";
     paintInput();
@@ -574,7 +576,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!device) return;
     const start = generation;
     dismiss();
-    forget();
+    forget("assistant.accountsFailed");
     stopAudio();
     paintInput();
     const { status } = await device("accounts");
@@ -719,6 +721,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const expectedKey = binding.key;
     const expectedAgent = binding.agent;
     const expectedScope = binding.scope;
+    const giveBack = holdPill();
     pending = true;
     paintInput();
     const { status, value } = await request(endpoint, { action: resume ? "resume" : "select", key: expectedKey, agent });
@@ -746,6 +749,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     } else {
       fail(value?.error === "action-changed" ? "answer.changed" : "assistant.changed");
     }
+    giveBack();
     void refresh();
   }
 
@@ -932,6 +936,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       direct: !!binding.direct,
     };
     closeOptionsSheet();
+    const giveBack = holdPill();
     const start = generation;
     const seq = ++optionsSeq;
     choosing = true;
@@ -947,6 +952,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     failure = status === 200 && adopt(value, expected) ? "" : "assistant.optionsFailed";
     paintInput();
+    giveBack();
+  }
+
+  // The pill loses the keyboard while it is off, and takes it back.
+  function holdPill() {
+    const held = document.activeElement === optionsPill;
+    return () => {
+      if (held && document.activeElement === document.body) optionsPill?.focus({ preventScroll: true });
+    };
   }
 
   // Only the installed assistant owns local names and relationships. PC
@@ -1022,6 +1036,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   function render() {
     home?.close();
     if (turns.length && sticky && log?.isConnected) readingPosition = sticky.position();
+    // Drawn anew, the header leaves the keyboard on the same control, if it still has that one.
+    const held = [...root.querySelectorAll(".work-chat-head button")].find((one) => one === document.activeElement);
     root.replaceChildren();
     title = null;
     context.renameTab(displayName());
@@ -1217,6 +1233,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     attachment = node("div", "work-line work-attachment");
     optionsPill = button("work-options", "", () => offersOptions() ? chooseOptions() : picker());
     turnStatus = node("div", "work-turn-status", button("work-activity-open", "", showActivity));
+    // They take turns in one place: a sheet opened from one may close onto the other.
+    optionsPill.dataset.setting = turnStatus.firstChild.dataset.setting = "model";
     turnStatus.setAttribute("role", "status");
     turnStatus.setAttribute("aria-atomic", "true");
     turnStatus.hidden = true;
@@ -1252,6 +1270,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       sticky.restore(readingPosition);
       readingPosition = null;
     }
+    [...root.querySelectorAll(".work-chat-head button")]
+      .find((one) => one.className === held?.className && one.title === held.title)?.focus({ preventScroll: true });
   }
 
   function paintIdeHint() {
@@ -1475,7 +1495,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const host = new URL(url).hostname;
       const title = typeof row.title === "string" ? row.title.trim() : "";
       const open = button("work-team-source work-web-source", "", (event) =>
-        void context.openLink(url, event, (key) => key ? fail(key) : forget()));
+        void context.openLink(url, event, (key) => key ? fail(key, url) : forget(url)));
       const badge = t(row.kind === "page" ? "web.read" : "web.result");
       open.append(node("span", "", node("strong", "", title || host),
         node("small", "", title ? `${host} · ${badge}` : badge)), icon("next"));
@@ -1855,7 +1875,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   async function openPersonal(path) {
     if (!device) return;
     dismiss();
-    forget();
+    forget("memory.openFailed");
     const start = generation;
     const { status } = await device(path);
     if (start === generation && status !== 200) fail("memory.openFailed");
@@ -5994,8 +6014,8 @@ self.phoneAssistant = function phoneAssistant(context) {
         return;
       }
     }
-    if (attach("photo", clean)) dismiss();
-    else if (failure) report?.(t(failure), true);
+    dismiss();
+    attach("photo", clean);
   }
 
   async function addPhoto(source) {

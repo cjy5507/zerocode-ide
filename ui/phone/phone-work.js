@@ -954,8 +954,15 @@ self.phoneWork = function phoneWork(context) {
     });
     // close() itself gives the focus back, at once. Given back again here, a
     // moment later, it was taken from the message a choice had just written in.
-    dialog.addEventListener("close", () => dialog.remove());
     dismiss();
+    // A list drawn anew under the sheet has another button in the same place.
+    const from = document.activeElement?.dataset.setting;
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      if (from && document.activeElement === document.body) {
+        document.querySelector(`[data-setting="${from}"]`)?.focus({ preventScroll: true });
+      }
+    });
     document.body.append(dialog);
     dialog.showModal();
     draggable(dialog);
@@ -2010,6 +2017,7 @@ self.phoneWork = function phoneWork(context) {
       const open = button("work-request-open", t("answer.pending") + " · " + total, showRequests);
       open.append(icon("next"));
       open.disabled = isOffline();
+      open.dataset.setting = "requests";
       pending.replaceChildren(open);
     } else pending.replaceChildren();
     const count = rows.filter((p) => p.group === "done").length;
