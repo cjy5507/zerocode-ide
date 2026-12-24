@@ -95,7 +95,8 @@ zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [-
   --last-message     write the final assistant message to this file (also with
                      --json), so a caller reads one answer without parsing
   --prompt-file      read one UTF-8 prompt from a file, or - for all stdin;
-                     conflicts with positional text and another stdin prompt
+                     conflicts with positional text. Text piped in beside a
+                     prompt or a prompt file goes with it, marked <stdin>
   --output-schema    JSON Schema file (also --json-schema); requires --last-message.
                      Only a validated final JSON value is written there. Local
                      schema references work; external retrieval is disabled.

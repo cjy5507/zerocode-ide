@@ -15,6 +15,7 @@ use std::process::ExitCode;
 use zo_ide::ide::args::{self, Action};
 use zo_ide::ide::channel::capabilities::{Contract, Requested};
 use zo_ide::ide::events::{self, EventsChannel, EventsConfig};
+use zo_ide::ide::input::read_whole_stdin;
 use zo_ide::ide::run_loop;
 use zo_ide::launch_contract;
 use zo_ide::permission_mode::interactive_default_permission_mode;
@@ -350,22 +351,19 @@ fn print_status(session: &PlainSession) {
 
 /// All file/input/target errors precede trust prompts, sessions, and model calls.
 fn prepare_invocation(launch: &mut args::Launch) -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::Read;
+    let stdin_named = launch.prompt_file.as_deref() == Some(std::path::Path::new("-"));
     if let Some(path) = &launch.prompt_file {
-        let prompt = if path == std::path::Path::new("-") {
-            let mut prompt = String::new();
-            std::io::stdin().read_to_string(&mut prompt)?;
-            prompt
+        let prompt = if stdin_named {
+            read_whole_stdin()?
         } else {
             std::fs::read_to_string(path).map_err(|error| format!("cannot read prompt file {}: {error}", path.display()))?
         };
         if prompt.trim().is_empty() { return Err("prompt file is empty".into()); }
         launch.invocation.prompt = Some(prompt);
     }
-    if launch.invocation.prompt.is_some() && !std::io::stdin().is_terminal() && launch.prompt_file.as_deref() != Some(std::path::Path::new("-")) {
-        let mut piped = String::new();
-        std::io::stdin().read_to_string(&mut piped)?;
-        if !piped.trim().is_empty() { return Err("choose one prompt source: positional text, --prompt-file, or stdin".into()); }
+    if let Some(prompt) = launch.invocation.prompt.as_mut().filter(|_| !stdin_named && !std::io::stdin().is_terminal()) {
+        let piped = read_whole_stdin()?;
+        if !piped.trim().is_empty() { *prompt = zo_ide::automation::with_piped_text(prompt, &piped); }
     }
     if let Some(target) = &launch.review_target {
         zo_ide::review::prepare_git_environment(&launch.open.cwd)?;
@@ -373,8 +371,7 @@ fn prepare_invocation(launch: &mut args::Launch) -> Result<(), Box<dyn std::erro
     }
     if launch.invocation.schema.is_some() && launch.invocation.prompt.is_none() {
         if std::io::stdin().is_terminal() { return Err("--output-schema requires a prompt or piped stdin".into()); }
-        let mut prompt = String::new();
-        std::io::stdin().read_to_string(&mut prompt)?;
+        let prompt = read_whole_stdin()?;
         if prompt.trim().is_empty() { return Err("--output-schema requires a non-empty prompt".into()); }
         launch.invocation.prompt = Some(prompt);
     }

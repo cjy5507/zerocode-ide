@@ -230,9 +230,44 @@ async fn positional_and_file_prompts_are_one_shot_and_stdin_stays_available() {
     success(&f.run(&args, "", Some(&service)).await);
     let bodies = service.request_bodies().await.join("\n");
     assert!(bodies.contains("positional question") && bodies.contains("first line\\nsecond line"));
-    let mut args = OPTIONS.to_vec(); args.push("named input");
-    failed(&f.run(&args, "conflicting stdin", Some(&service)).await, "choose one prompt source");
     success(&f.run(OPTIONS, "stdin question\n/exit\n", Some(&service)).await);
+}
+
+/// `git diff | zo -p 'review this'`: what is asked, then what was piped, as one
+/// prompt — beside a prompt file too. A pipe that brings nothing adds nothing.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn text_piped_beside_a_prompt_goes_with_it() {
+    let f = Fixture::new(); let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+    let mut args = OPTIONS.to_vec(); args.push("review this");
+    success(&f.run(&args, "+ a line\n- a line\n", Some(&service)).await);
+    fs::write(f.cwd.join("task.txt"), "count them\n").unwrap();
+    let mut args = OPTIONS.to_vec(); args.extend(["--prompt-file", "task.txt"]);
+    success(&f.run(&args, "one\ntwo", Some(&service)).await);
+    let mut args = OPTIONS.to_vec(); args.push("nothing beside");
+    success(&f.run(&args, " \n", Some(&service)).await);
+    let bodies = service.request_bodies().await.join("\n");
+    assert!(bodies.contains(r"review this\n\n<stdin>\n+ a line\n- a line\n</stdin>"), "{bodies}");
+    assert!(bodies.contains(r"count them\n\n<stdin>\none\ntwo\n</stdin>"), "{bodies}");
+    assert!(bodies.contains("nothing beside") && !bodies.contains(r"nothing beside\n\n<stdin>"), "{bodies}");
+}
+
+/// A caller that leaves the pipe open sees on stderr what the run waits for;
+/// the turn starts once the pipe closes, with what it brought.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_pipe_left_open_beside_a_prompt_is_said() {
+    use tokio::io::AsyncBufReadExt;
+    let f = Fixture::new(); let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+    let mut args = OPTIONS.to_vec(); args.push("review this");
+    let mut child = f.command(&args, Some(&service)).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    let said = tokio::time::timeout(Duration::from_secs(30), stderr.next_line()).await.expect("an open pipe is waited for without a word").unwrap();
+    assert!(said.as_deref().is_some_and(|line| line.contains("reading stdin until it closes")), "{said:?}");
+    input.write_all(b"late text\n").await.unwrap();
+    drop(input);
+    let output = tokio::time::timeout(Duration::from_secs(90), child.wait_with_output()).await.expect("CLI timed out").unwrap();
+    success(&output);
+    assert!(service.request_bodies().await.join("\n").contains(r"review this\n\n<stdin>\nlate text\n</stdin>"));
 }
 
 #[tokio::test(flavor="multi_thread", worker_threads=2)]

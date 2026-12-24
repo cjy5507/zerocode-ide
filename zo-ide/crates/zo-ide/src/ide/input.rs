@@ -6,6 +6,7 @@
 //! 사용자 텍스트 안의 ESC 는 IDE 가 `␛` 로 바꿔 보내므로 마커는 모호하지 않다.
 
 use std::io::{self, BufRead, Seek};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -354,6 +355,25 @@ where
     } else {
         Ok(StdinSource::Unbuffered(file))
     }
+}
+
+/// How long stdin may stay open without a word before [`read_whole_stdin`]
+/// says that it waits.
+const SAID_AFTER: Duration = Duration::from_secs(1);
+
+/// All of stdin as text, read to its end. A caller that leaves its end of the
+/// pipe open is told on stderr what the run waits for: from outside, that wait
+/// looks like a zo that hangs.
+pub fn read_whole_stdin() -> io::Result<String> {
+    let (ended, waiting) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if waiting.recv_timeout(SAID_AFTER) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("zo: reading stdin until it closes (`< /dev/null` when nothing is to be read)");
+        }
+    });
+    let text = io::read_to_string(io::stdin());
+    drop(ended);
+    text.map_err(|error| io::Error::new(error.kind(), format!("cannot read stdin: {error}")))
 }
 
 /// 루프의 유일한 stdin 독자 스레드를 띄운다.

@@ -48,6 +48,7 @@ Enter는 보내고 Ctrl+J는 새 줄을 연다. macOS·Linux의 ZeroCode 창에�
 ```sh
 zo --plain 'Explain this repository'            # 한 번 실행하고 종료
 zo --plain --prompt-file task.txt              # UTF-8 파일, - 는 stdin 전체
+git diff | zo --plain 'Review this change'     # 파이프의 글은 프롬프트 뒤에 붙는다
 zo --output-schema result.schema.json --last-message result.json 'Return the result'
 zo --plain --max-turns 6 --max-output-tokens 4096 'Inspect the code'
 zo --add-dir ../library --worktree ../review-tree 'Inspect this checkout'
@@ -72,7 +73,7 @@ zo mcp diagnose --json                         # 설정 진단, 연결 시험은
 
 `--settings <파일>`은 사람의 설정 문서 하나를 더 읽는다(Claude Code의 같은 플래그). 다른 모든 설정 뒤에 합쳐지므로 같은 키에서는 이 파일이 이기고, 사람의 문서로 읽힌다 — `enableAllProject…` 허락을 여기서 줄 수 있고, 저장소의 설정은 이 파일보다 넓히지 못한다. 새 대화의 모델과 effort도 저장된 기본값 대신 이 파일의 값을 쓴다(`--model`·`--effort`가 있으면 그것이 먼저다). 이 실행의 `/new`도 그렇다 — 그 사이 `/model`로 새 대화의 기본값을 저장했어도 이 파일의 값으로 열리고, 저장한 값은 이 파일 없이 여는 다음 실행부터 쓰인다. 화면 설정, `toolDigest`, `subagentMode`, `workspaceTrust`, `buildsAtOnce`는 홈의 설정만 읽는다. 없는 파일이면 세션을 열지 않는다. 이 프로세스 안의 모든 설정 읽기에 들고, 따로 뜨는 도우미 판에는 넘어가지 않는다.
 
-파일 경로는 `--cwd` 폴더를 기준으로 읽고, worktree로 이동하기 전에 정규화한다. 위치 인자·프롬프트 파일·stdin은 하나만 고른다. 파일이나 위치 인자를 주지 않은 파이프는 기존 줄·붙여넣기 동작을 유지한다. 대화형 터미널의 위치 인자는 첫 질문으로 실행한 뒤 TUI를 유지한다.
+파일 경로는 `--cwd` 폴더를 기준으로 읽고, worktree로 이동하기 전에 정규화한다. 위치 인자와 프롬프트 파일은 하나만 고른다. 그 옆으로 파이프에서 들어온 글은 `<stdin>`으로 표시해 프롬프트 뒤에 붙이고, 그러려고 파이프가 닫힐 때까지 읽는다. 그래서 `while read` 같은 반복 안에서는 `zo … < /dev/null`로 부른다 — 그러지 않으면 첫 실행이 남은 목록을 모두 읽는다. 파일이나 위치 인자를 주지 않은 파이프는 기존 줄·붙여넣기 동작을 유지한다. 대화형 터미널의 위치 인자는 첫 질문으로 실행한 뒤 TUI를 유지한다.
 
 출력 스키마는 세션을 열기 전에 검사한다. 외부 파일·네트워크 참조는 가져오지 않는다. 최종 답이 JSON 또는 스키마와 맞지 않으면 실패로 종료하고 `--last-message` 파일을 쓰지 않는다. JSONL 이벤트는 진행 기록이며 검증된 최종 JSON 파일과 구분한다.
 

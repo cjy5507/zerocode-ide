@@ -104,6 +104,13 @@ impl Invocation {
     }
 }
 
+/// A prompt and the text piped beside it (`git diff | zo -p 'review this'`) as
+/// one prompt: what is asked, then the pipe's text under its own mark.
+#[must_use]
+pub fn with_piped_text(prompt: &str, piped: &str) -> String {
+    format!("{}\n\n<stdin>\n{}\n</stdin>", prompt.trim_end(), piped.trim_end_matches('\n'))
+}
+
 pub(crate) use runtime::final_assistant_text;
 
 pub fn canonical_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
