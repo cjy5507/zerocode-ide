@@ -318,12 +318,14 @@ export async function testCloseGuard({ browser, origin, ok, faults }) {
  *   ④ answered, all of them go, and no sleeping tab is woken on the way out;
  *   ⑤ a press elsewhere lets the picks go;
  *   ⑥ the menu of a picked tab speaks of them all, and stages nothing;
- *   ⑦ 「취소」 on one file's unsaved words stops the run before any terminal has ended;
- *   ⑧ the new words read in four catalogs. */
+ *   ⑦ a crowded strip folds its quiet tabs to a mark with no ×: they are picked by the mark and closed by ⌘W;
+ *   ⑧ 「취소」 on one file's unsaved words stops the run before any terminal has ended;
+ *   ⑨ the new words read in four catalogs. */
 export async function testCloseTogether({ browser, origin, ok, faults }) {
   const { page } = await openWindowTestPage(browser, origin, { faults });
   try {
-    await page.setViewportSize({ width: 1440, height: 900 });
+    // Wide enough that no tab folds: a folded one has no ×. The crowded strip is ⑦'s.
+    await page.setViewportSize({ width: 2400, height: 900 });
     await page.waitForFunction(() => projectsRead);
     const SEAT = { run: "run-9711", name: "ZO", generation: 1, term: 9711 };
     const { ids, mod } = await page.evaluate(async (seat) => {
@@ -495,6 +497,32 @@ export async function testCloseTogether({ browser, origin, ok, faults }) {
     );
 
     /* ⑦ */
+    const crowd = await page.evaluate(async () => {
+      // The boot these pages stand on takes ⌘W away; this page wants it as it ships.
+      delete keybindingOverrides["tab.close"];
+      rebuildBound();
+      for (let term = 9741; term <= 9752; term += 1) mountTermTab(term, { worktree: activeWorktreePath }, { placement: "tab", focus: false });
+      renderTabs();
+      await window.__PAINTED__();
+      return [9742, 9744, 9746].map((term) => tabOfTerm(term).id);
+    });
+    await page.setViewportSize({ width: 1100, height: 900 });
+    await page.waitForFunction((ids) => ids.every((id) => document.querySelector(`.tab[data-tab="${id}"]`)?.hasAttribute("data-folded")), crowd);
+    for (const id of crowd) await page.click(tab(id), { modifiers: [mod] });
+    const crowded = await read();
+    await page.keyboard.press(`${mod}+w`);
+    await settled();
+    const thinned = await read();
+    ok(
+      "in a crowded strip, where a folded tab has no ×, ⌘W closes the tabs picked by their marks and leaves the one in front",
+      JSON.stringify(crowded.picked) === JSON.stringify(crowd) && !thinned.asked && thinned.front === crowded.front &&
+        crowded.open.filter((id) => !thinned.open.includes(id)).join() === crowd.join() &&
+        [9742, 9744, 9746].every((term) => thinned.ended.includes(term)),
+      JSON.stringify({ crowd, crowded, thinned }),
+    );
+    await page.setViewportSize({ width: 2400, height: 900 });
+
+    /* ⑧ */
     const unsaved = await page.evaluate(async () => {
       window.__ANSWER__.read_text_file = () => ({ text: "# kept", version: "1:1" });
       window.__ANSWER__.file_version = () => "1:1";
@@ -523,7 +551,7 @@ export async function testCloseTogether({ browser, origin, ok, faults }) {
       JSON.stringify({ saveAsked, stopped, later }),
     );
 
-    /* ⑧ */
+    /* ⑨ */
     const missing = await page.evaluate(() => ["en", "ja", "zh", "es"].flatMap((code) =>
       ["tab.closePicked", "tab.closePickedTitle", "tab.closeTip", "terminal.runHolds", "terminal.runWorking"]
         .filter((key) => typeof CATALOG[code]?.[key] !== "string").map((key) => `${code}:${key}`)));
