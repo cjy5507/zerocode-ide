@@ -308,7 +308,6 @@ pub(super) fn is_concurrency_safe(tool_name: &str) -> bool {
         tool_name,
         "WebFetch"
             | "WebSearch"
-            | "TaskGet"
             | "TaskList"
             | "TaskOutput"
             | "ToolSearch"

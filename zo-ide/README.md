@@ -129,7 +129,7 @@ zo mcp diagnose --json                         # 설정 진단, 연결 시험은
 주기마다 실행 ID를 새로 만들되, 같은 예약의 이전 실행이 끝나기 전에는 다른 세션도 다음 실행을 시작하지 않는다.
 결과나 사용량이 불확실하면 공유 예약을 중지한다. `CronList`의 `workflow_active_at`과 `workflow_blocked_reason`으로 확인한다.
 외부 효과를 확인한 뒤 `CronDelete`로 기존 예약을 지우고 다시 등록한다. 사용량 불확실성으로 멈춘 세션은 새 세션에서 다시 시작한다.
-`CronRunDue`는 그래프를 프롬프트 작업으로 바꾸지 않으며, `CronList`·`CronDelete`는 기존 예약 관리 도구를 그대로 쓴다.
+`CronList`와 `CronDelete`는 그래프 예약에도 그대로 쓴다.
 이 자동 실행은 켜져 있는 zo 세션의 유휴 엔진을 사용한다. 앱을 닫은 뒤 실행하는 OS 서비스는 설치하지 않는다.
 
 ## 구조

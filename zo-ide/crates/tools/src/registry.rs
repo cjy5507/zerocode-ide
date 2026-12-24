@@ -340,11 +340,9 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     // one word: `ZO_WIRE_TOOLS=ExitPlanModeV2`.
     "ExitPlanModeV2",
     // task_tools: cross-session task ledger — TodoWrite stays.
-    "TaskGet",
     "TaskList",
     "TaskOutput",
     "TaskStop",
-    "TaskUpdate",
     // misc_tools: orchestration / scheduling / diagnostics a plain coding
     // turn does not need.
     "Brief",
@@ -2245,7 +2243,10 @@ mod tests {
         let resolvable = registry.resolvable_tool_names();
         for name in [
             "Audit",
+            "CronRunDue",
             "TaskCreate",
+            "TaskGet",
+            "TaskUpdate",
             "RunTaskPacket",
             "Monitor",
             "SyntheticOutput",

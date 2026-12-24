@@ -189,7 +189,6 @@ fn exposes_mvp_tools() {
     assert!(names.contains(&"EnterPlanMode"));
     assert!(names.contains(&"ExitPlanMode"));
     assert!(names.contains(&"StructuredOutput"));
-    assert!(names.contains(&"CronRunDue"));
     assert!(names.contains(&"REPL"));
     assert!(names.contains(&"PowerShell"));
     assert!(names.contains(&"SendMessage"));
@@ -796,8 +795,9 @@ fn tool_search_respects_disabled_tools_from_context() {
 fn task_read_and_manage_tools_stay_exposed() {
     let specs = mvp_tool_specs();
     let names: Vec<_> = specs.iter().map(|spec| spec.name).collect();
-    assert!(names.contains(&"TaskGet"));
-    assert!(names.contains(&"TaskList"));
+    for tool in ["TaskList", "TaskOutput", "TaskStop"] {
+        assert!(names.contains(&tool), "{tool}");
+    }
 }
 
 /// `PushNotification` is deferred like `ListAgents` (the wire is full and the

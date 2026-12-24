@@ -101,7 +101,7 @@ fn a_call_that_registers_nothing_asks_nothing() {
     ] {
         assert!(!asks(TOOL, nothing), "{nothing}");
     }
-    for other in [LIST_TOOL, "CronRunDue", "bash", "ScheduleWakeup"] {
+    for other in [LIST_TOOL, "bash", "ScheduleWakeup"] {
         assert!(!asks(other, WEEKDAY_MORNINGS), "{other}");
     }
     // A deletion is asked about by the id it names; one that names none is

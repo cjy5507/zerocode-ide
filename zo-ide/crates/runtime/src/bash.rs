@@ -917,7 +917,7 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
 ///
 /// With a registry, `run_in_background: true` creates a real task: stdout and
 /// stderr stream into the task's output log, `backgroundTaskId` is the
-/// **task id** (`task_…`) that `TaskOutput`/`TaskGet` accept, and `TaskStop`
+/// **task id** (`task_…`) that `TaskOutput` accepts, and `TaskStop`
 /// terminates the process (a watcher thread observes the `Stopped` status).
 /// This closes the old design gap where the tool returned a bare OS PID that
 /// no other tool could look up — with the output already discarded.
@@ -974,7 +974,7 @@ pub fn execute_bash_with_tasks(
         let mut command = prepare_command(&input.command, &cwd, &sandbox_status, false, input.run_as_allowed)?;
 
         // Registry-integrated path: the background run becomes a real task so
-        // `TaskOutput`/`TaskGet`/`TaskStop` work on it.
+        // `TaskOutput` and `TaskStop` work on it.
         if let Some(registry) = tasks {
             let (task_id, pid) = registry
                 .spawn_background_process(

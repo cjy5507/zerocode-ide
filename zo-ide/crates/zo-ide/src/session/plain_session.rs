@@ -2688,7 +2688,7 @@ impl PlainSession {
             self.autonomy.loops.pause_for_session_limit(&reason)?;
             return match crate::autonomy::crons::first_due(&registry, now) {
                 Some(id) => Err(format!(
-                    "{} {id} is due but {reason}; CronRunDue still enqueues it by hand",
+                    "{} {id} is due but {reason}",
                     crate::autonomy::crons::TURN_LABEL
                 )),
                 None => Ok(None),

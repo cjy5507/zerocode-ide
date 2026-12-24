@@ -495,7 +495,6 @@ const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 pub struct CronDueEntry {
     pub entry: CronEntry,
     pub due_at: u64,
-    pub next_due_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -757,13 +756,7 @@ fn entry_is_due_at(entry: &CronEntry, timestamp: u64) -> Option<CronDueEntry> {
     let due_at = latest_due_at_between(&entry.schedule, start, end, cron_zone().offset_secs)
         .ok()
         .flatten()?;
-    let mut snapshot = entry.clone();
-    snapshot.last_run_at = Some(due_at);
-    Some(CronDueEntry {
-        entry: entry.clone(),
-        due_at,
-        next_due_at: entry_next_due_at(&snapshot, due_at),
-    })
+    Some(CronDueEntry { entry: entry.clone(), due_at })
 }
 
 #[cfg(test)]
@@ -780,7 +773,7 @@ pub const CRON_REGISTRY_FILE: &str = "crons.json";
 /// one — spells it from here.
 pub const AUTOMATIC_SCHEDULER_STATUS: &str = "session_idle";
 pub const AUTOMATIC_SCHEDULER_NOTE: &str =
-    "a due cron opens its prompt turn or directly executes its frozen graph in the idle zo session whose working directory owns this registry (schedules match the wall clock of the session's own time zone, named in the receipt); CronRunDue enqueues only prompt crons by hand and leaves graph slots for the idle host";
+    "a due cron opens its prompt turn or directly executes its frozen graph in the idle zo session whose working directory owns this registry (schedules match the wall clock of the session's own time zone, named in the receipt)";
 
 /// What [`CronRegistry::ensure_named`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1838,6 +1831,34 @@ mod tests {
                 .record_due_run_at(&due.entry.cron_id, due.due_at)
                 .expect("duplicate record should be ignored"));
         }
+    }
+
+    #[test]
+    fn a_due_cron_is_recorded_once_and_a_disabled_one_is_never_due() {
+        // Monday 2024-01-01 as a person writes it: a schedule is read against
+        // the host's own zone, so these are the instants of that wall clock
+        // wherever this runs.
+        let offset = cron_zone().offset_secs;
+        let nine = instant_secs(1_704_099_600, offset);
+        let five_past_nine = instant_secs(1_704_099_900, offset);
+        let registry = CronRegistry::new_in_memory();
+        let cron = |schedule: &str| {
+            registry.create_at(schedule, "a prompt", None, nine - 3600).expect("create cron").cron_id
+        };
+        let at_nine = cron("0 9 * JAN MON");
+        let at_ten = cron("0 10 * JAN MON");
+        let disabled = cron("0 9 * JAN MON");
+        registry.disable(&disabled).expect("disable cron");
+
+        let due = registry.due_at(five_past_nine);
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!(due[0].entry.cron_id, at_nine);
+        assert_eq!(due[0].due_at, nine, "the minute it was due, not the minute somebody looked");
+        assert!(registry.record_due_run_at(&at_nine, nine).expect("the run is recorded"));
+        assert!(!registry.record_due_run_at(&at_nine, nine).expect("one minute counts once"));
+        assert!(registry.due_at(five_past_nine).is_empty());
+        let runs = |id: &str| registry.get(id).expect("cron").run_count;
+        assert_eq!([runs(&at_nine), runs(&at_ten), runs(&disabled)], [1, 0, 0]);
     }
 
     #[test]

@@ -85,8 +85,8 @@ fn tool_context_built_inside_another_tests_cwd_window_leaves_the_window_alone() 
     let victim = thread::spawn(move || {
         let ctx = tool_context_outside_cwd_windows();
         built_tx.send(()).ok();
-        let task = ctx.tasks.create("probe", None);
-        let outcome = ctx.tasks.update(&task.task_id, "probe").map(|_| ());
+        let task = ctx.tasks.create_background_process("probe", None, None);
+        let outcome = ctx.tasks.append_output(&task.task_id, "probe");
         let _ = ctx.tasks.remove(&task.task_id);
         outcome
     });

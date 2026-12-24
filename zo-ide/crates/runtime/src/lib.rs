@@ -76,7 +76,6 @@ pub mod skills;
 pub mod stale_branch;
 pub mod subagent_panes;
 pub mod summary_compression;
-pub mod task_packet;
 pub mod task_registry;
 pub mod team_cron_registry;
 #[cfg(test)]
@@ -355,7 +354,6 @@ pub mod turn_trace;
 pub use turn_trace::{TurnOutcome, TurnRecord};
 
 pub use stale_branch::{check_freshness, BranchFreshness};
-pub use task_packet::TaskPacket;
 
 /// Env flag enabling per-phase turn timing logs (set to any value).
 pub const PROFILE_TURN_ENV: &str = "ZO_PROFILE_TURN";

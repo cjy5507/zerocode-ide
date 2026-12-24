@@ -892,25 +892,16 @@ fn memory_write_keeps_typed_and_absent_local_and_still_rejects_other_values() {
     }
 }
 
-/// Every deferred tool rides the same road (t-68770): `CronRunDue`'s
-/// `dry_run` and `Sleep`'s `duration_ms` sent as words run as the types their
-/// schemas declare. A word that is no decimal integer, or one outside the
-/// field's own range, still fails as a type error.
+/// Every deferred tool rides the same road (t-68770): `Sleep`'s `duration_ms`
+/// sent as a word runs as the integer its schema declares. A word that is no
+/// decimal integer, or one outside the field's own range, still fails as a type
+/// error.
 #[test]
-fn deferred_tools_take_spelled_out_booleans_and_integers_their_schemas_declare() {
+fn a_deferred_tool_takes_a_spelled_out_integer_its_schema_declares() {
     let _guard = env_lock();
-    let mut ctx = ToolContext::new().with_tasks(runtime::task_registry::TaskRegistry::new_in_memory());
-    ctx.crons = runtime::team_cron_registry::CronRegistry::new_in_memory();
+    let ctx = ToolContext::new().with_tasks(runtime::task_registry::TaskRegistry::new_in_memory());
     let registry = crate::GlobalToolRegistry::builtin().with_context(ctx);
 
-    let preview = registry.execute(
-        "CapabilityInvoke",
-        &serde_json::json!({"name": "CronRunDue", "input": {"dry_run": "true"}}),
-    );
-    assert!(
-        preview.as_ref().is_ok_and(|report| report.contains("\"dry_run\": true")),
-        "a spelled-out dry run must preview: {preview:?}"
-    );
     let slept = registry.execute(
         "CapabilityInvoke",
         &serde_json::json!({"name": "Sleep", "input": {"duration_ms": "1"}}),
