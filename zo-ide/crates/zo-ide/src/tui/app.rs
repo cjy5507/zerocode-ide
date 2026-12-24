@@ -4464,13 +4464,16 @@ impl Ui {
         }
     }
 
-    /// The footer's effort label: appends `→ <active>` beside `smart` while
-    /// a turn is running so the user sees the resolved effort tier live;
-    /// idle states and static effort pins stay unchanged.
+    /// The footer's effort label. Beside `smart` a running turn's request that
+    /// goes out at another level than `smart` stands for says which: a step
+    /// the governor lowered, a retry after an empty answer, a model that does
+    /// not take the level.
     fn footer_effort(&self) -> String {
         let base = match self.active_effort {
             Some(level)
-                if self.turn_running() && self.effort == Effort::Smart.canonical() =>
+                if self.turn_running()
+                    && self.effort == Effort::Smart.canonical()
+                    && Effort::Smart.level() != Some(level) =>
             {
                 view::format_smart_active_effort(&self.effort, level.label())
             }
@@ -24252,17 +24255,28 @@ mod tests {
     }
 
     #[test]
-    fn footer_effort_shows_active_resolved_level_beside_smart_only_while_running() {
+    fn a_smart_footer_reads_the_same_idle_and_running() {
         let mut ui = test_ui();
         ui.effort = "smart".to_string();
-        ui.active_effort = Some(api::EffortLevel::Max);
+        ui.active_effort = Some(api::EffortLevel::Xhigh);
+        let idle = ui.footer_effort();
+        ui.status = Some(crate::tui::view::Status::working(Duration::ZERO));
+        assert_eq!(ui.footer_effort(), idle);
+        assert_eq!(idle, "smart");
+    }
+
+    #[test]
+    fn footer_effort_shows_another_level_beside_smart_only_while_running() {
+        let mut ui = test_ui();
+        ui.effort = "smart".to_string();
+        ui.active_effort = Some(api::EffortLevel::High);
         assert_eq!(ui.footer_effort(), "smart", "idle footer must keep static token");
 
         ui.status = Some(crate::tui::view::Status::working(Duration::ZERO));
-        assert_eq!(ui.footer_effort(), "smart → max");
+        assert_eq!(ui.footer_effort(), "smart → high");
 
         ui.fast = true;
-        assert_eq!(ui.footer_effort(), "smart → max fast");
+        assert_eq!(ui.footer_effort(), "smart → high fast");
 
         ui.fast = false;
         ui.effort = "high".to_string();

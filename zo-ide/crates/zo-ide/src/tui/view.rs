@@ -4860,7 +4860,7 @@ mod footer_mark_tests {
     fn footer_keeps_plain_model_style_without_rainbow_rgb() {
         let line = footer(
             "example-model",
-            "smart → xhigh",
+            "smart → high",
             None,
             "/tmp",
             80,
@@ -4872,7 +4872,7 @@ mod footer_mark_tests {
             None,
             Some(EffortTier::Smart.caret_span()),
         );
-        assert_eq!(line.plain(), "  example-model ◆ smart → xhigh · /tmp");
+        assert_eq!(line.plain(), "  example-model ◆ smart → high · /tmp");
         let model_span = line
             .spans
             .iter()
@@ -4881,7 +4881,7 @@ mod footer_mark_tests {
         let effort_span = line
             .spans
             .iter()
-            .find(|span| span.text == " smart → xhigh")
+            .find(|span| span.text == " smart → high")
             .expect("effort span");
         assert_eq!(effort_span.style, model_span.style);
 
