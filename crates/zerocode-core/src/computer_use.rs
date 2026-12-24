@@ -1463,7 +1463,7 @@ fn checked_batch(raw: &str, background: bool, drive: bool) -> Result<Vec<Vec<Str
 
 fn batch_usage() -> String {
     format!(
-        "--{BATCH_COMMANDS_FLAG} is a JSON array of command lines, e.g. '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\",\"--foreground\"],[\"type\",\"--text\",\"hi\",\"--foreground\"]]'"
+        "--{BATCH_COMMANDS_FLAG} is a JSON array of command lines, e.g. '[[\"click\",\"--app\",\"<app>\",\"--element-index\",\"12\"],[\"type-text\",\"--app\",\"<app>\",\"--text\",\"hi\"]]'"
     )
 }
 
@@ -6443,7 +6443,7 @@ pub fn usage() -> String {
     .join("\n");
     let pace = pace_words(COMPUTER_PACE);
     format!(
-        "{text}\n\n  one judgement, many actions — the hand's steps in order, each stopped, confirmed and logged as if alone (pace: {pace}):\n  zerocode-computer batch --{BATCH_COMMANDS_FLAG} '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\",\"--foreground\"],[\"type\",\"--text\",\"hi\",\"--foreground\"]]' [--json]\n      (on macOS --background keeps every step inside its app and rejects desktop input up front)\n      (at most {COMPUTER_BATCH_MAX_STEPS} steps, waiting {COMPUTER_BATCH_MAX_WAIT_MS} ms together; stops at the first refusal; a type or key with no app goes to the app the nearest step before it acted in; after a press on a mark, or a hold-key or a system chord after an app, it is refused; look after it)"
+        "{text}\n\n  one judgement, many actions — the hand's steps in order, each stopped, confirmed and logged as if alone (pace: {pace}):\n  zerocode-computer batch --{BATCH_COMMANDS_FLAG} '[[\"click\",\"--app\",\"<app>\",\"--element-index\",\"12\"],[\"type-text\",\"--app\",\"<app>\",\"--text\",\"hi\"]]' [--json]\n      (on macOS --background keeps every step inside its app and rejects desktop input up front)\n      (at most {COMPUTER_BATCH_MAX_STEPS} steps, waiting {COMPUTER_BATCH_MAX_WAIT_MS} ms together; stops at the first refusal; a type or key with no app goes to the app the nearest step before it acted in; after a press on a mark, or a hold-key or a system chord after an app, it is refused; look after it)"
     )
 }
 
@@ -12906,6 +12906,34 @@ mod tests {
             assert_eq!(confirm.params["key"], "Enter", "only press Enter");
         }
         assert!(commands.next().is_none());
+    }
+
+    /// A window that shows only pixels has no background road: what the skill
+    /// teaches for one parses, and each press says that it takes the desktop.
+    #[test]
+    fn the_presses_taught_for_pixels_take_the_desktop() {
+        let row = include_str!("../../../skills/zerocode-computer/SKILL.md")
+            .split_once("- `empty_tree`:")
+            .and_then(|(_, rest)| rest.split_once("(Windows"))
+            .map(|(row, _)| row.split_whitespace().collect::<Vec<_>>().join(" "))
+            .expect("the road for pixels");
+        let taught: Vec<ComputerCommand> = row
+            .split('`')
+            .filter(|said| said.starts_with("observe ") || said.starts_with("click "))
+            .map(|said| {
+                let said = said
+                    .replace("<app>", "Fixture")
+                    .replace("<id>", "1.2")
+                    .replace("<words>", "Go")
+                    .replace(" N ", " 3 ");
+                parse_command(&words(&said.split(' ').collect::<Vec<_>>()))
+                    .unwrap_or_else(|error| panic!("{said}: {error}"))
+            })
+            .collect();
+        assert_eq!(taught.len(), 3, "a look and two presses: {row}");
+        for press in &taught[1..] {
+            assert_eq!(press.params["foreground"], true, "{row}");
+        }
     }
 
     #[test]

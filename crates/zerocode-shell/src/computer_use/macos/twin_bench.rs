@@ -676,6 +676,100 @@ fn twin_bench() {
     println!("{text}");
 }
 
+/// The app's windows as the helper lists them, front to back, each with where
+/// it stands.
+fn standing(session: &Session, app: &str) -> Value {
+    let (_, answer) = call(session, "listWindows", &json!({"app": app}));
+    let windows = answer.expect("the app's windows")["windows"].clone();
+    windows
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|window| {
+            json!([
+                window["id"],
+                window["x"],
+                window["y"],
+                window["width"],
+                window["height"]
+            ])
+        })
+        .collect()
+}
+
+/// A control another window of its app stands over is pressed where it is, the
+/// first time it is asked (m-221501): by its words and by its number, in its
+/// own window, with no window moved, raised or brought forward — so it is the
+/// same while the person moves the mouse. Under a dialog of its app, or under
+/// something of its own window, nothing is pressed and the answer says it is
+/// covered. The helper before it refuses the twins and the offset pair too;
+/// the smaller window stands beside the button, not over it.
+#[test]
+#[ignore = "drives one helper against owned fixtures, background presses only; run by reports/cu-handoff-1222/tools/behind.sh"]
+fn a_control_under_a_window_of_its_app_is_pressed_where_it_is() {
+    let program = PathBuf::from(std::env::var_os("ZEROCODE_TWIN_FIXTURE").expect("fixture"));
+    let helper = PathBuf::from(std::env::var_os("ZEROCODE_TWIN_BUILT").expect("helper"));
+    let out = PathBuf::from(std::env::var_os("ZEROCODE_TWIN_OUT").expect("report path"));
+    let root = out.parent().expect("report folder").join("behind");
+    let session = Session::connect(launch_at(&helper).expect("helper")).expect("answers");
+    let (mut told, mut wrong) = (Vec::new(), Vec::new());
+    for (mode, goes) in [
+        ("twins", true),
+        ("twins-same", true),
+        ("offset", true),
+        ("small-over", true),
+        ("dialog-over", false),
+        ("own-over", false),
+    ] {
+        for by in ["words", "number"] {
+            let fixture = Fixture::start(&program, &root, mode, &format!("{mode}-{by}"));
+            let (app, target) = (fixture.app(), fixture.target());
+            let before = standing(&session, &app);
+            let mut road = Road::default();
+            let look =
+                json!({"app": app, "windowId": target, "noScreenshot": true, "background": true});
+            let state = road.step(&session, "look", "getAppState", &look);
+            let mut press =
+                json!({"app": app, "windowId": target, "background": true, "noScreenshot": true});
+            if by == "words" {
+                press["label"] = json!("Authorize");
+                press["role"] = json!("AXButton");
+            } else {
+                press["elementIndex"] =
+                    json!(state.and_then(|state| number_of(&state, "Authorize")));
+            }
+            let _ = road.step(&session, "press", "click", &press);
+            // A press's effect reaches the window's record a moment after its answer.
+            std::thread::sleep(Duration::from_millis(300));
+            let mut report = road.report(&fixture, target);
+            report["scene"] = json!([mode, by]);
+            report["stood"] = json!(standing(&session, &app) == before);
+            report["stayed_behind"] = json!(
+                !std::fs::read_to_string(fixture.directory.join("events.log"))
+                    .unwrap_or_default()
+                    .contains("active")
+            );
+            let refused = road.last_refusal.clone().unwrap_or_default();
+            let right = report["pressed_target"] == json!(usize::from(goes))
+                && report["pressed_other"] == json!(0)
+                && report["stood"] == json!(true)
+                && report["stayed_behind"] == json!(true)
+                && if goes {
+                    refused.is_empty()
+                } else {
+                    refused.contains("is covered at its centre")
+                };
+            if !right {
+                wrong.push(report["scene"].clone());
+            }
+            told.push(report);
+        }
+    }
+    let text = serde_json::to_string_pretty(&told).expect("a report");
+    std::fs::write(&out, &text).expect("the report");
+    assert!(wrong.is_empty(), "wrong: {}\n{text}", json!(wrong));
+}
+
 /// The Chrome for Testing processes a run started: ended and waited on when
 /// the run ends, however it ends, as a fixture's process is.
 struct Launched(Vec<Child>);
@@ -795,6 +889,154 @@ fn chrome_window(
     }
 }
 
+/// The buttons of each page of the Chrome scene, pressed one after another in
+/// the window behind.
+const TREES: [&str; 10] = [
+    "Alder", "Birch", "Cedar", "Dogwood", "Elm", "Fir", "Ginkgo", "Hazel", "Ivy", "Juniper",
+];
+
+/// Two more, under a box of the page's own: one under its words, and one under
+/// its blank part.
+const UNDER_A_BOX: [&str; 2] = ["Under", "Blank"];
+
+/// One page of the Chrome scene: its word, the ten buttons, the two under a
+/// box of the page's own, and a line that names every button pressed.
+fn page(word: &str) -> String {
+    let buttons: String = TREES
+        .iter()
+        .map(|tree| format!("<button class=t>{tree}</button>"))
+        .collect();
+    format!(
+        "<title>Home | Fixture</title><style>.t{{width:120px;height:36px;margin:8px}}\
+         .o{{position:absolute;left:40px;top:420px;width:200px;height:60px}}.b{{left:280px}}</style>\
+         <button>{word}</button><p id=said>said:</p><div style=width:720px>{buttons}</div>\
+         <button class=o>Under</button>\
+         <div class=o role=dialog aria-label=Question style='background:#fff;text-align:center;line-height:60px'>A question over it</div>\
+         <button class='o b'>Blank</button><div class='o b' role=dialog aria-label=Notice style='background:#fff'>Hi</div>\
+         <script>for (const b of document.querySelectorAll('button')) b.onclick = () => said.textContent += ' ' + b.textContent</script>"
+    )
+}
+
+/// The fields a Return is asked about in: one beside its form's button, one
+/// with 900 elements in five boxes between them, near the most the question
+/// reads before it takes a box for the page, and one among 40 more buttons.
+const FIELDS: [&str; 3] = ["Short reason", "Long reason", "Busy reason"];
+
+/// A page of three forms that delete something, one for each of `FIELDS`.
+fn forms() -> String {
+    let lines: String = (0..90).map(|n| format!("<p>Line {n}</p>")).collect();
+    let options: String = (0..40)
+        .map(|n| format!("<button type=button>Option {n}</button>"))
+        .collect();
+    let [short, long, busy] = FIELDS.map(|field| format!("<input aria-label='{field}'>"));
+    let long = (0..5).fold(long, |inside, _| {
+        format!("<div role=group>{inside}{lines}</div>")
+    });
+    let forms: String = [short, long, busy + &options]
+        .iter()
+        .map(|inside| {
+            format!("<form onsubmit='return false'>{inside}<button>Delete account</button></form>")
+        })
+        .collect();
+    format!("<title>Forms | Fixture</title>{forms}")
+}
+
+/// Ten Returns in one field of `window`, each held by its form's own button, so
+/// that none is sent: how many were, and how long the answer took.
+fn return_held(session: &Session, app: &str, window: u64, field: &str) -> Value {
+    let mut key = json!({"app": app, "windowId": window, "noScreenshot": true, "background": true});
+    let look = call(session, "getAppState", &key).1.ok();
+    let Some(number) = look.and_then(|state| number_of(&state, field)) else {
+        return json!({"held": 0, "why": "the look does not show the field"});
+    };
+    key["key"] = json!("Return");
+    key["elementIndex"] = json!(number);
+    key["confirmGuard"] = delete_guard();
+    let (mut took, mut held) = (Vec::new(), 0);
+    for _ in 0..10 {
+        let (ms, answer) = call(session, "pressKey", &key);
+        took.push(ms.round());
+        if !answer
+            .as_ref()
+            .is_err_and(|words| words.starts_with("confirmation_required: delete"))
+        {
+            return json!({"held": held, "why": format!("{answer:?}"), "ms": took});
+        }
+        held += 1;
+    }
+    took.sort_by(f64::total_cmp);
+    json!({"held": held, "median_ms": took[5], "longest_ms": took[9]})
+}
+
+/// What the page in `window` says was pressed in it.
+fn said_in(session: &Session, app: &str, window: u64) -> Option<String> {
+    let look = json!({"app": app, "windowId": window, "noScreenshot": true, "background": true});
+    let state = call(session, "getAppState", &look).1.ok()?;
+    let tree = state["snapshot"]["treeText"].as_str()?;
+    let from = tree.find("said:")? + "said:".len();
+    tree[from..]
+        .lines()
+        .next()
+        .map(|line| line.trim().to_string())
+}
+
+/// The app in front of the person's screen, as the system names it.
+fn app_in_front() -> String {
+    let out = crate::proc::quiet_command("/usr/bin/lsappinfo")
+        .arg("front")
+        .output()
+        .expect("lsappinfo");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The ten buttons of the Chrome window behind and the two under a box of its
+/// own page, each asked for once by its words; None when the person came back.
+fn press_behind(
+    session: &Session,
+    app: &str,
+    [back, front]: [u64; 2],
+    touched: &dyn Fn() -> bool,
+) -> Option<Value> {
+    let (before, app_before) = (standing(session, app), app_in_front());
+    let mut presses = Vec::new();
+    for name in TREES.into_iter().chain(UNDER_A_BOX) {
+        if touched() {
+            return None;
+        }
+        let press = json!({
+            "app": app, "windowId": back, "label": name, "role": "AXButton",
+            "background": true, "noScreenshot": true,
+        });
+        let (ms, answer) = call(session, "click", &press);
+        presses.push(json!({"button": name, "ms": ms.round(), "refused": answer.err()}));
+    }
+    // A press's effect reaches the page a moment after its answer: a long one
+    // on a loaded Mac, where a page nobody sees runs behind the others.
+    let pressed: Vec<&str> = TREES
+        .into_iter()
+        .zip(&presses)
+        .filter(|(_, press)| press["refused"].is_null())
+        .map(|(tree, _)| tree)
+        .collect();
+    let (pressed, asked) = (pressed.join(" "), Instant::now());
+    let mut said = said_in(session, app, back);
+    while said.as_deref() != Some(pressed.as_str()) && asked.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+        said = said_in(session, app, back);
+    }
+    let said_after = (asked.elapsed().as_secs_f64() * 1e3).round();
+    // Long enough for a press nobody asked for to show as well.
+    std::thread::sleep(Duration::from_millis(500));
+    Some(json!({
+        "presses": presses,
+        "said_after_ms": said_after,
+        "said_behind": said_in(session, app, back),
+        "said_in_front": said_in(session, app, front),
+        "windows_stood": standing(session, app) == before,
+        "same_app_in_front": app_in_front() == app_before,
+    }))
+}
+
 /// The reviewer's first question (t-121748): does the accessibility library
 /// link each of Chrome's own windows to the window server's number? Two Chrome
 /// for Testing windows of one throwaway profile, set to one frame, one title,
@@ -802,8 +1044,16 @@ fn chrome_window(
 /// helper a look at each window by its number reads that window's word, or is
 /// refused: the built helper should read both, each its own; the installed
 /// one refuses both, as on 11-20.
+///
+/// Then the ten buttons of the window behind are pressed there by their words
+/// (m-221501): the built helper presses each once, none in the window in
+/// front, and refuses the two under a box of its own page, with both windows
+/// and the person's app in front where they were.
+///
+/// Last, a Return in a form's field is held by the form's own button, and how
+/// long that takes in a short form, a long one and a busy one (m-222427).
 #[test]
-#[ignore = "opens Chrome for Testing with a throwaway profile while the person is away; run by reports/cu-slow-chrome-1515/jobs/repro-twin-web.sh"]
+#[ignore = "opens Chrome with a throwaway profile while the person is away; run by reports/cu-handoff-1222/tools/behind.sh"]
 fn twin_bench_chrome() {
     let chrome =
         PathBuf::from(std::env::var_os("ZEROCODE_TWIN_CHROME").expect("Chrome for Testing"));
@@ -828,16 +1078,8 @@ fn twin_bench_chrome() {
     let profile = root.join("profile");
     std::fs::create_dir_all(&profile).expect("a profile folder");
     let (back_page, front_page) = (root.join("back.html"), root.join("front.html"));
-    std::fs::write(
-        &back_page,
-        "<title>Home | Fixture</title><button>BACK</button>",
-    )
-    .expect("a page");
-    std::fs::write(
-        &front_page,
-        "<title>Home | Fixture</title><button>FRONT</button>",
-    )
-    .expect("a page");
+    std::fs::write(&back_page, page("BACK")).expect("a page");
+    std::fs::write(&front_page, page("FRONT")).expect("a page");
     // The person touched the mouse or keys since the run began: nothing more
     // is opened or asked (t-122045 I-5).
     let touched = || person_idle() < PERSON_AWAY.min(idle);
@@ -893,12 +1135,57 @@ fn twin_bench_chrome() {
                 Err(refused) => json!({"ms": ms.round(), "refused": refused}),
             };
         }
+        let windows = ["back", "front"].map(|side| report[side].as_u64().unwrap_or_default());
+        let Some(behind) = press_behind(&session, &app, windows, &touched) else {
+            stopped = true;
+            break;
+        };
+        report[label]["behind"] = behind;
+        if label == "built" {
+            if touched() {
+                stopped = true;
+                break;
+            }
+            let forms_page = root.join("forms.html");
+            std::fs::write(&forms_page, forms()).expect("a page");
+            let (_, window) = chrome_window(
+                &session,
+                &chrome,
+                &profile,
+                &forms_page,
+                frame,
+                Some(&app),
+                &mut launched,
+            );
+            std::thread::sleep(Duration::from_millis(500));
+            for field in FIELDS {
+                report["return"][field] = return_held(&session, &app, window, field);
+            }
+        }
     }
     report["stopped_by_the_person"] = json!(stopped);
     drop(launched);
     let text = serde_json::to_string_pretty(&report).expect("a report");
     std::fs::write(&out, &text).expect("the report");
     println!("{text}");
+    if stopped {
+        return;
+    }
+    let behind = &report["built"]["behind"];
+    assert_eq!(behind["said_behind"], json!(TREES.join(" ")));
+    assert_eq!(behind["said_in_front"], json!(""));
+    assert_eq!(behind["windows_stood"], json!(true));
+    assert_eq!(behind["same_app_in_front"], json!(true));
+    for (n, name) in UNDER_A_BOX.iter().enumerate() {
+        let refused = behind["presses"][TREES.len() + n]["refused"].as_str();
+        assert!(
+            refused.is_some_and(|words| words.contains("is covered at its centre")),
+            "{name}: {refused:?}"
+        );
+    }
+    for field in FIELDS {
+        assert_eq!(report["return"][field]["held"], json!(10), "{field}");
+    }
 }
 
 /// The third review's condition (t-122045): one key sent in the foreground to

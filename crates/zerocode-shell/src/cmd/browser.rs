@@ -6586,13 +6586,16 @@ pub(crate) fn waited_for(label: &str, act: Act) {
 }
 
 /// An answer shows the tab's agent its page: the one its last act brought, or
-/// one from before it where that act was sent while the look stood.
+/// one from before it where that act was sent while the look stood. The rest of
+/// its line has not read it, whatever stood unread before: the least, if nothing
+/// did.
 pub(crate) fn shown(label: &str) {
-    if let Some(acts) = acts_on_tabs().get_mut(label)
-        && acts.last.is_none()
-    {
+    let mut tabs = acts_on_tabs();
+    let acts = tabs.entry(label.to_string()).or_default();
+    if acts.last.is_none() {
         let unseen = acts.unread.take().max(acts.in_line());
-        acts.line = unseen.map(|unread| (unread, Some(tokio::time::Instant::now())));
+        let unseen = unseen.unwrap_or(Unread::Written);
+        acts.line = Some((unseen, Some(tokio::time::Instant::now())));
     }
 }
 

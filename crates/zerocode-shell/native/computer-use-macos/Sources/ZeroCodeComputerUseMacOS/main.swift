@@ -628,6 +628,8 @@ final class Provider {
     private var webAccessibilityAsked: Set<pid_t> = []
     /// When each app's web accessibility was switched on.
     private var webAccessibilityOnAt: [pid_t: Date] = [:]
+    /// The pages each window showed when a look last met a new one ([`UnseenPage`]).
+    private var pages: [pid_t: [CGWindowID: [AXUIElement]]] = [:]
 
     private func isMarkNamespace(_ namespace: String) -> Bool {
         namespace == Self.markNamespace
@@ -728,6 +730,7 @@ final class Provider {
         markShownTo[pid] = nil
         webAccessibilityAsked.remove(pid)
         webAccessibilityOnAt[pid] = nil
+        pages[pid] = nil
     }
 
     private func windowOwner(_ app: AppDescriptor) throws -> WindowOwner {
@@ -2250,6 +2253,29 @@ final class Provider {
         if app.isKnownBrowser { noteWebAccessibilityOn(app.pid) }
     }
 
+    /// Whether the windows above it leave nothing of a window to be seen.
+    private func isUnseen(_ window: WindowCapture) -> Bool {
+        var displays = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
+        CGGetActiveDisplayList(UInt32(displays.count), &displays, &count)
+        return UnseenPage.isUnseen(
+            window.bounds,
+            above: CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements], window.windowId) as? [[String: Any]] ?? [],
+            displays: displays.prefix(Int(count)).map { CGDisplayBounds($0) }
+        )
+    }
+
+    /// Asks the pages of a window nobody sees for their words as they stand now
+    /// ([`UnseenPage`]), and answers those that told them: none of a window that
+    /// is seen, nor one that is gone or not Chromium's.
+    private func askUnseenPages(_ pages: [AXUIElement], in window: WindowCapture) -> [AXUIElement] {
+        guard !pages.isEmpty, isUnseen(window) else { return [] }
+        let told = pages.filter {
+            stringAttribute($0, UnseenPage.chromiumMark) != nil && AXUIElementPerformAction($0, UnseenPage.ask as CFString) == .success
+        }
+        if !told.isEmpty { usleep(UnseenPage.onTheirWayMicros) }
+        return told
+    }
+
     private func noteWebAccessibilityOn(_ pid: pid_t) {
         cacheLock.lock()
         webAccessibilityOnAt[pid] = Date()
@@ -2416,27 +2442,41 @@ final class Provider {
         cacheLock.lock()
         let switchedOnAt = shape.surface == nil && shape.root == nil ? webAccessibilityOnAt[app.pid] : nil
         cacheLock.unlock()
+        func walk() -> TreeRenderer {
+            book.beginWalk()
+            let renderer = TreeRenderer(
+                windowBounds: capture.bounds,
+                focused: focusedElement(appElement: appElement),
+                compactBrowserTabs: app.isKnownBrowser,
+                book: book,
+                rootKey: rootKey,
+                onSurface: onSurface,
+                observedWindow: window,
+                maxDepth: shape.maxDepth,
+                deadline: Date().addingTimeInterval(LookShape.walkBudgetSeconds)
+            )
+            renderer.render(startsAt)
+            renderer.tellApart()
+            let wholeWalk = shape.complete && !renderer.truncated
+            fileRecords(pid: app.pid, namespace: namespace, records: renderer.records, gone: wholeWalk ? book.endCompleteWalk(root: rootKey) : book.endCutWalk())
+            return renderer
+        }
+        // A page nobody sees tells what changed in it only when it is asked:
+        // those this window showed before, ahead of the walk; another one it
+        // shows by now, once the walk has met it.
+        let known = shape.surface == nil ? cacheLock.withLock { pages[app.pid]?[capture.windowId] } ?? [] : []
+        var asked = askUnseenPages(known, in: capture)
         let settled = WebTreeSettling.settle(
             switchedOnAt: switchedOnAt,
             now: { Date() },
             read: { () -> TreeRenderer in
-                book.beginWalk()
-                let renderer = TreeRenderer(
-                    windowBounds: capture.bounds,
-                    focused: focusedElement(appElement: appElement),
-                    compactBrowserTabs: app.isKnownBrowser,
-                    book: book,
-                    rootKey: rootKey,
-                    onSurface: onSurface,
-                    observedWindow: window,
-                    maxDepth: shape.maxDepth,
-                    deadline: Date().addingTimeInterval(LookShape.walkBudgetSeconds)
-                )
-                renderer.render(startsAt)
-                renderer.tellApart()
-                let wholeWalk = shape.complete && !renderer.truncated
-                fileRecords(pid: app.pid, namespace: namespace, records: renderer.records, gone: wholeWalk ? book.endCompleteWalk(root: rootKey) : book.endCutWalk())
-                return renderer
+                let look = walk()
+                let new = shape.surface == nil ? look.pages.filter { page in !asked.contains { CFEqual($0, page) } } : []
+                let told = askUnseenPages(new, in: capture)
+                guard !told.isEmpty else { return look }
+                asked += told
+                cacheLock.withLock { pages[app.pid, default: [:]][capture.windowId] = look.pages }
+                return walk()
             },
             frameOnly: { self.showsOnlyItsFrame($0) },
             pause: { usleep(WebAccessibility.pollMicros) },
@@ -2914,14 +2954,15 @@ final class Provider {
     /// it stands, or only scrolled out of its list with nothing over the list. A
     /// person would scroll to it; its own action needs no pointer, so it asks the
     /// list to bring it into view and presses it either way. A control under a
-    /// dialog or a menu is refused, as it would be for a person.
+    /// dialog or a menu is refused, as it would be for a person; under an
+    /// ordinary window of its app it is where it was (`CoveredPress`).
     private func requireReachable(
         _ record: ElementRecord, in snapshot: Snapshot, at requestedPoint: CGPoint? = nil,
         beforeScroll: (() throws -> Void)? = nil
     ) throws {
         if record.onSurface { return }
         do {
-            try requireOnTop(record, in: snapshot, background: true, at: requestedPoint)
+            try requireOnTop(record, in: snapshot, background: true, at: requestedPoint, ownAct: true)
             return
         } catch let covered as ProviderError {
             guard requestedPoint == nil, let list = scrollAreaHiding(record, in: snapshot) else { throw covered }
@@ -2937,7 +2978,7 @@ final class Provider {
                     _ = AXUIElementPerformAction(record.element, "AXScrollToVisible" as CFString)
                 }
                 if let frame = reader(frameOf: record.element, windowBounds: snapshot.windowBounds),
-                   (try? requireOnTop(record.standing(actions: record.actions, frame: frame), in: snapshot, background: true)) != nil {
+                   (try? requireOnTop(record.standing(actions: record.actions, frame: frame), in: snapshot, background: true, ownAct: true)) != nil {
                     return
                 }
             }
@@ -2945,7 +2986,8 @@ final class Provider {
             var hit: AXUIElement?
             let scope = AXUIElementCreateApplication(snapshot.app.pid)
             guard AXUIElementCopyElementAtPosition(scope, Float(listFrame.midX), Float(listFrame.midY), &hit) == .success,
-                  let hit, reaches(hit, list) || reaches(list, hit)
+                  let hit = topmostInItsWindow(at: CGPoint(x: listFrame.midX, y: listFrame.midY), in: snapshot) ?? hit,
+                  reaches(hit, list) || reaches(list, hit)
             else { throw covered }
         }
     }
@@ -3015,19 +3057,25 @@ final class Provider {
     /// under a menu or an in-page dialog).
     /// A region's own content is never over it (`MarkPin.Reach.region`): a
     /// scroll lands on whatever its list shows at its centre.
-    private func requireOnTop(_ record: ElementRecord, in snapshot: Snapshot, background: Bool = false, at requestedPoint: CGPoint? = nil, reach: MarkPin.Reach = .press) throws {
+    /// An act of the control's own (`ownAct`) needs no window in front: under
+    /// another window of its app it is judged in its own (`CoveredPress`).
+    private func requireOnTop(_ record: ElementRecord, in snapshot: Snapshot, background: Bool = false, at requestedPoint: CGPoint? = nil, reach: MarkPin.Reach = .press, ownAct: Bool = false) throws {
         guard let point = requestedPoint ?? center(record.localFrame, in: snapshot.windowBounds) else {
             throw ProviderError.coded("element_not_clickable", "element \(record.index) has no clickable frame")
         }
         var hit: AXUIElement?
         let scope = background ? AXUIElementCreateApplication(snapshot.app.pid) : AXUIElementCreateSystemWide()
         guard AXUIElementCopyElementAtPosition(scope, Float(point.x), Float(point.y), &hit) == .success,
-              let hit
+              var hit
         else {
             throw ProviderError.coded("element_not_found", "nothing answers at the centre of element \(record.index); look again with --marks")
         }
         if MarkPin.onTop(hit: hit, target: record.element, reach: reach, parent: { copyElement($0, kAXParentAttribute as String) }, same: { CFEqual($0, $1) }) {
             return
+        }
+        if ownAct, let own = topmostInItsWindow(at: point, in: snapshot) {
+            if reaches(own, record.element) { return }
+            hit = own
         }
         let covering = [stringAttribute(hit, kAXRoleAttribute as String), stringAttribute(hit, kAXTitleAttribute as String) ?? stringAttribute(hit, kAXDescriptionAttribute as String)]
             .compactMap { $0 }
@@ -3036,6 +3084,35 @@ final class Provider {
             "element_not_found",
             ReadingRefusal.covered(index: record.index, by: covering, otherWindow: coveringWindow(hit, in: snapshot))
         )
+    }
+
+    /// What stands at `point` in the look's own window, when ordinary windows
+    /// of its app stand over it there; nil when none does, when one that is
+    /// not ordinary or not known does, or when the window did not say. It is
+    /// all read: nothing is moved, raised or focused.
+    private func topmostInItsWindow(at point: CGPoint, in snapshot: Snapshot) -> AXUIElement? {
+        guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+              let over = CoveredPress.over(point, target: snapshot.windowId, app: snapshot.app.pid, rows: rows), !over.isEmpty
+        else { return nil }
+        let ordinary = (copyArray(AXUIElementCreateApplication(snapshot.app.pid), kAXWindowsAttribute as String) ?? []).filter {
+            CoveredPress.ordinary(subrole: stringAttribute($0, kAXSubroleAttribute as String), modal: boolAttribute($0, kAXModalAttribute as String))
+        }.compactMap { window in
+            ReadingRefusal.windowID(published: windowNumber(window), linked: { WindowServerNumber.of(window) })
+        }
+        guard Set(over).isSubset(of: ordinary) else { return nil }
+        let deadline = MenuShortcut.Deadline(now: { ProcessInfo.processInfo.systemUptime })
+        let covers = { (element: AXUIElement) in
+            CoveredPress.covers(role: stringAttribute(element, kAXRoleAttribute as String), subrole: stringAttribute(element, kAXSubroleAttribute as String))
+        }
+        guard let top = CoveredPress.topmost(
+            in: snapshot.axWindow,
+            holds: { stands($0, at: point, deadline: deadline) },
+            children: { childrenAnswered($0, deadline: deadline) },
+            covers: covers
+        ) else { return nil }
+        let there = CGPoint(x: point.x - snapshot.windowBounds.minX, y: point.y - snapshot.windowBounds.minY)
+        let dialogs = snapshot.elements.values.filter { $0.localFrame?.contains(there) == true && covers($0.element) }.map(\.element)
+        return CoveredPress.dialog(over: top, of: dialogs, parent: { copyElement($0, kAXParentAttribute as String) }, same: { CFEqual($0, $1) }) ?? top
     }
 
     /// The window of the app's own that stands over a control, when what is on
@@ -5580,6 +5657,20 @@ private func childrenAnswered(_ element: AXUIElement, deadline: MenuShortcut.Dea
     }
 }
 
+/// Whether an element's place holds a point: nil when the app failed to say.
+/// A table's columns hold no cells of their own, its rows do.
+private func stands(_ element: AXUIElement, at point: CGPoint, deadline: MenuShortcut.Deadline) -> Bool? {
+    guard case let .read(place) = menuAttribute(element, kAXPositionAttribute as String, deadline: deadline, decode: { value -> CGPoint? in
+        var origin = CGPoint.zero
+        return CFGetTypeID(value) == AXValueGetTypeID() && AXValueGetValue(value as! AXValue, .cgPoint, &origin) ? origin : nil
+    }), case let .read(extent) = menuAttribute(element, kAXSizeAttribute as String, deadline: deadline, decode: { value -> CGSize? in
+        var size = CGSize.zero
+        return CFGetTypeID(value) == AXValueGetTypeID() && AXValueGetValue(value as! AXValue, .cgSize, &size) ? size : nil
+    }) else { return nil }
+    guard let origin = place, let size = extent, CGRect(origin: origin, size: size).contains(point) else { return false }
+    return stringAttribute(element, kAXRoleAttribute as String) != kAXColumnRole as String
+}
+
 /// The row, cell or icon a click inside it chooses: the nearest one up from
 /// the control that answers whether it is chosen.
 private func selectableItem(from element: AXUIElement) -> AXUIElement? {
@@ -6240,6 +6331,9 @@ private final class TreeRenderer {
     /// The address the walk's first web area reads (`AXURL`): the page a
     /// window shows when it names no document of its own (t-69973).
     private(set) var firstWebAreaURL: String?
+    /// The pages the walk met that stand in no other: a window may show more
+    /// than one (developer tools, a side panel).
+    private(set) var pages: [AXUIElement] = []
     private var metWebArea = false
     private let reader = AXSnapshotReader()
     private var rendered = 0
@@ -6352,6 +6446,9 @@ private final class TreeRenderer {
         if webAreaDepth == 0, !metWebArea {
             metWebArea = true
             firstWebAreaURL = url
+        }
+        if webAreaDepth == 0, !ancestors.contains(where: { above in pages.contains { CFEqual($0, above) } }) {
+            pages.append(element)
         }
         let node = SnapshotRenderNode(
             role: role,
@@ -11426,14 +11523,27 @@ private func pressFace(_ element: AXUIElement) -> ConfirmationTarget.Face {
 }
 
 /// What a key would press (§1.5), read through accessibility: for a Return or
-/// an Enter the focused control's label and its window's default button's, a
-/// line each; for a Space the focused control's — what a verb's key is held by
-/// (`confirmTarget`).
+/// an Enter the focused control's label, its window's default button's and, in
+/// a page, those of the form it may send, a line each; for a Space the focused
+/// control's — what a verb's key is held by (`confirmTarget`).
 private func keyPressLabels(_ chord: String, focused: AXUIElement?, window: AXUIElement?) -> String? {
-    ConfirmationTarget.keyLabels(chord, focused: focused, window: window,
-                                 role: { stringAttribute($0, kAXRoleAttribute as String) },
-                                 button: { copyElement($0, kAXDefaultButtonAttribute as String) },
-                                 label: keyWords)
+    let read = ConfirmationTarget.keyLabels(chord, focused: focused, window: window,
+                                            role: { stringAttribute($0, kAXRoleAttribute as String) },
+                                            button: { copyElement($0, kAXDefaultButtonAttribute as String) },
+                                            label: keyWords)
+    guard firesDefaultButton(chord), let focused else { return read }
+    return ConfirmationTarget.labels(focused: read, defaultButton: formSends(focused))
+}
+
+/// The buttons of the page's form that a Return in `field`, or a confirm that
+/// stands for one, may send (`ConfirmationTarget.formButtons`): those read
+/// within one messaging interval, which is as long as a key waits for them.
+private func formSends(_ field: AXUIElement) -> String? {
+    let deadline = MenuShortcut.Deadline(now: { ProcessInfo.processInfo.systemUptime })
+    let said = ConfirmationTarget.formButtons(around: field, role: { deadline.expired() ? nil : stringAttribute($0, kAXRoleAttribute as String) }, parent: axParent,
+                                              children: { deadline.expired() ? [] : copyArray($0, kAXChildrenAttribute as String) ?? [] },
+                                              same: { CFEqual($0, $1) }, label: keyWords)
+    return said.isEmpty ? nil : said.joined(separator: "\n")
 }
 
 /// The same for a key posted to `pid`'s process alone — a reflex run's key
@@ -11507,7 +11617,8 @@ extension Provider {
         }
         let fired = button.flatMap(keyWords)
         if requireAnswer, button != nil, fired == nil { throw PressCertainty.Refusal.targetChanged }
-        return (ConfirmationTarget.secondaryActionLabels(action: action, label: faceLabel(item), defaultButton: fired), button)
+        let sends = ConfirmationTarget.labels(focused: fired, defaultButton: action == "AXConfirm" ? formSends(item) : nil)
+        return (ConfirmationTarget.secondaryActionLabels(action: action, label: faceLabel(item), defaultButton: sends), button)
     }
 
     private func confirmTarget(method: String, params: [String: JSONValue], snapshot loadSnapshot: () throws -> Snapshot, shortcut: (Snapshot) throws -> ShortcutPress?) throws -> String? {

@@ -68,16 +68,17 @@ final class ReadingRefusalTests: XCTestCase {
     }
 
     /// t-122111 Q2: a control under another window of the same app is
-    /// refused with that window named and a way out that takes no pointer;
-    /// under anything else the refusal keeps the words it always had.
-    func testAControlUnderAnotherWindowOfItsAppNamesThatWindowAndAMoveNotAFocus() {
+    /// refused with that window named and looked at first — never moved out of
+    /// the way, nor brought to the front; under anything else the refusal
+    /// keeps the words it always had.
+    func testAControlUnderAnotherWindowOfItsAppNamesThatWindowAndLeavesItWhereItStands() {
         let front = ReadingRefusal.OtherWindow(windowId: 243600, title: "Home | Fixture")
         let said = ReadingRefusal.covered(index: 9, by: "AXButton Overview", otherWindow: front)
         XCTAssertTrue(said.hasPrefix("element 9 is covered at its centre by AXButton Overview, which stands in another window of this app (--window-id 243600 «Home | Fixture»)"), said)
-        XCTAssertTrue(said.contains("move that window aside in the background"), said)
-        XCTAssertTrue(said.contains("a window move of its --window-id takes no pointer and raises nothing"), said)
-        XCTAssertTrue(said.hasSuffix("if it will not move, ask the person"), said)
-        XCTAssertFalse(said.lowercased().contains("focus"), "a move comes first, never bringing a window to the front: \(said)")
+        XCTAssertTrue(said.contains("Look at that window by its --window-id and settle what it asks first"), said)
+        XCTAssertTrue(said.hasSuffix("ask the person"), said)
+        XCTAssertFalse(said.lowercased().contains("move that") || said.contains("aside"), "what it asks is not stepped around: \(said)")
+        XCTAssertFalse(said.lowercased().contains("focus"), "nor is a window brought to the front: \(said)")
         XCTAssertFalse(said.contains("--marks"), "looking again does not clear another window: \(said)")
         XCTAssertEqual(
             ReadingRefusal.covered(index: 2, by: "AXButton Overview", otherWindow: nil),
@@ -228,6 +229,14 @@ final class ReadingRefusalSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("let fired = button.flatMap(keyWords)"))
     }
 
+    /// And a Return in a page's field, or a confirm that stands for one, by the
+    /// buttons of the form it may send too.
+    func testAReturnInAPageIsAskedAboutByTheButtonsOfItsFormToo() throws {
+        let source = try helperSource()
+        XCTAssertTrue(source.contains("guard firesDefaultButton(chord), let focused else { return read }\n    return ConfirmationTarget.labels(focused: read, defaultButton: formSends(focused))"))
+        XCTAssertTrue(source.contains("ConfirmationTarget.labels(focused: fired, defaultButton: action == \"AXConfirm\" ? formSends(item) : nil)"))
+    }
+
     /// One plain click in a text field only puts the cursor there, whatever
     /// the field is called: a "Transfer amount" is not asked about.
     func testAClickThatOnlyPutsTheCursorInAFieldIsNotAskedAbout() throws {
@@ -310,11 +319,13 @@ final class ReadingRefusalSourceTests: XCTestCase {
         XCTAssertEqual(found, found.sorted())
     }
 
-    /// t-122111 Q2: only the refusal's words change — the decision before it,
-    /// that the control is on top at its centre, is the one it always was.
+    /// t-122111 Q2: the window's name is read for the refusal's words alone —
+    /// the decision before it, that the control is on top at its centre, is
+    /// the one it always was. What an act of the control's own may do behind
+    /// an ordinary window is `CoveredPressTests`'.
     func testACoveredControlIsDecidedAsBeforeAndOnlyItsWordsNameTheWindow() throws {
         let source = try helperSource()
-        let onTop = try body(of: "private func requireOnTop(_ record: ElementRecord, in snapshot: Snapshot, background: Bool = false, at requestedPoint: CGPoint? = nil, reach: MarkPin.Reach = .press) throws {", in: source)
+        let onTop = try body(of: "private func requireOnTop(_ record: ElementRecord, in snapshot: Snapshot, background: Bool = false, at requestedPoint: CGPoint? = nil, reach: MarkPin.Reach = .press, ownAct: Bool = false) throws {", in: source)
         XCTAssertTrue(onTop.contains("if MarkPin.onTop(hit: hit, target: record.element, reach: reach, parent: { copyElement($0, kAXParentAttribute as String) }, same: { CFEqual($0, $1) }) {\n            return\n        }"), String(onTop))
         let decided = try XCTUnwrap(onTop.range(of: "if MarkPin.onTop(hit: hit"))
         let worded = try XCTUnwrap(onTop.range(of: "ReadingRefusal.covered(index: record.index, by: covering, otherWindow: coveringWindow(hit, in: snapshot))"))

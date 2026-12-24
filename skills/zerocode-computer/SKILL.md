@@ -186,7 +186,8 @@ Windows refuses unsupported background verbs rather than claiming isolation.
 Guarded background clicks require a readable control label, not merely a
 window title. If accessibility has not exposed that control, observe or wait
 for it before retrying; do not turn confirmation off or switch to the shared
-mouse to force the action through.
+mouse to force the action through. A window that shows only pixels never exposes
+one: its road is under `empty_tree` in the recovery list.
 Under the background-only setting, apps that activate themselves or do not accept
 window-scoped events need a handoff to the person. Do not change the person's
 input setting or substitute a shared-input shell command: only the person can
@@ -278,9 +279,12 @@ row's `reason` says which of five. Take them in this order:
   show it, open your page again: a window the list does show may be the
   person's own. A press or key refused for this says the same `reason` on its
   own row.
-- `empty_tree`: a canvas grid or remote screen may have no numbered controls.
-  Use `observe --app <app> --ocr --marks`, then `click --mark N --look <id>` on
-  an OCR mark or `click --app <app> --x X --y Y` at the point. For a desktop
+- `empty_tree`: a canvas grid or remote screen may have no numbered controls, and
+  pixels have no background road. When the person asked for this on their desktop,
+  use `observe --app <app> --ocr --marks`, then `click --mark N --look <id>
+  --foreground` or `click --app <app> --ocr --text <words> --foreground`; else
+  `handoff`. (Windows has no `--ocr`: `observe --app <app>`, then `click --app
+  <app> --x X --y Y`.) For a desktop
   grid that `sheet-write` cannot reach, the example below requires fields
   that accept an accessibility write and read back the requested value.
   Focus the name box for the address, then the cell editor for the formula.
@@ -563,7 +567,8 @@ zerocode-computer verdict --pass | verdict --fail --reason "…"        # the QA
 - A line break is a press. Outside a multi-line text area, a text holding a
   Return or a line feed is refused before anything is typed: type the text,
   then `press-key --app <app> --key return` (a press the person may be asked
-  about), then type the rest. In a text area (an editor, a terminal) line breaks are text.
+  about; with `--foreground` if the text went in with it), then type the rest. In
+  a text area (an editor, a terminal) line breaks are text.
 - The last step is the person's. A press that lands on a payment, transfer
   or delete control (the window reads the control's words in five languages)
   is held while the window asks them; you never see that question — you see
@@ -572,8 +577,9 @@ zerocode-computer verdict --pass | verdict --fail --reason "…"        # the QA
   answered in two minutes). Do not retry a refused press and do not look for
   another road to the same effect; report where you stopped. When you know
   you are at that step, say so: `--confirming payment|transfer|delete` on
-  the `click` that would fire it, or on a `mouse-click` if its button does not
-  say it, so they are asked first. A key that would fire it goes as `press-key
+  the `click --app <app>` that would fire it (never on a `mouse-click`: after
+  their yes nothing brings its app back), so they are asked first. A key that
+  would fire it goes as `press-key
   --app <app> --key return --confirming payment`, which reaches its app behind
   ZeroCode (their answer leaves ZeroCode in front; on Windows add
   `--restore-window`, which brings the app back first). While the person

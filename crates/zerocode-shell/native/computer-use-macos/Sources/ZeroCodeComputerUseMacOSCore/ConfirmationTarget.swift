@@ -64,6 +64,43 @@ public enum ConfirmationTarget {
         "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXDisclosureTriangle",
     ]
 
+    /// The most elements a form's box holds; one that holds more is the page.
+    static let mostInAForm = 200
+
+    /// The buttons a Return in a page's one-line `field` may press beside what
+    /// `keyLabels` reads: a page sends a form by the form's own button, which no
+    /// window names as its default. Nothing here tells a form from the boxes
+    /// around it, so these are the buttons of the nearest box that has any. On
+    /// 100 public pages that named all 19 the person is asked about, and one of
+    /// the other 98 (2026-12-24). None for a field of several lines, or one that
+    /// no page is around.
+    public static func formButtons<Element>(
+        around field: Element, role: (Element) -> String?, parent: (Element) -> Element?, children: (Element) -> [Element],
+        same: (Element, Element) -> Bool, label: (Element) -> String?
+    ) -> [String] {
+        guard ["AXTextField", "AXComboBox"].contains(role(field) ?? "") else { return [] }
+        var boxes: [(element: Element, isPage: Bool)] = [], up = parent(field)
+        while let box = up, boxes.count < MarkPin.regionDepth, let kind = role(box), kind != "AXWindow" {
+            boxes.append((box, kind == "AXWebArea"))
+            up = parent(box)
+        }
+        // A shop's card fields stand in frames of their own: up to the outermost page.
+        guard let page = boxes.lastIndex(where: \.isPage) else { return [] }
+        var from = field
+        for (box, _) in boxes[...page] {
+            var inside = children(box).filter { !same($0, from) }, at = 0, said: [String] = []
+            while at < inside.count {
+                if at == mostInAForm { return [] }
+                let one = inside[at]
+                at += 1
+                if role(one) == "AXButton" { said += [label(one)].compactMap { $0 } } else { inside += children(one) }
+            }
+            if !said.isEmpty { return said }
+            from = box
+        }
+        return []
+    }
+
     /// One element on the way up from a press: its role, its title - which a
     /// web page makes of all that is in it - what it says for itself (its
     /// description, or a text's words), and whether it takes a press.

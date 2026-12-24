@@ -20,6 +20,12 @@ On Windows there is no permission to grant: `permissions` reports both as
 granted whenever the UI Automation client could start. The same commands,
 flags, result schema and error codes apply, with these platform facts:
 
+- Only verbs that name an app act and look here. The desktop-wide ones
+  (`screenshot`, `zoom`, `displays`, `cursor-position`, `mouse-*`, `key`,
+  `hold-key`, `type`, `launch`, `quit`, `activate`, `open`, `list-all-windows`,
+  `window-*`, `clipboard-*`), `find`, `read` and every `--ocr` answer
+  `unsupported_capability`, and an act's answer carries no `changes`: look with
+  `observe --app <app>`.
 - Coordinates and window bounds are physical pixels (macOS uses points);
   `screenshot.scale` means the same thing on both — divide screenshot pixels
   by it to get window-local coordinates.

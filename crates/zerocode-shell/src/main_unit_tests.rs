@@ -34857,6 +34857,16 @@ mod browser_look_settle_pin {
     async fn a_page_shown_in_the_line_a_command_stands_in_is_not_read_yet() {
         let tab = "browser-one-line";
         assert_eq!(unseen_since(tab), None, "nothing was done here");
+        // Whoever moved the page there, the line that looks at it and presses
+        // (`marks; click`) has not read it.
+        shown(tab);
+        assert_eq!(
+            (unread_since(tab), unseen_since(tab)),
+            (None, Some(Unread::Written)),
+            "first shown in the line that presses"
+        );
+        tokio::time::advance(BROWSER_SAME_LINE).await;
+        assert_eq!(unseen_since(tab), None, "read in the next turn");
         note_act(tab, (5, 5), Unread::Leaving);
         shown(tab);
         assert_eq!(
@@ -34889,7 +34899,7 @@ mod browser_look_settle_pin {
         let steps = [
             "cmd::browser::unseen_since(label)",
             "look_for_name(app, argv, pane, expected_revision)",
-            "unseen.filter(",
+            "unseen.filter(|_| matches!(verb, \"click\" | \"press\"))",
             "Unread::after(verb, chained)",
             "operation.finish_observation()",
             "OWN_LOOK.try_with(",
@@ -34941,7 +34951,7 @@ mod browser_look_settle_pin {
 
         let door = block_after(shipped_backend(), "async fn answer_browser_command(");
         for refused in [
-            "own.and_then(|label| cmd::browser::of_line(label))",
+            "let _of_line = own.and_then(|label| cmd::browser::of_line(label));",
             "return undone(refused);",
             "return undone(door_refused(argv, &error))",
             "if answer.exit_code != 0 || !zerocode_core::agent_browser::sets_off(verb) {\n        answer = undone(answer);",
