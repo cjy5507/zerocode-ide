@@ -4154,6 +4154,11 @@ function syncBrowserPanes() {
  * measured properly one paint later. The sync corrects any error before the
  * page has pixels to show, so this only decides where the FIRST flash lands. */
 const BROWSER_TOOLBAR_GUESS = 37;
+/* 에이전트가 뒤에서 여는 작업 탭의 가장 작은 크기. 그 순간 사람이 보던 칸의
+ * 크기를 물려받으면 나눈 칸에서는 페이지가 태블릿·휴대폰 배치로 접혀, 검색 칸과
+ * 메뉴가 숨는다(770px에서 GitHub·Coursera·ESPN·Apple·Hugging Face, 2026-12-25). 사람이 탭을 볼 때는
+ * `browser_place`가 제 칸 크기로 놓는다. */
+const AGENT_PAGE_SIZE = { width: 1280, height: 800 };
 
 /* The group already standing to the RIGHT of this one: the nearest ancestor
  * split whose left-right FIRST half holds it has a right-hand neighbour, and
@@ -4372,8 +4377,8 @@ async function openBrowserTab(
       url,
       x: seat.x,
       y: seat.y + BROWSER_TOOLBAR_GUESS,
-      width: Math.max(seat.width, 1),
-      height: Math.max(seat.height - BROWSER_TOOLBAR_GUESS, 1),
+      width: Math.max(seat.width, agentWorkspace ? AGENT_PAGE_SIZE.width : 1),
+      height: Math.max(seat.height - BROWSER_TOOLBAR_GUESS, agentWorkspace ? AGENT_PAGE_SIZE.height : 1),
       // 판의 독자(user agent)와 프로필(쿠키 단지)은 생성 시에만 정해진다
       // (wry) — 에뮬레이터 문과 프로필 문만 넘긴다.
       ...(userAgent ? { userAgent } : {}),
