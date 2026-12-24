@@ -110,10 +110,6 @@ impl From<RuntimeBridgeError> for RuntimeError {
 }
 
 /// Build the wire-level [`MessageRequest`] for one runtime turn.
-///
-/// Mirrors the legacy synchronous path in
-/// `AnthropicRuntimeClient::stream` exactly so byte-for-byte parity
-/// with the non-TTY ndjson harness is preserved.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn build_message_request(
@@ -197,7 +193,7 @@ pub fn build_message_request(
         .and_then(|t| t.budget_tokens)
         .filter(|&budget| budget > 0);
     // The step governor's effort for THIS request, when it decided one, else
-    // the turn's — one reading for both clients (`request_effort`).
+    // the turn's (`request_effort`).
     let requested = request_effort(request, named_effort, effort_band_ceiling, configured_budget);
     let (named_effort, effort_band_ceiling) = (requested.named, requested.band_ceiling);
     let thinking = requested.budget.map_or(thinking, |b| Some(api::ThinkingConfig::enabled(b)));
@@ -403,9 +399,8 @@ pub struct LiveAsyncApiClient {
 }
 
 impl LiveAsyncApiClient {
-    /// Build a fresh live client. The arguments mirror the subset of
-    /// `AnthropicRuntimeClient` state required to lower an
-    /// [`ApiRequest`] into the wire shape.
+    /// Build a fresh live client. The arguments are what lowering an
+    /// [`ApiRequest`] into the wire shape needs.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(

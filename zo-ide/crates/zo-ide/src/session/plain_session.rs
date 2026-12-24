@@ -36,7 +36,7 @@ use crate::autonomy::scheduler::now_unix_ms;
 use crate::autonomy::Autonomy;
 use crate::goal::{GoalCommandResult, GoalPhase, GoalTurn, GoalTurnReport};
 use crate::runtime_support::{
-    build_runtime_with_thinking,
+    build_runtime_from_settings,
     install_cli_runtime_overrides, CliRuntimeOverrides, RuntimeConfigLoad,
 };
 use crate::session_registry::{
@@ -1205,9 +1205,6 @@ impl PlainSession {
             ENABLE_TOOLS,
             allowed_tools.clone(),
             options.permission_mode,
-            thinking_config_for(effort),
-            effort.and_then(Effort::level),
-            effort.and_then(Effort::band_ceiling),
             Some(tasks.as_ref().clone()),
             options.remote_mcp.clone(),
         )?;
@@ -2294,7 +2291,7 @@ impl PlainSession {
         // helper/advisor-only change also needs no new provider or transcript clone.
         if chose_lead {
             if self.model != model || self.runtime.api_client().model() != model {
-                self.rebuild_for_model(model, effort)?;
+                self.rebuild_for_model(model)?;
             }
             self.model_selection = ModelSelection::Pinned;
             self.effort = effort;
@@ -2330,7 +2327,7 @@ impl PlainSession {
         self.persist()
     }
 
-    fn rebuild_for_model(&mut self, model: String, effort: Option<Effort>) -> Result<(), Box<dyn std::error::Error>> {
+    fn rebuild_for_model(&mut self, model: String) -> Result<(), Box<dyn std::error::Error>> {
         let mut system_prompt = self.system_prompt.clone();
         runtime::retarget_prompt_model(&mut system_prompt, &model);
         let session = self.runtime.session().clone();
@@ -2345,9 +2342,6 @@ impl PlainSession {
             system_prompt.clone(),
             self.allowed_tools.clone(),
             self.permission_mode,
-            thinking_config_for(effort),
-            effort.and_then(Effort::level),
-            effort.and_then(Effort::band_ceiling),
             self.tasks.as_ref().clone(),
             self.remote_mcp.clone(),
         )?;
@@ -3756,9 +3750,6 @@ fn build_runtime(
     system_prompt: Vec<String>,
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
-    thinking: Option<api::ThinkingConfig>,
-    named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
     tasks: runtime::task_registry::TaskRegistry,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
@@ -3771,9 +3762,6 @@ fn build_runtime(
         system_prompt,
         allowed_tools,
         permission_mode,
-        thinking,
-        named_effort,
-        effort_band_ceiling,
         tasks,
         remote_mcp,
         RuntimeConfigLoad::Session,
@@ -3790,9 +3778,6 @@ fn build_runtime_with_config_load(
     system_prompt: Vec<String>,
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
-    thinking: Option<api::ThinkingConfig>,
-    named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
     tasks: runtime::task_registry::TaskRegistry,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
     config_load: RuntimeConfigLoad,
@@ -3800,7 +3785,7 @@ fn build_runtime_with_config_load(
     // 한 길만 있다. `--mcp-config` 도 정본 빌더가 받는다 — 예전에는 이 자리에서
     // 빌더 앞부분을 복사해 분기했고, 그 복사본이 커스텀 프로바이더 env·모델
     // 와이어 env·세션 보존 청소·고아 수거와 단계 태그 에러를 빠뜨렸다.
-    build_runtime_with_thinking(
+    build_runtime_from_settings(
         cwd,
         mcp_config.map(PathBuf::as_path),
         session,
@@ -3810,9 +3795,6 @@ fn build_runtime_with_config_load(
         ENABLE_TOOLS,
         allowed_tools,
         permission_mode,
-        thinking,
-        named_effort,
-        effort_band_ceiling,
         Some(tasks),
         remote_mcp,
         config_load,

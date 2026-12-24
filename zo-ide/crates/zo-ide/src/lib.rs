@@ -52,7 +52,6 @@ pub mod automation;
 pub mod review;
 pub mod resume;
 pub mod session_cli;
-pub mod response_events;
 pub mod runtime_support;
 pub mod session;
 pub mod session_format;

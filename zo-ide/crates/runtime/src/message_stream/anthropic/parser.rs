@@ -224,8 +224,8 @@ pub async fn parse_stream_async<S: EventSource>(
 pub struct StreamOutputs {
     /// Neutral turn summary identical to [`parse_stream_async`].
     pub summary: TurnSummary,
-    /// Accumulated [`AssistantEvent`] sequence mirroring the legacy
-    /// CLI collector at `zo_cli::main::AnthropicRuntimeClient::stream`.
+    /// Accumulated [`AssistantEvent`] sequence, in the order the stream
+    /// brought it.
     pub events: Vec<AssistantEvent>,
 }
 

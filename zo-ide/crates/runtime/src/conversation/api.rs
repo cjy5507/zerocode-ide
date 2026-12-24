@@ -803,9 +803,9 @@ mod helper_tests {
     }
 
     // --- prompt_cache_record_to_event: the seam shared by both the
-    // Anthropic client path (response_events.rs's `push_prompt_cache_record`)
-    // and the non-Anthropic path (`record_non_anthropic_prompt_cache_usage`
-    // below) — both hand a `PromptCacheRecord` here and get an
+    // Anthropic client path (a helper's `push_prompt_cache_record`) and the
+    // non-Anthropic path (`record_non_anthropic_prompt_cache_usage` below)
+    // — both hand a `PromptCacheRecord` here and get an
     // `Option<PromptCacheEvent>` back. ---
 
     #[test]

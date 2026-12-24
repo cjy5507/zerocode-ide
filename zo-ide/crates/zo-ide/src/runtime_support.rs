@@ -1,22 +1,17 @@
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use api::sync_bridge::run_blocking;
 use api::{
-    AuthRoute, AuthSource, ContentBlockDelta, MessageRequest, OutputContentBlock, PromptCache,
-    ProviderClient, ProviderKind, StreamEvent as ApiStreamEvent, ToolChoice,
-    resolve_startup_auth_source,
+    AuthRoute, AuthSource, PromptCache, ProviderClient, ProviderKind, resolve_startup_auth_source,
 };
 use runtime::model_home::{Held, ModelHome};
 use runtime::{
     ApiClient, ApiRequest, AssistantEvent, ConfigLoader, ConversationRuntime,
-    PermissionMode, ProviderStateBlob, RuntimeError, Session, TokenUsage,
+    PermissionMode, RuntimeError, Session,
 };
 use tools::GlobalToolRegistry;
 
 use crate::conversation_support::permission_policy;
-use crate::response_events::{push_output_block, push_prompt_cache_record, response_to_events};
 use crate::{
     AllowedToolSet, BuiltRuntime, CliToolExecutor, DisallowedToolSet, RuntimePluginState,
     cli_tool_executor::{
@@ -188,7 +183,7 @@ pub(crate) fn withhold_tools(names: &[&str]) {
     install_cli_runtime_overrides(overrides);
 }
 
-/// Whether [`build_runtime_with_thinking`] loads settings with session
+/// Whether [`load_and_publish_runtime_config`] loads settings with session
 /// migrations (`load_for_session`) or read-only (`load`).
 ///
 /// Only a new ephemeral `--prompt-input` diagnostic uses `ReadOnly`, so it
@@ -246,7 +241,7 @@ pub(crate) fn load_and_publish_runtime_config(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_runtime_with_thinking(
+pub(crate) fn build_runtime_from_settings(
     cwd: &Path,
     // `--mcp-config` 로 지정된 설정 파일. `None` 이면 워크스페이스 기본 설정.
     // 이 인자가 생기기 전에는 호출부가 이 함수의 앞부분만 복사해 갔고, 그
@@ -259,9 +254,6 @@ pub(crate) fn build_runtime_with_thinking(
     enable_tools: bool,
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
-    thinking: Option<api::ThinkingConfig>,
-    named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
     tasks: Option<runtime::task_registry::TaskRegistry>,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
     config_load: RuntimeConfigLoad,
@@ -277,9 +269,6 @@ pub(crate) fn build_runtime_with_thinking(
         enable_tools,
         allowed_tools,
         permission_mode,
-        thinking,
-        named_effort,
-        effort_band_ceiling,
         tasks,
         remote_mcp,
     )
@@ -298,9 +287,6 @@ pub(crate) fn build_runtime_with_loaded_config(
     enable_tools: bool,
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
-    thinking: Option<api::ThinkingConfig>,
-    named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
     tasks: Option<runtime::task_registry::TaskRegistry>,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
@@ -334,9 +320,6 @@ pub(crate) fn build_runtime_with_loaded_config(
         allowed_tools,
         permission_mode,
         runtime_plugin_state,
-        thinking,
-        named_effort,
-        effort_band_ceiling,
         remote_mcp,
         config_load,
     )?;
@@ -354,9 +337,6 @@ pub(crate) fn build_runtime_with_plugin_state(
     allowed_tools: Option<AllowedToolSet>,
     permission_mode: PermissionMode,
     runtime_plugin_state: RuntimePluginState,
-    thinking: Option<api::ThinkingConfig>,
-    named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
     config_load: RuntimeConfigLoad,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
@@ -442,12 +422,8 @@ pub(crate) fn build_runtime_with_plugin_state(
             session_id,
             model,
             enable_tools,
-            allowed_tools.clone(),
             tool_registry.clone(),
             permission_mode,
-            thinking,
-            named_effort,
-            effort_band_ceiling,
             )
     .map_err(|error| format!("startup stage claude-runtime-client: {error:?}"))?;
     log_boot_stage("  client-only", client_started);
@@ -553,98 +529,7 @@ pub(crate) struct AnthropicRuntimeClient {
     model: String,
     auth_route: AuthRoute,
     enable_tools: bool,
-    allowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
-    /// Extended-thinking budget applied to every request. Mirrors the
-    /// budget the TUI path injects via `LiveAsyncApiClient`, so the headless
-    /// `run_turn` / `--print` JSON paths honor `/effort` too (previously they
-    /// hardcoded `thinking: None`, dropping the budget).
-    thinking: Option<api::ThinkingConfig>,
-    /// Named effort preset carried separately from the legacy token budget.
-    named_effort: Option<api::EffortLevel>,
-    /// `Some(ceiling)` when `named_effort` is Smart's dynamic-band floor
-    /// (Xhigh) rather than a static pin — mirrors
-    /// `LiveAsyncApiClient::effort_band_ceiling` (`runtime_bridge.rs`) so the
-    /// headless `-p`/serve sync path resolves the same band the TUI does.
-    effort_band_ceiling: Option<api::EffortLevel>,
-    /// Provider-neutral telemetry seam. The Anthropic client emits its own
-    /// HTTP-request spans / `message_usage` analytics from inside the api
-    /// crate, but the OpenAI/Gemini/xAI/Ollama clients do not. This tracer
-    /// lets the shared `stream()` loop record `api_request` / `api_error`
-    /// spans and `message_usage` for those providers so non-Anthropic
-    /// operators get the same request-level telemetry. `None` unless OTLP
-    /// export is enabled via env (the same gate the Anthropic path uses).
-    session_tracer: Option<api::SessionTracer>,
-}
-
-/// Outcome of one non-Anthropic streaming request, fed to the neutral
-/// telemetry seam. Mirrors the success/failure split the Anthropic client
-/// records internally so OTLP counters (`zo_code.api_request` with
-/// `outcome=success|error`) tally identically across providers.
-enum NeutralRequestOutcome {
-    /// The stream completed; carries the cumulative token usage observed on
-    /// the closing `message_delta` (zeroed if the provider sent none).
-    Succeeded { usage: TokenUsage },
-    /// The request failed before or during streaming.
-    Failed { error: String, retryable: bool },
-}
-
-/// A representative request path label for a provider's chat endpoint, used
-/// as the `path` attribute on neutral request spans. The exact route varies
-/// per provider (and per streaming vs non-streaming), but the label only has
-/// to be stable and human-legible for the trace; it is not used for routing.
-fn neutral_request_path(provider: ProviderKind) -> &'static str {
-    match provider {
-        ProviderKind::Anthropic => "/v1/messages",
-        ProviderKind::Google => "/v1beta/models:streamGenerateContent",
-        ProviderKind::Ollama => "/api/chat",
-        // OpenAI (Responses/chat) and xAI both speak the OpenAI-compatible
-        // wire; the chat-completions route is the legible default.
-        ProviderKind::OpenAi | ProviderKind::Xai => "/v1/chat/completions",
-    }
-}
-
-/// Record one non-Anthropic request's lifecycle on the provider-neutral
-/// telemetry seam: a `request_started` span, then either a success span plus
-/// a `message_usage` analytics event, or a failure span. This is the seam
-/// equivalent of what `AnthropicClient::send_with_retry` / `send_message`
-/// emit internally; emitting it here (and only for non-Anthropic providers,
-/// to avoid double-counting) is what gives GPT/Gemini operators request-level
-/// telemetry. Pure over its inputs so it is unit-testable against a
-/// `MemoryTelemetrySink`-backed tracer.
-fn emit_neutral_request_telemetry(
-    tracer: &api::SessionTracer,
-    provider: ProviderKind,
-    model: &str,
-    outcome: &NeutralRequestOutcome,
-) {
-    use serde_json::{Map, Value};
-
-    let path = neutral_request_path(provider);
-    tracer.record_http_request_started(1, "POST", path, Map::new());
-    match outcome {
-        NeutralRequestOutcome::Succeeded { usage } => {
-            tracer.record_http_request_succeeded(1, "POST", path, 200, None, Map::new());
-            tracer.record_analytics(
-                api::AnalyticsEvent::new("api", "message_usage")
-                    .with_property("request_id", Value::Null)
-                    .with_property("model", Value::String(model.to_string()))
-                    .with_property("total_tokens", Value::from(usage.total_tokens()))
-                    .with_property("input_tokens", Value::from(usage.input_tokens))
-                    .with_property("output_tokens", Value::from(usage.output_tokens)),
-            );
-        }
-        NeutralRequestOutcome::Failed { error, retryable } => {
-            tracer.record_http_request_failed(
-                1,
-                "POST",
-                path,
-                error.clone(),
-                *retryable,
-                Map::new(),
-            );
-        }
-    }
 }
 
 /// Where a resolved [`AuthSource`] came from. Drives whether the process-wide
@@ -1977,28 +1862,19 @@ fn sweep_retention(round: &RetentionRound, now: std::time::SystemTime) {
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_claude_runtime_client(
     session_id: &str,
     model: String,
     enable_tools: bool,
-    allowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
     permission_mode: PermissionMode,
-    thinking: Option<api::ThinkingConfig>,
-    named_effort: Option<api::EffortLevel>,
-    effort_band_ceiling: Option<api::EffortLevel>,
 ) -> Result<AnthropicRuntimeClient, Box<dyn std::error::Error>> {
     AnthropicRuntimeClient::new(
         session_id,
         model,
         enable_tools,
-        allowed_tools,
         tool_registry,
         permission_mode,
-        thinking,
-        named_effort,
-        effort_band_ceiling,
     )
 }
 
@@ -2229,43 +2105,29 @@ impl AnthropicRuntimeClient {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         session_id: &str,
         model: String,
         enable_tools: bool,
-        allowed_tools: Option<AllowedToolSet>,
         tool_registry: GlobalToolRegistry,
         permission_mode: PermissionMode,
-        thinking: Option<api::ThinkingConfig>,
-        named_effort: Option<api::EffortLevel>,
-        effort_band_ceiling: Option<api::EffortLevel>,
         ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::new_with_auth_resolver(
             session_id,
             model,
             enable_tools,
-            allowed_tools,
             tool_registry,
             permission_mode,
-            thinking,
-            named_effort,
-            effort_band_ceiling,
                 resolve_and_cache_claude_auth,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new_with_auth_resolver<R>(
         session_id: &str,
         model: String,
         enable_tools: bool,
-        allowed_tools: Option<AllowedToolSet>,
         tool_registry: GlobalToolRegistry,
         _permission_mode: PermissionMode,
-        thinking: Option<api::ThinkingConfig>,
-        named_effort: Option<api::EffortLevel>,
-        effort_band_ceiling: Option<api::EffortLevel>,
             resolve_auth: R,
     ) -> Result<Self, Box<dyn std::error::Error>>
     where
@@ -2300,15 +2162,7 @@ impl AnthropicRuntimeClient {
             model,
             auth_route,
             enable_tools,
-            allowed_tools,
             tool_registry,
-            thinking,
-            named_effort,
-            effort_band_ceiling,
-            // Same env gate as the Anthropic client's internal tracer; the
-            // shared `stream()` loop uses this to emit request spans / usage
-            // for the non-Anthropic providers (which carry no internal tracer).
-            session_tracer: api::otlp::session_tracer_from_env(session_id),
         })
     }
 }
@@ -2373,362 +2227,28 @@ pub(crate) async fn refresh_claude_oauth_explained() -> Result<AuthSource, api::
 }
 
 impl ApiClient for AnthropicRuntimeClient {
-    #[allow(clippy::too_many_lines)] // cohesive sync streaming loop
-    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-        // Per-turn wire-model override (refusal → Opus 4.8 fallback). Only the
-        // wire model id and its `max_tokens` change; `self.client`/`provider`
-        // routing below stays on the bound Anthropic client — the fallback
-        // target is Anthropic, same as the refused Fable.
-        let selected_model = request
-            .model_override
-            .as_deref()
-            .unwrap_or(&self.model);
-        let wire_model = api::wire_model_id(selected_model);
-        let provider = self.provider_kind();
-        let tools = self
-            .enable_tools
-            .then(|| {
-                crate::filter_tool_specs(
-                    &self.tool_registry,
-                    self.allowed_tools.as_ref(),
-                )
-            })
-            // None at all when the list leaves nothing (see runtime_bridge).
-            .filter(|tools| !tools.is_empty());
-        // Anthropic accepts every currently resolvable history name even when
-        // its schema is deferred from this request. Strict providers retain the
-        // advertised-only guard that prevents invalid function history.
-        let resolvable = self.tool_registry.resolvable_tool_names();
-        let advertised: std::collections::BTreeSet<String> =
-            tools.iter().flatten().map(|def| def.name.clone()).collect();
-        // Only while tools ride the request (see runtime_bridge): a request
-        // that advertises no tools cannot carry tool blocks, so the
-        // tools-disabled leg keeps the rewrite-everything contract.
-        let known = if tools.is_some() && provider == ProviderKind::Anthropic {
-            &resolvable
-        } else {
-            &advertised
-        };
-        let reconciled = runtime::session::reconcile_tool_history(
-            &request.messages,
-            known,
-            &resolvable,
-        );
-        // One budget gives both the legacy `thinking.budget_tokens` and the
-        // adaptive effort level.
-        let configured_budget = self
-            .thinking
-            .as_ref()
-            .and_then(|t| t.budget_tokens)
-            .filter(|&budget| budget > 0);
-        // The step governor's effort for THIS request, when it decided one,
-        // else the turn's — the same reading the TUI client takes.
-        let requested = crate::session::runtime_bridge::request_effort(
-            &request,
-            self.named_effort,
-            self.effort_band_ceiling,
-            configured_budget,
-        );
-        // Reminders ride the newest user message (see runtime_bridge) so the
-        // system blocks and cached history stay byte-identical across turns.
-        let mut messages = runtime::convert_messages_for(
-            &reconciled,
-            runtime::WireTarget::for_model(&wire_model).with_picture_cap(request.picture_cap),
-        );
-        runtime::append_wire_reminders(&mut messages, &request.wire_reminders);
-        // Rolling conversation-prefix breakpoints, same as runtime_bridge:
-        // without them only the system blocks cache and every call re-bills
-        // the full transcript as uncached input.
-        runtime::mark_conversation_cache_breakpoints(&mut messages);
-        let thinking = requested.budget.map_or_else(
-            || self.thinking.clone(),
-            |b| Some(api::ThinkingConfig::enabled(b)),
-        );
-        let effort = crate::session::runtime_bridge::effort_with_budget_floor(
-            requested.named,
-            requested.budget,
-            requested.band_ceiling,
-        );
-        let effort_band_ceiling = requested.band_ceiling;
-        let message_request = MessageRequest {
-            model: wire_model.clone(),
-            // The selected provider's cap, as `build_message_request` takes it.
-            max_tokens: crate::max_tokens_for_model(selected_model),
-            messages,
-            system: (!request.system_prompt.is_empty()).then(|| {
-                let joined = request.system_prompt.join("\n\n");
-                crate::session::runtime_bridge::split_system_with_identity(&joined)
-            }),
-            tool_choice: tools.is_some().then_some(ToolChoice::Auto),
-            tools,
-            stream: true,
-            thinking,
-            output_config: None,
-            effort,
-            effort_band_ceiling,
-        };
-
-        // `stream` is a sync trait method entered from both plain sync entry
-        // points (`zo -p ..`) and worker threads of the TUI session
-        // runtime — the shared bridge re-enters the ambient runtime when one
-        // exists instead of nesting a fresh one (which panics with "Cannot
-        // start a runtime from within a runtime").
-        let model = self.model.clone();
-        // The Anthropic client emits its own request spans / usage from inside
-        // the api crate; emitting here too would double-count. The neutral seam
-        // therefore covers only the non-Anthropic providers, whose clients carry
-        // no internal tracer (see `session_tracer` field doc).
-        let neutral_tracer = (provider != ProviderKind::Anthropic)
-            .then(|| self.session_tracer.clone())
-            .flatten();
-        let result: Result<Vec<AssistantEvent>, RuntimeError> = run_blocking(async {
-            let mut stream = self
-                .client
-                .stream_message(&message_request)
-                .await
-                .map_err(|error| RuntimeError::from_api_error(&error))?;
-            let mut events = Vec::new();
-            // Tool-use blocks keyed by content-block index. Parallel calls
-            // (OpenAI Responses backend) interleave across indices, so a single
-            // slot would splice their arguments into one malformed call.
-            let mut pending_tools: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
-            // Thinking (text, signature) accumulated across delta events, keyed by
-            // content-block index and flushed on the block stop so headless-path
-            // reasoning is stored and replayed verbatim on the next Anthropic
-            // request. (`redacted_thinking` needs no buffer — it arrives complete
-            // via `push_output_block` on `content_block_start`.)
-            let mut pending_thinking: BTreeMap<u32, (String, Option<String>)> = BTreeMap::new();
-            let mut saw_stop = false;
-
-            while let Some(event) = stream
-                .next_event()
-                .await
-                .map_err(|error| RuntimeError::from_api_error(&error))?
-            {
-                match event {
-                    ApiStreamEvent::MessageStart(start) => {
-                        if let Some(signature) = &start.message.thought_signature {
-                            events.push(AssistantEvent::ProviderState(
-                                ProviderStateBlob::gemini_thought_signature(signature.clone()),
-                            ));
-                        }
-                        // Streaming `message_start` carries no content blocks; a
-                        // non-streaming payload would, and those blocks are
-                        // already complete, so emit them directly.
-                        for block in start.message.content {
-                            match block {
-                                OutputContentBlock::ToolUse { id, name, input } => {
-                                    events.push(AssistantEvent::ToolUse {
-                                        id,
-                                        name,
-                                        input: input.to_string(),
-                                    });
-                                }
-                                other => {
-                                    push_output_block(other, &mut events, &mut None, true);
-                                }
-                            }
-                        }
-                    }
-                    ApiStreamEvent::ContentBlockStart(start) => match start.content_block {
-                        OutputContentBlock::ToolUse { id, name, input } => {
-                            // The streaming start ships an empty-object
-                            // placeholder; the real arguments arrive as
-                            // input_json_delta. Key by index so parallel calls
-                            // accumulate independently.
-                            let buffered =
-                                if input.as_object().is_some_and(serde_json::Map::is_empty) {
-                                    String::new()
-                                } else {
-                                    input.to_string()
-                                };
-                            pending_tools.insert(start.index, (id, name, buffered));
-                        }
-                        other => {
-                            push_output_block(other, &mut events, &mut None, true);
-                        }
-                    },
-                    ApiStreamEvent::ContentBlockDelta(delta) => match delta.delta {
-                        ContentBlockDelta::TextDelta { text } => {
-                            if !text.is_empty() {
-                                events.push(AssistantEvent::TextDelta(text));
-                            }
-                        }
-                        ContentBlockDelta::InputJsonDelta { partial_json } => {
-                            // Accumulate into the tool block for *this* index so
-                            // parallel calls don't splice their arguments.
-                            if let Some((_, _, input)) = pending_tools.get_mut(&delta.index) {
-                                input.push_str(&partial_json);
-                            }
-                        }
-                        ContentBlockDelta::ThinkingDelta { thinking } => {
-                            pending_thinking.entry(delta.index).or_default().0.push_str(&thinking);
-                        }
-                        ContentBlockDelta::SignatureDelta { signature } => {
-                            pending_thinking.entry(delta.index).or_default().1 = Some(signature);
-                        }
-                    },
-                    ApiStreamEvent::ContentBlockStop(stop) => {
-                        // A block index is either a thinking block or a tool.
-                        if let Some((thinking, signature)) = pending_thinking.remove(&stop.index) {
-                            events.push(AssistantEvent::Thinking { thinking, signature });
-                        }
-                        if let Some((id, name, input)) = pending_tools.remove(&stop.index) {
-                            events.push(AssistantEvent::ToolUse { id, name, input });
-                        }
-                    }
-                    ApiStreamEvent::MessageDelta(delta) => {
-                        if let Some(signature) = &delta.delta.thought_signature {
-                            events.push(AssistantEvent::ProviderState(
-                                ProviderStateBlob::gemini_thought_signature(signature.clone()),
-                            ));
-                        }
-                        if let Some(replay) = &delta.delta.reasoning_replay {
-                            events.push(AssistantEvent::ReasoningReplay(replay.clone()));
-                        }
-                        events.push(AssistantEvent::Usage(delta.usage.token_usage()));
-                        // Surface the stop reason so the conversation loop can
-                        // tell a natural end from an output-limit truncation
-                        // (`max_tokens`) and continue the turn instead of ending
-                        // it without a deliverable. The headless `zo -p` path
-                        // streams through here, so without this the truncation
-                        // recovery never engages.
-                        if let Some(reason) = delta
-                            .delta
-                            .stop_reason
-                            .as_deref()
-                            .filter(|reason| !reason.is_empty())
-                        {
-                            events.push(AssistantEvent::StopReason(reason.to_string()));
-                        }
-                        runtime::push_refusal_category(
-                            &mut events,
-                            delta
-                                .delta
-                                .stop_details
-                                .as_ref()
-                                .and_then(|details| details.category.as_deref()),
-                        );
-                    }
-                    ApiStreamEvent::MessageStop(_) => {
-                        saw_stop = true;
-                        runtime::flush_pending_tool_events(&mut events, &mut pending_tools);
-                        events.push(AssistantEvent::MessageStop);
-                    }
-                }
-            }
-
-            runtime::flush_pending_tool_events(&mut events, &mut pending_tools);
-
-            if let ProviderClient::Anthropic(client) = &self.client {
-                push_prompt_cache_record(client, &mut events);
-            }
-
-            if !saw_stop
-                && events.iter().any(|event| {
-                    matches!(event, AssistantEvent::TextDelta(text) if !text.is_empty())
-                        || matches!(event, AssistantEvent::ToolUse { .. })
-                })
-            {
-                events.push(AssistantEvent::MessageStop);
-            }
-
-            if events
-                .iter()
-                .any(|event| matches!(event, AssistantEvent::MessageStop))
-            {
-                runtime::record_non_anthropic_prompt_cache_usage(
-                    self.session_id.as_str(),
-                    provider,
-                    &message_request,
-                    &mut events,
-                );
-                return Ok(events);
-            }
-
-            let response = self
-                .client
-                .send_message(&MessageRequest {
-                    stream: false,
-                    ..message_request.clone()
-                })
-                .await
-                .map_err(|error| RuntimeError::from_api_error(&error))?;
-            let mut events = response_to_events(response);
-            if let ProviderClient::Anthropic(client) = &self.client {
-                push_prompt_cache_record(client, &mut events);
-            }
-            runtime::record_non_anthropic_prompt_cache_usage(
-                self.session_id.as_str(),
-                provider,
-                &message_request,
-                &mut events,
-            );
-            Ok(events)
-        });
-
-        // Provider-neutral telemetry seam: GPT/Gemini/xAI/Ollama clients carry
-        // no internal tracer, so the only place their request outcome and usage
-        // are visible is here, at the shared streaming boundary. Mirror what the
-        // Anthropic client records internally (request span + usage / error
-        // span) so non-Anthropic operators get request-level telemetry too.
-        if let Some(tracer) = &neutral_tracer {
-            let outcome = match &result {
-                Ok(events) => NeutralRequestOutcome::Succeeded {
-                    usage: latest_usage_from_events(events),
-                },
-                Err(error) => NeutralRequestOutcome::Failed {
-                    error: error.to_string(),
-                    retryable: runtime_error_is_retryable(error),
-                },
-            };
-            emit_neutral_request_telemetry(tracer, provider, &model, &outcome);
-        }
-
-        result
+    /// Never the road a request takes. The session holds this client as the
+    /// connection it builds each turn's own client from; a turn and `/compact`
+    /// install that one first (`set_async_api_client`). A road that forgets to
+    /// is told so here, rather than reaching a model by a second way.
+    fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        Err(RuntimeError::new(
+            "nothing was sent: the turn began without the client its requests go out on",
+        ))
     }
-}
-
-/// The cumulative token usage carried by the last `Usage` event of a turn.
-/// The provider streams a running total on each `message_delta`, so the final
-/// one is the turn's authoritative count; absent any usage event (some
-/// non-streaming fallbacks) this is the zero usage.
-fn latest_usage_from_events(events: &[AssistantEvent]) -> TokenUsage {
-    events
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            AssistantEvent::Usage(usage) => Some(*usage),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
-/// Whether a failed request should be tallied as retryable on the neutral
-/// telemetry seam, matching the api crate's own retry classification: rate
-/// limits and transient transport faults are retryable, everything else
-/// (auth, context overflow, schema/protocol, safety, explicit non-retryable)
-/// is terminal. An unclassified error is treated as non-retryable.
-fn runtime_error_is_retryable(error: &RuntimeError) -> bool {
-    matches!(
-        error.provider_error_class(),
-        Some(api::ProviderErrorClass::RateLimit { .. } | api::ProviderErrorClass::Transient)
-    )
 }
 
 #[cfg(test)]
 mod oauth_refresh_tests {
     use super::{
-        AnthropicRuntimeClient, AuthOrigin, CACHED_AUTH, CachedClaudeAuth, NeutralRequestOutcome,
-        OAUTH_REFRESH_BUFFER_SECS, catalog_provider_for_model, emit_neutral_request_telemetry,
-        latest_usage_from_events, oauth_refresh_needed, provider_kind_for_model,
-        refresh_oauth_if_near_expiry, resolve_and_cache_claude_auth,
-        runtime_error_is_retryable,
+        AnthropicRuntimeClient, AuthOrigin, CACHED_AUTH, CachedClaudeAuth,
+        OAUTH_REFRESH_BUFFER_SECS, catalog_provider_for_model, oauth_refresh_needed,
+        provider_kind_for_model, refresh_oauth_if_near_expiry, resolve_and_cache_claude_auth,
     };
     use api::{
         AuthRoute, InputMessage, MessageRequest, ProviderClient, ProviderKind,
     };
-    use runtime::{AssistantEvent, PermissionMode, RuntimeError, TokenUsage};
+    use runtime::{AssistantEvent, PermissionMode, TokenUsage};
     
     use tools::GlobalToolRegistry;
 
@@ -2746,8 +2266,7 @@ mod oauth_refresh_tests {
             client: ProviderClient::Anthropic(api::AnthropicClient::from_auth(api::AuthSource::None)),
             connection_name: None, connections_generation: api::provider_reload_generation(), connection_refresh_issue: None,
             session_id:"review-existing-session".to_string(), model: "fixture-existing-model".to_string(),
-            auth_route:AuthRoute::Auto,enable_tools:false,allowed_tools:None,
-            tool_registry:GlobalToolRegistry::builtin(),thinking:None,named_effort:None,effort_band_ceiling:None,session_tracer:None,
+            auth_route:AuthRoute::Auto,enable_tools:false,tool_registry:GlobalToolRegistry::builtin(),
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let result = runtime.block_on(client.refresh_connections(project.path()));
@@ -3042,12 +2561,7 @@ mod oauth_refresh_tests {
             model: "claude-opus-5".to_string(),
             auth_route: AuthRoute::Auto,
             enable_tools: false,
-            allowed_tools: None,
             tool_registry: GlobalToolRegistry::builtin(),
-            thinking: None,
-            named_effort: None,
-            effort_band_ceiling: None,
-            session_tracer: None,
         };
 
         // The person signs in; the window writes the managed file.
@@ -3124,12 +2638,7 @@ mod oauth_refresh_tests {
             model: "claude-opus-5".to_string(),
             auth_route: AuthRoute::Auto,
             enable_tools: false,
-            allowed_tools: None,
             tool_registry: GlobalToolRegistry::builtin(),
-            thinking: None,
-            named_effort: None,
-            effort_band_ceiling: None,
-            session_tracer: None,
         };
 
         // What the held request's look recorded when the login came back.
@@ -3492,12 +3001,8 @@ mod oauth_refresh_tests {
                 "model-home-held-test",
                 model.to_string(),
                 false,
-                None,
                 GlobalToolRegistry::builtin(),
                 PermissionMode::ReadOnly,
-                None,
-                None,
-                None,
                 || Ok(api::AuthSource::ApiKey("test-key".to_string())),
             )
             .expect("the session's client builds")
@@ -3595,12 +3100,8 @@ mod oauth_refresh_tests {
                 "providers-unread-test",
                 model.to_string(),
                 false,
-                None,
                 GlobalToolRegistry::builtin(),
                 PermissionMode::ReadOnly,
-                None,
-                None,
-                None,
                 || Ok(api::AuthSource::ApiKey("test-key".to_string())),
             )
             .map(|client| client.provider_kind())
@@ -3640,12 +3141,8 @@ mod oauth_refresh_tests {
             "boot-auth-gate-test",
             "gpt-5.5".to_string(),
             false,
-            None,
             GlobalToolRegistry::builtin(),
             PermissionMode::ReadOnly,
-            None,
-            None,
-            None,
             || panic!("booting a non-Anthropic main must not resolve Claude auth"),
         )
         .expect("OpenAI-compatible client should build from custom base URL");
@@ -3745,166 +3242,6 @@ mod oauth_refresh_tests {
         assert_eq!(stats.total_cache_read_input_tokens, 7_000);
         assert_eq!(stats.last_cache_read_input_tokens, Some(1_000));
         std::fs::remove_dir_all(config_home).ok();
-    }
-
-    #[test]
-    fn latest_usage_from_events_returns_last_usage_total() {
-        // The provider streams a running usage total; the seam must read the
-        // final one (not the first, not the default) so a non-Anthropic turn's
-        // recorded usage matches the model's actual consumption.
-        let events = vec![
-            AssistantEvent::Usage(TokenUsage {
-                input_tokens: 5,
-                output_tokens: 1,
-                ..TokenUsage::default()
-            }),
-            AssistantEvent::TextDelta("hi".to_string()),
-            AssistantEvent::Usage(TokenUsage {
-                input_tokens: 40,
-                output_tokens: 12,
-                cache_read_input_tokens: 8,
-                ..TokenUsage::default()
-            }),
-            AssistantEvent::MessageStop,
-        ];
-        let usage = latest_usage_from_events(&events);
-        assert_eq!(usage.input_tokens, 40);
-        assert_eq!(usage.output_tokens, 12);
-        assert_eq!(usage.cache_read_input_tokens, 8);
-        // No usage event at all -> zero (non-streaming fallback path).
-        assert_eq!(
-            latest_usage_from_events(&[AssistantEvent::MessageStop]),
-            TokenUsage::default()
-        );
-    }
-
-    #[test]
-    fn runtime_error_retryable_classification_matches_provider_class() {
-        use std::time::Duration;
-        assert!(runtime_error_is_retryable(
-            &RuntimeError::with_provider_error_class(
-                "429",
-                api::ProviderErrorClass::account_rate_limit(Some(Duration::from_secs(2))),
-            )
-        ));
-        assert!(runtime_error_is_retryable(
-            &RuntimeError::with_provider_error_class("blip", api::ProviderErrorClass::Transient)
-        ));
-        assert!(!runtime_error_is_retryable(
-            &RuntimeError::with_provider_error_class(
-                "401",
-                api::ProviderErrorClass::AuthExpired
-            )
-        ));
-        // An unclassified error is terminal for telemetry purposes.
-        assert!(!runtime_error_is_retryable(&RuntimeError::new("opaque")));
-    }
-
-    /// A non-Anthropic turn must surface a request span *and* usage analytics
-    /// through the provider-neutral seam — the regression this group fixes
-    /// (GPT/Gemini previously got zero request-level telemetry because the
-    /// tracer was wired only into the Anthropic client).
-    #[test]
-    fn non_anthropic_turn_records_request_span_and_usage_via_neutral_seam() {
-        use std::sync::Arc;
-
-        let sink = Arc::new(api::MemoryTelemetrySink::default());
-        let tracer = api::SessionTracer::new("gpt-session", sink.clone());
-
-        // Drive the exact success path `stream()` takes for a non-Anthropic
-        // provider: derive usage from the turn's events, then emit.
-        let events = vec![
-            AssistantEvent::TextDelta("answer".to_string()),
-            AssistantEvent::Usage(TokenUsage {
-                input_tokens: 100,
-                output_tokens: 25,
-                ..TokenUsage::default()
-            }),
-            AssistantEvent::MessageStop,
-        ];
-        let outcome = NeutralRequestOutcome::Succeeded {
-            usage: latest_usage_from_events(&events),
-        };
-        emit_neutral_request_telemetry(
-            &tracer,
-            api::ProviderKind::OpenAi,
-            "gpt-5.5",
-            &outcome,
-        );
-
-        let recorded = sink.events();
-        // A request span was opened (started) and closed (succeeded).
-        assert!(
-            recorded.iter().any(|event| matches!(
-                event,
-                api::TelemetryEvent::HttpRequestStarted { method, .. } if method == "POST"
-            )),
-            "non-Anthropic turn must emit an api_request_started span: {recorded:?}"
-        );
-        assert!(
-            recorded.iter().any(|event| matches!(
-                event,
-                api::TelemetryEvent::HttpRequestSucceeded { status: 200, .. }
-            )),
-            "non-Anthropic turn must emit an api_request success span: {recorded:?}"
-        );
-        // The usage analytics event carries the model's real token totals.
-        let usage_event = recorded.iter().find_map(|event| match event {
-            api::TelemetryEvent::Analytics(analytics) if analytics.action == "message_usage" => {
-                Some(analytics)
-            }
-            _ => None,
-        });
-        let usage_event = usage_event.expect("non-Anthropic turn must emit message_usage analytics");
-        assert_eq!(
-            usage_event.properties.get("total_tokens"),
-            Some(&serde_json::Value::from(125u32))
-        );
-        assert_eq!(
-            usage_event.properties.get("model"),
-            Some(&serde_json::Value::String("gpt-5.5".to_string()))
-        );
-    }
-
-    #[test]
-    fn neutral_seam_records_failure_span_with_retryable_flag() {
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        let sink = Arc::new(api::MemoryTelemetrySink::default());
-        let tracer = api::SessionTracer::new("gemini-session", sink.clone());
-
-        let error = RuntimeError::with_provider_error_class(
-            "429 rate limited",
-            api::ProviderErrorClass::account_rate_limit(Some(Duration::from_secs(3))),
-        );
-        let outcome = NeutralRequestOutcome::Failed {
-            error: error.to_string(),
-            retryable: runtime_error_is_retryable(&error),
-        };
-        emit_neutral_request_telemetry(
-            &tracer,
-            api::ProviderKind::Google,
-            "gemini-3-flash-preview",
-            &outcome,
-        );
-
-        let recorded = sink.events();
-        assert!(
-            recorded.iter().any(|event| matches!(
-                event,
-                api::TelemetryEvent::HttpRequestFailed { retryable: true, .. }
-            )),
-            "rate-limited non-Anthropic request must emit a retryable api_error span: {recorded:?}"
-        );
-        // A failure never fabricates a usage analytics event.
-        assert!(
-            !recorded.iter().any(|event| matches!(
-                event,
-                api::TelemetryEvent::Analytics(analytics) if analytics.action == "message_usage"
-            )),
-            "a failed request must not record usage: {recorded:?}"
-        );
     }
 }
 
