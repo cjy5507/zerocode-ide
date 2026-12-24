@@ -1303,7 +1303,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const later = button("work-choice", t("device.notNow"), once(() => switchAccess(false, [allow, later], fail)));
     const box = node("section", "work-call",
       node("p", "", node("strong", "", t("device.grantTitle"))),
-      node("p", "work-sub", t("device.grantBody")),
+      node("p", "work-sub", grantBody()),
       node("div", "work-line work-ask-actions", allow, later));
     box.dataset.access = "prompt";
     accessBanner.replaceChildren(box);
@@ -1845,7 +1845,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
 
-  const policy = () => t(automated() ? "device.toolsNote" : "device.grantBody");
+  // A model on the person's own server searches the web only once allowed.
+  const grantBody = () => t((binding?.tools ?? []).some((group) =>
+    group.tools.some((row) => row.wire === "web_search" && !row.on)) ? "device.grantBodyWeb" : "device.grantBody");
+  const policy = () => automated() ? t("device.toolsNote") : grantBody();
 
   // The phone's own screens for the soul and the memories: the page is told
   // how many memories there are, never what they say.
@@ -4424,7 +4427,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const notice = live ? "device.live" : `device.${name === "camera" ? "photo" : name}`;
     if (automated() || told.has(notice) || name === "listen" && listening) return proceed();
     sheet(t(live ? "assistant.liveVoice" : label), node("p", "work-sub", t(notice)),
-      button("work-primary", t("device.go"), () => { told.add(notice); return proceed(); }, symbol),
+      button("work-primary", t("device.go"), once(() => { told.add(notice); void proceed(); }), symbol),
       isPairedIde()
         ? button("work-choice", t("work.cancel"), dismiss)
         : button("work-choice", t("device.settings"), access, "settings"));

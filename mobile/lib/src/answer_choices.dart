@@ -45,8 +45,9 @@ const comparisonGuide =
 /// off, so this holds either way.
 const accessRule =
     'Use only the tools provided in this request, and only when they help. When none are provided, or only the web '
-    'ones, phone access is off: never claim to have read phone data or acted on the phone, and when they ask for that '
-    'say that allowing phone access on this phone turns it on. Without a web tool never claim to have searched the web.';
+    'ones, phone access is off: never claim to have read phone data or acted on the phone, and when the person asks for '
+    'that, say that allowing phone access on this phone turns it on. Without a web tool never claim to have searched '
+    'the web.';
 
 /// Every rule above, as a conversation begins with them. One kept from
 /// before they last changed begins anew with these.

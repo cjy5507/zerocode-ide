@@ -43,6 +43,21 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = null;
 
+  test('a skill saved when notifications had other tool names reads with their present ones', () async {
+    const steps = 'Use routine_schedule, then routine_list or routine_delete. Keep my routine_log.';
+    final vault = FakeVault()
+      ..data[AssistantSkillStore.key] = jsonEncode({
+        'v': 1,
+        'skills': [
+          {'slug': 'plan', 'name': 'Plan', 'trigger': 'Plan', 'steps': steps, 'updatedAtMs': 1},
+        ],
+      });
+    expect(
+      (await AssistantSkillStore(vault).load()).single.steps,
+      'Use alert_schedule, then alert_list or alert_delete. Keep my routine_log.',
+    );
+  });
+
   group('StarterSkill catalog and findStarterSkill', () {
     test('every starter skill has a name and a use in each language, and is found by either', () {
       expect(ToolGroup.memory, same(ToolGroup.device));

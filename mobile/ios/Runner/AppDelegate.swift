@@ -296,8 +296,12 @@ final class AssistantNative: NSObject, UNUserNotificationCenterDelegate {
         content.body = body
         content.sound = .default
         content.userInfo = origin
+        // Its moment can pass while the person is asked for permission: then
+        // it comes at once.
+        let missed = trigger.nextTriggerDate() == nil
         let request = UNNotificationRequest(
-          identifier: Self.prefix + UUID().uuidString, content: content, trigger: trigger)
+          identifier: Self.prefix + UUID().uuidString, content: content,
+          trigger: missed ? UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false) : trigger)
         center.add(request) { error in
           DispatchQueue.main.async { result(error == nil ? "scheduled" : "refused") }
         }

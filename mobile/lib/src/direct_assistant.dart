@@ -300,6 +300,7 @@ class DirectLlmClient {
   final bool Function(Uri uri) _allow;
   final bool _customAllow;
   final Duration modelsTimeout;
+  static final _toolsRefused = RegExp('tool|function call', caseSensitive: false);
   static final _contextExceeded = RegExp(
     r'context[_ ]length[_ ]exceeded|maximum context length|prompt is too long|input token count.+exceeds',
     caseSensitive: false,
@@ -455,12 +456,15 @@ class DirectLlmClient {
       final response = await request.close().timeout(idle);
       if (response.statusCode != 200) {
         debugPrint('llm ${credential.provider.name} ${response.statusCode} $model');
+        var reason = 'http';
         String? detail;
         final canExplain =
             credential.provider == DirectProvider.googleGemini || credential.provider == DirectProvider.anthropicApi;
-        if (canExplain || response.statusCode == 400) {
+        if (canExplain || response.statusCode == 400 || response.statusCode == 404) {
           try {
-            final said = jsonDecode(await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 2)));
+            final body = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 2));
+            if (tools.isNotEmpty && _toolsRefused.hasMatch(body)) reason = 'tools';
+            final said = jsonDecode(body);
             final error = said is Map ? said['error'] : null;
             final message = error is Map
                 ? error['message']
@@ -477,7 +481,7 @@ class DirectLlmClient {
             rethrow;
           } catch (_) {}
         }
-        throw LlmError(response.statusCode, 'http', detail);
+        throw LlmError(response.statusCode, reason, detail);
       }
       await for (final data in sseData(response).timeout(idle)) {
         reader.add(data);
@@ -1403,7 +1407,7 @@ class DirectAssistantService extends ChangeNotifier {
   FoundPlaces _found = FoundPlaces();
   bool _checkingWeb = false;
 
-  /// The models that answered only once no tools came along.
+  /// The models whose provider said that they take no tools.
   final _toolless = <String>{};
   String _skillIndex = '';
   List<AssistantSkill> _cachedSkills = const [];
@@ -1665,6 +1669,8 @@ class DirectAssistantService extends ChangeNotifier {
     recallNotes: _memory?.preferences.useNotes == true,
     noteCards: _localResults || _memory?.preferences.noteCards == true,
     automation: _book.automation,
+    // The words of a person with a server of their own go out only when asked.
+    webUnasked: _agent?.isModelServer != true,
     // Private MCP schemas can contain custom server names and file paths.
     mcpTools: _localResults ? const [] : _mcpToolSpecs(),
     pcAvailable: _hasPcTaskCapability,
@@ -1704,10 +1710,6 @@ class DirectAssistantService extends ChangeNotifier {
     } catch (_) {}
     await _refreshSkillCache();
     await _refreshMiniAppCache();
-    try {
-      // An earlier version kept its own list of what iOS already keeps.
-      await _store.vault.delete('zeroide.assistant.routines.v1');
-    } catch (_) {}
     try {
       _mcpServers = await _mcpStore.load();
     } catch (_) {
@@ -2699,10 +2701,13 @@ class DirectAssistantService extends ChangeNotifier {
       _picked = null;
       _clearStorage();
       unawaited(_appInput.discardAppInput());
-      if (_pending != null || _queue.isNotEmpty || _tool != null) {
-        _cancel(persist: false);
-      } else {
+      // A search of the web alone needs no access and goes on.
+      final now = tools;
+      final going = [?_tool, for (final call in _queue) call.name, for (final result in _results) result.call.name];
+      if (_pending == null && going.every((wire) => webTools.contains(wire) && now.allows(toolByWire(wire)!))) {
         _bump();
+      } else {
+        _cancel(persist: false);
       }
     }
     // Apply a withdrawal immediately and report a failed save. No
@@ -3115,6 +3120,7 @@ class DirectAssistantService extends ChangeNotifier {
     final hints = <String>[
       if (!tools.granted && (frozen.contains('contact_pick') || frozen.contains('skill_install')))
         'Phone access is currently off on this phone; the phone tools named above are not available in this request.',
+      if (!tools.granted && !tools.webUnasked) 'Allowing phone access on this phone also turns on web search.',
     ];
     if (offered.any((spec) => spec.wire == 'device_storage')) hints.add(_storageSystemHint);
     final offersSkillsAndMiniApps =
@@ -4116,6 +4122,10 @@ class DirectAssistantService extends ChangeNotifier {
     if (reply.status != 200) {
       _log.addAll(log);
       _history.addAll(turns);
+    } else if (_book.searched == asked['at']) {
+      _markSearch();
+      _bump();
+      _persist();
     }
     return reply;
   }
@@ -4746,6 +4756,7 @@ class DirectAssistantService extends ChangeNotifier {
 
   /// All calls, including parallel team members, share the same account,
   /// refresh and cancellation checks. Each stream owns its own abort handle.
+  /// A [bare] one goes without tools.
   Future<LlmReply> _request(
     int run,
     DirectProvider provider, {
@@ -4755,6 +4766,7 @@ class DirectAssistantService extends ChangeNotifier {
     bool refreshed = false,
     bool retriedContext = false,
     List<ToolSpec> planningTools = const [],
+    bool bare = false,
   }) async {
     final epoch = _authEpoch[provider] ?? 0;
     if (run != _run) throw const LlmError(0, 'cancelled');
@@ -4764,13 +4776,11 @@ class DirectAssistantService extends ChangeNotifier {
     }
     final abort = StreamAbort();
     _requests.add(abort);
-    // The web tools come unasked. A model on the person's own server, or one
-    // that takes no tools, gets them only with phone access.
     final model = modelName(credential);
     final unasked = input == null && !tools.granted;
     final offered = input != null
         ? planningTools
-        : unasked && (provider.isModelServer || _toolless.contains(model))
+        : bare || unasked && _toolless.contains(model)
         ? const <ToolSpec>[]
         : tools.offered();
     final words = system ?? _systemFor(offered);
@@ -4796,24 +4806,28 @@ class DirectAssistantService extends ChangeNotifier {
         final cut = _cut(overflow: true);
         if (cut > 0) {
           await _compact(run, provider, cut);
-          return _request(run, provider, onText: onText, refreshed: refreshed, retriedContext: true);
+          return _request(run, provider, onText: onText, refreshed: refreshed, retriedContext: true, bare: bare);
         }
       }
-      // A model that takes no tools refuses the question outright: it is asked
-      // once more without them, and from then on when that was why.
+      // The web tools went along unasked, and a model that takes none refuses
+      // the question outright: it is asked once more without them, and from
+      // then on when that was the reason given.
       if (unasked &&
           offered.isNotEmpty &&
           !started &&
           run == _run &&
-          error.reason == 'http' &&
+          error.reason != 'context' &&
           (error.status == 400 || error.status == 404)) {
-        _toolless.add(model);
-        try {
-          return await _request(run, provider, onText: onText, refreshed: refreshed, retriedContext: retriedContext);
-        } catch (_) {
-          _toolless.remove(model);
-          rethrow;
-        }
+        final reply = await _request(
+          run,
+          provider,
+          onText: onText,
+          refreshed: refreshed,
+          retriedContext: retriedContext,
+          bare: true,
+        );
+        if (error.reason == 'tools') _toolless.add(model);
+        return reply;
       }
       if (error.status == 401 &&
           run == _run &&
@@ -4831,6 +4845,7 @@ class DirectAssistantService extends ChangeNotifier {
           refreshed: true,
           retriedContext: retriedContext,
           planningTools: planningTools,
+          bare: bare,
         );
       }
       rethrow;
@@ -4848,8 +4863,11 @@ class DirectAssistantService extends ChangeNotifier {
   bool get _onScreen => device != null && pageOpen();
 
   /// Marks the question whose words were the first to go to a search service.
-  void _noteSearch() =>
-      _book.searched ??= _log.lastWhere((entry) => entry['role'] == 'user')['at']! as int;
+  void _noteSearch() {
+    if (_book.searched == null) _markSearch();
+  }
+
+  void _markSearch() => _book.searched = _log.lastWhere((entry) => entry['role'] == 'user')['at']! as int;
 
   Future<void> _research(int run, ResearchTeam team, String words, {String? area}) async {
     bool ownsTurn() => run == _run && identical(_team, team);

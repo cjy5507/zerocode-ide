@@ -15,7 +15,8 @@ import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
 import 'package:zeroide_mobile/src/web_search.dart';
 
-import 'direct_assistant_test.dart' show Asked, FakeDevice, FakeProvider, chatCall, chatText, post, readUntil, secret, settled;
+import 'direct_assistant_test.dart'
+    show Asked, FakeDevice, FakeProvider, chat, chatCall, chatText, post, readUntil, secret, settled;
 import 'fakes.dart';
 
 class _LockedPreferences extends FakeVault {
@@ -67,6 +68,7 @@ Future<DirectAssistantService> phoneService(
   FakeVault? vault,
   DateTime Function()? clock,
   bool grantAccess = false,
+  SafeHttp? web,
 }) async {
   final keep = vault ?? FakeVault();
   final direct = DirectAssistantService(
@@ -77,6 +79,7 @@ Future<DirectAssistantService> phoneService(
     memory: AssistantMemoryStore(keep),
     phone: phone ?? FakePhone(),
     clock: clock,
+    web: web,
   );
   await direct.load();
   await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret));
@@ -92,7 +95,17 @@ List<String> offeredNames(FakeProvider provider) => [
 
 Set<String> offered(ToolSession session) => {for (final spec in session.offered()) spec.wire};
 
+String systemOf(Asked asked) => ((asked.body['messages'] as List).first as Map)['content'] as String;
+
 String lastToolResult(FakeProvider provider) => (provider.asked.last.body['messages'] as List).last['content'] as String;
+
+/// A page that comes when the test says so.
+class _HeldPage extends SafeHttp {
+  final page = Completer<String>();
+
+  @override
+  Future<String?> fetchPage(Uri uri, {Future<List<InternetAddress>> Function(String host)? lookupHost}) => page.future;
+}
 
 /// The phone's own look at a page that a script fills in.
 class _Frames extends SafeHttp {
@@ -552,7 +565,6 @@ void main() {
     });
 
     test('system prompt never promises phone tools before consent and stays accurate across grant and revocation', () async {
-      String systemOf(Asked asked) => ((asked.body['messages'] as List).first as Map)['content'] as String;
 
       // Turn 1 before consent: no tools offered, prompt explains consent is needed and does not promise tools.
       final vault = FakeVault();
@@ -639,7 +651,7 @@ void main() {
       }
 
       provider
-        ..refusesTools = HttpStatus.notFound
+        ..refusesTools = (HttpStatus.notFound, 'No endpoints found that support tool use.')
         ..replies.addAll([chatText('Hello.'), chatText('Hello again.')]);
       final direct = await phoneService(provider);
       expect((await ask(direct))['events'].last['text'], 'Hello.');
@@ -654,9 +666,16 @@ void main() {
       expect(sent(), [true]);
 
       // Refused for another reason, the model keeps its tools.
-      final other = await phoneService(provider..refusesTools = null);
+      final other = await phoneService(provider);
       provider
         ..asked.clear()
+        ..refusesTools = (HttpStatus.badRequest, 'Provider returned error')
+        ..replies.add(chatText('Without them.'));
+      expect((await ask(other))['events'].last['text'], 'Without them.');
+      expect(sent(), [true, false]);
+      provider
+        ..asked.clear()
+        ..refusesTools = null
         ..responseStatus = HttpStatus.badRequest;
       expect((await ask(other))['failure'], 'http:400');
       expect(sent(), [true, false]);
@@ -680,6 +699,9 @@ void main() {
         await post(direct, {'action': 'send', 'text': 'hi'});
         expect((await settled(direct))['events'].last['text'], 'Hello.');
         expect(offeredNames(provider), on ? containsAll(webTools) : isEmpty);
+        final rows = [for (final group in direct.describe()['tools'] as List) ...group['tools'] as List];
+        expect(rows.singleWhere((row) => row['wire'] == 'web_search')['on'], on, reason: 'the access sheet says the same');
+        expect(systemOf(provider.asked.last).contains('also turns on web search'), !on);
       }
     });
 
@@ -702,6 +724,39 @@ void main() {
       expect(lastToolResult(provider), startsWith('Not run: '));
       expect((page['events'] as List).last['text'], 'Nothing is planned today.');
       expect(page.containsKey('unanswered'), isFalse);
+    });
+
+    test('revoking phone access lets a read of the web go on, unless a reading of the phone would go with it', () async {
+      for (final both in [false, true]) {
+        final web = _HeldPage();
+        provider
+          ..asked.clear()
+          ..replies.addAll([
+            [
+              chat({
+                'tool_calls': [
+                  for (final (index, (name, args)) in [
+                    if (both) ('calendar_list_today', '{}'),
+                    ('web_fetch', '{"url":"https://example.com/item"}'),
+                  ].indexed)
+                    {'index': index, 'id': 't$index', 'type': 'function', 'function': {'name': name, 'arguments': args}},
+                ],
+              }),
+              chat({}, 'tool_calls'),
+              '[DONE]',
+            ],
+            chatText('An article.'),
+          ]);
+        final direct = await phoneService(provider, grantAccess: true, web: web);
+        await post(direct, {'action': 'send', 'text': 'What does it say?'});
+        await readUntil(direct, (page) => page['tool'] == 'web_fetch');
+        await post(direct, {'action': 'setAutomation', 'on': false});
+        web.page.complete('{"text":"Page contents"}');
+        final after = await settled(direct);
+        expect(provider.asked, hasLength(both ? 1 : 2));
+        expect(after['events'].last['text'], both ? 'What does it say?' : 'An article.');
+        provider.replies.clear();
+      }
     });
 
     test('revoking phone access cancels an in-flight tool call immediately', () async {

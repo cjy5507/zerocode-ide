@@ -2774,9 +2774,32 @@ export async function testPhonePage(browser, ok) {
           (await requests()).at(-1).action === "catalog" && await prompt.inputValue() === "시험을 돌려 줘" &&
           (await sheet.innerText()).includes(await said(page, "task.expired")) &&
           (await sheet.innerText()).includes(await said(page, "task.location")) && await sheet.locator(".work-primary").isDisabled());
-        await page.keyboard.press("Escape");
-        await sheet.waitFor({ state: "detached" });
+        await pick("프로젝트");
+        await pick("projects");
+        await answer(path, 200, { names: [], more: false });
+        await click("이 폴더 선택");
+        await sheet.locator(".work-primary").click();
+        await answer(path, 409, { error: "model-unavailable" });
+        const lines = async () => (await sheet.locator(".work-choice .work-body").allInnerTexts()).map((line) => line.split("\n")[0]);
+        const noModel = [await lines(), (await sheet.innerText()).includes(await said(page, "task.gone")), await prompt.inputValue()];
+        await sheet.locator(".work-primary").click();
+        await answer(path, 409, { error: "agent-unavailable" });
+        const noAgent = [await lines(), await sheet.locator(".work-primary").isDisabled(), await prompt.inputValue()];
+        ok("a model or an agent that the PC no longer has is chosen anew, by its name in words, and the text stays",
+          JSON.stringify([noModel, noAgent]) === JSON.stringify([
+            [["projects", "Codex", await said(page, "task.default")], true, "시험을 돌려 줘"],
+            [["projects", await said(page, "task.agent")], true, "시험을 돌려 줘"]]), JSON.stringify([noModel, noAgent]));
+        await pick("에이전트 선택");
+        await answer(path, 200, { agents, roots: [{ id: "one", name: "projects", parent: true }, { id: "two", name: "projects", parent: true }] });
+        await pick("Codex");
+        await sheet.locator(".work-primary").click();
+        await answer(path, 200, { pane: tasks[1].id });
+        await answer("/api/panes", 200, desk(tasks));
+        await page.locator(".work-back").click();
         await create();
+        ok("of two folders with one name none is kept for the next task, or it could start in the other one",
+          JSON.stringify(await lines()) === JSON.stringify([await said(page, "task.location"), "Codex", await said(page, "task.default")]),
+          JSON.stringify(await lines()));
         await pick("프로젝트");
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, desk(tasks, false));
@@ -2785,7 +2808,7 @@ export async function testPhonePage(browser, ok) {
           !phone.faults.length, phone.faults.join("\n"));
         await create();
         ok("a denied start gives the PC grant instructions without probing folders", (await sheet.innerText()).includes("폰 연결") &&
-          (await requests()).filter((r) => r.action === "catalog").length === 4);
+          (await requests()).filter((r) => r.action === "catalog").length === 5);
       } finally { await phone.close(); }
     });
 
@@ -4040,6 +4063,8 @@ export async function testPhonePage(browser, ok) {
         await answer("speak",200,null);
         await page.locator(".work-private .work-editor .work-icon").first().click();
         await page.locator(".work-sheet").getByRole("button", { name: await said(page, "assistant.dial"), exact: true }).click();
+        // The person reads the notice before pressing on.
+        await page.clock.runFor(400);
         await page.locator(".work-sheet .work-primary").click();
         await answer("contact",200,{ name:"Example", number:"2025550101" });
         ok("selecting a phone number neither dials nor tells the assistant",
@@ -5737,12 +5762,22 @@ export async function testPhonePage(browser, ok) {
         }
         await page.locator('.work-nav button[data-tab="list"]').click();
         ok("the next list is asked for at once, to come when the PC does", await asked() === 2);
-        await answer("/api/panes", 200, { ...listOf(NOW, false, [running(1)]), workVersion: 2, canReview: true, assistant });
+        const machine = page.locator("#phone-machine");
+        const unnamed = await machine.innerText();
+        await answer("/api/panes", 200, { ...listOf(NOW, false, [running(1)]), workVersion: 2, canReview: true, assistant, pcName: "작업실" });
         ok("the PC's work replaces the notice the moment it answers", await page.locator("#phone-list-error").isHidden() &&
           (await words()).includes("site-1"), await words());
+        ok("a PC that had no name yet takes the one the app hears of", unnamed === await said(page, "work.permissions") &&
+          await machine.innerText() === "작업실", unnamed);
         await answer("/api/status", 200, { name: "내 PC" });
-        ok("a late status still names the PC", await page.locator("#phone-machine").innerText() === "내 PC" && !phone.faults.length,
+        ok("a late status still names the PC", await machine.innerText() === "내 PC" && !phone.faults.length,
           phone.faults.join("\n"));
+        const long = await machine.evaluate((name) => {
+          name.textContent = "작업실 ".repeat(20);
+          const [text, whole] = [name, name.parentElement].map((one) => one.getBoundingClientRect());
+          return { cut: name.scrollWidth > name.clientWidth, arrow: Math.round(whole.right - text.right), wide: document.scrollingElement.scrollWidth - innerWidth };
+        });
+        ok("a long name is cut and leaves room for the arrow that says it opens", long.cut && long.arrow >= 12 && long.wide <= 0, JSON.stringify(long));
       } finally { await phone.close(); }
     });
 
@@ -6434,8 +6469,13 @@ export async function testPhonePage(browser, ok) {
       try {
         const notice = page.locator(".work-sheet").getByText(await said(page, "device.listen"), { exact: true });
         const heard = async () => (await phone.sent()).filter((m) => m.path === "listen").length;
-        await mic.click();
-        await notice.waitFor();
+        // The second tap of a double tap lands on what the first one put there.
+        await mic.evaluate((opener) => {
+          const tap = (on) => on.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1, clientX: 40, clientY: 700 }));
+          tap(opener);
+          tap(document.querySelector(".work-sheet .work-primary"));
+        });
+        const unread = await notice.isVisible() && await heard() === 0;
         await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
         await mic.click();
@@ -6444,9 +6484,9 @@ export async function testPhonePage(browser, ok) {
         await answer("listen", 204, null);
         ok("a silent turn asks to speak again and blames no permission", await shown() === "unheard", await shown());
         await mic.click();
-        ok("the notice before the microphone comes back until it is agreed to, then not again while the app is open",
-          again && await heard() === 2 && await page.locator("dialog.work-sheet").count() === 0,
-          JSON.stringify({ again, heard: await heard() }));
+        ok("the notice before the microphone is agreed to by no double tap, comes back until it is agreed to, then not again while the app is open",
+          unread && again && await heard() === 2 && await page.locator("dialog.work-sheet").count() === 0,
+          JSON.stringify({ unread, again, heard: await heard() }));
         await answer("listen", 503, null);
         ok("a microphone the phone cannot use names its settings", await shown() === "noAudio", await shown());
         await page.locator('.work-message[data-role="assistant"] .work-link').click();
@@ -8511,6 +8551,7 @@ export async function testPhonePage(browser, ok) {
       const phone = await appPhone(browser, { string: await appString(), viewport: { width: 390, height: 844 } });
       const { page, sent, answer } = phone;
       const endpoint = "/api/assistant";
+      const web = (on) => ({ group: "comms", tools: [mobileRow("comms", "web_search", 1, on)] });
       const allOff = [
         { group: "schedule", tools: [mobileRow("schedule", "calendar_list_today", 1, false, true, "tool.today")] },
         { group: "device", tools: [mobileRow("device", "location_approx", 1, false, true, "tool.location")] },
@@ -8529,12 +8570,12 @@ export async function testPhonePage(browser, ok) {
           ...instructList(NOW, [running(12)], { canAnswer: true, canInstruct: true, canStart: true, canReview: true }),
           workVersion: 2, mobileAccess: false, assistant: emptyDirect,
         });
-        // The access sheet omits PC assistant and delegated-call rows when installed-app direct assistant is active.
+        // The access sheet omits the PC assistant's row when installed-app direct assistant is active.
         await page.locator('.work-nav button[data-tab="settings"]').click();
         await page.locator('.work-setting[data-setting="pc-permissions"]').click();
         const permText = await page.locator("dialog.work-sheet[open]").innerText();
-        ok("Work permissions hides PC assistant and delegated-call rows for installed-app direct assistant",
-          !permText.includes(await said(page, "work.assistant")) && !permText.includes(await said(page, "call.delegate")) &&
+        ok("Work permissions hides the PC assistant's row for installed-app direct assistant",
+          !permText.includes(await said(page, "work.assistant")) &&
           permText.includes(await said(page, "work.history")), permText);
         await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
@@ -8553,9 +8594,10 @@ export async function testPhonePage(browser, ok) {
         // Once signed in with existing history and automation == null, CTA appears without any blanket OS permission request.
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, {
-          ...instructList(NOW, [running(12)], { canAnswer: true }), workVersion: 2, mobileAccess: true, assistant: signedDirect,
+          ...instructList(NOW, [running(12)], { canAnswer: true }), workVersion: 2, mobileAccess: true,
+          assistant: { ...signedDirect, tools: [...allOff, web(true)] },
         });
-        await answer(endpoint, 200, { ...signedDirect,
+        await answer(endpoint, 200, { ...signedDirect, tools: [...allOff, web(true)],
           page: { next: 2, events: [{ role: "user", text: "안녕" }, { role: "assistant", text: "반갑습니다." }],
             status: "idle", skipped: false, live: "" } });
         const prompt = page.locator('.work-private [data-access="prompt"]');
@@ -8567,9 +8609,12 @@ export async function testPhonePage(browser, ok) {
           !(await sent()).some((m) => m.method === "DEVICE" && !["haptic", "place"].includes(m.path)),
           JSON.stringify({ small, overflow }));
 
+        ok("the card says that web search needs no grant",
+          (await prompt.innerText()).includes(await said(page, "device.grantBody")), await prompt.innerText());
+
         // Declining sends setAutomation=false, preserves chat history, leaves no bar over it, keeps manual attach/voice.
         await prompt.getByRole("button", { name: await said(page, "device.notNow") }).click();
-        await answer(endpoint, 200, { ...signedDirect, automation: false, tools: allOff, page: null });
+        await answer(endpoint, 200, { ...signedDirect, automation: false, tools: [...allOff, web(false)], page: null });
         ok("declining phone access preserves history, leaves no bar over it, and keeps manual controls",
           (await page.locator(".work-private [data-access]").count()) === 0 &&
           (await page.locator(".work-private .work-log").innerText()).includes("반갑습니다.") &&
@@ -8583,6 +8628,8 @@ export async function testPhonePage(browser, ok) {
         ok("direct phone access sheet omits PC work.permissions row",
           await sheet.isVisible() && !(await sheet.innerText()).includes(await said(page, "work.permissions")),
           await sheet.innerText());
+        ok("with a model on the person's own server the sheet says that the web waits for it too",
+          (await sheet.innerText()).includes(await said(page, "device.grantBodyWeb")), await sheet.innerText());
         await page.clock.runFor(400);
         await sheet.getByRole("switch").click();
         await answer(endpoint, 200, { ...signedDirect, automation: true, tools: allOn, page: null });
@@ -11596,6 +11643,7 @@ export async function testPhonePage(browser, ok) {
         // Contact pick in pairedIde offers the manual dialer and draft prep.
         await page.locator(".work-private .work-editor .work-icon").first().click();
         await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.dial") }).click();
+        await page.clock.runFor(400);
         await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.go") }).click();
         await answer("contact", 200, { name: "Acme", number: "010-0000-0000" });
         const contactTexts = await sheet.locator("button").allInnerTexts();

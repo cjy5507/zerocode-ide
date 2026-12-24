@@ -1339,12 +1339,13 @@ void main() {
         bridge.receive('{"id":$id,"method":"GET","path":"/api/status"}');
         await until(() => app.scripts.length == id);
       }
-      expect(app.vault.writes, isEmpty, reason: 'a route the QR could not carry changes nothing');
+      final savedPc = (jsonDecode(saved) as Map<String, dynamic>)['pc'] as Map<String, dynamic>;
+      final kept = [for (final write in app.vault.writes) (jsonDecode(write) as Map<String, dynamic>)['pc']];
+      expect(kept, [savedPc], reason: 'its name is kept, a route the QR could not carry is not');
 
       directPc.body = statusWith({'direct': direct, 'tailnet': tailnet});
       bridge.receive('{"id":4,"method":"GET","path":"/api/status"}');
-      await until(() => app.scripts.length == 4 && app.vault.writes.isNotEmpty);
-      final savedPc = (jsonDecode(saved) as Map<String, dynamic>)['pc'] as Map<String, dynamic>;
+      await until(() => app.scripts.length == 4 && app.vault.writes.length == 2);
       final record = jsonDecode(app.vault.data[PairingStore.key]!) as Map<String, dynamic>;
       expect(record['pc'], {...savedPc, 'tailnet': tailnet}, reason: 'the same certificate, one route more');
       expect(record['token'], token);

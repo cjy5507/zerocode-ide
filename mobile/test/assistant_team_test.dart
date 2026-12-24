@@ -616,6 +616,29 @@ void main() {
     expect((await AssistantThreadStore(vault).load()).searched, at);
   });
 
+  test('the first question searched for stays marked when it is asked again', () async {
+    gemini.replies.add(geminiCall('web_fetch', {'url': 'https://example.com/item'}));
+    gemini.replies.insert(0, geminiCall('web_search', {'query': 'public transport'}));
+    web.onFetch = () => gemini.responseStatus = HttpStatus.internalServerError;
+    await post(direct, {'action': 'send', 'text': 'Compare two routes'});
+    final lost = await settled(direct);
+    final at = lost['events'].first['at'] as int;
+    expect([lost['unanswered'], lost['searched']], [true, at]);
+    while (DateTime.now().millisecondsSinceEpoch == at) {
+      await settle();
+    }
+    gemini
+      ..responseStatus = HttpStatus.ok
+      ..replies.clear()
+      ..replies.add(geminiReply({'text': 'Two routes.'}));
+    await post(direct, {'action': 'again'});
+    final page = await settled(direct);
+    expect(page['events'].first['at'], isNot(at));
+    expect(page['searched'], page['events'].first['at']);
+    await settle();
+    expect((await AssistantThreadStore(vault).load()).searched, page['searched']);
+  });
+
   test('only a successful tool read upgrades a result, and a local-only account reads the page too', () async {
     const url = 'https://example.com/item';
     gemini.replies

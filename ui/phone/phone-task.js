@@ -18,6 +18,7 @@ self.phoneTask = function phoneTask(context) {
   let busy = false;
   const sub = (s) => node("span", "work-sub", s);
   const location = (root, path) => [root.name, ...path].join(" / ");
+  const named = ({ name, parent }) => (catalog?.roots ?? []).filter((root) => root.name === name && !root.parent === !parent);
   const message = (text = "", error = false) => {
     note.hidden = !text;
     note.textContent = text;
@@ -58,16 +59,21 @@ self.phoneTask = function phoneTask(context) {
       void context.refresh();
       return;
     }
-    if (value?.error === "root-changed") {
-      selected = null;
+    // What the PC no longer has is chosen anew.
+    const refused = value?.error;
+    if (["root-changed", "agent-unavailable", "model-unavailable"].includes(refused)) {
+      if (refused === "root-changed") selected = null;
+      else model = null;
+      if (refused === "agent-unavailable") agent = null;
       catalog = null;
       form();
     }
     const error = {
       "folder-name": "task.invalid", "folder-exists": "task.exists", "folder-unavailable": "task.missing",
-      "root-changed": "task.expired", "real-device-in-use": "instruct.busy",
+      "root-changed": "task.expired", "agent-unavailable": "task.gone", "model-unavailable": "task.gone",
+      "real-device-in-use": "instruct.busy",
       "delivery-unknown": "task.unknown", "duplicate-request": "task.unknown",
-    }[value?.error] || (write && (!status || status >= 500) ? "task.unknown" : "task.failed");
+    }[refused] || (write && (!status || status >= 500) ? "task.unknown" : "task.failed");
     if (error === "task.unknown") show();
     if (!write) catalog = null;
     message(t(error), true);
@@ -85,7 +91,7 @@ self.phoneTask = function phoneTask(context) {
     if (!selected.root.id) {
       catalog = await ask("catalog");
       if (!catalog) return;
-      const same = catalog.roots.filter((root) => root.name === selected.root.name && !root.parent === !selected.root.parent);
+      const same = named(selected.root);
       if (same.length !== 1) {
         selected = null;
         form();
@@ -99,7 +105,7 @@ self.phoneTask = function phoneTask(context) {
     });
     if (!result?.pane) return;
     const { name, parent } = selected.root;
-    phoneTask.last = { selected: { ...selected, root: { name, parent } }, agent, model };
+    phoneTask.last = { selected: named(selected.root).length === 1 ? { ...selected, root: { name, parent } } : null, agent, model };
     opened(result.pane);
   }
 

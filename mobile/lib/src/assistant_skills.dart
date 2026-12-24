@@ -125,7 +125,8 @@ class AssistantSkill {
       slug: slug,
       name: name,
       trigger: trigger,
-      steps: steps,
+      // Notifications had other tool names once.
+      steps: steps.replaceAll(RegExp(r'\broutine_(?=(schedule|list|delete)\b)'), 'alert_'),
       updatedAtMs: updatedAtMs,
     );
   }

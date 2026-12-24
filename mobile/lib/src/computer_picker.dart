@@ -8,7 +8,6 @@ import 'words.dart';
 /// the one in use. The page belongs to only one PC and never receives this list.
 Future<void> showComputers(BuildContext context, AppController controller) async {
   final words = Words.of(context);
-  final computers = controller.computers;
   final session = controller.phase;
   final choice = await showModalBottomSheet<({String? id, bool forget})>(
     context: context,
@@ -20,6 +19,7 @@ Future<void> showComputers(BuildContext context, AppController controller) async
       child: ListenableBuilder(
         listenable: controller,
         builder: (context, _) {
+          final computers = controller.computers;
           final route = switch (controller.phase) {
             Paired(:final route) => route,
             _ => null,
@@ -75,7 +75,7 @@ Future<void> showComputers(BuildContext context, AppController controller) async
   );
   if (!context.mounted || choice == null) return;
   final id = choice.id;
-  if (id != null && computers.any((pc) => pc.id == id && pc.selected)) return;
+  if (id != null && controller.computers.any((pc) => pc.id == id && pc.selected)) return;
   // Status updates can change the route while the picker is open. A
   // different session, however, must not act on this sheet's selection.
   bool stillCurrent() => switch ((session, controller.phase)) {

@@ -290,6 +290,7 @@ class ToolSession {
     this.recallNotes = true,
     this.noteCards = true,
     this.automation,
+    this.webUnasked = true,
     this.mcpTools = const [],
     this.pcAvailable = false,
     this.phoneCuAvailable = false,
@@ -310,6 +311,9 @@ class ToolSession {
   /// access on this phone, false when declined or revoked, null before any
   /// choice.
   final bool? automation;
+
+  /// Whether the web tools go along without that grant.
+  final bool webUnasked;
   final List<ToolSpec> mcpTools;
   final bool pcAvailable;
   final bool phoneCuAvailable;
@@ -320,8 +324,8 @@ class ToolSession {
 
   bool get granted => automation == true;
 
-  /// Whether [spec] may run as the switch stands. The web needs no grant.
-  bool allows(ToolSpec spec) => granted || webTools.contains(spec.wire);
+  /// Whether [spec] may run as the switch stands.
+  bool allows(ToolSpec spec) => granted || webUnasked && webTools.contains(spec.wire);
 
   /// Usable now on this phone, whatever the grant switch says.
   bool isAvailable(ToolSpec spec) {

@@ -1162,8 +1162,9 @@ self.phoneWork = function phoneWork(context) {
     clearProjects();
     root.replaceChildren();
     document.body.classList.remove("work-mode");
-    document.getElementById("phone-machine").disabled = true;
-    document.getElementById("phone-machine").onclick = null;
+    const machine = document.querySelector(".phone-machine");
+    machine.disabled = true;
+    machine.onclick = null;
   }
 
   // What a PC out of reach allows is not known now, or not yet at all.
@@ -1520,12 +1521,13 @@ self.phoneWork = function phoneWork(context) {
     if (openRequests && (isOffline() || openRequests.dataset.version !== requestVersion())) dismiss();
     if (source && !panes().some((p) => sourceOf(p) === source)) source = "";
     assistant.sync(answer);
+    // A PC out of reach at the start is named once the app knows its name.
+    const machine = document.getElementById("phone-machine");
+    machine.textContent = answer.pcName || machine.textContent || t("work.permissions");
     if (first) {
       document.body.classList.add("work-mode");
-      const machine = document.getElementById("phone-machine");
-      machine.disabled = false;
-      if (!machine.textContent) machine.textContent = answer.pcName || t("work.permissions");
-      machine.onclick = device ? computers : permissions;
+      machine.parentElement.disabled = false;
+      machine.parentElement.onclick = device ? computers : permissions;
       const start = device && answer.standalone === true && answer.startInSettings === true
         ? "settings"
         : answer.standalone || device && answer.startInAssistant === true ? "assistant" : "list";

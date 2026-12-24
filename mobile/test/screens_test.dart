@@ -494,7 +494,7 @@ void main() {
     expect(first.isClosed, isTrue);
     expect(find.text('Approve this phone again on your PC'), findsOneWidget);
     expect(find.textContaining('mobile app link'), findsOneWidget);
-    expect(rig.vault.data[PairingStore.key], savedRecord());
+    expect(rig.vault.data[PairingStore.key], savedRecord(name: 'Desk'));
 
     link.calls[1].answer.complete((
       status: 200,
@@ -544,7 +544,7 @@ void main() {
     );
     second.receive('{"id":1,"method":"POST","path":"/api/cu/stop","body":{}}');
     expect(link.calls.last.method, 'POST', reason: 'the new status opened writes');
-    expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'the same token, and no new QR code');
+    expect(rig.vault.data[PairingStore.key], savedRecord(name: 'Desk'), reason: 'the same token, and no new QR code');
   });
 
   testWidgets('waiting for the PC to approve the phone again fits 320 by 480 with large text, '
@@ -692,7 +692,7 @@ void main() {
       expect(board['panes'], isEmpty, reason: reason);
       expect((board['assistant'] as Map)['agent'], DirectProvider.openAiApi.id, reason: reason);
       expect([for (final each in rig.links) each.calls.length], [asked], reason: 'the PC is asked nothing: $reason');
-      expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'the PC stays paired: $reason');
+      expect(rig.vault.data[PairingStore.key], savedRecord(name: 'Desk'), reason: 'the PC stays paired: $reason');
 
       page.receive('{"id":5,"method":"DEVICE","path":"home"}');
       await tester.pump();
@@ -843,6 +843,19 @@ void main() {
       expect(tester.takeException(), isNull, reason: language);
       await tester.pumpWidget(const SizedBox.shrink());
     }
+  });
+
+  testWidgets('the sheet of the PCs takes the name a PC gives while it is open', (tester) async {
+    const words = Words('en');
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    pageBridge(tester).receive('{"id":1,"method":"GET","path":"/api/status"}');
+    await openPanel(tester, 'computers');
+    expect(find.text(words('pc.link')), findsOneWidget);
+    rig.links.single.calls.single.answer.complete((status: 200, value: status()));
+    await slide(tester);
+    expect(find.text('Desk'), findsOneWidget);
   });
 
   testWidgets('PC reconnect help stays in the sheet of the PCs while the phone assistant keeps its space', (

@@ -800,10 +800,17 @@ class AppController extends ChangeNotifier {
       _listed == bridgeId ? _nextList : _firstList,
       onTimeout: () => _knownBoard(session, bridgeId, direct),
     );
-    if (reply.status != 200 || _listed == bridgeId) return reply;
+    if (reply.status != 200) return reply;
+    final opening = _listed != bridgeId;
     _listed = bridgeId;
-    final first = reply.value! as Map<String, dynamic>;
-    return (status: 200, value: {...first, if (_store.atAssistant) 'startInAssistant': true});
+    return (
+      status: 200,
+      value: {
+        ...reply.value! as Map<String, dynamic>,
+        if (_paired case final pc?) 'pcName': ?_store.find(pc.id)?.name,
+        if (opening && _store.atAssistant) 'startInAssistant': true,
+      },
+    );
   }
 
   /// The last board as it was, until the PC is known to be away.
@@ -825,15 +832,13 @@ class AppController extends ChangeNotifier {
     );
   }
 
-  /// The last work the PC sent, beside the phone's own assistant. A PC that
-  /// has not answered yet goes by the name it was saved with.
+  /// The last work the PC sent, beside the phone's own assistant.
   Reply _awayBoard(DirectAssistantService direct) => (
     status: 200,
     value: {
       ...(_lastBoard ?? {'workVersion': 2, 'panes': <Object>[]}),
       'assistant': direct.describe(),
       'pcOffline': true,
-      'pcName': ?_paired?.name,
       'mobileAccess': false,
     },
   );

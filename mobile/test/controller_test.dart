@@ -429,7 +429,7 @@ void main() {
       expect((rig.controller.phase as Paired).route.name, 'untrusted', reason: 'a write of a confirmed pairing');
       expect(decode(rig.scripts.last), [4, 0, null]);
       expect(link.calls.where((call) => call.method == 'POST'), hasLength(1), reason: 'not sent again');
-      expect(rig.vault.data[PairingStore.key], savedRecord());
+      expect(rig.vault.data[PairingStore.key], savedRecord(name: 'Desk'));
     },
   );
 
@@ -653,7 +653,7 @@ void main() {
       rig.links.single.calls.single.answer.complete((status: 200, value: status(routes: routes)));
       await settle();
       expect(rig.links, hasLength(1), reason: '$routes');
-      expect(rig.vault.writes, isEmpty, reason: '$routes');
+      expect(rig.vault.writes, [savedRecord(name: 'Desk')], reason: '$routes');
     }
   });
 

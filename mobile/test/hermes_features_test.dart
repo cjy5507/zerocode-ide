@@ -627,7 +627,8 @@ void main() {
       final rings = <Map<Object?, Object?>>[
         {'id': 'rold', 'title': 'Water', 'body': 'Drink', 'at': DateTime(2026, 12, 25, 8).millisecondsSinceEpoch, 'repeat': 'daily'},
       ];
-      vault.data['zeroide.assistant.routines.v1'] = '{"v":1,"routines":[]}';
+      const routines = 'zeroide.assistant.routines.v1';
+      vault.data[routines] = '{"v":1,"routines":[]}';
       var answer = 'refused';
       const native = MethodChannel('test/assistant_native');
       final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -654,7 +655,7 @@ void main() {
         grantAccess: true,
       );
       expect(rings, hasLength(1), reason: 'the app starting takes back none');
-      expect(vault.data, isNot(contains('zeroide.assistant.routines.v1')));
+      expect(vault.data, contains(routines), reason: 'that version, put back, silences every routine it finds no list for');
 
       // skill_save (tier 1 auto-install) -> skill_list -> skill_read -> skill_delete (asks)
       provider.replies

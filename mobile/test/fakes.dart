@@ -115,8 +115,9 @@ class Rig {
 /// Lets queued futures and microtasks finish.
 Future<void> settle() => Future<void>.delayed(Duration.zero);
 
-String savedRecord({String tokenValue = token}) =>
-    '{"v":1,"pc":{"v":1,"direct":"192.0.2.10:47100","cert":"MIIB"},"token":"$tokenValue"}';
+String savedRecord({String tokenValue = token, String? name}) =>
+    '{"v":1,"pc":{"v":1,"direct":"192.0.2.10:47100","cert":"MIIB"},"token":"$tokenValue"'
+    '${name == null ? '' : ',"name":"$name"'}}';
 
 /// A status of a PC that speaks this app's protocol.
 Map<String, dynamic> status({Object? routes}) => {

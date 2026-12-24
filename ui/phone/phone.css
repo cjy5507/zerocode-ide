@@ -60,11 +60,14 @@ body {
 
 .phone-machine {
   min-width: 0;
+  color: var(--ink-mist);
+  font: var(--type-label-13);
+}
+.phone-machine > span {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--ink-mist);
-  font: var(--type-label-13);
 }
 
 /* The stop stands in the bar, on a line of its own. */
@@ -545,6 +548,16 @@ body.work-mode:is([data-view="assistant"], [data-view="settings"]) #phone-list-e
 }
 .work-mode:has(#phone-list-error:not([hidden])) .phone-machine::before {
   background: var(--signal-halt);
+}
+/* The name opens a sheet. */
+.work-mode .phone-machine::after {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border: solid var(--ink-mist);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
 }
 .work-mode .phone-cu { flex: 1; justify-content: flex-end; }
 .work-mode .phone-cu-help {
