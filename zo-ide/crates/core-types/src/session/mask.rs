@@ -2,7 +2,8 @@
 //!
 //! A session transcript, its vault and the copies of them are JSON Lines: one
 //! record per line, and an assistant message's `blocks` hold the model's own
-//! reasoning as `thinking` blocks (and, encrypted, `redacted_thinking`). A tool
+//! reasoning as `thinking` blocks (and, encrypted, `redacted_thinking`). A GPT
+//! answer holds it once more in `reasoning_replay`, to send it back. A tool
 //! that returns such a line to a model returns the reasoning with it — a
 //! search for a phrase, a read of the file — and a provider's classifier reads
 //! that reasoning as part of the next request (t-17474: the request that
@@ -27,20 +28,33 @@ pub const WITHHELD_LINE_MARKER: &str =
     "[record line withheld: it carries reasoning and cannot be masked]";
 
 /// The shapes a reasoning block takes in JSON once its escapes are gone: a
-/// `thinking` key with a string, or a block typed as one.
-const REASONING_SHAPES: [&str; 6] = [
+/// `thinking` key with a string, or a block typed as one — and the string a
+/// message holds its [`REPLAY_KEY`] in.
+const REASONING_SHAPES: [&str; 8] = [
     r#""thinking":""#,
     r#""thinking": ""#,
     r#""type":"thinking""#,
     r#""type": "thinking""#,
     r#""type":"redacted_thinking""#,
     r#""type": "redacted_thinking""#,
+    r#""reasoning_replay":""#,
+    r#""reasoning_replay": ""#,
 ];
 
-/// `line` with the text of every `thinking` block and the data of every
-/// `redacted_thinking` block replaced by its marker — nested as they are in a
-/// record, and inside the string of a tool result that was shown a record —
-/// and everything else exactly as it was.
+/// Where a message holds the reasoning a GPT answer sends back
+/// (`ConversationMessage::reasoning_replay`).
+const REPLAY_KEY: &str = "reasoning_replay";
+
+/// The cheap test for a text that may hold reasoning: nearly every line of a
+/// record says neither word.
+fn may_hold_reasoning(text: &str) -> bool {
+    text.contains("thinking") || text.contains(REPLAY_KEY)
+}
+
+/// `line` with the text of every `thinking` block, the data of every
+/// `redacted_thinking` block and every `reasoning_replay` replaced by its
+/// marker — nested as they are in a record, and inside the string of a tool
+/// result that was shown a record — and everything else exactly as it was.
 ///
 /// A line that carries no reasoning comes back borrowed and byte for byte, and
 /// so does one that only says the word. A line that carries a reasoning block
@@ -55,9 +69,8 @@ pub fn mask_thinking_in_record_line(line: &str) -> Cow<'_, str> {
 /// handed on when reasoning was taken out of it, `None` when the line stands.
 #[must_use]
 pub fn masked_record_line(line: &str) -> Option<String> {
-    // Nearly every line of a record has none of it in it; the word is the cheap
-    // test, and the parse below is the exact one.
-    if !line.contains("thinking") {
+    // The parse below is the exact test.
+    if !may_hold_reasoning(line) {
         return None;
     }
     if let Ok(mut record) = serde_json::from_str::<Value>(line) {
@@ -137,6 +150,7 @@ fn mask_value(value: &mut Value) -> bool {
                 }
                 _ => {}
             }
+            masked |= replace_string(object.get_mut(REPLAY_KEY), THINKING_MARKER);
             for child in object.values_mut() {
                 masked |= mask_value(child);
             }
@@ -174,7 +188,7 @@ fn replace_string(field: Option<&mut Value>, replacement: &str) -> bool {
 /// A string value that holds record lines — a tool result shown a session file
 /// carries them — masked line by line; `None` when nothing in it changed.
 fn mask_embedded_lines(text: &str) -> Option<String> {
-    if !text.contains("thinking") {
+    if !may_hold_reasoning(text) {
         return None;
     }
     let mut changed = false;
@@ -244,6 +258,26 @@ mod tests {
         let masked = mask_thinking_in_record_line(&line);
         assert!(!masked.contains(SENTINEL), "{masked}");
         assert!(masked.contains(REDACTED_THINKING_MARKER), "{masked}");
+    }
+
+    /// A GPT answer holds its reasoning a second time, to send it back, and the
+    /// summary in there is as readable as a block's.
+    #[test]
+    fn the_reasoning_a_gpt_answer_sends_back_is_masked() {
+        let message = ConversationMessage::assistant(vec![said("Hello")]).with_reasoning_replay(
+            Some(serde_json::json!([{"turn_final": true, "items": [{
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": SENTINEL}],
+                "encrypted_content": "OPAQUE",
+            }]}])),
+        );
+        let line = format!(r#"{{"message":{},"type":"message"}}"#, message.to_json().render());
+        assert!(line.contains(SENTINEL), "premise: the writer stores the reasoning: {line}");
+        let masked = mask_thinking_in_record_line(&line);
+        assert!(!masked.contains(SENTINEL) && !masked.contains("OPAQUE"), "{masked}");
+        assert!(masked.contains(THINKING_MARKER) && masked.contains("Hello"), "{masked}");
+        let torn = &line[..line.len() - 12];
+        assert_eq!(mask_thinking_in_record_line(torn), WITHHELD_LINE_MARKER);
     }
 
     /// A tool result that was shown a record line holds it in a string, quotes
