@@ -3064,7 +3064,8 @@ final class Provider {
         return CoveredPress.topmost(
             in: snapshot.axWindow,
             holds: { stands($0, at: point, deadline: deadline) },
-            children: { childrenAnswered($0, deadline: deadline) }
+            children: { childrenAnswered($0, deadline: deadline) },
+            covers: { CoveredPress.covers(role: stringAttribute($0, kAXRoleAttribute as String), subrole: stringAttribute($0, kAXSubroleAttribute as String)) }
         )
     }
 

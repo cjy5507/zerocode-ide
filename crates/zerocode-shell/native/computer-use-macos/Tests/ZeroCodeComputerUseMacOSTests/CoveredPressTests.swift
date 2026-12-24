@@ -6,13 +6,14 @@ import ZeroCodeComputerUseMacOSCore
 /// once its own window says it is on top there: only behind ordinary windows,
 /// and never on a window read in part.
 final class CoveredPressTests: XCTestCase {
-    /// One element of a window: its place, and what is inside it. Nil for
-    /// either is an app that did not say.
+    /// One element of a window: its place, what is inside it, and what it says
+    /// it is. Nil for either of the first two is an app that did not say.
     private final class Shown {
         let name: String
         let frame: CGRect?
         let inside: [Shown]?
-        init(_ name: String, _ frame: CGRect?, _ inside: [Shown]? = []) { self.name = name; self.frame = frame; self.inside = inside }
+        let subrole: String?
+        init(_ name: String, _ frame: CGRect?, _ inside: [Shown]? = [], subrole: String? = nil) { self.name = name; self.frame = frame; self.inside = inside; self.subrole = subrole }
     }
 
     private let window = CGRect(x: 0, y: 0, width: 800, height: 600)
@@ -20,7 +21,8 @@ final class CoveredPressTests: XCTestCase {
     private let point = CGPoint(x: 140, y: 115)
 
     private func topmost(_ window: Shown, asked: ((Shown) -> Void)? = nil) -> String? {
-        CoveredPress.topmost(in: window, holds: { [point] in asked?($0); return $0.frame?.contains(point) }, children: { $0.inside })?.name
+        CoveredPress.topmost(in: window, holds: { [point] in asked?($0); return $0.frame?.contains(point) }, children: { $0.inside },
+                             covers: { CoveredPress.covers(role: "AXGroup", subrole: $0.subrole) })?.name
     }
 
     func testAControlDeepInItsWindowIsWhatStandsThere() {
@@ -36,6 +38,27 @@ final class CoveredPressTests: XCTestCase {
         let form = Shown("form", window, [Shown("button", place)])
         let dialog = Shown("dialog", CGRect(x: 60, y: 60, width: 500, height: 400), [Shown("question", CGRect(x: 80, y: 90, width: 300, height: 60))])
         XCTAssertEqual(topmost(Shown("window", window, [form, dialog])), "question")
+    }
+
+    /// The blank parts of a dialog hide what comes before it as its words do: a
+    /// consent bar put last in 92 public pages stood over 798 of their controls,
+    /// and 626 of them were on top there by the walk alone (2026-12-24). What is
+    /// in the dialog, or comes after it, is still what stands there.
+    func testABlankPartOfADialogStandsOverTheControl() {
+        let form = Shown("form", window, [Shown("button", place)])
+        let words = Shown("words", CGRect(x: 80, y: 400, width: 300, height: 60)), inside = CGRect(x: 60, y: 60, width: 500, height: 440)
+        for subrole in ["AXApplicationDialog", "AXApplicationAlertDialog"] {
+            XCTAssertEqual(topmost(Shown("window", window, [form, Shown("dialog", inside, [words], subrole: subrole)])), "dialog", subrole)
+            XCTAssertEqual(topmost(Shown("window", window, [form, Shown("dialog", inside, [words, Shown("choice", place)], subrole: subrole)])), "choice", subrole)
+        }
+        XCTAssertEqual(topmost(Shown("window", window, [Shown("dialog", inside, [words], subrole: "AXApplicationDialog"), Shown("button", place)])), "button", "after it in the tree")
+    }
+
+    func testOnlyWhatSaysItIsADialogHidesWithItsBlankParts() {
+        for subrole in ["AXApplicationDialog", "AXApplicationAlertDialog", "AXDialog"] { XCTAssertTrue(CoveredPress.covers(role: "AXGroup", subrole: subrole), subrole) }
+        for role in ["AXSheet", "AXPopover"] { XCTAssertTrue(CoveredPress.covers(role: role, subrole: nil), role) }
+        for subrole in ["AXLandmarkMain", "AXApplicationStatus", nil] { XCTAssertFalse(CoveredPress.covers(role: "AXGroup", subrole: subrole), subrole ?? "none") }
+        XCTAssertFalse(CoveredPress.covers(role: nil, subrole: nil))
     }
 
     /// Two rows of buttons whose boxes overlap: the one with something at the
@@ -115,7 +138,7 @@ final class CoveredPressTests: XCTestCase {
         let behind = try XCTUnwrap(onTop.range(of: "if ownAct, let own = topmostInItsWindow(at: point, in: snapshot) {"))
         XCTAssertLessThan(asItWas.lowerBound, behind.lowerBound, "a control on top is judged as before")
         let own = try body(of: "private func topmostInItsWindow(at point: CGPoint, in snapshot: Snapshot) -> AXUIElement? {", in: source)
-        for step in ["CoveredPress.over(point, target: snapshot.windowId, app: snapshot.app.pid, rows: rows)", "!over.isEmpty", "CoveredPress.ordinary(", "CoveredPress.topmost("] {
+        for step in ["CoveredPress.over(point, target: snapshot.windowId, app: snapshot.app.pid, rows: rows)", "!over.isEmpty", "CoveredPress.ordinary(", "CoveredPress.topmost(", "CoveredPress.covers("] {
             XCTAssertTrue(own.contains(step), step)
         }
         for word in ["AXUIElementPerformAction", "AXUIElementSetAttributeValue", "activate", "kAXRaiseAction"] {

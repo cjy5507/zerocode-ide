@@ -32,13 +32,23 @@ public enum CoveredPress {
         subrole == "AXStandardWindow" && modal == false
     }
 
+    /// An element that says it is a dialog or a sheet: what it stands over is
+    /// covered by its blank parts too.
+    public static func covers(role: String?, subrole: String?) -> Bool {
+        ["AXSheet", "AXPopover"].contains(role ?? "")
+            || ["AXApplicationDialog", "AXApplicationAlertDialog", "AXDialog"].contains(subrole ?? "")
+    }
+
     /// What stands at a point inside one window, down its own tree: of an
     /// element's children that hold the point, the last with something deeper
     /// there, else the last. It is how Chromium answers for a point its page
-    /// has not answered yet (`BrowserAccessibility::ApproximateHitTest`). Nil
-    /// when that is not known: an element did not say where it is or what it
-    /// holds, or the window is too long or too deep to ask through.
-    public static func topmost<Node>(in window: Node, holds: (Node) -> Bool?, children: (Node) -> [Node]?) -> Node? {
+    /// has not answered yet (`BrowserAccessibility::ApproximateHitTest`), but
+    /// that one that `covers` hides what comes before it, whatever is in it
+    /// there. Nil when that is not known: an element did not say where it is or
+    /// what it holds, or the window is too long or too deep to ask through.
+    public static func topmost<Node>(
+        in window: Node, holds: (Node) -> Bool?, children: (Node) -> [Node]?, covers: (Node) -> Bool
+    ) -> Node? {
         var asked = 0
         func under(_ node: Node, _ depth: Int) -> (node: Node, deeper: Bool)? {
             guard depth < deepest, let inside = children(node) else { return nil }
@@ -48,7 +58,7 @@ public enum CoveredPress {
                 guard asked <= mostAsked, let there = holds(child) else { return nil }
                 guard there else { continue }
                 guard let found = under(child, depth + 1) else { return nil }
-                if found.deeper { return (found.node, true) }
+                if found.deeper || (last == nil && covers(child)) { return (found.node, true) }
                 last = last ?? child
             }
             guard let last else { return (node, false) }
