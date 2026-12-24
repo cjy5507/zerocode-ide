@@ -210,7 +210,7 @@ pub(crate) enum Isolation {
 }
 
 /// What becomes of each isolated agent's file changes after the phase barrier.
-/// `none` (default) discards them — the isolated read/analysis fan-out. With
+/// `none` (default) leaves them in its worktree — the isolated read/analysis fan-out. With
 /// `sequential` the engine merges each agent's diff back into the main working
 /// tree (`git apply --3way`, in spawn order), turning the worktree pool into a
 /// parallel *editing* primitive. Only meaningful under `isolation:"worktree"`.
