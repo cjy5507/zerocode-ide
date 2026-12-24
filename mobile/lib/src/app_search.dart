@@ -13,10 +13,6 @@ import 'words.dart';
 
 const _excerptLimit = 4096;
 
-/// What an iPhone's engine says when a move makes way for another, and when
-/// this window refuses one. The page that is showing has not failed.
-const _notFailures = {-999, 102};
-
 /// Fixed, read-only code. Neither the model nor the site supplies commands.
 /// Read text painted in the viewport, skipping form fields and frames. The
 /// result is still untrusted and must be reviewed outside the web view.
@@ -108,8 +104,8 @@ class _AppSearchPageState extends State<AppSearchPage> {
     setState(() => _page = null);
   }
 
-  /// A move is over. Only the engine knows where: after one that was refused or
-  /// made way for another, the page it started from is still the one showing.
+  /// A move is over. Only the engine knows where: after one that failed, was
+  /// refused or made way for another, the page it started from still shows.
   Future<void> _arrive() async {
     final move = _moves;
     final url = await _web.currentUrl();
@@ -129,8 +125,10 @@ class _AppSearchPageState extends State<AppSearchPage> {
               : NavigationDecision.prevent,
           onPageStarted: (_) => _leave(),
           onPageFinished: (_) => _arrive(),
+          // An iPhone's engine gives a type only to the death of a page. Android
+          // types every error, and puts one of its own pages there.
           onWebResourceError: (error) {
-            if (error.isForMainFrame == true) _notFailures.contains(error.errorCode) ? _arrive() : _fail();
+            if (error.isForMainFrame == true) error.errorType == null ? _arrive() : _fail();
           },
           onHttpAuthRequest: (request) => request.onCancel(),
           onSslAuthError: (error) => error.cancel(),

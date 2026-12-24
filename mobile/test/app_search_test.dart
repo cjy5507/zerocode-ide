@@ -27,7 +27,8 @@ class _Engine extends WebViewPlatform {
   Future<NavigationDecision> ask(String url) async => signals.request(NavigationRequest(url: url, isMainFrame: true));
   void begin(String url) => signals.started(url);
   void land(String url) => signals.finished(this.url = url);
-  void fail(int code) => signals.failed(WebResourceError(errorCode: code, description: '', isForMainFrame: true));
+  void fail(int code, [WebResourceErrorType? type]) =>
+      signals.failed(WebResourceError(errorCode: code, description: '', errorType: type, isForMainFrame: true));
 
   @override
   PlatformWebViewController createPlatformWebViewController(PlatformWebViewControllerCreationParams params) =>
@@ -327,6 +328,23 @@ void main() {
         expect(find.text('m.map.example.com'), findsOneWidget, reason: never);
         expect(canStart(tester), isTrue, reason: never);
       }
+    });
+
+    testWidgets('a link that cannot be reached leaves the page it is on', (tester) async {
+      await open(tester);
+      engine
+        ..begin(asked)
+        ..land(landed)
+        ..begin('https://gone.example.com/')
+        ..fail(-1003);
+      await tester.pump();
+      expect(find.text(blocked), findsNothing);
+      expect(find.text('m.map.example.com'), findsOneWidget);
+      expect(canStart(tester), isTrue);
+      // The page itself died: its address can outlive it for a moment.
+      engine.fail(2, WebResourceErrorType.webContentProcessTerminated);
+      await tester.pumpAndSettle();
+      expect(find.text(blocked), findsOneWidget);
     });
 
     testWidgets('says so when there is no page to show', (tester) async {
