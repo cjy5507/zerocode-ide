@@ -139,6 +139,26 @@ pub(crate) fn worktree_landing_stamp(roots: Vec<String>) -> String {
     )
 }
 
+/// Which of these checkouts are gone from the disk: the screen asks before it
+/// takes down what it holds for one its list no longer names, because a
+/// repository git could not read loses its rows in the same shape. Gone is a
+/// folder that is not there while the one it stood in is — on a drive that is
+/// away neither is, and nothing is said of it.
+#[tauri::command(async)]
+pub(crate) fn checkouts_gone(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|path| {
+            let path = Path::new(path);
+            path.is_absolute()
+                && path.parent().is_some_and(Path::is_dir)
+                && path
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .collect()
+}
+
 /// The landed state of commits whose checkouts are gone (t-36910): a task in
 /// the artifact gallery outlives its worktree, and what it handed in is still
 /// in the compare ref or it is not. Answered at once with what is known —
