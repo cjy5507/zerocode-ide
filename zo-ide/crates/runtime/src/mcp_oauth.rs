@@ -361,7 +361,8 @@ fn complete_mcp_auth(
     // Try refresh when we have a refresh token.
     if let Some(token) = cached {
         if let Some(refresh_token) = &token.refresh_token {
-            if let Ok(result) = run_http(try_refresh_token(server_name, server_url, config, refresh_token)) {
+            let refresh = try_refresh_token(server_name, server_url, config, refresh_token, &token.scopes);
+            if let Ok(result) = run_http(refresh) {
                 return result;
             }
             // fall through to full flow on refresh failure
@@ -704,12 +705,13 @@ fn origin_of(url: &str) -> io::Result<String> {
     Ok(format!("{scheme}://{authority}"))
 }
 
-/// Attempt to refresh an MCP server token.
+/// Attempt to refresh an MCP server token, granted with `scopes`.
 async fn try_refresh_token(
     server_name: &str,
     server_url: &str,
     config: &OAuthConfig,
     refresh_token: &str,
+    scopes: &[String],
 ) -> io::Result<McpAuthResult> {
     let client = api::sync_bridge::http_client().map_err(io::Error::other)?;
 
@@ -729,7 +731,15 @@ async fn try_refresh_token(
         ));
     }
 
-    let token_set = parse_token_response(response).await?;
+    let mut token_set = parse_token_response(response).await?;
+    // The answer may leave out what stays as it was (RFC 6749, sections 5.1
+    // and 6), and the save replaces the whole entry.
+    if token_set.refresh_token.is_none() {
+        token_set.refresh_token = Some(refresh_token.to_string());
+    }
+    if token_set.scopes.is_empty() {
+        token_set.scopes = scopes.to_vec();
+    }
     save_mcp_oauth_token(server_name, server_url, &token_set)?;
 
     Ok(McpAuthResult::Refreshed {
@@ -1557,6 +1567,13 @@ mod tests {
         fn hold(&self, entry: &serde_json::Value) {
             self.write("credentials.json", &serde_json::json!({"mcp_oauth": {"srv": entry}}));
         }
+
+        /// What is stored for `srv` now.
+        fn held(&self) -> serde_json::Value {
+            let text = std::fs::read_to_string(self.home.path().join("credentials.json")).expect("read");
+            let root: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+            root["mcp_oauth"]["srv"].clone()
+        }
     }
 
     impl Drop for OwnHome {
@@ -1567,6 +1584,25 @@ mod tests {
                     None => std::env::remove_var(key),
                 }
             }
+        }
+    }
+
+    /// A browser that opens nothing, so a sign-in that comes to it ends there.
+    struct NoBrowser;
+
+    impl BrowserOpener for NoBrowser {
+        fn open_url(&self, _url: &str) -> io::Result<()> {
+            Err(io::Error::other("no browser here"))
+        }
+    }
+
+    fn a_remote_at(url: &str) -> McpRemoteServerConfig {
+        McpRemoteServerConfig {
+            url: url.to_string(),
+            headers: std::collections::BTreeMap::new(),
+            headers_helper: None,
+            oauth: None,
+            tool_call_timeout_ms: None,
         }
     }
 
@@ -1628,6 +1664,46 @@ mod tests {
             ask(&url).expect("an answer");
         }
         assert_eq!(*shown.lock().unwrap(), [None, None, Some("the-token".to_string())]);
+    }
+
+    /// A server may answer a refresh with a new access token alone. What it left
+    /// out stays: without its refresh token the next expiry would ask for the
+    /// browser again.
+    #[test]
+    fn a_refresh_keeps_the_refresh_token_and_the_scopes_its_answer_leaves_out() {
+        let home = OwnHome::new();
+        let base = spawn_mock_server(|base| {
+            let base = base.to_owned();
+            move |method: &str, path: &str, _body: &str| -> MockResponse {
+                match (method, path) {
+                    (_, "/token") => MockResponse::json(&serde_json::json!({
+                        "access_token": "token-2",
+                        "expires_in": 3600,
+                    })),
+                    ("POST", _) => MockResponse::unauthorized("Bearer"),
+                    _ => MockResponse::json(&serde_json::json!({
+                        "authorization_endpoint": format!("{base}/authorize"),
+                        "token_endpoint": format!("{base}/token"),
+                    })),
+                }
+            }
+        });
+        let remote = a_remote_at(&format!("{base}/mcp"));
+        home.hold(&serde_json::json!({
+            "accessToken": "token-1",
+            "refreshToken": "refresh-1",
+            "expiresAt": 1,
+            "scopes": ["read", "write"],
+            "serverUrl": remote.url,
+        }));
+
+        let result = authenticate_mcp_server_remote_with_scopes("srv", &remote, &[], &NoBrowser);
+
+        assert!(matches!(result, McpAuthResult::Refreshed { .. }), "{result:?}");
+        let held = home.held();
+        assert_eq!(held["accessToken"], "token-2");
+        assert_eq!(held["refreshToken"], "refresh-1");
+        assert_eq!(held["scopes"], serde_json::json!(["read", "write"]));
     }
 
     /// The secret of a registered client is sent to the token endpoint, so a
