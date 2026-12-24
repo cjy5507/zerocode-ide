@@ -11,6 +11,7 @@ import 'bridge.dart';
 import 'device_actions.dart' show dialNumber;
 import 'mcp_client.dart';
 import 'proactive_alerts.dart';
+import 'store.dart' show ListFullError;
 
 /// The three calm sections of the phone's access sheet, in their order.
 enum ToolGroup {
@@ -1191,6 +1192,9 @@ Future<ToolOutput> _skillDelete(Map<String, dynamic> _, ToolRuntime rt, ToolCard
 
 Future<ToolCard> _routineScheduleCard(Map<String, dynamic> args, ToolRuntime rt) async {
   final store = _routinesOf(rt);
+  if ((await store.load()).length >= AssistantRoutineStore.maxRoutines) {
+    throw const ListFullError(AssistantRoutineStore.maxRoutines);
+  }
   final schedule = (args['schedule'] as String).trim().toLowerCase();
   final hour = args['hour'] as int;
   final minute = args['minute'] as int;

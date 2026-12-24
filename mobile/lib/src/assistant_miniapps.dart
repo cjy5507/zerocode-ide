@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 
 import 'store.dart';
 
@@ -213,9 +212,9 @@ class AssistantMiniAppStore {
         if (one.slug != validated.slug) one,
       validated,
     ];
+    if (next.length > maxApps) throw const ListFullError(maxApps);
     next.sort((a, b) => a.updatedAtMs.compareTo(b.updatedAtMs));
-    final bounded = next.sublist(max(0, next.length - maxApps));
-    await _write(bounded);
+    await _write(next);
     return validated;
   });
 

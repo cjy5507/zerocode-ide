@@ -464,6 +464,10 @@ phone opens the saved revision in a separate view. The preview has no
 assistant bridge, and its sandbox allows local scripts while blocking
 external resources. Saving code from chat never starts it automatically.
 
+**Delete** in this sheet asks once more. The phone keeps up to 24 mini-apps,
+40 skills, 24 routines and 16 MCP servers. When a list is full, delete one
+first: the app never drops a kept one by itself.
+
 ### Bring content from another app
 
 Opening an app does not give the assistant access to its private messages.

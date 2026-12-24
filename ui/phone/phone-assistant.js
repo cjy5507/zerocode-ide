@@ -2155,6 +2155,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     let miniappsError = "";
     let miniApps = [];
     let miniappEditorOpen = false;
+    let miniappEditing = "";
     let miniappSlug = "";
     let miniappName = "";
     let miniappDesc = "";
@@ -2207,11 +2208,25 @@ self.phoneAssistant = function phoneAssistant(context) {
       ? srv.tools.map((one) => typeof one === "string" ? one : (one?.name || "")).filter(Boolean)
       : [];
 
-    const mcpErrorMessage = (code) => {
+    // Nothing brings these back: the first press only asks.
+    const deleteButton = (run) => {
+      const press = button("work-choice", t("hub.mcpDelete"), () => {
+        if (press.dataset.sure) return run();
+        press.dataset.sure = "true";
+        press.className = "work-primary work-halt";
+        press.textContent = t("hub.deleteSure");
+      });
+      return press;
+    };
+
+    const saveError = (value, words) => value?.error === "full" ? t("hub.full", { most: value.most }) : t(words);
+
+    const mcpErrorMessage = (value) => {
+      const code = value?.error;
       if (code === "invalid-url" || code === "mcp-invalid-url") return t("hub.mcpErrInvalidUrl");
       if (code === "lan-consent" || code === "mcp-lan-consent") return t("hub.mcpErrLanConsent");
       if (code === "auth-https" || code === "mcp-auth-https") return t("hub.mcpErrAuthHttps");
-      return t("hub.mcpErrConnect");
+      return saveError(value, "hub.mcpErrConnect");
     };
 
     const emailErrorMessage = (code) => {
@@ -2259,7 +2274,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         mcpServers = res.value.servers;
       } else {
         mcpLoaded = true;
-        mcpError = mcpErrorMessage(res.value?.error);
+        mcpError = mcpErrorMessage(res.value);
       }
       renderPanel();
     }
@@ -2303,7 +2318,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         mcpFormOpen = false;
         mcpError = "";
       } else {
-        mcpError = mcpErrorMessage(res.value?.error);
+        mcpError = mcpErrorMessage(res.value);
       }
       renderPanel();
     }
@@ -2326,7 +2341,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
         else mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, ...(res.value.server || {}), enabled: nextEnabled } : one);
       } else {
-        mcpError = mcpErrorMessage(res.value?.error);
+        mcpError = mcpErrorMessage(res.value);
       }
       renderPanel();
     }
@@ -2349,7 +2364,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         else if (res.value.server) mcpServers = mcpServers.map((one) => one.id === srv.id ? res.value.server : one);
         else if (Array.isArray(res.value.tools)) mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, tools: res.value.tools } : one);
       } else {
-        mcpError = mcpErrorMessage(res.value?.error);
+        mcpError = mcpErrorMessage(res.value);
       }
       renderPanel();
     }
@@ -2371,7 +2386,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         if (Array.isArray(res.value?.servers)) mcpServers = res.value.servers;
         else mcpServers = mcpServers.filter((one) => one.id !== srv.id);
       } else {
-        mcpError = mcpErrorMessage(res.value?.error);
+        mcpError = mcpErrorMessage(res.value);
       }
       renderPanel();
     }
@@ -2652,7 +2667,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         refreshBtn.dataset.mcpAction = "refresh";
         refreshBtn.dataset.mcpId = String(srv.id || "");
         refreshBtn.disabled = mcpBusy;
-        const deleteBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteMcp(srv));
+        const deleteBtn = deleteButton(() => void deleteMcp(srv));
         deleteBtn.dataset.mcpAction = "delete";
         deleteBtn.dataset.mcpId = String(srv.id || "");
         deleteBtn.disabled = mcpBusy;
@@ -2830,7 +2845,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         const catItem = skillsCatalog.find((c) => c?.slug === slug) || { slug, name: slug, trigger: "" };
         applySkillsPayload(res.value, catItem);
       } else {
-        skillsError = t("hub.skillErrSave");
+        skillsError = saveError(res.value, "hub.skillErrSave");
       }
       renderPanel();
     }
@@ -2865,7 +2880,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         skillSteps = "";
         skillCreateOpen = false;
       } else {
-        skillsError = t("hub.skillErrSave");
+        skillsError = saveError(res.value, "hub.skillErrSave");
       }
       renderPanel();
     }
@@ -2944,7 +2959,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           useBtn.dataset.skillUse = slug;
           useBtn.dataset.skillAction = "use";
           useBtn.disabled = skillsBusy;
-          const delBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteSkill(slug));
+          const delBtn = deleteButton(() => void deleteSkill(slug));
           delBtn.dataset.skillDelete = slug;
           delBtn.dataset.skillAction = "delete";
           delBtn.disabled = skillsBusy;
@@ -3054,8 +3069,13 @@ self.phoneAssistant = function phoneAssistant(context) {
       renderPanel();
     }
 
+    const keptMiniapp = (slug) => miniApps.some((app) => app?.slug === slug);
+
     function openNewMiniapp() {
+      // A new one never takes the place of a kept one.
+      miniappEditing = "";
       miniappSlug = "quick-counter";
+      for (let n = 2; keptMiniapp(miniappSlug); n += 1) miniappSlug = `quick-counter-${n}`;
       miniappName = "Quick Counter";
       miniappDesc = "Interactive offline counter";
       miniappHtml = MINIAPP_STARTER_HTML;
@@ -3066,7 +3086,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     function editMiniapp(app) {
-      miniappSlug = String(app?.slug || "");
+      miniappEditing = miniappSlug = String(app?.slug || "");
       miniappName = String(app?.name || "");
       miniappDesc = String(app?.description || "");
       miniappHtml = String(app?.html || MINIAPP_STARTER_HTML);
@@ -3100,6 +3120,11 @@ self.phoneAssistant = function phoneAssistant(context) {
         renderPanel();
         return;
       }
+      if (slug !== miniappEditing && keptMiniapp(slug)) {
+        miniappsError = t("hub.miniappTaken");
+        renderPanel();
+        return;
+      }
       miniappsBusy = true;
       miniappsError = "";
       renderPanel();
@@ -3112,7 +3137,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!sameHub(seq)) return;
       miniappsBusy = false;
       if (res.status !== 200 || !Array.isArray(res.value?.apps)) {
-        miniappsError = t("hub.miniappErrSave");
+        miniappsError = saveError(res.value, "hub.miniappErrSave");
         renderPanel();
         return;
       }
@@ -3181,7 +3206,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           const editBtn = button("work-choice", t("hub.miniappEdit"), () => editMiniapp(app));
           editBtn.dataset.miniappEdit = slug;
           editBtn.disabled = miniappsBusy;
-          const delBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteMiniapp(slug));
+          const delBtn = deleteButton(() => void deleteMiniapp(slug));
           delBtn.dataset.miniappDelete = slug;
           delBtn.disabled = miniappsBusy;
           const card = node("section", "work-hub-card",

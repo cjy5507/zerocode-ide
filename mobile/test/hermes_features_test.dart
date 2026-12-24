@@ -711,6 +711,28 @@ void main() {
       expect(await AssistantRoutineStore(vault).load(), isEmpty);
       expect(rings, isEmpty);
       expect(await AssistantSkillStore(vault).load(), isEmpty);
+
+      // A full list takes no other: the person isn't asked, nothing kept goes.
+      final kept = AssistantRoutineStore(vault);
+      for (var i = 0; i < AssistantRoutineStore.maxRoutines; i++) {
+        await kept.save(
+          AssistantRoutine(id: 'r$i', title: 'Kept', prompt: 'Kept', schedule: 'daily', hour: 9, minute: 0, createdAtMs: i + 1),
+        );
+      }
+      provider.replies
+        ..add(chatCall('more', 'routine_schedule', {
+          'title': 'One more',
+          'prompt': 'One more',
+          'schedule': 'daily',
+          'hour': 20,
+          'minute': 15,
+        }))
+        ..add(chatText('It is full.'));
+      await post(direct, {'action': 'send', 'text': 'and one more'});
+      expect((await settled(direct))['status'], 'idle');
+      expect(lastToolResult(provider), contains('at most 24'));
+      expect([for (final one in await kept.load()) one.id], contains('r0'));
+      expect(rings, isEmpty);
     });
   });
 }

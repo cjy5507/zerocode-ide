@@ -6948,6 +6948,14 @@ export async function testPhonePage(browser, ok) {
       }
       await page.emulateMedia({ colorScheme: "no-preference" });
     };
+    // Delete in the connections hub: the first press asks, the second one, no
+    // bounce of the first, does it.
+    const deleteInHub = async (page, selector) => {
+      const press = page.locator("dialog.work-sheet[open]").locator(selector);
+      await press.click();
+      await page.clock.runFor(400);
+      await press.click();
+    };
     // What on screen is under 44×44, the open sheet's controls or the page's.
     const smallControls = (page) => page.evaluate(() => {
       const scope = document.querySelector("dialog.work-sheet[open]") ?? document.body;
@@ -11926,7 +11934,7 @@ export async function testPhonePage(browser, ok) {
         });
         const mcpSmall = await smallControls(page);
 
-        await sheet.locator('[data-mcp-action="delete"][data-mcp-id="mcp-1"]').click();
+        await deleteInHub(page, '[data-mcp-action="delete"][data-mcp-id="mcp-1"]');
         await answer(endpoint, 200, { servers: [] });
         const afterDeleteCount = await sheet.locator("[data-mcp-server]").count();
         ok("MCP tab handles empty state, mcp-lan-consent, save, toggle, refresh, delete, and 320px fit cleanly",
@@ -12845,6 +12853,56 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "what a person kept in the hub doesn't go by one press, or for a new one", async () => {
+      const assistant = { direct: true, providers: [{ id: "direct:claude", name: "Claude" }], key: "kept", scope: "kept",
+        agent: "direct:claude", voice: null, inCall: false, hasCall: false, automation: true, tools: [], memories: 0,
+        name: "", nameMax: 32, maxTextBytes: 16384 };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const apps = "/api/assistant/miniapps";
+      const posts = async (path) => (await sent()).filter((m) => m.method === "POST" && m.path === path).length;
+      const wrong = () => sheet.locator("[data-miniapps-error]").innerText();
+      const field = (name) => sheet.locator(`[data-miniapp-field="${name}"]`);
+      const save = () => sheet.locator('[data-miniapp-action="saveRun"]').click();
+      const kept = { slug: "quick-counter", name: "Mine", description: "Mine", html: "<p>mine</p>", updatedAtMs: NOW };
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, { ...instructList(NOW, []), workVersion: 2, assistant });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer("/api/assistant", 200, { ...assistant, page: quiet() });
+        await page.locator("[data-open-hub]").click();
+        await answer("/api/assistant", 200, { servers: [] });
+        await sheet.locator('[data-hub-tab="miniapps"]').click();
+        await answer(apps, 200, { apps: [kept] });
+
+        const press = sheet.locator('[data-miniapp-delete="quick-counter"]');
+        await press.click();
+        await page.clock.runFor(400);
+        const asked = { label: await press.innerText(), sent: await posts(`${apps}/delete`),
+          small: await smallControls(page), wide: await sheet.evaluate((el) => el.scrollWidth - el.clientWidth) };
+        await shootMobile(page, "hub-delete-asks");
+        ok("the first press on Delete only asks", asked.label === await said(page, "hub.deleteSure") &&
+          asked.sent === 0 && !asked.small.length && asked.wide <= 0, JSON.stringify(asked));
+
+        await sheet.locator('[data-miniapp-action="new"]').click();
+        const free = await field("slug").inputValue();
+        await field("slug").fill("quick-counter");
+        await save();
+        const taken = { words: await wrong(), sent: await posts(apps) };
+        ok("a new mini-app gets a name of its own, and never takes a kept one's",
+          free === "quick-counter-2" && taken.words === await said(page, "hub.miniappTaken") && taken.sent === 0,
+          JSON.stringify({ free, taken }));
+
+        await field("slug").fill("one-more");
+        await page.clock.runFor(400);
+        await save();
+        await answer(apps, 409, { error: "full", most: 24 });
+        ok("a full list says how many it takes", (await wrong()).includes("24") && (await field("slug").inputValue()) === "one-more" &&
+          !phone.faults.length, JSON.stringify({ words: await wrong(), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "1-tap MCP presets, Skills drawer tab, and Sandboxed Mini-App Studio tab at 320px dark & light", async () => {
       const endpoint = "/api/assistant";
       const skillsEndpoint = "/api/assistant/skills";
@@ -13039,7 +13097,7 @@ export async function testPhonePage(browser, ok) {
           ],
           catalog: catalogSkills,
         });
-        await sheet.locator('[data-skill-delete="focus-note"]').click();
+        await deleteInHub(page, '[data-skill-delete="focus-note"]');
         const deleteSkillBody = (await requestsTo(sent, "POST", skillsDeleteEndpoint)).at(-1)?.body;
         await answer(skillsDeleteEndpoint, 200, {
           installed: [
@@ -13170,7 +13228,7 @@ export async function testPhonePage(browser, ok) {
         await sheet.locator('[data-miniapp-edit="tip-calc"]').click();
         const savedCode = await sheet.locator('[data-miniapp-code="true"]').inputValue();
         await page.clock.runFor(400);
-        await sheet.locator('[data-miniapp-delete="tip-calc"]').click();
+        await deleteInHub(page, '[data-miniapp-delete="tip-calc"]');
         const miniDelBody = (await requestsTo(sent, "POST", miniappsDeleteEndpoint)).at(-1)?.body;
         await answer(miniappsDeleteEndpoint, 200, { apps: [] });
         ok("the mini-app list stays editable after closing a preview and deleting never re-runs it",

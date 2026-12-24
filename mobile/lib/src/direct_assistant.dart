@@ -28,6 +28,7 @@ import 'proactive_alerts.dart';
 import 'protocol.dart';
 import 'screen_task.dart';
 import 'places.dart';
+import 'store.dart' show ListFullError;
 import 'web_evidence.dart';
 import 'words.dart';
 
@@ -2295,6 +2296,14 @@ class DirectAssistantService extends ChangeNotifier {
   /// Answers phone-local Skills Drawer and Mini-App Studio routes, working
   /// 100% standalone without a paired PC as well as when paired.
   Future<Reply> handleHubRoute(String method, String path, Map<String, dynamic>? body) async {
+    try {
+      return await _hubRoute(method, path, body);
+    } on ListFullError catch (full) {
+      return _full(full.most);
+    }
+  }
+
+  Future<Reply> _hubRoute(String method, String path, Map<String, dynamic>? body) async {
     switch ((method, path)) {
       case assistantSkillsRequest:
         await _refreshSkillCache();
@@ -2551,6 +2560,7 @@ class DirectAssistantService extends ChangeNotifier {
       (status: 200, value: {..._binding(), ...extra, 'page': page});
 
   static Reply _refuse(String reason) => (status: 409, value: {'error': reason});
+  static Reply _full(int most) => (status: 409, value: {'error': 'full', 'most': most});
   static const Reply _invalid = (status: 400, value: {'error': 'invalid-assistant-request'});
 
   Future<Reply> apply(Map<String, dynamic>? body) async {
@@ -3527,7 +3537,7 @@ class DirectAssistantService extends ChangeNotifier {
         if (s.id == serverId) profile else s,
       if (existing == null) profile,
     ];
-    if (next.length > 16) return _refuse('mcp-limit');
+    if (next.length > 16) return _full(16);
 
     await _mcpStore.writeAuth(serverId, effectiveToken);
     await _mcpStore.save(next);
@@ -5126,6 +5136,7 @@ class DirectAssistantService extends ChangeNotifier {
     ToolInputError(:final message) => message,
     ToolAuthorizationError(:final message) => message,
     ToolUnavailableError(:final detail) => detail,
+    ListFullError(:final most) => 'Not kept: this phone holds at most $most of these. Ask the person which to delete first.',
     _ => const ToolUnavailableError().detail,
   };
 
@@ -5609,9 +5620,7 @@ class _Runtime implements ToolRuntime {
           if (s.id == serverId) profile else s,
         if (existing == null) profile,
       ];
-      if (next.length > 16) {
-        throw const ToolUnavailableError('Too many MCP servers configured (maximum 16).');
-      }
+      if (next.length > 16) throw const ListFullError(16);
       await _service._mcpStore.save(next);
       _service._mcpServers = next;
       _service._notifyMcpChanged(clearSessionAllow: true);

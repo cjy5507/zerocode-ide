@@ -193,9 +193,9 @@ class AssistantSkillStore {
         if (one.slug != validated.slug) one,
       validated,
     ];
+    if (next.length > maxSkills) throw const ListFullError(maxSkills);
     next.sort((a, b) => a.updatedAtMs.compareTo(b.updatedAtMs));
-    final bounded = next.sublist(max(0, next.length - maxSkills));
-    await _write(bounded);
+    await _write(next);
     return validated;
   });
 
@@ -637,9 +637,9 @@ class AssistantRoutineStore {
         if (one.id != validated.id) one,
       validated,
     ];
+    if (next.length > maxRoutines) throw const ListFullError(maxRoutines);
     next.sort((a, b) => a.createdAtMs.compareTo(b.createdAtMs));
-    final bounded = next.sublist(max(0, next.length - maxRoutines));
-    await _write(bounded);
+    await _write(next);
     return validated;
   });
 

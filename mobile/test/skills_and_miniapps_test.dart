@@ -11,6 +11,7 @@ import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
+import 'package:zeroide_mobile/src/store.dart' show ListFullError;
 
 import 'assistant_tools_test.dart' show FakePhone, lastToolResult, phoneService;
 import 'direct_assistant_test.dart' show FakeDevice, FakeProvider, chatCall, chatText, post, secret, settled;
@@ -169,20 +170,21 @@ void main() {
       expect(await store.delete('max-size'), isFalse);
       expect(await store.read('max-size'), isNull);
 
-      // Cap at 24 mini-apps (evicts oldest).
-      for (var i = 1; i <= 26; i++) {
-        await store.save(
-          slug: 'app-$i',
-          name: 'App $i',
-          description: 'Desc $i',
-          html: '<div>$i</div>',
-        );
+      // Full at 24: a new one is refused, and nothing kept goes away for it.
+      Future<AssistantMiniApp> add(String slug) =>
+          store.save(slug: slug, name: 'App', description: 'Desc', html: '<div>1</div>');
+      for (var i = 3; i <= AssistantMiniAppStore.maxApps; i++) {
+        await add('app-$i');
       }
+      await expectLater(
+        add('one-more'),
+        throwsA(isA<ListFullError>().having((error) => error.most, 'most', AssistantMiniAppStore.maxApps)),
+      );
+      await add('app-3');
       final bounded = await store.load();
       expect(bounded, hasLength(AssistantMiniAppStore.maxApps));
-      expect(await store.read('tip-calc'), isNull);
-      expect(await store.read('pomo-timer'), isNull);
-      expect(await store.read('app-26'), isNotNull);
+      expect(await store.read('tip-calc'), isNotNull);
+      expect(await store.read('one-more'), isNull);
     });
   });
 
@@ -464,6 +466,20 @@ void main() {
       expect(mDelBody['deleted'], isTrue);
       expect(mDelBody['apps'], isEmpty);
       expect(service.savedMiniApp('canvas-pad', revision), isNull);
+
+      // 9) A full list says so, with how many it takes.
+      Future<(int, Map<String, dynamic>)> another(int i) => callBridge(
+        10 + i,
+        'POST',
+        '/api/assistant/miniapps',
+        {'slug': 'app-$i', 'name': 'App', 'description': 'App', 'html': '<p>$i</p>'},
+      );
+      for (var i = 1; i <= AssistantMiniAppStore.maxApps; i++) {
+        expect((await another(i)).$1, 200);
+      }
+      final (fullStatus, fullBody) = await another(0);
+      expect(fullStatus, 409);
+      expect(fullBody, {'error': 'full', 'most': AssistantMiniAppStore.maxApps});
       expect(rig.links, isEmpty, reason: '100% standalone: zero PC connections opened');
     });
   });
