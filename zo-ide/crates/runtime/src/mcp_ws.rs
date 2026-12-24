@@ -18,7 +18,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use crate::mcp_client::McpRemoteTransport;
 use crate::mcp_http_common::resolve_headers_helper;
 use crate::mcp_stdio::{
-    inbound_event_for_notification, InboundEvent, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
+    inbound_event_for_notification, notification_message, InboundEvent, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
     McpInitializeParams, McpInitializeResult, McpListResourcesParams, McpListResourcesResult,
     McpListToolsParams, McpListToolsResult, McpReadResourceParams, McpReadResourceResult,
     McpToolCallParams, McpToolCallResult,
@@ -149,12 +149,12 @@ impl McpWsProcess {
     }
 
     /// Send a JSON-RPC notification (no `id`, no response expected).
-    pub async fn send_notification(&mut self, method: &str) -> io::Result<()> {
-        let notification = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method
-        });
-        let payload = serde_json::to_string(&notification)
+    pub async fn send_notification(
+        &mut self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> io::Result<()> {
+        let payload = serde_json::to_string(&notification_message(method, params))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         self.stream
             .send(Message::Text(payload))

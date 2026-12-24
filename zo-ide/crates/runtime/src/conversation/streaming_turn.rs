@@ -70,12 +70,13 @@ use crate::tool_cancel::{ToolCancelWatch, CANCELLED_TOOL_RESULT};
 /// 2. It stops *waiting*. The turn moves on from the synthetic result at once,
 ///    which is the behavior the user asked for.
 ///
-/// What it does **not** do is unwind a tool with no kill route — a hung MCP
-/// call, an in-flight HTTP request, a long local computation. Those keep running
+/// What it does **not** do is unwind a tool with no kill route — an in-flight
+/// HTTP request, a long local computation. A tool that waits on the same signal
+/// ends itself: an MCP call and `Advisor` do. The others keep running
 /// on their blocking thread until they finish on their own, and their eventual
 /// return value is dropped on the floor. That is a real cost and it is chosen
 /// deliberately: the alternative is the status quo, where the user's only exit
-/// from a wedged MCP tool is killing the whole turn. Side effects already
+/// from a wedged tool is killing the whole turn. Side effects already
 /// committed by such a tool (a file written, a request sent) stand — the
 /// synthetic result says "cancelled", not "did nothing".
 async fn await_cancellable_tool_dispatch(

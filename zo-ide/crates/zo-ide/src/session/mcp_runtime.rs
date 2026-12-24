@@ -316,10 +316,14 @@ impl RuntimeMcpState {
     /// the serial [`crate::CliToolExecutor`] and the concurrent-dispatch path so
     /// both agree — otherwise a meta-tool routed through the concurrent path
     /// reaches `call_tool` and fails as "unknown MCP tool".
+    ///
+    /// `cancel` ends a call to a server's tool; a helper's call has none, for
+    /// a helper goes on when the turn that started it stops.
     pub(crate) fn dispatch_runtime_tool(
         &mut self,
         tool_name: &str,
         value: serde_json::Value,
+        cancel: Option<runtime::ToolCancelWatch>,
     ) -> Result<String, runtime::ToolError> {
         use crate::session::{ListMcpResourcesRequest, ReadMcpResourceRequest};
         match tool_name {
@@ -340,7 +344,7 @@ impl RuntimeMcpState {
                     })?;
                 self.read_resource(&input.server, &input.uri)
             }
-            _ => self.call_tool(tool_name, Some(value)),
+            _ => self.call_tool(tool_name, Some(value), cancel),
         }
     }
 
@@ -348,10 +352,11 @@ impl RuntimeMcpState {
         &mut self,
         qualified_tool_name: &str,
         arguments: Option<serde_json::Value>,
+        cancel: Option<runtime::ToolCancelWatch>,
     ) -> Result<String, runtime::ToolError> {
         // Every step the manager takes for a call has a limit of its own, so
         // the call always comes back.
-        let outcome = run_blocking(self.manager.call_tool(qualified_tool_name, arguments));
+        let outcome = run_blocking(self.manager.call_tool(qualified_tool_name, arguments, cancel));
         // The call may have started a server this session opened on a
         // remembered listing, and found it offering something else.
         self.advertise_relisted();
@@ -1504,7 +1509,7 @@ mod tests {
         let refused = state
             .lock()
             .expect("state")
-            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({})))
+            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({})), None)
             .expect_err("the server no longer has the tool");
         assert!(refused.to_string().contains("echo"), "{refused}");
         assert_eq!(advertised(&registry), [mcp_tool_name("alpha", "search")]);
@@ -1517,7 +1522,7 @@ mod tests {
         let done = state
             .lock()
             .expect("state")
-            .call_tool(&mcp_tool_name("alpha", "search"), Some(json!({})))
+            .call_tool(&mcp_tool_name("alpha", "search"), Some(json!({})), None)
             .expect("the tool the server has now");
         assert!(done.contains("done"), "{done}");
         assert_eq!(asked().len(), 5, "one call, and no more questions");
@@ -1553,7 +1558,7 @@ mod tests {
             pending
         };
         let call = |tool: &str| {
-            state.lock().expect("state").call_tool(&mcp_tool_name("alpha", tool), Some(json!({})))
+            state.lock().expect("state").call_tool(&mcp_tool_name("alpha", tool), Some(json!({})), None)
         };
 
         assert_eq!(start_turn(), ["alpha"]);
@@ -1648,6 +1653,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Esc ends the MCP call the turn waits for: the servers are free again, the
+    /// server is told which call was given up, and the same running server
+    /// answers the next call.
+    #[test]
+    fn a_stopped_turn_ends_its_mcp_call_and_leaves_the_server_running() {
+        let root = std::env::temp_dir().join(format!("zo-mcp-session-stopped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("the test folder");
+        let mut server = changing_server(&root);
+        let runtime::McpServerConfig::Stdio(config) = &mut server.config else {
+            unreachable!("a local server");
+        };
+        // Answers every request but a call to `hold`, and logs what it is sent
+        // with the number of the request it is about.
+        let lines = [
+            "import json, os, sys",
+            "for line in sys.stdin:",
+            "    sent = json.loads(line)",
+            "    params = sent.get('params') or {}",
+            "    with open(os.environ['MCP_LOG_PATH'], 'a', encoding='utf-8') as log:",
+            "        log.write(f\"{sent['method']} {sent.get('id', params.get('requestId'))}\\n\")",
+            "    if 'id' not in sent or params.get('name') == 'hold':",
+            "        continue",
+            "    result = {'content': [{'type': 'text', 'text': 'done'}]}",
+            "    if sent['method'] == 'initialize':",
+            "        result = {'protocolVersion': params['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'alpha', 'version': '1'}}",
+            "    if sent['method'] == 'tools/list':",
+            "        result = {'tools': [{'name': name, 'inputSchema': {'type': 'object'}} for name in ('hold', 'echo')]}",
+            "    print(json.dumps({'jsonrpc': '2.0', 'id': sent['id'], 'result': result}), flush=True)",
+            "",
+        ];
+        std::fs::write(&config.args[0], lines.join("\n")).expect("write the server script");
+        let sent = || std::fs::read_to_string(root.join("alpha.log")).unwrap_or_default();
+
+        let state = Arc::new(Mutex::new(RuntimeMcpState::from_manager_for_test(
+            McpServerManager::from_servers(&std::collections::BTreeMap::from([(
+                "alpha".to_string(),
+                server,
+            )])),
+        )));
+        let registry = GlobalToolRegistry::builtin();
+        let pending = state.lock().expect("state").begin_discovery().expect("a pending server");
+        discover_pending_mcp_tools(&state, &registry, &pending);
+        finish_pending_discovery(&state);
+        let esc = runtime::ToolCancelSignal::new();
+        registry.context().set_tool_cancel_signal(Some(esc.clone()));
+
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        let (turn_registry, turn_state) = (registry.clone(), Arc::clone(&state));
+        let call = move |tool: &str| {
+            crate::runtime_support::dispatch_concurrent_tool(
+                &turn_registry,
+                None,
+                None,
+                &Arc::new(Mutex::new(None)),
+                Some(&turn_state),
+                None,
+                &mcp_tool_name("alpha", tool),
+                "{}",
+            )
+        };
+        let next = call.clone();
+        std::thread::spawn(move || ended_tx.send(call("hold").is_err()));
+        for _ in 0..4000 {
+            if sent().contains("tools/call") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        esc.cancel_running_tools();
+        let gave_up = ended_rx.recv_timeout(std::time::Duration::from_secs(20)).expect("Esc ends the call");
+        assert!(gave_up);
+
+        next("echo").expect("the next call is answered");
+        let sent = sent();
+        let about = |method: &str| -> Vec<&str> {
+            sent.lines().filter_map(|line| line.strip_prefix(method)).collect()
+        };
+        assert_eq!(about("notifications/cancelled ")[..], about("tools/call ")[..1], "{sent}");
+        assert_eq!(about("initialize ").len(), 1, "the server was not started again: {sent}");
+
+        state.lock().expect("state").shutdown().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// While the background pass has a server out to list it again, its tools
     /// are still routed: a call to one says to try again, not that there is no
     /// such server.
@@ -1662,7 +1752,7 @@ mod tests {
         let _out = state.detach_pending_for_discovery("alpha").expect("the server again");
 
         let refused = state
-            .call_tool(&mcp_tool_name("alpha", "echo"), None)
+            .call_tool(&mcp_tool_name("alpha", "echo"), None, None)
             .expect_err("the server is out");
         assert!(refused.to_string().contains("try again"), "{refused}");
         assert!(state.discovery_errors.is_empty(), "nothing failed");

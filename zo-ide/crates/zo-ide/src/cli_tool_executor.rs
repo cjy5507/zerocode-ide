@@ -122,13 +122,15 @@ impl CliToolExecutor {
                 "runtime tool `{tool_name}` is unavailable without configured MCP servers"
             )));
         };
+        // Opened before the wait for the servers: a stop in that wait counts.
+        let cancel = self.tool_registry.context().tool_cancel_signal().map(|signal| signal.watch());
         let mut mcp_state = mcp_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // Shared with the concurrent-dispatch path (see `runtime_support`) so
         // meta-tools route identically regardless of serial vs spawn_blocking.
-        mcp_state.dispatch_runtime_tool(tool_name, value)
+        mcp_state.dispatch_runtime_tool(tool_name, value, cancel)
     }
 
     #[must_use]

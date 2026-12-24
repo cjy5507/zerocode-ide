@@ -39,6 +39,9 @@ pub struct McpStdioProcess {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// The head of a line that has not ended yet. It outlives the read, so a
+    /// call given up in the middle of a line leaves the next read whole.
+    line: Vec<u8>,
     /// Server→client notifications captured while reading responses (the read
     /// loop in [`Self::request`] is the only place that drains stdout, so
     /// notifications can only surface there). Drained by [`Self::poll_inbound`].
@@ -55,6 +58,15 @@ pub(crate) fn inbound_event_for_notification(value: &serde_json::Value) -> Optio
         Some("notifications/tools/list_changed") => Some(InboundEvent::ToolsListChanged),
         _ => None,
     }
+}
+
+/// A JSON-RPC notification: it has no `id`, so nothing answers it.
+pub(crate) fn notification_message(method: &str, params: Option<serde_json::Value>) -> serde_json::Value {
+    let mut message = serde_json::json!({ "jsonrpc": "2.0", "method": method });
+    if let Some(params) = params {
+        message["params"] = params;
+    }
+    message
 }
 
 impl McpStdioProcess {
@@ -87,6 +99,7 @@ impl McpStdioProcess {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            line: Vec::new(),
             inbound_events: Vec::new(),
         })
     }
@@ -124,7 +137,6 @@ impl McpStdioProcess {
     /// *before* each append so an oversized frame is rejected without
     /// accumulating past the cap. Returns an empty `String` on EOF.
     async fn read_bounded_line(&mut self) -> io::Result<String> {
-        let mut bytes = Vec::new();
         loop {
             let available = self.stdout.fill_buf().await?;
             if available.is_empty() {
@@ -137,14 +149,14 @@ impl McpStdioProcess {
                 Some(index) => (index + 1, true),
                 None => (available.len(), false),
             };
-            guard_mcp_read_growth(bytes.len(), chunk_len, "stdio line")?;
-            bytes.extend_from_slice(&available[..chunk_len]);
+            guard_mcp_read_growth(self.line.len(), chunk_len, "stdio line")?;
+            self.line.extend_from_slice(&available[..chunk_len]);
             self.stdout.consume(chunk_len);
             if found_newline {
                 break;
             }
         }
-        String::from_utf8(bytes)
+        String::from_utf8(std::mem::take(&mut self.line))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
@@ -256,12 +268,12 @@ impl McpStdioProcess {
     }
 
     /// Send a JSON-RPC notification (no `id`, no response expected).
-    pub async fn send_notification(&mut self, method: &str) -> io::Result<()> {
-        let notification = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method
-        });
-        self.write_jsonrpc_message(&notification).await
+    pub async fn send_notification(
+        &mut self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> io::Result<()> {
+        self.write_jsonrpc_message(&notification_message(method, params)).await
     }
 
     pub async fn list_tools(
@@ -499,6 +511,22 @@ mod tests {
         let mut process = spawn_sh("printf 'hello world\\n'");
         let line = process.read_bounded_line().await.expect("a line");
         assert_eq!(line, "hello world\n");
+    }
+
+    /// A read given up in the middle of a line loses none of it: the next read
+    /// returns the whole line.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_given_up_inside_a_line_is_read_on() {
+        let mut process =
+            spawn_sh("printf 'first-half'; read -r go; printf '%s\\n' '-second-half'");
+        let given_up = std::time::Duration::from_millis(500);
+        tokio::time::timeout(given_up, process.read_bounded_line())
+            .await
+            .expect_err("the second half waits for a word");
+        process.write_all(b"go\n").await.expect("the word");
+        let line = process.read_bounded_line().await.expect("the whole line");
+        assert_eq!(line, "first-half-second-half\n");
     }
 
     #[cfg(unix)]

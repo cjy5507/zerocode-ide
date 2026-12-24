@@ -25,7 +25,7 @@ use crate::mcp_stdio::{
     InboundEvent, JsonRpcId, JsonRpcRequest, JsonRpcResponse, McpInitializeParams,
     McpInitializeResult, McpListResourcesParams, McpListResourcesResult, McpListToolsParams,
     McpListToolsResult, McpReadResourceParams, McpReadResourceResult, McpToolCallParams,
-    McpToolCallResult, inbound_event_for_notification,
+    McpToolCallResult, inbound_event_for_notification, notification_message,
 };
 
 /// How long a server may take to accept the event stream and name its message
@@ -309,12 +309,12 @@ impl McpSseProcess {
     }
 
     /// Send a JSON-RPC notification (no `id`, no response expected).
-    pub async fn send_notification(&self, method: &str) -> io::Result<()> {
-        let notification = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method
-        });
-        let body = serde_json::to_vec(&notification)
+    pub async fn send_notification(
+        &self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> io::Result<()> {
+        let body = serde_json::to_vec(&notification_message(method, params))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let mut http_request = self.client.post(&self.message_endpoint);

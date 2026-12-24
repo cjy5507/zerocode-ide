@@ -111,13 +111,15 @@ fn dispatch_concurrent_tool_result(
                 "runtime tool `{tool_name}` unavailable without MCP servers"
             )));
         };
+        // Opened before the wait for the servers: a stop in that wait counts.
+        let cancel = tool_registry.context().tool_cancel_signal().map(|signal| signal.watch());
         let mut state = mcp_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Same meta-tool handling as the serial CliToolExecutor path, so
         // `ListMcpResourcesTool` & friends don't hit `call_tool` and fail as
         // "unknown MCP tool" when dispatched concurrently.
-        state.dispatch_runtime_tool(tool_name, value).map(runtime::ToolExecutionResult::from)
+        state.dispatch_runtime_tool(tool_name, value, cancel).map(runtime::ToolExecutionResult::from)
     } else {
         tool_registry
             .execute_result(tool_name, &value)
@@ -473,7 +475,7 @@ fn install_subagent_mcp_passthrough(
             passthrough_mcp
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .dispatch_runtime_tool(tool_name, input.clone())
+                .dispatch_runtime_tool(tool_name, input.clone(), None)
                 .map_err(|error| error.to_string())
         },
     ));
