@@ -1968,19 +1968,15 @@ use runtime::response_to_events;
 /// pins the OpenAI-compatible `prompt_cache_key`; Anthropic caching is
 /// prefix-based and has no key, so that call is a no-op there — which is why
 /// an Anthropic sub-agent used to write no `requests.jsonl` at all and its
-/// attempt could not be priced from disk. The cache attached here RECORDS
-/// only ([`api::PromptCacheConfig::recording_only`]): it never answers a
-/// request from a stored completion, so the bytes on the wire are exactly
-/// what they were.
+/// attempt could not be priced from disk. The cache attached here only
+/// records: the bytes on the wire are exactly what they were.
 ///
 /// Called from both places a client is bound to an agent — first binding and
 /// the mid-run model swap — so a swap cannot silently drop the recorder.
 fn pin_agent_cache(client: ProviderClient, agent_id: &str) -> ProviderClient {
     client
         .with_cache_scope(agent_id)
-        .with_prompt_cache(api::PromptCache::with_config(
-            api::PromptCacheConfig::recording_only(agent_id),
-        ))
+        .with_prompt_cache(api::PromptCache::new(agent_id))
 }
 
 fn push_prompt_cache_record(client: &ProviderClient, events: &mut Vec<AssistantEvent>) {

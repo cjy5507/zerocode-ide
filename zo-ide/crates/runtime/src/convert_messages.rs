@@ -1539,7 +1539,7 @@ mod cache_marking_tests {
     /// `api::conversation_markers` derives `anchor` / `rolling` from POSITION
     /// (the highest-index message marker is the one the tail scan placed),
     /// because threading the policy's own choice through every
-    /// `record_usage` / `record_response` call site to record it would be a
+    /// `record_usage` call site to record it would be a
     /// wire change for a diagnostic. The derivation is only sound while this
     /// function keeps placing the anchor strictly BEHIND the rolling slot —
     /// which `previous_request_tail` does by construction, searching

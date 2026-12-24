@@ -6,8 +6,7 @@ use std::time::Duration;
 use api::{
     AnthropicClient, ApiClient, ApiError, AuthSource, ContentBlockDelta, ContentBlockDeltaEvent,
     ContentBlockStartEvent, InputContentBlock, InputMessage, MessageDeltaEvent, MessageRequest,
-    OutputContentBlock, PromptCache, PromptCacheConfig, ProviderClient, StreamEvent, ToolChoice,
-    ToolDefinition,
+    OutputContentBlock, PromptCache, ProviderClient, StreamEvent, ToolChoice, ToolDefinition,
 };
 use serde_json::json;
 use telemetry::{ClientIdentity, MemoryTelemetrySink, SessionTracer, TelemetryEvent};
@@ -412,10 +411,6 @@ async fn stream_message_parses_sse_events_with_tool_use() {
     assert_eq!(cache_stats.tracked_requests, 1);
     assert_eq!(cache_stats.last_cache_creation_input_tokens, Some(34));
     assert_eq!(cache_stats.last_cache_read_input_tokens, Some(55));
-    assert_eq!(
-        cache_stats.last_cache_source.as_deref(),
-        Some("api-response")
-    );
 
     // The prompt cache must write under ZO_CONFIG_HOME, not the real ~/.zo:
     // if production ignored the env var the cache would leak into the developer's
@@ -972,7 +967,7 @@ async fn surfaces_retry_exhaustion_for_persistent_retryable_errors() {
 #[tokio::test]
 // Single-threaded test; the env lock across `.await` only serialises env access.
 #[allow(clippy::await_holding_lock)]
-async fn send_message_reuses_recent_completion_cache_entries() {
+async fn a_repeated_request_is_asked_again_and_no_answer_is_kept_on_disk() {
     let _guard = env_lock();
     let temp_root = std::env::temp_dir().join(format!(
         "api-prompt-cache-{}-{}",
@@ -984,21 +979,20 @@ async fn send_message_reuses_recent_completion_cache_entries() {
     ));
     std::env::set_var("ZO_CONFIG_HOME", &temp_root);
 
-    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
-    let Some(server) = spawn_server(
-        state.clone(),
-        vec![http_response(
+    let answer = |text: &str| {
+        http_response(
             "200 OK",
             "application/json",
-            "{\"id\":\"msg_cached\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Cached once\"}],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":4000,\"output_tokens\":2}}",
-        )],
-    )
-    .await else {
+            &format!("{{\"id\":\"msg_asked\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{{\"input_tokens\":3,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":4000,\"output_tokens\":2}}}}"),
+        )
+    };
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let Some(server) = spawn_server(state.clone(), vec![answer("First"), answer("Second")]).await else {
         return;
     };
 
     let cache = PromptCache::new("integration-session");
-    let completion_dir = cache.paths().completion_dir;
+    let session_dir = cache.paths().session_dir;
     let client = AnthropicClient::new("test-key")
         .with_base_url(server.base_url())
         .with_prompt_cache(cache);
@@ -1010,31 +1004,18 @@ async fn send_message_reuses_recent_completion_cache_entries() {
     let second = client
         .send_message(&sample_request(false))
         .await
-        .expect("second request should reuse cache");
+        .expect("second request should succeed");
 
-    assert_eq!(first.content, second.content);
-    assert_eq!(state.lock().await.len(), 1);
+    assert_ne!(first.content, second.content, "the second answer is the server's own");
+    assert_eq!(state.lock().await.len(), 2);
 
-    let cache_stats = client
-        .prompt_cache_stats()
-        .expect("prompt cache stats should exist");
-    assert_eq!(cache_stats.completion_cache_hits, 1);
-    assert_eq!(cache_stats.completion_cache_misses, 1);
-    assert_eq!(cache_stats.completion_cache_writes, 1);
-
-    // The completion entry must be written under ZO_CONFIG_HOME (= temp_root),
-    // proving the cache honors the env var instead of leaking into the real
-    // ~/.zo and that temp_root exists for the cleanup below.
-    assert!(
-        completion_dir.starts_with(&temp_root),
-        "cache completion dir must live under ZO_CONFIG_HOME, got {}",
-        completion_dir.display()
-    );
-    assert!(
-        completion_dir.is_dir(),
-        "prompt cache must materialize the completion dir under ZO_CONFIG_HOME, got missing {}",
-        completion_dir.display()
-    );
+    // What each answer cost is recorded; what it said is not.
+    let kept: std::collections::BTreeSet<String> = std::fs::read_dir(&session_dir)
+        .expect("the session's ledger is written")
+        .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(kept.contains("requests.jsonl"), "{kept:?}");
+    assert!(!kept.contains("completions"), "{kept:?}");
 
     drop(client);
     remove_temp_root(&temp_root).expect("cleanup temp root");
@@ -1077,11 +1058,7 @@ async fn send_message_tracks_unexpected_prompt_cache_breaks() {
     };
 
     let request = sample_request(false);
-    let cache = PromptCache::with_config(PromptCacheConfig {
-        session_id: "break-session".to_string(),
-        completion_ttl: Duration::from_secs(0),
-        ..PromptCacheConfig::default()
-    });
+    let cache = PromptCache::new("break-session");
     let stats_path = cache.paths().stats_path;
     let client = AnthropicClient::new("test-key")
         .with_base_url(server.base_url())
