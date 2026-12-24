@@ -1876,10 +1876,10 @@ class DirectAssistantService extends ChangeNotifier {
     } else {
       // Another sign-in or endpoint may see another list.
       if (previous != null && roadOf(previous) != road) {
-        _listed.remove(roadOf(previous));
+        _forgetList(roadOf(previous));
       }
-      if (previous == null || !_sameAuth(previous, saved) || switchedEndpoint || _listed[road]?.isEmpty == true) {
-        _listed.remove(road);
+      if (previous == null || !_sameAuth(previous, saved) || switchedEndpoint) {
+        _forgetList(road);
       }
     }
     if (previous == null || switchedEndpoint || !_sameAccount(previous, saved)) _forgetTeamsUsing(saved.provider);
@@ -1920,7 +1920,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (provider == DirectProvider.openAiApi) {
       _resetOpenAiCatalog();
     } else if (credential != null) {
-      _listed.remove(roadOf(credential));
+      _forgetList(roadOf(credential));
     }
     _phoneCuTurnLease = false;
     if (_agent == provider) leave();
@@ -1951,22 +1951,34 @@ class DirectAssistantService extends ChangeNotifier {
     await connect(next);
   }
 
-  /// Each road's live model list, once per sign-in: empty while it is asked,
-  /// and gone again when no answer came, so that the next look asks anew.
+  /// Each road's live model list, read once per sign-in, and the reading
+  /// under way. One that brought nothing leaves no mark: the next look asks
+  /// anew.
   final _listed = <DirectRoad, Map<String, List<String>?>>{};
+  final _listing = <DirectRoad, Future<void>>{};
 
-  /// Reads [provider]'s live model list. OpenAI asks on demand with in-flight
-  /// deduplication and retry-after-failure; other roads keep their once-per-
-  /// sign-in behavior and [directRoads] fallback.
+  void _forgetList(DirectRoad road) {
+    _listed.remove(road);
+    _listing.remove(road);
+  }
+
+  /// Reads [provider]'s live model list. OpenAI asks each time; other roads
+  /// ask until they have one and fall back on [directRoads].
   Future<void> listModels(DirectProvider provider) async {
     if (provider == DirectProvider.openAiApi) return _listOpenAiModels();
-    final epoch = _authEpoch[provider] ?? 0;
     final credential = _credentials[provider];
-    final list = credential == null ? null : optionsOf(credential).list;
-    if (credential == null || list == null) return;
+    if (credential == null || _listOf(credential) != null) return;
     final road = roadOf(credential);
-    if (_listed.containsKey(road)) return;
-    _listed[road] = const {};
+    final reading = _listing[road] ??= _readList(credential, road);
+    await reading;
+    if (identical(_listing[road], reading)) _listing.remove(road);
+  }
+
+  Future<void> _readList(OAuthCredential credential, DirectRoad road) async {
+    final provider = credential.provider;
+    final epoch = _authEpoch[provider] ?? 0;
+    final list = optionsOf(credential).list;
+    if (list == null) return;
     try {
       final usable = await _usable(provider);
       if (usable == null || (_authEpoch[provider] ?? 0) != epoch) return;
@@ -1980,10 +1992,7 @@ class DirectAssistantService extends ChangeNotifier {
         return;
       }
       if (models != null) _listed[road] = models;
-    } catch (_) {
-    } finally {
-      if (_listed[road]?.isEmpty == true) _listed.remove(road);
-    }
+    } catch (_) {}
   }
 
   Future<void> _listOpenAiModels() {
@@ -2178,9 +2187,17 @@ class DirectAssistantService extends ChangeNotifier {
       'models': modelChoices(credential),
       'effort': effort != null && efforts.contains(effort) ? effort : 'auto',
       'efforts': efforts,
-      if (credential.provider == DirectProvider.openAiApi) 'modelListState': openAiCatalogState,
+      'modelListState': ?_listState(credential),
     };
   }
+
+  /// Whether the models offered are the account's own list as it is now;
+  /// nothing for a road that has none to read.
+  String? _listState(OAuthCredential credential) => switch (credential) {
+    OAuthCredential(provider: DirectProvider.openAiApi) => openAiCatalogState,
+    _ when optionsOf(credential).list == null => null,
+    _ => _listOf(credential) == null ? openAiCatalogIdle : openAiCatalogLive,
+  };
 
   // Rank only existing commands the person actually typed. This order
   // belongs to the picker, never to a provider or a separate usage log.

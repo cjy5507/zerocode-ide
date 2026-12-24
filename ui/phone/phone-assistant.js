@@ -737,8 +737,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   // Whether the assistant names any model or effort to pick from.
   const some = (values) => Array.isArray(values) && values.length > 0;
   const hasModelId = (value) => typeof value === "string" && value.trim().length > 0;
-  const validModelListState = (value) => MODEL_LIST_STATES.has(value) ? value : "";
-  const isPhoneDirectOpenAI = (target = binding) => !!(device && target?.direct && target?.agent === "direct:openai");
+  // What the phone's own AI says of its live model list; a PC's AI says nothing.
+  const listState = () => binding?.direct && MODEL_LIST_STATES.has(binding.modelListState) ? binding.modelListState : "";
   const modelChoicesOf = (values) => {
     const seen = new Set();
     const out = [];
@@ -761,7 +761,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
   const offersOptions = () => some(binding?.models) || some(binding?.efforts)
-    || (isPhoneDirectOpenAI() && (!!validModelListState(binding?.modelListState) || hasModelId(binding?.model)));
+    || !!listState();
 
   // An effort in words; a rung this page has no word for shows as it is named.
   function effortLabel(effort) {
@@ -787,18 +787,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     if ("agent" in value && value.agent !== undefined && value.agent !== binding.agent) return false;
     if ("scope" in value && value.scope !== undefined && value.scope !== binding.scope) return false;
-    const phoneOpenAI = isPhoneDirectOpenAI();
-    const state = phoneOpenAI ? validModelListState(value.modelListState) : "";
-    const hasLists = Array.isArray(value.models) || Array.isArray(value.efforts);
-    const hasDirectModel = phoneOpenAI && "model" in value && hasModelId(value.model);
-    if (!hasLists && !state && !hasDirectModel) return false;
-    if ("model" in value) binding.model = value.model;
-    if (Array.isArray(value.models)) binding.models = value.models;
-    if ("effort" in value) binding.effort = value.effort;
-    if (Array.isArray(value.efforts)) binding.efforts = value.efforts;
-    if (phoneOpenAI && "modelListState" in value) {
-      if (state) binding.modelListState = state;
-      else delete binding.modelListState;
+    if (!Array.isArray(value.models) && !Array.isArray(value.efforts)) return false;
+    for (const field of ["model", "models", "effort", "efforts", "modelListState"]) {
+      if (field in value) binding[field] = value[field];
     }
     return true;
   }
@@ -814,11 +805,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       direct: !!binding.direct,
     };
     const start = generation;
-    const phoneOpenAI = isPhoneDirectOpenAI();
-    const list = node("div", phoneOpenAI ? "work-options-body" : "");
     let dialog = null;
     let loading = false;
-    let viewState = phoneOpenAI ? (validModelListState(binding.modelListState) || "idle") : "";
+    let failed = false;
     let activeSeq = 0;
 
     const sameContext = () => !!(binding && start === generation &&
@@ -835,72 +824,43 @@ self.phoneAssistant = function phoneAssistant(context) {
       void setOptions({ [field]: value });
     };
 
-    const fillPlain = () => {
-      const choices = (field, values, label) => values.map((one) => button("work-choice", label(one),
-        () => pickOption(field, one), one === binding[field] ? "ok" : null));
-      list.replaceChildren(
-        ...(some(binding.models) ? [node("p", "work-sub", t("assistant.model")),
-          ...choices("model", binding.models, (model) => model)] : []),
-        ...(some(binding.efforts) ? [node("p", "work-sub", t("assistant.effort")),
-          ...choices("effort", ["auto", ...binding.efforts], effortLabel)] : []),
-      );
+    const heading = node("p", "work-group", t("assistant.model"));
+    heading.id = `work-models-heading-${optionsSeq + 1}`;
+    const statusLine = node("p", "work-sub work-model-status");
+    statusLine.setAttribute("role", "status");
+    statusLine.setAttribute("aria-live", "polite");
+    const modelHost = node("div");
+    const modelSection = node("section", "work-options-section", heading, statusLine, modelHost);
+    const effortSection = node("section", "work-options-section");
+    const list = node("div", "work-options-body", modelSection, effortSection);
+
+    const choice = (field, value, name) => {
+      const chosen = value === (binding[field] || "auto");
+      const btn = button("work-choice", name, () => pickOption(field, value), chosen ? "ok" : null);
+      btn.setAttribute("aria-pressed", String(chosen));
+      return btn;
     };
 
-    const modelSection = phoneOpenAI ? node("section", "work-options-section") : null;
-    const modelHeadingId = phoneOpenAI ? `work-models-heading-${optionsSeq + 1}` : "";
-    const modelHeading = phoneOpenAI ? node("p", "work-group", t("assistant.model")) : null;
-    if (modelHeading) modelHeading.id = modelHeadingId;
-    const statusLine = phoneOpenAI ? node("p", "work-sub work-model-status") : null;
-    if (statusLine) {
-      statusLine.setAttribute("role", "status");
-      statusLine.setAttribute("aria-live", "polite");
-    }
-    const modelListHost = phoneOpenAI ? node("div") : null;
-    const effortSection = phoneOpenAI ? node("section", "work-options-section") : null;
-    if (phoneOpenAI) {
-      modelSection.append(modelHeading, statusLine, modelListHost);
-      list.append(modelSection, effortSection);
-    }
-
-    const fillPhoneOpenAI = () => {
+    const fill = () => {
+      const state = loading ? "loading" : failed ? "unavailable" : listState();
       const listed = modelChoicesOf(binding.models);
-      const shownModels = listed.length ? listed : (hasModelId(binding.model) ? [binding.model] : []);
-      const state = loading ? "loading" : viewState;
-      modelSection.dataset.modelListState = state;
+      const models = listed.length || !state || !hasModelId(binding.model) ? listed : [binding.model];
+      modelSection.hidden = !models.length && !state;
+      modelSection.dataset.modelListState = statusLine.dataset.state = state;
       modelSection.setAttribute("aria-busy", String(loading));
+      statusLine.textContent = !state || state === "live" && models.length ? ""
+        : t(loading ? "assistant.modelsLoading" : !models.length ? "assistant.modelsEmpty"
+          : state === "cached" ? "assistant.modelsCached" : "assistant.modelsUnavailable");
+      statusLine.hidden = !statusLine.textContent;
 
-      let statusText = "";
-      if (loading) {
-        statusText = t("assistant.modelsLoading");
-      } else if (state === "live") {
-        statusText = shownModels.length ? "" : t("assistant.modelsEmpty");
-      } else if (state === "cached") {
-        statusText = shownModels.length ? t("assistant.modelsCached") : t("assistant.modelsEmpty");
-      } else {
-        statusText = shownModels.length ? t("assistant.modelsUnavailable") : t("assistant.modelsEmpty");
-      }
-      statusLine.dataset.state = state;
-      statusLine.textContent = statusText;
-      statusLine.hidden = !statusText;
-
-      if (shownModels.length) {
-        const ul = node("ul", "work-model-list");
-        ul.setAttribute("aria-labelledby", modelHeadingId);
-        for (const modelId of shownModels) {
-          const selected = modelId === binding.model;
-          const label = node("span", "work-model-id", modelId);
-          const btn = button("work-choice work-model-option", label, () => pickOption("model", modelId));
-          btn.dataset.modelId = modelId;
-          btn.setAttribute("aria-pressed", String(selected));
-          if (selected) btn.append(icon("ok"));
-          ul.append(node("li", "", btn));
-        }
-        modelListHost.replaceChildren(ul);
-      } else {
-        modelListHost.replaceChildren();
-      }
-
-      if (!loading && (state !== "live" || !shownModels.length)) {
+      const rows = node("ul", "work-model-list", ...models.map((id) => {
+        const row = choice("model", id, node("span", "work-model-id", id));
+        row.dataset.modelId = id;
+        return node("li", "", row);
+      }));
+      rows.setAttribute("aria-labelledby", heading.id);
+      modelHost.replaceChildren(...(models.length ? [rows] : []));
+      if (state && !loading && (state !== "live" || !models.length)) {
         const retry = button("work-choice work-model-retry", t("assistant.modelsRetry"), () => {
           if (loading) return;
           if (!sameContext()) {
@@ -910,53 +870,30 @@ self.phoneAssistant = function phoneAssistant(context) {
           void fetchOptions();
         });
         retry.dataset.modelRetry = "true";
-        modelListHost.append(retry);
+        modelHost.append(retry);
       }
 
-      if (some(binding.efforts)) {
-        effortSection.hidden = false;
-        const effortButtons = ["auto", ...binding.efforts].map((one) => {
-          const selected = one === (binding.effort || "auto");
-          const btn = button("work-choice", effortLabel(one), () => pickOption("effort", one), selected ? "ok" : null);
-          btn.setAttribute("aria-pressed", String(selected));
-          return btn;
-        });
-        effortSection.replaceChildren(node("p", "work-group", t("assistant.effort")), ...effortButtons);
-      } else {
-        effortSection.hidden = true;
-        effortSection.replaceChildren();
-      }
+      effortSection.hidden = !some(binding.efforts);
+      effortSection.replaceChildren(...(some(binding.efforts) ? [node("p", "work-group", t("assistant.effort")),
+        ...["auto", ...binding.efforts].map((one) => choice("effort", one, effortLabel(one)))] : []));
     };
-
-    const fill = phoneOpenAI ? fillPhoneOpenAI : fillPlain;
 
     async function fetchOptions() {
       if (!sameContext()) return;
       const seq = ++optionsSeq;
       activeSeq = seq;
-      if (phoneOpenAI) {
-        loading = true;
-        fill();
-      }
+      const known = listState();
+      // A list already read stays as it is while the phone looks again.
+      loading = !!known && known !== "live";
+      fill();
       const { status, value } = await request(endpoint, { action: "options", key: expected.key });
       if (seq !== optionsSeq || !sameContext() || !isSheetLive()) return;
-      if (phoneOpenAI) {
-        loading = false;
-        if (status === 200 && adopt(value, expected)) {
-          const nextState = validModelListState(value?.modelListState);
-          viewState = nextState || (modelChoicesOf(binding.models).length ? "live" : "unavailable");
-          fill();
-          paintInput();
-        } else {
-          viewState = "unavailable";
-          fill();
-        }
-        return;
-      }
-      if (status === 200 && adopt(value, expected)) {
-        fill();
-        paintInput();
-      }
+      loading = false;
+      const read = status === 200 && adopt(value, expected);
+      // The phone answers once it has asked: a list still not read did not come.
+      failed = !!known && (!read || listState() === "idle");
+      fill();
+      if (read) paintInput();
     }
 
     if (hasHome()) picker(list);
@@ -968,7 +905,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (activeSeq && activeSeq === optionsSeq) optionsSeq++;
     }, { once: true });
 
-    if (!phoneOpenAI) fill();
     void fetchOptions();
   }
 

@@ -2058,10 +2058,16 @@ void main() {
       ], reason: 'its row until the list answers');
       expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'model': 'claude-listed-1'})).status, 400);
       expect((await post(direct, {'action': 'setOptions', 'effort': 'xhigh'}))['effort'], 'xhigh');
-      expect((await post(direct, {'action': 'options'}))['models'], hasLength(4), reason: 'no list came');
+      final missed = await post(direct, {'action': 'options'});
+      expect(missed['models'], hasLength(4), reason: 'no list came');
+      expect(missed['modelListState'], openAiCatalogIdle);
       down = false;
+      // A sheet opened while the list is on its way waits for that reading.
+      final ahead = direct.listModels(DirectProvider.anthropicApi);
       final listed = await post(direct, {'action': 'options'});
+      await ahead;
       expect(listed['models'], ['claude-opus-5-5', 'claude-listed-1'], reason: 'only models that take an effort');
+      expect(listed['modelListState'], openAiCatalogLive);
       // A model that takes no xhigh is asked at its own effort, and offers none.
       final moved = await post(direct, {'action': 'setOptions', 'model': 'claude-listed-1'});
       expect(
@@ -2195,7 +2201,7 @@ void main() {
       expect(direct.describe()['modelListState'], openAiCatalogIdle);
       expect(direct.describe()['models'], [DirectProvider.openAiApi.defaultModel]);
 
-      // Non-OpenAI providers do not emit modelListState.
+      // An account with no live list to read says nothing of one.
       await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret));
       expect(direct.select(DirectProvider.openRouter.id).status, 200);
       expect(direct.describe().containsKey('modelListState'), isFalse);

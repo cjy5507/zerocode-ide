@@ -10747,7 +10747,7 @@ export async function testPhonePage(browser, ok) {
       const section = sheet.locator(".work-options-section[data-model-list-state]");
       const status = sheet.locator(".work-model-status");
       const retry = sheet.locator('[data-model-retry="true"]');
-      const modelButtons = sheet.locator(".work-model-list .work-model-option");
+      const modelButtons = sheet.locator(".work-model-list .work-choice");
       const replyAction = async (action, statusCode, body, { newest = false } = {}) => {
         await page.waitForFunction(([ep, act]) => window.__sent.some((m) => m.path === ep && m.body?.action === act && !m.answered), [endpoint, action], { timeout: 3000 });
         await page.evaluate(([ep, act, code, payload, last]) => {
@@ -10824,7 +10824,7 @@ export async function testPhonePage(browser, ok) {
           liveIds[2].id === altLive && liveIds[2].pressed === "false",
           JSON.stringify(liveIds));
 
-        await sheet.locator(`.work-model-option[data-model-id="${customLive}"]`).click();
+        await sheet.locator(`.work-choice[data-model-id="${customLive}"]`).click();
         const sets = await actions("setOptions");
         ok("selecting an arbitrary non-built-in model closes the sheet and sends one explicit keyed setOptions",
           (await sheet.count()) === 0 && sets.length === 1 &&
@@ -10908,7 +10908,7 @@ export async function testPhonePage(browser, ok) {
         await replyId(olderFetchId, 200, { ...openAi, model: "stale-older-fetch", models: ["stale-older-fetch"], modelListState: "live", page: null });
         const stillLoadingAfterOlder = await sheet.locator('[data-model-list-state="loading"]').count();
         await replyId(newerFetchId, 200, { ...openAi, model: "ft:base-1", models: ["ft:base-1", "fresh-newer-fetch"], modelListState: "live", page: null });
-        const newerTexts = await sheet.locator(".work-model-option").allInnerTexts();
+        const newerTexts = await sheet.locator(".work-model-list .work-choice").allInnerTexts();
         await page.keyboard.press("Escape");
         await page.clock.runFor(400);
         await sheet.waitFor({ state: "detached" });
@@ -10979,7 +10979,7 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
-    await scene(ok, "PC routing and non-OpenAI providers remain unchanged by direct:openai lookup UI", async () => {
+    await scene(ok, "every AI's models are one list, and only the phone's own say how reading it went", async () => {
       const endpoint = "/api/assistant";
       // 1. PC assistant with models/efforts (even if modelListState were present).
       {
@@ -11009,22 +11009,22 @@ export async function testPhonePage(browser, ok) {
           await answer(endpoint, 200, { ...pc, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
           const beforeTap = await actions("options");
           await page.locator(".work-private .work-options").click();
-          const hasGroupedList = await sheet.locator(".work-model-list").count();
-          const hasStatus = await sheet.locator(".work-model-status").count();
+          const listed = await sheet.locator(".work-model-list .work-choice").allInnerTexts();
+          const hasStatus = await sheet.locator(".work-model-status").isVisible();
           const hasRetry = await sheet.locator('[data-model-retry="true"]').count();
           await answer(endpoint, 200, { ...pc, page: null });
           await sheet.locator(".work-choice").filter({ hasText: /^sonnet$/ }).click();
           const sets = await actions("setOptions");
           await answer(endpoint, 200, { ...pc, model: "sonnet", page: null });
-          ok("PC assistant keeps plain options sheet, no lookup status/retry chrome, and keyed PC setOptions",
-            beforeTap.length === 0 && hasGroupedList === 0 && hasStatus === 0 && hasRetry === 0 &&
+          ok("a PC's AI has the same list, with no status and no retry, and its choice goes to the PC",
+            beforeTap.length === 0 && JSON.stringify(listed) === '["opus","sonnet"]' && !hasStatus && hasRetry === 0 &&
             sets.length === 1 && sets[0].body.key === "pc-r1" && sets[0].body.model === "sonnet" &&
             (await page.locator(".work-private .work-options").innerText()).includes("sonnet") && !phone.faults.length,
-            JSON.stringify({ beforeTap: beforeTap.length, hasGroupedList, hasStatus, hasRetry, sets: sets.map((s) => s.body), faults: phone.faults }));
+            JSON.stringify({ beforeTap: beforeTap.length, listed, hasStatus, hasRetry, sets: sets.map((s) => s.body), faults: phone.faults }));
         } finally { await phone.close(); }
       }
 
-      // 2. Non-OpenAI direct provider on installed phone stays unchanged.
+      // 2. Another AI of the phone: a list that did not come is said, and asked for again.
       {
         const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, locale: "en-US" });
         const { page, answer } = phone;
@@ -11041,19 +11041,32 @@ export async function testPhonePage(browser, ok) {
           models: ["claude-opus-5-5", "claude-sonnet-5-5"],
           effort: "auto",
           efforts: ["high"],
+          modelListState: "idle",
         };
         const sheet = page.locator("dialog.work-sheet[open]");
+        const status = sheet.locator(".work-model-status"), retry = sheet.locator('[data-model-retry="true"]');
+        const models = () => sheet.locator(".work-model-list .work-choice").allInnerTexts();
         try {
           await answer("/api/status", 200, { appProtocol: 1, standalone: true });
           await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant: anthropic });
           await answer(endpoint, 200, { ...anthropic, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
           await page.locator(".work-private .work-options").click();
-          ok("direct:anthropic keeps the existing plain options sheet without OpenAI lookup states",
-            (await sheet.locator(".work-model-list").count()) === 0 &&
-            (await sheet.locator(".work-model-status").count()) === 0 &&
-            (await sheet.locator('[data-model-retry="true"]').count()) === 0 &&
-            !phone.faults.length,
-            JSON.stringify({ faults: phone.faults }));
+          const asking = (await status.innerText()).trim();
+          await answer(endpoint, 200, { ...anthropic, page: null });
+          const missed = { said: (await status.innerText()).trim(), models: await models(), retry: await retry.count() };
+          await retry.click();
+          const live = { ...anthropic, modelListState: "live", models: [...anthropic.models, "claude-listed-1"] };
+          await answer(endpoint, 200, { ...live, page: null });
+          const read = { said: await status.isVisible(), models: await models(), retry: await retry.count() };
+          await page.keyboard.press("Escape");
+          await page.clock.runFor(400);
+          await page.locator(".work-private .work-options").click();
+          ok("a list that did not come says so and is asked for again; one that was read stays while it is looked at",
+            asking === await said(page, "assistant.modelsLoading") &&
+            missed.said === await said(page, "assistant.modelsUnavailable") && missed.models.length === 2 && missed.retry === 1 &&
+            !read.said && read.models.length === 3 && read.retry === 0 &&
+            !(await status.isVisible()) && (await models()).length === 3 && !phone.faults.length,
+            JSON.stringify({ asking, missed, read, faults: phone.faults }));
         } finally { await phone.close(); }
       }
     });
