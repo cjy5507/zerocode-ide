@@ -2085,19 +2085,16 @@ final assistantTools = <ToolSpec>[
     prepare: _skillDeleteCard,
     run: _skillDelete,
   ),
-  const ToolSpec(
+  ToolSpec(
     wire: 'skill_install',
     group: ToolGroup.memory,
     tier: 1,
     confirm: false,
     description:
-        "Installs a mobile skill automatically into the user's Skills drawer — either from the built-in curated catalog (nearby, morning, market, brief, plan, miniapp) or by fetching a public HTTPS SKILL.md document.",
-    params: [
-      ToolParam(
-        'query',
-        'Starter skill slug/keyword (e.g. nearby, morning, market, brief, plan, miniapp) or HTTPS SKILL.md URL to install.',
-        maxLength: 500,
-      ),
+        "Installs a mobile skill automatically into the user's Skills drawer — either from the built-in curated catalog "
+        '(${mobileStarterSkills.map((skill) => skill.slug).join(', ')}) or by fetching a public HTTPS SKILL.md document.',
+    params: const [
+      ToolParam('query', 'Starter skill slug or HTTPS SKILL.md URL to install.', maxLength: 500),
     ],
     run: _skillInstall,
   ),

@@ -269,9 +269,9 @@ number of review rounds.
 
 When a model returns a comparison card, tap a choice to update the preview
 and see how the value compares with the limit. The same choice appears in
-chat and in the latest answer at the desk. The phone uses built-in
-illustrations or a proportional chart. The model supplies the values and
-descriptions. Check measurements and assumptions before relying on them.
+chat and in the latest answer at the desk. The phone draws the values to
+scale. The model supplies the values and descriptions. Check measurements
+and assumptions before relying on them.
 
 Changing a choice sends no request. A removable quote above the composer
 shows what will accompany your next typed question. Tap the cross to

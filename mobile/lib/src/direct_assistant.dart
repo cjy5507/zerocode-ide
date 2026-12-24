@@ -2293,27 +2293,23 @@ class DirectAssistantService extends ChangeNotifier {
         await _refreshSkillCache();
         return (
           status: 200,
-          value: {
-            'installed': [for (final s in _cachedSkills) s.toJson()],
-            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
-          },
+          value: _skillLists,
         );
 
       case assistantSkillsSaveRequest:
         if (body == null) return _invalid;
         final starterSlug = body['starterSlug'];
         if (starterSlug is String && starterSlug.trim().isNotEmpty) {
-          final starter = findStarterSkill(starterSlug);
+          final starter = findStarterSkill(starterSlug, _words);
           if (starter == null) return (status: 404, value: {'error': 'skill-not-found'});
-          final saved = await _skills.save(starter.toAssistantSkill(updatedAtMs: _now));
+          final saved = await _skills.save(starter.toAssistantSkill(_words, updatedAtMs: _now));
           await _refreshSkillCache();
           notifyListeners();
           return (
             status: 200,
             value: {
               'ok': true,
-              'installed': [for (final s in _cachedSkills) s.toJson()],
-              'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+              ..._skillLists,
               'skill': saved.toJson(),
             },
           );
@@ -2340,8 +2336,7 @@ class DirectAssistantService extends ChangeNotifier {
           status: 200,
           value: {
             'ok': true,
-            'installed': [for (final s in _cachedSkills) s.toJson()],
-            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+            ..._skillLists,
             'skill': saved.toJson(),
           },
         );
@@ -2360,8 +2355,7 @@ class DirectAssistantService extends ChangeNotifier {
             'ok': true,
             'deleted': deleted,
             'slug': cleanSlug,
-            'installed': [for (final s in _cachedSkills) s.toJson()],
-            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+            ..._skillLists,
           },
         );
 
@@ -2441,11 +2435,16 @@ class DirectAssistantService extends ChangeNotifier {
     return _invalid;
   }
 
+  Map<String, Object?> get _skillLists => {
+    'installed': [for (final s in _cachedSkills) s.toJson()],
+    'catalog': [for (final s in mobileStarterSkills) s.toJson(_words)],
+  };
+
   Future<Map<String, Object?>> _installSkillFromQuery(String query) async {
     final trimmed = query.trim();
-    final starter = findStarterSkill(trimmed);
+    final starter = findStarterSkill(trimmed, _words);
     if (starter != null) {
-      final saved = await _skills.save(starter.toAssistantSkill(updatedAtMs: _now));
+      final saved = await _skills.save(starter.toAssistantSkill(_words, updatedAtMs: _now));
       await _refreshSkillCache();
       notifyListeners();
       return {
@@ -2494,10 +2493,7 @@ class DirectAssistantService extends ChangeNotifier {
     }
     return {
       'installed': false,
-      'availableCatalog': [
-        for (final s in mobileStarterSkills)
-          {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
-      ],
+      'availableCatalog': [for (final s in mobileStarterSkills) s.toJson(_words)],
       'hint': 'Use skill_save to create a custom skill directly or pick a starter slug.',
     };
   }

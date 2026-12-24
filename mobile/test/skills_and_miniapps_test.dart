@@ -12,6 +12,7 @@ import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
 import 'package:zeroide_mobile/src/store.dart' show ListFullError;
+import 'package:zeroide_mobile/src/words.dart';
 
 import 'assistant_tools_test.dart' show FakePhone, lastToolResult, phoneService;
 import 'direct_assistant_test.dart' show FakeDevice, FakeProvider, chatCall, chatText, post, secret, settled;
@@ -43,40 +44,41 @@ void main() {
   HttpOverrides.global = null;
 
   group('StarterSkill catalog and findStarterSkill', () {
-    test('all 6 curated mobile starter skills validate cleanly and match by slug or substring', () {
+    test('every starter skill has a name and a use in each language, and is found by either', () {
       expect(ToolGroup.memory, same(ToolGroup.device));
       expect(toolByWire('skill_save')?.confirm, isFalse);
       expect(toolByWire('skill_install')?.group, ToolGroup.memory);
       expect(toolByWire('miniapp_save')?.group, ToolGroup.memory);
       expect(toolByWire('miniapp_delete')?.confirm, isTrue);
-      expect(mobileStarterSkills, hasLength(6));
-      expect(
-        [for (final s in mobileStarterSkills) s.slug],
-        ['nearby', 'morning', 'market', 'brief', 'plan', 'miniapp'],
-      );
+      expect([for (final s in mobileStarterSkills) s.slug], ['morning', 'market', 'brief', 'plan']);
 
       for (final starter in mobileStarterSkills) {
-        final validated = starter.toAssistantSkill(updatedAtMs: 1700000000000);
-        expect(validated.slug, starter.slug);
-        expect(validated.name, starter.name);
-        expect(validated.trigger, isNotEmpty);
-        expect(validated.steps, isNotEmpty);
-        expect(starter.category, isNotEmpty);
+        expect(toolByWire('skill_install')?.description, contains(starter.slug));
+        for (final language in Words.languages) {
+          final words = Words(language);
+          final skill = starter.toAssistantSkill(words, updatedAtMs: 1700000000000);
+          final kept = AssistantSkill.validated(
+            slug: skill.slug,
+            name: skill.name,
+            trigger: skill.trigger,
+            steps: skill.steps,
+            updatedAtMs: skill.updatedAtMs,
+          );
+          expect(kept?.toJson(), skill.toJson(), reason: 'nothing of it is cut');
+          expect(skill.name, words('skill.${starter.slug}'));
+          expect(findStarterSkill(skill.name, words)?.slug, starter.slug);
+          expect(findStarterSkill('/${starter.slug.toUpperCase()}', words)?.slug, starter.slug);
+        }
       }
 
-      expect(findStarterSkill('nearby')?.slug, 'nearby');
-      expect(findStarterSkill('/NEARBY')?.slug, 'nearby');
-      expect(findStarterSkill('근처 카페')?.slug, 'nearby');
-      expect(findStarterSkill('아침')?.slug, 'morning');
-      expect(findStarterSkill('주식')?.slug, 'market');
-      expect(findStarterSkill('3줄 요약')?.slug, 'brief');
-      expect(findStarterSkill('일정·루틴')?.slug, 'plan');
-      expect(findStarterSkill('미니앱')?.slug, 'miniapp');
+      const ko = Words('ko');
+      expect(findStarterSkill('아침', ko)?.slug, 'morning');
+      expect(findStarterSkill('주식', ko)?.slug, 'market');
+      expect(findStarterSkill('3줄 요약', ko)?.slug, 'brief');
 
-      expect(findStarterSkill(''), isNull);
-      expect(findStarterSkill('a'), isNull);
-      expect(findStarterSkill('custom-workout-coach'), isNull);
-      expect(findStarterSkill('https://example.com/nearby/SKILL.md'), isNull);
+      for (final none in ['', 'a', 'nearby', 'custom-workout-coach', 'https://example.com/morning/SKILL.md']) {
+        expect(findStarterSkill(none, ko), isNull, reason: none);
+      }
     });
   });
 
@@ -210,18 +212,18 @@ void main() {
       await post(direct, {'action': 'setAutomation', 'on': true});
       direct.device = FakeDevice((_, _) => (status: 200, value: null)).call;
 
-      // 1) Catalog install ('nearby') auto-installs with zero confirmation card.
+      // 1) Catalog install ('market') auto-installs with zero confirmation card.
       provider.replies
-        ..add(chatCall('i1', 'skill_install', {'query': 'nearby'}))
-        ..add(chatText('Installed nearby skill.'));
-      await post(direct, {'action': 'send', 'text': '근처 맛집 스킬 설치해줘'});
+        ..add(chatCall('i1', 'skill_install', {'query': 'market'}))
+        ..add(chatText('Installed market skill.'));
+      await post(direct, {'action': 'send', 'text': '주식 스킬 설치해줘'});
       final done1 = await settled(direct);
       expect(done1['status'], 'idle');
       expect(done1.containsKey('pendingAction'), isFalse);
       final res1 = jsonDecode(lastToolResult(provider)) as Map<String, dynamic>;
       expect(res1['installed'], isTrue);
       expect(res1['source'], 'catalog');
-      expect((res1['skill'] as Map)['slug'], 'nearby');
+      expect((res1['skill'] as Map)['slug'], 'market');
 
       // 2) HTTPS SKILL.md URL install auto-installs cleanly.
       provider.replies
@@ -257,11 +259,11 @@ void main() {
       final toolMessages = messages.where((m) => m['role'] == 'tool').toList();
       final missPayload = jsonDecode(toolMessages[toolMessages.length - 2]['content'] as String) as Map<String, dynamic>;
       expect(missPayload['installed'], isFalse);
-      expect(missPayload['availableCatalog'], hasLength(6));
+      expect(missPayload['availableCatalog'], hasLength(mobileStarterSkills.length));
       expect(missPayload['hint'], contains('skill_save'));
 
       final savedSlugs = [for (final s in await AssistantSkillStore(vault).load()) s.slug];
-      expect(savedSlugs, containsAll(['nearby', 'pomodoro', 'water-check']));
+      expect(savedSlugs, containsAll(['market', 'pomodoro', 'water-check']));
     });
 
     test('miniapp_save, miniapp_list, miniapp_read run auto and miniapp_delete confirms with ToolCard(slug)', () async {
@@ -357,11 +359,11 @@ void main() {
         return (decoded[1]! as int, (decoded[2] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{});
       }
 
-      // 1) Skills GET -> empty installed + 6 catalog items.
+      // 1) Skills GET -> empty installed + the catalog.
       final (sGetStatus, sGetBody) = await callBridge(1, 'GET', '/api/assistant/skills');
       expect(sGetStatus, 200);
       expect(sGetBody['installed'], isEmpty);
-      expect(sGetBody['catalog'], hasLength(6));
+      expect(sGetBody['catalog'], hasLength(mobileStarterSkills.length));
 
       // 2) Skills POST starterSlug -> installs 'morning'.
       final (sStarterStatus, sStarterBody) = await callBridge(

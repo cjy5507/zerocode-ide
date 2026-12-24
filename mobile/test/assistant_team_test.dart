@@ -6,7 +6,6 @@ import 'package:geocoding/geocoding.dart' show Placemark;
 import 'package:zeroide_mobile/src/bridge.dart' show DeviceAction;
 import 'package:zeroide_mobile/src/device_actions.dart' show DeviceActions;
 import 'package:zeroide_mobile/src/assistant_memory.dart';
-import 'package:zeroide_mobile/src/answer_choices.dart';
 import 'package:zeroide_mobile/src/assistant_team.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
@@ -1360,9 +1359,6 @@ void main() {
       await post(direct, {'action':'send', 'text':'Compare my options', ...operation});
       expect((await settled(direct))['events'].last['text'], response);
       expect(jsonEncode(gemini.asked.last.body), contains('fenced comparison block'));
-      for (final id in comparisonArt.keys) {
-        expect(jsonEncode(gemini.asked.last.body), contains(id));
-      }
     }
     for (final worker in [anthropic,openai]) {
       expect(jsonEncode(worker.asked.single.body), isNot(contains('fenced comparison block')));

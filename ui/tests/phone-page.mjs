@@ -5298,15 +5298,16 @@ export async function testPhonePage(browser, ok) {
         await page.locator('.work-nav [data-tab="assistant"]').tap();
         await receive([{at:NOW,role:"user",text:"이 지갑에 지폐 들어가?"},{at:NOW,role:"assistant",text:fence(answerCard)}]);
         await snap("compare-flat");
-        const art=main.locator("img");
-        const picture=process.env.PHONE_INDEX ? await art.getAttribute("src") : null;
+        const bars=main.locator(".work-comparison-bar");
+        const drawn=await bars.allInnerTexts();
         ok("a measured answer computes the difference from the received data",
-          await main.locator(".work-comparison-delta").innerText().then(t=>t.includes("5cm")) &&
-          !await chip.isVisible() && (!picture||picture.startsWith("data:image/webp")));
+          await main.locator(".work-comparison-delta").innerText().then(t=>t.includes("5cm")) && !await chip.isVisible());
+        ok("an answer kept from before, which names a picture, draws its values to scale",
+          drawn.length===2 && drawn[0].includes("14cm") && drawn[1].includes("9cm") && !await main.locator("img").count(),JSON.stringify(drawn));
         await main.getByRole("button",{name:"반 접기"}).tap();
         await snap("compare-fold");
-        ok("one tap changes the illustration and the calculation without contacting a provider",
-          (!picture||picture!==await art.getAttribute("src")) && (await main.innerText()).includes("2cm") &&
+        ok("one tap changes the bars and the calculation without contacting a provider",
+          (await bars.first().innerText()).includes("7cm") && (await main.innerText()).includes("2cm") &&
           (await chip.innerText()).includes("반 접기") && !(await calls()).length);
         ok("the chosen option is a chip as wide as its words, not a bar across the screen",
           await chip.evaluate(el=>el.getBoundingClientRect().width < el.parentElement.clientWidth * .9));
@@ -13161,12 +13162,10 @@ export async function testPhonePage(browser, ok) {
         maxTextBytes: 16384,
       };
       const catalogSkills = [
-        { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
         { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
         { slug: "market", name: "주식·시장 빠른 체크", trigger: "지수·종목 뉴스와 차트" },
         { slug: "brief", name: "뉴스·웹 3줄 요약", trigger: "핵심 3줄 요약" },
         { slug: "plan", name: "말로 일정·루틴 정리", trigger: "일정·루틴 자동 등록" },
-        { slug: "miniapp", name: "미니앱 바로 만들기", trigger: "단일 파일 미니앱 코딩" },
       ];
 
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
@@ -13250,17 +13249,17 @@ export async function testPhonePage(browser, ok) {
         const morningAlreadyBadge = await sheet.locator('[data-catalog-skill="morning"] [data-skill-installed="morning"]').isVisible();
         const voiceHintVisible = await sheet.locator('[data-skills-voice-hint="true"]').isVisible();
 
-        await sheet.locator('[data-skill-install="nearby"]').click();
+        await sheet.locator('[data-skill-install="market"]').click();
         const installPosts = await requestsTo(sent, "POST", skillsEndpoint);
         const installBody = installPosts.at(-1)?.body;
         await answer(skillsEndpoint, 200, {
           installed: [
             { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
-            { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
+            { slug: "market", name: "주식·시장 빠른 체크", trigger: "지수·종목 뉴스와 차트" },
           ],
           catalog: catalogSkills,
         });
-        const nearbyInstalledBadge = await sheet.locator('[data-catalog-skill="nearby"] [data-skill-installed="nearby"]').isVisible();
+        const marketInstalledBadge = await sheet.locator('[data-catalog-skill="market"] [data-skill-installed="market"]').isVisible();
         const afterInstallSlugs = await sheet.locator("[data-skills-installed] [data-skill-card]")
           .evaluateAll((els) => els.map((el) => el.dataset.skillCard));
 
@@ -13275,7 +13274,7 @@ export async function testPhonePage(browser, ok) {
         await answer(skillsEndpoint, 200, {
           installed: [
             { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
-            { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
+            { slug: "market", name: "주식·시장 빠른 체크", trigger: "지수·종목 뉴스와 차트" },
             { slug: "focus-note", name: "집중 메모", trigger: "핵심 할 일 정리" },
           ],
           catalog: catalogSkills,
@@ -13285,7 +13284,7 @@ export async function testPhonePage(browser, ok) {
         await answer(skillsDeleteEndpoint, 200, {
           installed: [
             { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
-            { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
+            { slug: "market", name: "주식·시장 빠른 체크", trigger: "지수·종목 뉴스와 차트" },
           ],
           catalog: catalogSkills,
         });
@@ -13293,39 +13292,39 @@ export async function testPhonePage(browser, ok) {
         const skillsSmall = await smallControls(page);
         const skillsOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
 
-        // 바로 쓰기 closes Hub and puts '/nearby ' before what is typed, without sending.
+        // 바로 쓰기 closes Hub and puts '/market ' before what is typed, without sending.
         const sendsBeforeUse = (await actions(sent, "send")).length;
-        await sheet.locator('[data-skill-use="nearby"]').click();
+        await sheet.locator('[data-skill-use="market"]').click();
         await sheet.waitFor({ state: "detached" });
         const composerAfterUse = await editor.inputValue();
         const sendsAfterUse = (await actions(sent, "send")).length;
         // Direct phone assistant allows '/slug ...' skill prompts (send button enabled, no slash error), while '!' stays blocked.
         const sendBtn = page.locator(".work-private .work-send");
-        await editor.fill("/nearby 근처맛집");
+        await editor.fill("/market 코스피");
         const slashSendEnabled = await sendBtn.isEnabled();
         await editor.fill("!rm -rf");
         const bangSendDisabled = await sendBtn.isDisabled();
         await editor.fill("");
 
-        ok("Skills tab renders installed + 6 catalog skills, installs starter via POST /api/assistant/skills { starterSlug }, supports custom create/delete, and 바로 쓰기 puts '/nearby ' before what is typed",
+        ok("Skills tab renders installed + catalog skills, installs starter via POST /api/assistant/skills { starterSlug }, supports custom create/delete, and 바로 쓰기 puts '/market ' before what is typed",
           JSON.stringify(initialInstalledSlugs) === '["morning"]' &&
-          catalogSlugs.length === 6 &&
+          JSON.stringify(catalogSlugs) === '["morning","market","brief","plan"]' &&
           morningAlreadyBadge &&
           voiceHintVisible &&
-          JSON.stringify(installBody) === '{"starterSlug":"nearby"}' &&
-          nearbyInstalledBadge &&
-          JSON.stringify(afterInstallSlugs) === '["morning","nearby"]' &&
+          JSON.stringify(installBody) === '{"starterSlug":"market"}' &&
+          marketInstalledBadge &&
+          JSON.stringify(afterInstallSlugs) === '["morning","market"]' &&
           customBody?.slug === "focus-note" &&
           JSON.stringify(deleteSkillBody) === '{"slug":"focus-note"}' &&
           skillsSmall.length === 0 &&
           skillsOverflow <= 0 &&
-          composerAfterUse === "/nearby 카페 두 곳" &&
+          composerAfterUse === "/market 카페 두 곳" &&
           sendsBeforeUse === sendsAfterUse &&
           slashSendEnabled &&
           bangSendDisabled,
           JSON.stringify({
             initialInstalledSlugs, catalogSlugs, morningAlreadyBadge, voiceHintVisible,
-            installBody, nearbyInstalledBadge, afterInstallSlugs, customBody, deleteSkillBody,
+            installBody, marketInstalledBadge, afterInstallSlugs, customBody, deleteSkillBody,
             skillsSmall, skillsOverflow, composerAfterUse, sendsBeforeUse, sendsAfterUse,
             slashSendEnabled, bangSendDisabled,
           }));

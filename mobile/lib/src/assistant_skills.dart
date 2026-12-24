@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'store.dart';
+import 'words.dart';
 
 final _controlOneLine = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
 final _controlMultiLine = RegExp(r'[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
@@ -226,63 +227,34 @@ class AssistantSkillStore {
   }
 }
 
-/// One curated starter skill in the built-in mobile catalog.
+/// One skill of the built-in catalog. Its name and the words that say when
+/// to use it are the app's own, under `skill.<slug>` in [Words].
 class StarterSkill {
-  const StarterSkill({
-    required this.slug,
-    required this.name,
-    required this.trigger,
-    required this.steps,
-    required this.category,
-  });
+  const StarterSkill({required this.slug, required this.steps});
 
   final String slug;
-  final String name;
-  final String trigger;
   final String steps;
-  final String category;
 
-  AssistantSkill toAssistantSkill({required int updatedAtMs}) {
-    final validated = AssistantSkill.validated(
-      slug: slug,
-      name: name,
-      trigger: trigger,
-      steps: steps,
-      updatedAtMs: updatedAtMs,
-    );
-    if (validated == null) {
-      throw FormatException('invalid starter skill: $slug');
-    }
-    return validated;
-  }
+  String name(Words words) => words('skill.$slug');
 
-  Map<String, Object?> toJson() => {
+  Map<String, Object?> toJson(Words words) => {
     'slug': slug,
-    'name': name,
-    'trigger': trigger,
-    'steps': steps,
-    'category': category,
+    'name': name(words),
+    'trigger': words('skill.$slug.when'),
   };
+
+  AssistantSkill toAssistantSkill(Words words, {required int updatedAtMs}) => AssistantSkill(
+    slug: slug,
+    name: name(words),
+    trigger: words('skill.$slug.when'),
+    steps: steps,
+    updatedAtMs: updatedAtMs,
+  );
 }
 
-/// Six high-utility everyday mobile skills ready for 1-tap or voice install.
-const List<StarterSkill> mobileStarterSkills = [
-  StarterSkill(
-    slug: 'nearby',
-    name: '근처 카페·맛집 빠른 찾기',
-    trigger: '근처 카페, 식당, 맛집, 지금 문 연 곳을 빠르게 찾아달라고 할 때',
-    category: 'local',
-    steps:
-        '1. Call location_approx to read current coordinates.\n'
-        '2. Run place_search around it, or web_search where that is not offered, for places matching the request.\n'
-        '3. Summarize the top 3 places in 1-2 seconds with approximate distance, hours, and one-line highlight.\n'
-        '4. Offer maps_navigate, app_open, or url_open for quick map navigation without slow screen automation unless explicitly requested.',
-  ),
+const mobileStarterSkills = [
   StarterSkill(
     slug: 'morning',
-    name: '아침 브리핑',
-    trigger: '오늘 일정, 할 일, 안 읽은 메일, 주요 뉴스를 한 번에 브리핑해달라고 할 때',
-    category: 'daily',
     steps:
         '1. Check today\'s schedule with calendar_list_today and open tasks with reminder_list when available.\n'
         '2. If mailbox tools are connected, check recent unread headers via email_list.\n'
@@ -291,9 +263,6 @@ const List<StarterSkill> mobileStarterSkills = [
   ),
   StarterSkill(
     slug: 'market',
-    name: '주식·시장 빠른 체크',
-    trigger: '주식 시황, 지수, 환율, 특정 종목 뉴스와 차트를 빠르게 확인할 때',
-    category: 'finance',
     steps:
         '1. Run web_search for the requested market index, FX rate, crypto, or ticker news and latest moves.\n'
         '2. Highlight the key price move and top 2-3 catalysts concisely.\n'
@@ -301,9 +270,6 @@ const List<StarterSkill> mobileStarterSkills = [
   ),
   StarterSkill(
     slug: 'brief',
-    name: '뉴스·웹 3줄 요약',
-    trigger: '최신 뉴스 주제나 웹 문서를 음성으로 듣기 좋게 핵심 3줄로 요약해달라고 할 때',
-    category: 'research',
     steps:
         '1. Run web_search for the topic (or inspect the given HTTPS URL directly).\n'
         '2. Call web_fetch on the single most authoritative public HTTPS source.\n'
@@ -311,45 +277,25 @@ const List<StarterSkill> mobileStarterSkills = [
   ),
   StarterSkill(
     slug: 'plan',
-    name: '말로 일정·루틴 정리',
-    trigger: '말로 두서없이 말한 일정, 할 일, 반복 루틴을 깔끔하게 등록해달라고 할 때',
-    category: 'productivity',
     steps:
         '1. Parse spoken natural plans into one-off events, reminders, and recurring habits.\n'
         '2. Use calendar_create_draft for calendar events, reminder_create for to-dos, and routine_schedule for recurring daily/weekly routines.\n'
         '3. Confirm what was scheduled in one clear summary line.',
   ),
-  StarterSkill(
-    slug: 'miniapp',
-    name: '미니앱 바로 만들기',
-    trigger: '계산기, 타이머, 트래커, 미니게임 등 작은 인터랙티브 앱이나 도구를 폰에서 바로 만들어달라고 할 때',
-    category: 'coding',
-    steps:
-        '1. Design a clean, touch-friendly, mobile-responsive single-file HTML/CSS/JS document.\n'
-        '2. Use 100% inline CSS and inline JS only — zero external CDN scripts, stylesheets, or external fonts so it runs offline inside the strict CSP sandbox.\n'
-        '3. Save the complete HTML document with miniapp_save and tell the person where they can run and edit it anytime.',
-  ),
 ];
 
-/// Matches [query] against [mobileStarterSkills] by exact `slug` or
-/// case-insensitive `name`/`slug` substring.
-StarterSkill? findStarterSkill(String query) {
+/// The starter skill [query] names by its slug, or by a part of its slug or
+/// of its name in the person's language.
+StarterSkill? findStarterSkill(String query, Words words) {
   var q = query.trim().toLowerCase();
   if (q.startsWith('/')) q = q.substring(1).trim();
-  if (q.isEmpty || q.startsWith('https://') || q.startsWith('http://')) {
-    return null;
-  }
+  if (q.startsWith('https://') || q.startsWith('http://')) return null;
   for (final skill in mobileStarterSkills) {
     if (skill.slug == q) return skill;
   }
-  for (final skill in mobileStarterSkills) {
-    if (skill.name.toLowerCase() == q) return skill;
-  }
   if (q.runes.length < 2) return null;
   for (final skill in mobileStarterSkills) {
-    if (skill.slug.contains(q) || skill.name.toLowerCase().contains(q)) {
-      return skill;
-    }
+    if (skill.slug.contains(q) || skill.name(words).toLowerCase().contains(q)) return skill;
   }
   return null;
 }

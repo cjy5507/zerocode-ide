@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart' show ReplyAspect, ReplyStyle;
+import 'package:zeroide_mobile/src/assistant_skills.dart' show mobileStarterSkills;
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart' show directEfforts;
 import 'package:zeroide_mobile/src/oauth_flow.dart' show DirectProvider;
@@ -67,6 +68,7 @@ void main() {
       for (final route in PcRoute.values) 'route.${route.name}',
       for (final provider in DirectProvider.values) 'direct.via.${provider.name}',
       for (final effort in ['auto', ...directEfforts]) 'direct.effort.$effort',
+      for (final skill in mobileStarterSkills) ...['skill.${skill.slug}', 'skill.${skill.slug}.when'],
     };
     final source = Directory(
       'lib',
