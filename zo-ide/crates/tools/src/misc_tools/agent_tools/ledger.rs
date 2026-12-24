@@ -302,14 +302,13 @@ fn is_not_in_git_repo_error(message: &str) -> bool {
 
 fn default_worktree_if_unset(
     launch: &mut Launch,
-    explicitly_typed: bool,
     subagent_type: Option<&str>,
     work_dir: Option<&std::path::Path>,
 ) {
     if launch.worktree.is_some() {
         return;
     }
-    let read_only = explicitly_typed && is_read_only_ledger_role(subagent_type);
+    let read_only = is_read_only_ledger_role(subagent_type);
     let non_git = work_dir.is_some_and(|dir| !is_inside_git_repo(dir));
     if read_only || non_git {
         launch.worktree = Some(false);
@@ -378,20 +377,15 @@ fn execute_with_client(
     let model = launch.model(&input);
     launch.effort = launch.effective_effort(&input, model.as_deref());
     validate_catalog(&client, &launch, model.as_deref())?;
-    let explicitly_typed = input
-        .subagent_type
-        .as_deref()
-        .is_some_and(|role| !role.trim().is_empty());
     let worktree_explicit = launch.worktree.is_some();
     let default_dir = std::env::current_dir().ok();
     super::execute_agent_with_spawn_and_parent_model_and_hooks(
         input,
         move |job| {
-            // The manifest holds the resolved role, including roles inferred from the task.
+            // The manifest holds the resolved role: `general-purpose` where the call named none.
             let check_dir = job.cwd.as_deref().or(default_dir.as_deref());
             default_worktree_if_unset(
                 &mut launch,
-                explicitly_typed,
                 job.manifest.subagent_type.as_deref(),
                 check_dir,
             );

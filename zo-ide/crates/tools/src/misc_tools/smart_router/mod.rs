@@ -37,9 +37,8 @@ pub use custom_decisions::{
     turn_end_lines_delivered, CustomVerdict, TurnEndLines, TURN_END_LINES_PREFIX,
 };
 pub(crate) use apply::{
-    apply_planner_bound_judged_agents, apply_smart_models_to_spawn_input_with_auto_types,
-    route_source_label, smart_parent_model_for_agent,
-    smart_parent_model_for_agent_with_auto_type, ROUTE_DECISION_META_SMUGGLE_KEY,
+    apply_planner_bound_judged_agents, apply_smart_models_to_spawn_input,
+    route_source_label, smart_parent_model_for_agent, ROUTE_DECISION_META_SMUGGLE_KEY,
     ROUTE_EFFORT_SMUGGLE_KEY, ROUTE_FALLBACK_MODELS_SMUGGLE_KEY, ROUTE_JUDGED_AGENT_SMUGGLE_KEY,
     ROUTE_MODEL_SMUGGLE_KEY, ROUTE_REASON_SMUGGLE_KEY, ROUTE_SIDEKICK_SMUGGLE_KEY,
 };

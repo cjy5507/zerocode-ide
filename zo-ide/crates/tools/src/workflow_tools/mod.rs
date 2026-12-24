@@ -1156,11 +1156,8 @@ fn apply_smart_model_to_workflow_agent(
         return;
     }
     if let Some(helper) = helper_model {
-        let explicit_type = input.subagent_type.clone();
-        if crate::misc_tools::apply_helper_model_to_agent_input(input, explicit_type.as_deref(), helper)
-            || crate::misc_tools::custom_agent_declares_model(
-                explicit_type.as_deref(), &input.description, &input.prompt,
-            )
+        if crate::misc_tools::apply_helper_model_to_agent_input(input, helper)
+            || crate::misc_tools::custom_agent_declares_model(input.subagent_type.as_deref())
         {
             return;
         }

@@ -1448,120 +1448,41 @@ fn custom_frontmatter_model_is_a_person_selected_implementation_exception() {
 }
 
 #[test]
-fn infers_and_normalizes_expanded_roster() {
-    // Inference routes distinctive task text to the new specialists.
-    assert_eq!(
-        resolve_subagent_type(None, "Code review this PR", "review the diff for bugs"),
-        "code-reviewer"
-    );
-    assert_eq!(
-        resolve_subagent_type(
-            None,
-            "Debug the panic",
-            "find the root cause and fix the bug"
-        ),
-        "debugger"
-    );
-    assert_eq!(
-        resolve_subagent_type(
-            None,
-            "Refactor the parser",
-            "restructure without behavior change"
-        ),
-        "refactor"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "Deep research", "thoroughly research how X works"),
-        "deep-research"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "Analyze the logs", "log analysis of the error rates"),
-        "data-analyst"
-    );
-    // Aliases canonicalize to the registered type names.
+fn a_types_other_names_reach_the_registered_one() {
+    assert_eq!(normalize_subagent_type(Some("explorer")), "Explore");
     assert_eq!(normalize_subagent_type(Some("reviewer")), "code-reviewer");
     assert_eq!(normalize_subagent_type(Some("debug")), "debugger");
     assert_eq!(normalize_subagent_type(Some("research")), "deep-research");
     assert_eq!(normalize_subagent_type(Some("analyst")), "data-analyst");
     assert_eq!(normalize_subagent_type(Some("refactoring")), "refactor");
-    // A plain debug task no longer falls through to Verification.
-    assert_ne!(
-        resolve_subagent_type(None, "debug why it crashes", ""),
-        "Verification"
-    );
+    assert_eq!(normalize_subagent_type(Some(" ")), "general-purpose");
 }
 
+/// The words of a task do not choose its helper: "run the tests" in an
+/// implementation task must not start one that has no tool to edit with.
 #[test]
-fn infers_harness_type_from_task_text() {
-    assert_eq!(
-        resolve_subagent_type(None, "Run the test suite", "cargo test the runtime crate"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "verify the patch"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "verify the fix"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "verify the fix this commit made"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "run tests for the fix"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "run tests for the fix the branch contains"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "verify and fix the regression"),
-        "general-purpose"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "수정 내용 검증"),
-        "Verification"
-    );
-    assert_eq!(
-        resolve_subagent_type(None, "", "수정 내용 리뷰"),
-        "code-reviewer"
-    );
-    assert_eq!(
-        resolve_subagent_type(
-            None,
-            "",
-            "플랜설정후 적대적검증 하고 1번부터 5번까지 완벽하게 수정"
-        ),
-        "general-purpose"
-    );
-    assert_eq!(
-        resolve_subagent_type(
-            None,
-            "Design the cache layer",
-            "What approach should we take?"
-        ),
-        "Plan"
-    );
-    assert_eq!(
-        resolve_subagent_type(
-            None,
-            "Find where auth is handled",
-            "Locate the login handler"
-        ),
-        "Explore"
-    );
-    assert_eq!(
-        resolve_subagent_type(Some(""), "say hello", "just reply"),
-        "general-purpose"
-    );
-    // An explicit type always wins over inference and is canonicalized.
-    assert_eq!(
-        resolve_subagent_type(Some("explorer"), "run tests", "verify everything"),
-        "Explore"
-    );
+fn a_call_without_a_type_gets_the_general_helper_whatever_its_words() {
+    let store = TempAgentStore::new("untyped-is-general");
+    let _guard = EnvGuard::clear(AGENT_MODEL_ENV)
+        .set_also(super::labels::AGENT_STORE_ENV, store.path.as_os_str());
+    for prompt in [
+        "Implement the export button in src/export.ts and run the tests.",
+        "내보내기 버튼을 구현하고 테스트를 실행해 주세요.",
+    ] {
+        let mut input = sample_agent_input();
+        input.subagent_type = None;
+        input.prompt = prompt.to_string();
+        let manifest = execute_agent_with_spawn_and_parent_model(
+            input,
+            |job| {
+                assert!(job.allowed_tools.contains("edit_file"), "{prompt}");
+                Ok(())
+            },
+            Some("claude-opus-4-8"),
+        )
+        .expect("a call without a type starts");
+        assert_eq!(manifest.subagent_type.as_deref(), Some("general-purpose"), "{prompt}");
+    }
 }
 
 #[test]
@@ -1719,11 +1640,7 @@ fn explicit_custom_agent_wins_before_alias_normalization() {
     .expect("write custom agent");
     let _guard = EnvGuard::set("ZO_AGENT_DEFS_DIR", dir.to_string_lossy().as_ref());
 
-    let (resolved, custom) = resolve_subagent_type_and_custom_agent(
-        Some("reviewer"),
-        "review code",
-        "review this patch",
-    );
+    let (resolved, custom) = resolve_subagent_type_and_custom_agent(Some("reviewer"));
 
     assert_eq!(resolved, "reviewer");
     let custom = custom.expect("reviewer.md should be loaded before aliasing");

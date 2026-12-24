@@ -11,10 +11,7 @@
     };
     use serde_json::Value;
 
-    use super::apply::{
-        apply_smart_models_to_spawn_input, routing_subagent_type,
-        smart_parent_model_for_agent,
-    };
+    use super::apply::{apply_smart_models_to_spawn_input, smart_parent_model_for_agent};
     use super::infer::{infer_route_role, task_has_write_intent};
     use super::metadata::{classify_task_metadata, TaskMetadataInput};
     use super::settings::read_smart_runtime_settings;
@@ -448,22 +445,6 @@
         }
     }
 
-    #[test]
-    fn auto_general_type_keeps_legacy_text_routing() {
-        assert_eq!(
-            routing_subagent_type(Some("general-purpose"), Some("general-purpose")),
-            None
-        );
-        assert_eq!(
-            routing_subagent_type(Some("general-purpose"), None),
-            Some("general-purpose")
-        );
-        assert_eq!(
-            routing_subagent_type(Some("Explore"), Some("Explore")),
-            Some("Explore")
-        );
-    }
-
     fn write_settings(config_home: &std::path::Path, value: &Value) {
         fs::create_dir_all(config_home).expect("config dir");
         fs::write(
@@ -596,10 +577,10 @@
         ];
         let mut misses = Vec::new();
         for (prompt, expected) in corpus {
-            // Mirror the real routing path: the effective role is inferred
-            // from the task text first (`smart_routing_identity`), and the
-            // complexity tables read it (e.g. the parallel/integration →
-            // Large rule exempts Coding/Debugging roles).
+            // As `assess_turn` reads a turn: the role is inferred from the
+            // text first, and the complexity tables read it (e.g. the
+            // parallel/integration → Large rule exempts Coding/Debugging
+            // roles).
             let role = infer_route_role(None, "", prompt);
             let input = TaskMetadataInput::new(None, "", prompt);
             let metadata = classify_task_metadata(&input, role);
@@ -2137,25 +2118,22 @@
 
             assert_eq!(input.agents.len(), 2, "smart routing must not delete user-provided agents");
             assert_eq!(input.agents[0]["description"], "small typo");
-            // Neither member gets a user-facing `model` (a smart route is trusted
-            // host state, not a user override), yet each carries the resolved
-            // model under the smuggle key so the spawn path runs it verbatim.
+            // Neither member gets a user-facing `model`: a smart route is trusted
+            // host state, not a user override.
             assert!(
                 input.agents[0].get("model").is_none(),
                 "a smart route must not pose as an explicit user model override"
             );
-            let routed_0 = input.agents[0][super::apply::ROUTE_MODEL_SMUGGLE_KEY]
-                .as_str()
-                .expect("a trivial-difficulty member still routes to a resolved model");
+            // The first names no type, so it stays in the session's provider
+            // family, and on the session's own model where nothing else of the
+            // family is connected.
+            let routed_0 = input.agents[0]
+                .get(super::apply::ROUTE_MODEL_SMUGGLE_KEY)
+                .and_then(Value::as_str);
             assert_ne!(
-                routed_0, "claude-sonnet-main",
+                routed_0,
+                Some("claude-sonnet-main"),
                 "a smuggled route model is only ever a genuine override, never the parent"
-            );
-            assert!(
-                input.agents[0]
-                    .get(super::apply::ROUTE_REASON_SMUGGLE_KEY)
-                    .is_some(),
-                "the resolved model travels with its human-readable reason"
             );
             assert_eq!(input.agents[1]["subagent_type"], "Verification");
             assert!(
@@ -2166,6 +2144,12 @@
                 input.agents[1][super::apply::ROUTE_MODEL_SMUGGLE_KEY],
                 "Verifier/Model-X",
                 "the verifier pin drives the spawned agent's actual model"
+            );
+            assert!(
+                input.agents[1]
+                    .get(super::apply::ROUTE_REASON_SMUGGLE_KEY)
+                    .is_some(),
+                "the resolved model travels with its human-readable reason"
             );
             assert_eq!(input.concurrency, Some(4));
         });
@@ -2215,9 +2199,9 @@
         let config_home = temp_config_home("single-specialty");
         write_settings(&config_home, &json!({"smart": {"enabled": true}}));
         with_config_home(&config_home, || {
-            // An explicit specialty role (inferred Analysis) routes to a specialist
+            // A named specialty (`Plan`, the analysis role) routes to a specialist
             // model even as a single (non-fanout) Solo spawn.
-            let mut analysis = agent_input(None);
+            let mut analysis = agent_input(Some("Plan"));
             analysis.description = "analyze the module".to_string();
             analysis.prompt = "perform a deep analysis".to_string();
             assert!(
@@ -2225,9 +2209,9 @@
                 "explicit specialty single agent should route to a specialist model"
             );
 
-            // A generic (Default-role) single task that carries a difficulty signal
-            // routes by difficulty instead of always inheriting the parent — this is
-            // the "sub-agents follow the parent" fix.
+            // A single call without a type that carries a difficulty signal routes
+            // by difficulty instead of always inheriting the parent — this is the
+            // "sub-agents follow the parent" fix.
             let mut generic = agent_input(None);
             generic.description = "do the thing".to_string();
             generic.prompt = "just handle it".to_string();
@@ -2251,6 +2235,31 @@
         let _ = fs::remove_dir_all(config_home);
     }
 
+
+    /// A call without a type starts as `general-purpose`, a helper that can edit
+    /// files, and the launch declines another provider's model for one. A route
+    /// picked from the task's words would offer such a model.
+    #[test]
+    fn a_call_without_a_type_is_routed_as_the_general_helper() {
+        let config_home = temp_config_home("untyped-is-general");
+        for router in [
+            json!({}),
+            json!({"subagents": {"general-purpose": {"mode": "pinned", "model": "Role/Model-Y"}}}),
+        ] {
+            write_settings(&config_home, &json!({"smart": {"enabled": true}, "modelRouter": router}));
+            let routed = |subagent_type: Option<&str>| {
+                let mut input = agent_input(subagent_type);
+                input.description = "review the diff".to_string();
+                input.prompt = "look for bugs".to_string();
+                smart_parent_model_for_agent(Some("claude-sonnet-main"), &input)
+                    .map(|choice| (choice.model, choice.decision_meta.role))
+            };
+            with_config_home(&config_home, || {
+                assert_eq!(routed(None), routed(Some("general-purpose")), "{router}");
+            });
+        }
+        let _ = fs::remove_dir_all(config_home);
+    }
 
     #[test]
     fn smart_router_subagent_override_wins_over_role_fallback() {
@@ -2396,7 +2405,7 @@
                 allow_cross_provider: false,
                 description: "review the diff".to_string(),
                 prompt: "perform code review".to_string(),
-                subagent_type: None,
+                subagent_type: Some("code-reviewer".to_string()),
                 name: None,
                 addressable_name: None,
                 model: None,
@@ -2444,7 +2453,7 @@
             let mut spawn = SpawnMultiAgentInput {
                 agents: vec![
                     json!({"prompt": "run tests", "description": "verify", "subagent_type": "Verification"}),
-                    json!({"prompt": "review", "description": "review the code"}),
+                    json!({"prompt": "review", "description": "review the code", "subagent_type": "code-reviewer"}),
                     json!({"prompt": "verify", "description": "verify", "subagent_type": "Verification", "model": "User/Explicit"}),
                 ],
                 concurrency: Some(2),
@@ -2465,11 +2474,12 @@
                 "Subagent/Model-Z",
                 "the Verification subagent pin drives agent[0]'s actual model"
             );
-            // …the implicit member routes to a genuine (non-parent) override…
-            let routed_1 = spawn.agents[1][super::apply::ROUTE_MODEL_SMUGGLE_KEY]
-                .as_str()
-                .expect("the implicit member routes to a resolved model");
-            assert_ne!(routed_1, "claude-sonnet-main");
+            // …the reviewer role pin for [1]…
+            assert_eq!(
+                spawn.agents[1][super::apply::ROUTE_MODEL_SMUGGLE_KEY],
+                "Role/Model-Y",
+                "the reviewer role pin drives agent[1]'s actual model"
+            );
             // …and the explicit-model member is never touched by the router.
             assert!(spawn.agents[2]
                 .get(super::apply::ROUTE_MODEL_SMUGGLE_KEY)

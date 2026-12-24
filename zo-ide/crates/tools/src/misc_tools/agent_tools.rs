@@ -150,7 +150,7 @@ pub(crate) use self::rate_limit::{
 use self::spawn::spawn_agent_job;
 pub(crate) use self::spawn::AgentJob;
 pub(crate) use self::subagent_profile::{
-    implementation_task, resolve_subagent_type, same_provider_family, supports_file_edits,
+    implementation_task, same_provider_family, supports_file_edits,
 };
 use self::subagent_profile::{
     agent_role_prompt, build_agent_system_prompt, smart_routed_model_selection, AgentModelSelection,
@@ -278,8 +278,7 @@ pub(crate) struct AgentInput {
     #[serde(skip)]
     pub prior_failures: u32,
     /// Why the Smart router picked this agent's model (role, selector, and
-    /// score adjustments), plus the dispatch-inferred agent type when one was
-    /// auto-selected. Stamped onto the manifest so the TUI can show the
+    /// score adjustments). Stamped onto the manifest so the TUI can show the
     /// decision instead of leaving auto-routing opaque. Hidden from tool input.
     #[serde(skip)]
     pub route_reason: Option<String>,
@@ -460,8 +459,7 @@ pub(crate) struct AgentOutput {
     )]
     pub(crate) resolved_model: Option<String>,
     /// Why the Smart router picked the initial `model` (role/selector/score
-    /// summary), or which agent type dispatch auto-selected when model routing
-    /// was skipped. Runtime fallback transitions append their provenance here.
+    /// summary). Runtime fallback transitions append their provenance here.
     #[serde(
         rename = "routeReason",
         default,
@@ -777,24 +775,13 @@ pub fn runs_on_the_helper_model(route_source: Option<&str>, route_reason: Option
         && route_reason.is_some_and(|reason| reason.starts_with(HELPER_ROUTE_REASON))
 }
 
-/// Whether `explicit_subagent_type` resolves to a file-based custom agent
+/// Whether `subagent_type` resolves to a file-based custom agent
 /// definition that declares its own `model:` frontmatter. A session-default
 /// helper model must respect a custom agent's own declared model, while custom
 /// agents without `model:` still keep their tools/permissions/prompt and
 /// inherit the session helper model.
-pub(crate) fn custom_agent_declares_model(
-    explicit_subagent_type: Option<&str>,
-    description: &str,
-    prompt: &str,
-) -> bool {
-    let Some(raw) = explicit_subagent_type
-        .map(str::trim)
-        .filter(|kind| !kind.is_empty())
-    else {
-        return false;
-    };
-    let (_resolved, custom) =
-        resolve_subagent_type_and_custom_agent(Some(raw), description, prompt);
+pub(crate) fn custom_agent_declares_model(subagent_type: Option<&str>) -> bool {
+    let (_resolved, custom) = resolve_subagent_type_and_custom_agent(subagent_type);
     custom
         .and_then(|agent| agent.model)
         .is_some_and(|model| !model.trim().is_empty())
@@ -804,18 +791,15 @@ pub(crate) fn custom_agent_declares_model(
 /// facts the session's helper model never overrides. One reading for every
 /// delegation road (`Agent`, each `SpawnMultiAgent` member, a `Workflow` agent).
 pub(crate) struct DelegatedCall<'a> {
-    /// The call's `subagent_type` as written: a fork runs on its parent.
+    /// The call's `subagent_type` as written: a fork runs on its parent, and a
+    /// custom agent is looked up by it.
     pub subagent_type: Option<&'a str>,
-    /// The type to look a custom agent up by — `None` when zo inferred it.
-    pub explicit_subagent_type: Option<&'a str>,
     /// An explicit launch agent (`agent`).
     pub agent: Option<&'a str>,
     /// An explicit model the call names.
     pub model: Option<&'a str>,
     /// An effort the call names; it wins over the helper's.
     pub effort: Option<&'a str>,
-    pub description: &'a str,
-    pub prompt: &'a str,
 }
 
 /// The session helper's model and effort for `call`, or `None` when the call
@@ -836,7 +820,7 @@ pub(crate) fn helper_route_for(
         || is_fork_type(call.subagent_type)
         || external_agent
         || named(call.model)
-        || custom_agent_declares_model(call.explicit_subagent_type, call.description, call.prompt)
+        || custom_agent_declares_model(call.subagent_type)
     {
         return None;
     }
@@ -853,7 +837,6 @@ pub(crate) fn helper_route_for(
 /// auto-routing and probes).
 pub(crate) fn apply_helper_model_to_agent_input(
     input: &mut AgentInput,
-    explicit_subagent_type: Option<&str>,
     helper: &crate::HelperModel,
 ) -> bool {
     if input.route_model.as_deref().is_some_and(|model| !model.trim().is_empty()) {
@@ -861,12 +844,9 @@ pub(crate) fn apply_helper_model_to_agent_input(
     }
     let call = DelegatedCall {
         subagent_type: input.subagent_type.as_deref(),
-        explicit_subagent_type,
         agent: input.launch.agent.as_deref(),
         model: input.model.as_deref(),
         effort: input.launch.effort.as_deref(),
-        description: &input.description,
-        prompt: &input.prompt,
     };
     let Some((model, effort)) = helper_route_for(helper, &call) else {
         return false;
@@ -1052,10 +1032,10 @@ static AGENT_CANCEL_SIGNALS: OnceLock<Mutex<HashMap<(String, u64), runtime::Hook
 
 // --- Execution ---
 
+/// The harness a call's `subagent_type` names, and the file that defines it
+/// when it is a custom one. A call that names none gets `general-purpose`.
 pub(crate) fn resolve_subagent_type_and_custom_agent(
     explicit: Option<&str>,
-    description: &str,
-    prompt: &str,
 ) -> (String, Option<CustomAgent>) {
     let explicit_subagent_type = explicit.map(str::trim).filter(|token| !token.is_empty());
     let explicit_custom_agent = explicit_subagent_type.and_then(load_custom_agent);
@@ -1064,7 +1044,7 @@ pub(crate) fn resolve_subagent_type_and_custom_agent(
             .expect("explicit custom agent requires a token")
             .to_string()
     } else {
-        resolve_subagent_type(explicit, description, prompt)
+        normalize_subagent_type(explicit)
     };
     let custom_agent = explicit_custom_agent.or_else(|| load_custom_agent(&resolved_subagent_type));
     (resolved_subagent_type, custom_agent)
@@ -1086,11 +1066,7 @@ fn refuse_unreadable_definition(subagent_type: Option<&str>) -> Result<(), ToolE
 /// Whether the agent's own file holds it to a tool list, permission rules or a
 /// mode below full access, or cannot be read, so that nobody knows.
 fn limited_by_its_file(input: &AgentInput) -> bool {
-    let (_, agent) = resolve_subagent_type_and_custom_agent(
-        input.subagent_type.as_deref(),
-        &input.description,
-        &input.prompt,
-    );
+    let (_, agent) = resolve_subagent_type_and_custom_agent(input.subagent_type.as_deref());
     custom::unreadable_definition(input.subagent_type.as_deref()).is_some()
         || agent.is_some_and(|agent| {
             agent.tools.is_some()
@@ -1345,10 +1321,9 @@ where
     ensure_agent_store_writable(&output_dir)?;
     let output_file = output_dir.join(format!("{agent_id}.md"));
     let manifest_file = output_dir.join(format!("{agent_id}.json"));
-    // Resolve the harness: an explicit type is normalized; an absent/empty
-    // type is inferred from the task so the model gets the best-fit harness
-    // automatically. A non-built-in type may resolve to a file-based custom
-    // agent definition (`.zo/agents/<name>.md`).
+    // Resolve the harness: a named type is normalized, and a call that names
+    // none is `general-purpose`. A non-built-in type may resolve to a
+    // file-based custom agent definition (`.zo/agents/<name>.md`).
     // A fork (t-2875) is not a harness of its own: it inherits the parent
     // conversation the session host published, and no `.zo/agents/fork.md`
     // can shadow the word. Where nobody published one — a fan-out member, a
@@ -1372,11 +1347,7 @@ where
         (fork::FORK_SUBAGENT_TYPE.to_string(), None)
     } else {
         refuse_unreadable_definition(input.subagent_type.as_deref())?;
-        resolve_subagent_type_and_custom_agent(
-            input.subagent_type.as_deref(),
-            &input.description,
-            &input.prompt,
-        )
+        resolve_subagent_type_and_custom_agent(input.subagent_type.as_deref())
     };
     let (smart_policy, person_deep_models) = super::smart_router::live_agent_model_policy();
     let same_model = |left: &str, right: &str| super::canonicalize_route_model_id(left) == super::canonicalize_route_model_id(right);
@@ -1939,11 +1910,8 @@ where
     // Re-resolve the harness exactly like a fresh spawn — either to USE it
     // (`refresh_harness`, or no stored copy) or to COMPARE it against the
     // stored copy and say `stale` when the definition moved underneath.
-    let (resolved_subagent_type, custom_agent) = resolve_subagent_type_and_custom_agent(
-        manifest.subagent_type.as_deref(),
-        &manifest.description,
-        message,
-    );
+    let (resolved_subagent_type, custom_agent) =
+        resolve_subagent_type_and_custom_agent(manifest.subagent_type.as_deref());
     // Resume rebuilds the harness on the model the agent was spawned onto, so
     // the resumed prompt names the same model the original run did.
     let mut fresh_allowed_tools =

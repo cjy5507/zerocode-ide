@@ -343,7 +343,7 @@ fn reviewer_placement_on_the_first_worker_start_depends_on_an_explicit_role() {
         let mut input: AgentInput = serde_json::from_value(fields).unwrap();
         input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-review", &root.path().join("store")));
         let manifest = execute_with_client(input, client, None, None).unwrap();
-        let expected_role = role.filter(|role| !role.trim().is_empty()).unwrap_or("code-reviewer");
+        let expected_role = role.filter(|role| !role.trim().is_empty()).unwrap_or("general-purpose");
         assert_eq!(manifest.subagent_type.as_deref(), Some(expected_role));
         let results = super::super::wait_for_agent_completions(
             std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10),
@@ -1161,22 +1161,22 @@ fn read_only_roles_and_non_git_dirs_default_to_shared_worktree() {
     assert!(!is_inside_git_repo(&nested));
 
     let mut launch = Launch::default();
-    default_worktree_if_unset(&mut launch, false, Some("general-purpose"), Some(&nested));
+    default_worktree_if_unset(&mut launch, Some("general-purpose"), Some(&nested));
     assert_eq!(launch.worktree, Some(false), "non-git dir defaults to --shared");
 
     let mut explicit_isolated = Launch { worktree: Some(true), ..Launch::default() };
-    default_worktree_if_unset(&mut explicit_isolated, true, Some("Explore"), Some(&nested));
+    default_worktree_if_unset(&mut explicit_isolated, Some("Explore"), Some(&nested));
     assert_eq!(explicit_isolated.worktree, Some(true), "explicit worktree:true is preserved");
 
     std::fs::create_dir_all(non_git.path().join(".git")).unwrap();
     assert!(is_inside_git_repo(&nested));
 
     let mut git_general = Launch::default();
-    default_worktree_if_unset(&mut git_general, true, Some("general-purpose"), Some(&nested));
+    default_worktree_if_unset(&mut git_general, Some("general-purpose"), Some(&nested));
     assert_eq!(git_general.worktree, None, "mutable role in git repo keeps worktree unset");
 
     let mut git_explore = Launch::default();
-    default_worktree_if_unset(&mut git_explore, true, Some("Explore"), Some(&nested));
+    default_worktree_if_unset(&mut git_explore, Some("Explore"), Some(&nested));
     assert_eq!(git_explore.worktree, Some(false), "Explore role defaults to --shared");
 }
 

@@ -137,9 +137,9 @@ impl SmartRouteContext {
     /// Outcome feedback for a route, keyed by the **resolved subagent type**
     /// the spawn will run as. Route outcomes are recorded under
     /// `subagent:{type}` (the manifest's resolved type,
-    /// `agent_tools::resolve_subagent_type`), so keying the lookup the same
-    /// way means BOTH explicit-subagent routes AND role-fallback routes learn
-    /// from history. Served from the batch-loaded summary instead of
+    /// `agent_tools::normalize_subagent_type`), so keying the lookup the same
+    /// way means a call that names no type learns from history too, as
+    /// `general-purpose`. Served from the batch-loaded summary instead of
     /// re-parsing the outcome log per agent.
     fn feedback_for(&self, subagent_type: &str) -> RouteFeedbackHint {
         if !self.settings.feedback_informed_auto || subagent_type.trim().is_empty() {
@@ -410,9 +410,9 @@ pub(crate) fn route_source_is_a_persons(source: &str) -> bool {
 /// the spawn loop strips it into `AgentInput::route_reason`. SECURITY: the
 /// `__zo_` prefix does NOT make it uncraftable — untrusted agent JSON can
 /// carry this exact key — so [`apply_smart_models_to_spawn_input`] scrubs any
-/// caller-supplied copy up front; dispatch is the other trusted populator when
-/// it appends an auto-inferred agent type (a crafted reason can never be stamped
-/// onto the manifest).
+/// caller-supplied copy up front; dispatch is the other trusted populator, for
+/// a member it sends to the session's helper model (a crafted reason can never
+/// be stamped onto the manifest).
 pub(crate) const ROUTE_REASON_SMUGGLE_KEY: &str = "__zo_route_reason";
 
 /// Smuggle key carrying the resolved smart-route model inside a fan-out member's
@@ -559,14 +559,6 @@ pub(crate) fn smart_parent_model_for_agent(
     parent_model: Option<&str>,
     input: &AgentInput,
 ) -> Option<SmartRouteChoice> {
-    smart_parent_model_for_agent_with_auto_type(parent_model, input, None)
-}
-
-pub(crate) fn smart_parent_model_for_agent_with_auto_type(
-    parent_model: Option<&str>,
-    input: &AgentInput,
-    auto_type: Option<&str>,
-) -> Option<SmartRouteChoice> {
     if input.model.as_deref().is_some_and(|model| !model.trim().is_empty()) {
         return None;
     }
@@ -575,7 +567,7 @@ pub(crate) fn smart_parent_model_for_agent_with_auto_type(
     smart_model_for_fields(
         &context,
         parent_model,
-        routing_subagent_type(input.subagent_type.as_deref(), auto_type),
+        input.subagent_type.as_deref(),
         &input.description,
         &input.prompt,
         input.prior_failures,
@@ -596,7 +588,7 @@ pub(super) fn smart_parent_model_for_agent_under(
     smart_model_for_fields(
         &context,
         parent_model,
-        routing_subagent_type(input.subagent_type.as_deref(), None),
+        input.subagent_type.as_deref(),
         &input.description,
         &input.prompt,
         input.prior_failures,
@@ -604,19 +596,10 @@ pub(super) fn smart_parent_model_for_agent_under(
     )
 }
 
-#[cfg(test)]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn apply_smart_models_to_spawn_input(
     parent_model: Option<&str>,
     input: &mut SpawnMultiAgentInput,
-) {
-    apply_smart_models_to_spawn_input_with_auto_types(parent_model, input, &[]);
-}
-
-#[allow(clippy::too_many_lines)]
-pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
-    parent_model: Option<&str>,
-    input: &mut SpawnMultiAgentInput,
-    auto_types: &[Option<String>],
 ) {
     // SECURITY (trust boundary): the route smuggle keys are a HOST-ONLY channel
     // that `run_spawn_multi_agent` reads verbatim — and a routed `model` bypasses
@@ -677,14 +660,10 @@ pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
             .or_else(|| object.get("subagentType"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let route_subagent_type = routing_subagent_type(
-            subagent_type.as_deref(),
-            auto_types.get(index).and_then(Option::as_deref),
-        );
         if let Some(choice) = smart_model_for_fields(
             &context,
             parent_model,
-            route_subagent_type,
+            subagent_type.as_deref(),
             &description,
             &prompt,
             0,
@@ -727,17 +706,6 @@ pub(crate) fn apply_smart_models_to_spawn_input_with_auto_types(
     }
 }
 
-pub(super) fn routing_subagent_type<'a>(
-    subagent_type: Option<&'a str>,
-    auto_type: Option<&str>,
-) -> Option<&'a str> {
-    if auto_type.is_some_and(|agent_type| agent_type.eq_ignore_ascii_case("general-purpose")) {
-        None
-    } else {
-        subagent_type
-    }
-}
-
 struct SmartRoutingIdentity {
     target: RoutingTarget,
     fallback_role: RouteRole,
@@ -756,22 +724,15 @@ fn smart_routing_identity(
     // acquire a read-only specialty role while asking for implementation.
     let custom_route_context =
         crate::misc_tools::agent_tools::custom_agent_route_context(subagent_type);
-    let has_custom_definition = custom_route_context.is_some();
-    let resolved_subagent_type = crate::misc_tools::agent_tools::resolve_subagent_type(
-        subagent_type,
-        description,
-        prompt,
-    );
-    let target_profile = subagent_type
-        .map(str::trim)
-        .filter(|subagent| !subagent.is_empty())
-        .and_then(|subagent| {
-            if has_custom_definition {
-                SubagentProfileId::custom(subagent)
-            } else {
-                SubagentProfileId::parse(&resolved_subagent_type)
-            }
-        });
+    // A call that names no type starts as `general-purpose` and is routed as
+    // it: the launch declines another provider's model for a helper that can
+    // edit files, so the task's words must not send the call to one.
+    let resolved_subagent_type = crate::misc_tools::agent_tools::normalize_subagent_type(subagent_type);
+    let target_profile = if custom_route_context.is_some() {
+        subagent_type.and_then(SubagentProfileId::custom)
+    } else {
+        SubagentProfileId::parse(&resolved_subagent_type)
+    };
     let custom_target = target_profile
         .as_ref()
         .is_some_and(|profile| profile.kind() == runtime::SubagentProfileKind::Custom);
@@ -894,8 +855,7 @@ fn smart_model_for_fields(
     }
 
     // Outcome feedback is keyed by the resolved subagent type the spawn records its
-    // outcome under (so role-fallback routes learn too, not just explicit subagents
-    // — they record + look up under the same inferred type).
+    // outcome under (`general-purpose` for a call that names no type).
     let feedback = context.feedback_for(&resolved_subagent_type);
     // Phase 5 exploration gates on the EFFECTIVE role (the target's route
     // role hint when one exists, e.g. a `code-reviewer` subagent type is
