@@ -28,33 +28,6 @@ body {
   background: var(--surface-abyss);
 }
 
-.bots-topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-4);
-  background: var(--surface-deck);
-  border-bottom: 1px solid var(--edge-rule);
-  flex-wrap: wrap;
-}
-
-.bots-topbar-left,
-.bots-topbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.bots-topbar-actions {
-  margin-inline-start: auto;
-}
-
-.bots-topbar-left:has(#oauth-sync-pill[hidden]) {
-  display: contents;
-}
-
 /* The window's one top-level heading, for a screen reader: the title bar already names the window to the eye. */
 .sr-only {
   position: absolute;
@@ -144,6 +117,7 @@ body {
 .bots-disclosure > summary:focus-visible,
 .bots-msg-meta summary:focus-visible,
 .bots-insp-tab:focus-visible,
+.bots-card-go:focus-visible,
 .bots-input:focus-visible,
 .bots-select:focus-visible,
 .bots-textarea:focus-visible,
@@ -188,12 +162,6 @@ body {
 
 .bots-btn-ghost:hover {
   background: var(--row-hover);
-  color: var(--ink-chalk);
-}
-
-#btn-toggle-inspector[aria-expanded="true"] {
-  background: var(--row-selected);
-  border-color: var(--edge-rule);
   color: var(--ink-chalk);
 }
 
@@ -250,14 +218,129 @@ body {
   border-right: none;
   border-left: 1px solid var(--edge-rule);
   background: var(--surface-deck);
-  padding: 12px;
-  gap: 12px;
+  padding: var(--space-4);
+  gap: var(--space-4);
 }
 
 .bots-inspector[hidden],
 .bots-rail[hidden],
 .bots-insp-panel[hidden] {
   display: none;
+}
+
+/* One bot: who it is, how it stands and what can be done with it, over its role and memory. */
+.bots-card,
+.bots-card-id {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.bots-card {
+  gap: var(--space-3);
+}
+
+.bots-card[hidden],
+.bots-card-row[hidden],
+.bots-card-facts > [hidden],
+.bots-card-summary[hidden] {
+  display: none;
+}
+
+.bots-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.bots-card-head > .bots-row-edit {
+  align-self: start;
+}
+
+.bots-card-id {
+  flex: 1;
+  gap: var(--space-1);
+  min-inline-size: 0;
+}
+
+.bots-card-id > strong {
+  overflow-wrap: anywhere;
+  font: var(--type-heading-16);
+}
+
+.bots-card-state {
+  min-block-size: 1lh;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.bots-card-go {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.bots-card-summary {
+  margin: 0;
+  color: var(--ink-figure);
+  font: var(--type-copy-13);
+  overflow-wrap: anywhere;
+}
+
+.bots-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-block-start: var(--space-3);
+  border-block-start: var(--rule-width) solid var(--edge-rule);
+}
+
+.bots-card-row strong {
+  font: var(--type-label-13);
+  font-weight: 500;
+}
+
+.bots-card-row .bots-field-hint {
+  margin: 0;
+}
+
+.bots-card-row > .bots-btn {
+  flex: none;
+}
+
+.bots-card-row > .bots-btn[aria-pressed="true"] {
+  border-color: var(--signal-wait);
+  background: var(--signal-wait-ground);
+  color: var(--signal-wait-ink);
+}
+
+.bots-card-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-1) var(--space-4);
+  margin: 0;
+  padding-block-start: var(--space-3);
+  border-block-start: var(--rule-width) solid var(--edge-rule);
+  font: var(--type-label-13);
+}
+
+.bots-card-facts > dt {
+  color: var(--ink-mist);
+}
+
+.bots-card-facts > dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.bots-card-edit {
+  justify-self: start;
 }
 
 .bots-insp-tabs {
@@ -423,14 +506,6 @@ body {
   letter-spacing: 0.03em;
 }
 
-.bots-inspector .bots-section-head {
-  padding: 0;
-}
-
-#inspector-bot-docs .bots-section-head {
-  justify-content: flex-end;
-}
-
 .bots-fold {
   display: inline-flex;
   align-items: center;
@@ -497,6 +572,7 @@ body {
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--ink-glyph);
+  font: var(--type-label-14);
   cursor: pointer;
   transition:
     color var(--motion-fast) var(--ease-standard),
@@ -577,19 +653,6 @@ body {
   font-weight: 600;
 }
 
-.bots-app[data-stage-kind="room"] #bots-list .bots-item[aria-current="true"] {
-  background: var(--surface-well);
-  border-color: var(--edge-mark);
-}
-
-.bots-app[data-stage-kind="room"] #bots-list .bots-item[aria-current="true"]::before {
-  display: none;
-}
-
-.bots-app[data-stage-kind="room"] #bots-list .bots-item[aria-current="true"] .bots-item-name {
-  font-weight: 500;
-}
-
 .bots-room-picks-head {
   display: flex;
   align-items: center;
@@ -625,26 +688,31 @@ body {
 /* What a bot or a room is at, in one line: a dot and a word beside the colour. Blue is only for what waits for the
  * person. */
 [data-standing="busy"] .bots-item-sub,
+.bots-card-state[data-standing="busy"],
 #room-status-text[data-standing="busy"],
 #room-discussion-progress-text {
   color: var(--signal-ready-ink);
 }
 
 [data-standing="you"] .bots-item-sub,
+.bots-card-state[data-standing="you"],
 #room-status-text[data-standing="you"] {
   color: var(--signal-you-ink);
   font-weight: 500;
 }
 
-[data-standing="held"] .bots-item-sub {
+[data-standing="held"] .bots-item-sub,
+.bots-card-state[data-standing="held"] {
   color: var(--signal-wait-ink);
 }
 
-[data-standing="failed"] .bots-item-sub {
+[data-standing="failed"] .bots-item-sub,
+.bots-card-state[data-standing="failed"] {
   color: var(--signal-halt-ink);
 }
 
 [data-standing]:not([data-standing="rest"]) .bots-item-sub::before,
+.bots-card-state[data-standing]:not([data-standing="rest"])::before,
 #room-status-text:not([data-standing="rest"])::before,
 #room-discussion-progress-text::before {
   content: "";
@@ -910,6 +978,15 @@ body {
   color: var(--ink-mist);
 }
 
+.bots-routine-form[hidden] {
+  display: none;
+}
+
+.bots-routine-row .bots-select {
+  flex: 1;
+  min-width: 0;
+}
+
 .bots-routine-row .bots-input {
   width: 64px;
   flex: none;
@@ -932,59 +1009,6 @@ body {
   container-type: inline-size;
   overflow: hidden;
   background: var(--surface-abyss);
-}
-
-.bots-stage-header {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  gap: var(--space-4);
-  flex-wrap: wrap;
-}
-
-.bots-stage-header .bot-avatar.is-lg {
-  width: var(--control-height-md);
-  height: var(--control-height-md);
-}
-
-.bots-stage-active {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.bots-stage-title-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.bots-stage-active > div,
-.bots-stage-title-row > * {
-  min-width: 0;
-  overflow-wrap: break-word;
-}
-
-.bots-stage-sub {
-  font-size: 12px;
-  color: var(--ink-mist);
-}
-
-/* The model and effort keep one line, as a list row's sub line does (its title holds the whole). Wrapped where
- * Windows' faces run wider, the header grew a line and put Stop past a 320x580 window's edge. */
-#active-bot-summary {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.bots-stage-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
 }
 
 .bots-approvals {
@@ -2796,21 +2820,44 @@ h3.bots-md-h {
 
 /* A room's header under the stage's: its topic in one line, the bots that talk in it as chips — the first is the chair,
  * who opens the round and closes it — and the room's settings. */
+/* One bar over the talk, always as high, so nothing under it moves when a turn starts or ends. */
 .bots-room-bar {
+  position: relative;
+  z-index: 20;
+  flex: none;
   display: flex;
   align-items: center;
-  gap: var(--space-1) var(--space-2);
-  flex-wrap: wrap;
+  gap: var(--space-1);
+  min-block-size: 56px;
   padding: var(--space-2) var(--space-4);
   background: var(--surface-deck);
   border-bottom: 1px solid var(--edge-rule);
 }
 
-.bots-room-bar.bots-identity {
-  background-image: linear-gradient(to right, var(--bot-wash), transparent);
+.bots-room-title {
+  flex: 1;
+  min-inline-size: 0;
+  margin-inline-end: var(--space-2);
 }
 
-.bots-room-bar[hidden],
+.bots-room-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.bots-room-bar .bots-btn {
+  flex: none;
+  min-block-size: var(--control-height-md);
+  padding-inline: var(--space-2);
+  white-space: nowrap;
+}
+
+.bots-room-bar #btn-focus-ide {
+  margin-inline-start: auto;
+  padding-inline: var(--space-3);
+}
+
 .bots-cost-line[hidden] {
   display: none;
 }
@@ -2818,14 +2865,13 @@ h3.bots-md-h {
 .bots-room-topic {
   margin: 0;
   min-width: 0;
-  overflow-wrap: break-word;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font: var(--type-heading-16);
 }
 
-/* Always one line high, so the talk under it does not move when a turn starts or ends. */
 .bots-room-status {
-  order: 1;
-  flex: 1 0 100%;
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -2864,10 +2910,6 @@ h3.bots-md-h {
   margin-inline-end: var(--space-2);
 }
 
-#btn-room-settings {
-  margin-inline-start: auto;
-}
-
 .bots-disclosure > summary,
 .bots-msg-meta summary {
   width: fit-content;
@@ -2878,18 +2920,50 @@ h3.bots-md-h {
   cursor: pointer;
 }
 
-#room-details[open] {
-  order: 2;
-  flex-basis: 100%;
-  min-width: 0;
+/* What a button of the bar opens under itself, over the talk. */
+.bots-pop {
+  flex: none;
+}
+
+.bots-pop[hidden],
+#room-details:not(:has(.bots-room-facts > :not([hidden]))) {
+  display: none;
+}
+
+.bots-pop > summary {
+  list-style: none;
+}
+
+.bots-pop > summary::-webkit-details-marker {
+  display: none;
+}
+
+.bots-pop[open] > summary {
+  background: var(--row-selected);
+  color: var(--ink-chalk);
+}
+
+.bots-pop-body {
+  position: absolute;
+  inset-block-start: calc(100% + var(--space-1));
+  inset-inline-end: var(--space-3);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  inline-size: min(320px, calc(100% - 2 * var(--space-3)));
+  max-block-size: min(440px, 60vh);
+  overflow-y: auto;
+  padding: var(--space-3);
+  border-radius: var(--radius-menu);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-border), var(--shadow-drop);
+}
+
+.bots-pop-body .bots-field-hint {
+  margin: 0;
 }
 
 .bots-room-facts {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-1);
-  padding: var(--space-2);
-  background: var(--surface-well);
   white-space: pre-line;
   overflow-wrap: break-word;
   font: var(--type-copy-13);
@@ -2900,7 +2974,6 @@ h3.bots-md-h {
   font: var(--type-label-12-mono);
 }
 
-.bots-room-members,
 .bots-room-picks {
   display: flex;
   flex-wrap: wrap;
@@ -2928,32 +3001,32 @@ h3.bots-md-h {
   border-color: var(--edge-mark);
 }
 
-.bots-room-chip.is-chair,
 .bots-room-chip.is-picked {
   border-color: var(--signal-ready);
   background: var(--row-selected);
   color: var(--ink-chalk);
 }
 
-.bots-room-members .bots-room-chip {
-  min-width: 0;
-  max-width: 100%;
-  padding: var(--space-1) var(--space-2);
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--ink-figure);
-  border-color: transparent;
-  overflow-wrap: anywhere;
+.bots-room-members {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bots-room-members > li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-block-size: var(--control-height-md);
   font: var(--type-label-13);
 }
 
-.bots-room-members {
+.bots-room-members > li > span:nth-child(2) {
+  flex: 1;
   min-width: 0;
-  max-width: 100%;
-}
-
-.bots-room-members span.bots-room-chip {
-  cursor: default;
+  overflow-wrap: anywhere;
 }
 
 .bots-room-members .bot-avatar,
@@ -2962,14 +3035,8 @@ h3.bots-md-h {
   height: var(--space-5);
 }
 
-.bots-room-members .bots-room-chip:is(.is-chair, :hover) {
-  color: var(--ink-chalk);
-  background: var(--bot-wash);
-  border-color: var(--bot-rule);
-}
-
 .bots-room-chair {
-  color: var(--bot-ink);
+  color: var(--ink-mist);
   font: var(--type-label-12);
 }
 
@@ -4195,20 +4262,6 @@ h3.bots-md-h {
 }
 
 @container (max-width: 40rem) {
-  .bots-stage-header {
-    order: 1;
-    flex-basis: 100%;
-  }
-  .bots-stage-header #active-bot-summary {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  /* Beside the room's name while it fits, so the talk keeps its height. */
-  .bots-room-status {
-    order: 0;
-    flex: 1 1 10rem;
-  }
   .bots-composer,
   .bots-composer-foot,
   .bots-approvals,
@@ -4222,39 +4275,9 @@ h3.bots-md-h {
   .bots-transcript-viewport {
     padding-inline: var(--space-2);
   }
-  .bots-topbar,
-  .bots-stage-header,
-  .bots-room-bar,
   .bots-composer {
     gap: var(--space-1);
     padding: var(--space-1) var(--space-2);
-  }
-  .bots-topbar-actions,
-  .bots-stage-controls,
-  .bots-stage-active {
-    gap: var(--space-1);
-  }
-  .bots-stage-active {
-    flex: 1 1 8rem;
-  }
-  .bots-stage-controls .bots-btn {
-    padding-inline: var(--space-1);
-  }
-  .bots-topbar .bots-btn,
-  .bots-room-bar .bots-btn {
-    padding-inline: var(--space-2);
-  }
-  .bots-room-members {
-    max-width: 100%;
-    min-width: 0;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    padding: var(--space-1);
-  }
-  .bots-room-chip {
-    flex: none;
-    max-width: 100%;
-    overflow-wrap: break-word;
   }
   .bots-composer-meta {
     max-width: 100%;
@@ -4265,6 +4288,20 @@ h3.bots-md-h {
   }
   .bots-composer-actions .bots-btn {
     padding-inline: var(--space-2);
+  }
+}
+
+/* The name takes its own line once the buttons beside it would leave it none. */
+@container (max-width: 32rem) {
+  .bots-room-bar {
+    flex-wrap: wrap;
+    padding: var(--space-1) var(--space-2);
+  }
+  .bots-room-title {
+    flex-basis: 60%;
+  }
+  #btn-room-members .bots-room-faces {
+    display: none;
   }
 }
 
@@ -4311,12 +4348,6 @@ h3.bots-md-h {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.bots-yolo-toggle[aria-pressed="true"] {
-  border-color: var(--signal-wait);
-  background: var(--signal-wait-ground);
-  color: var(--signal-wait-ink);
 }
 
 .bots-yolo-field {

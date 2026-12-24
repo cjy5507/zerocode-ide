@@ -308,11 +308,10 @@
   }
 
   const dom = {
-    app: document.getElementById("bots-app"),
     rail: document.getElementById("bots-rail"),
     btnToggleRail: document.getElementById("btn-toggle-rail"),
     inspector: document.getElementById("bots-inspector"),
-    btnToggleInspector: document.getElementById("btn-toggle-inspector"),
+    btnCloseCard: document.getElementById("btn-close-card"),
     inspectorNoBot: document.getElementById("inspector-no-bot"),
     inspectorDocs: document.getElementById("inspector-bot-docs"),
     sharedOAuthList: document.getElementById("shared-oauth-list"),
@@ -331,12 +330,16 @@
     channelsList: document.getElementById("channels-list"),
     channelsCount: document.getElementById("channels-count"),
     btnNewRoom: document.getElementById("btn-new-room"),
-    roomBar: document.getElementById("room-bar"),
     roomLabel: document.getElementById("room-label"),
     roomTopic: document.getElementById("room-topic"),
     roomCostDetails: document.getElementById("room-cost-details"),
     roomForkBadge: document.getElementById("room-fork-badge"),
     roomMembers: document.getElementById("room-members"),
+    roomMembersHelp: document.getElementById("room-members-help"),
+    btnRoomMembers: document.getElementById("btn-room-members"),
+    btnEditMembers: document.getElementById("btn-edit-members"),
+    roomRoster: document.getElementById("room-roster"),
+    roomDetails: document.getElementById("room-details"),
     roomWorkspaceChip: document.getElementById("room-workspace-chip"),
     roomUsageRollup: document.getElementById("room-usage-rollup"),
     roomProgress: document.getElementById("room-discussion-progress"),
@@ -403,6 +406,8 @@
     routinePrompt: document.getElementById("routine-prompt"),
     routineMinutes: document.getElementById("routine-minutes"),
     routineSubmit: document.querySelector("#routine-form button[type=submit]"),
+    btnNewRoutine: document.getElementById("btn-new-routine"),
+    routineBot: document.getElementById("routine-bot"),
     routineTarget: document.getElementById("routine-target"),
     routineLimits: document.getElementById("routine-limits"),
     routineSubscriptionNote: document.getElementById("routine-subscription-note"),
@@ -415,8 +420,13 @@
     activeWire: document.getElementById("active-bot-wire"),
     activeAccount: document.getElementById("active-bot-account"),
     activeStatus: document.getElementById("active-bot-status"),
-    activeDetails: document.getElementById("active-bot-details"),
+    activeState: document.getElementById("active-bot-state"),
+    activeModel: document.getElementById("active-bot-model"),
+    activeFolder: document.getElementById("active-bot-folder"),
     activeSummary: document.getElementById("active-bot-summary"),
+    botCard: document.getElementById("bot-card"),
+    btnAskThisBot: document.getElementById("btn-ask-this-bot"),
+    cardError: document.getElementById("card-error"),
     relayCard: document.getElementById("relay-card"),
     relayPeers: document.getElementById("relay-peer-summary"),
     relayUsage: document.getElementById("relay-usage"),
@@ -2920,8 +2930,11 @@
   function renderBotsRail() {
     const active = activeBot();
     state.activeBotId = active ? active.id : null;
+    const open = !dom.inspector.hidden;
+    // A row is marked while its card is open, or where the room has no bots of its own and this one answers.
+    const marked = open || !roomMembers().length ? state.activeBotId : null;
     const sig =
-      `${activeLocaleCode()}|${state.activeBotId || ""}|` +
+      `${activeLocaleCode()}|${marked || ""}|${open}|` +
       state.registry.bots
         .map((b) => `${b.id}:${b.name}:${b.binding.yolo ? 1 : 0}:${b.appearance?.shape || ""}:${b.appearance?.palette || ""}:${faceMood(b)}`)
         .join(";");
@@ -2937,8 +2950,10 @@
       btn.className = "bots-item";
       tintByAvatar(btn, bot.appearance);
       btn.dataset.botId = bot.id;
-      if (bot.id === state.activeBotId) btn.setAttribute("aria-current", "true");
-      btn.addEventListener("click", () => selectBot(bot.id));
+      btn.setAttribute("aria-controls", "bots-inspector");
+      btn.setAttribute("aria-expanded", String(open && bot.id === marked));
+      if (bot.id === marked) btn.setAttribute("aria-current", "true");
+      btn.addEventListener("click", () => openBotCard(bot.id));
 
       const av = document.createElement("div");
       renderAvatar(av, { ...bot.appearance, mood: faceMood(bot) });
@@ -2962,19 +2977,16 @@
 
       btn.append(av, meta);
 
-      const editBtn = document.createElement("button");
-      editBtn.type = "button";
-      editBtn.className = "bots-row-edit";
-      editBtn.dataset.botEdit = bot.id;
-      editBtn.setAttribute("aria-label", t("bots.editBotAria", "봇 편집: {{name}}", { name: bot.name }));
-      editBtn.title = editBtn.getAttribute("aria-label");
-      editBtn.appendChild(editPencilSvg());
-      editBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        openBotModal(bot, ev.currentTarget);
-      });
+      const askBtn = document.createElement("button");
+      askBtn.type = "button";
+      askBtn.className = "bots-row-edit";
+      askBtn.dataset.botAsk = bot.id;
+      askBtn.textContent = "@";
+      askBtn.title = t("bots.askOnlyAria", "{{name}}에게만 말하기", { name: bot.name });
+      askBtn.setAttribute("aria-label", askBtn.title);
+      askBtn.addEventListener("click", () => askOnly(bot));
 
-      li.append(btn, editBtn);
+      li.append(btn, askBtn);
       frag.appendChild(li);
     }
     replaceKeepingFocus(dom.botsList, frag);
@@ -2986,15 +2998,66 @@
   function paintStandings() {
     for (const bot of state.registry.bots) {
       const row = dom.botsList.querySelector(`[data-bot-id="${CSS.escape(bot.id)}"]`);
-      const { kind, words, channelId } = botStanding(bot);
-      if (row.dataset.standing !== kind) row.dataset.standing = kind;
+      const standing = botStanding(bot);
+      if (row.dataset.standing !== standing.kind) row.dataset.standing = standing.kind;
       const sub = row.querySelector(".bots-item-sub");
-      const said = channelId && channelId !== state.activeChannelId ? `${words} · #${channelLabel(channelId)}` : words;
+      const said = standingWords(standing);
       if (sub.textContent === said) continue;
       sub.textContent = said;
       sub.title = said;
       row.querySelector(".bot-avatar").title = [bot.name, bot.binding?.yolo && t("bots.yoloBadge", "YOLO"), said].filter(Boolean).join(" · ");
     }
+    paintCardState();
+  }
+
+  function standingWords({ words, channelId }) {
+    return channelId && channelId !== state.activeChannelId ? `${words} · #${channelLabel(channelId)}` : words;
+  }
+
+  /* The card's own line on how its bot stands. When the bot waits for the person, the words lead to what it asks. */
+  function paintCardState() {
+    const bot = activeBot();
+    if (!bot) return dom.activeState.replaceChildren();
+    const standing = botStanding(bot);
+    const words = standing.kind === "rest" ? t("bots.mentionMoodIdle", "대기 중") : standingWords(standing);
+    dom.activeState.dataset.standing = standing.kind;
+    const go = standing.kind === "you";
+    if (dom.activeState.textContent === words && Boolean(dom.activeState.firstElementChild) === go) return;
+    if (!go) return dom.activeState.replaceChildren(words);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "bots-card-go";
+    button.textContent = words;
+    button.addEventListener("click", () => void goToRequest());
+    dom.activeState.replaceChildren(button);
+  }
+
+  /* A press on a bot shows its card, and a second press puts the card away. */
+  function openBotCard(botId) {
+    if (!dom.inspector.hidden && state.activeBotId === botId) return setInspectorOpen(false);
+    void selectBot(botId);
+    setInspectorOpen(true);
+    if (narrowLayout.matches) dom.btnCloseCard.focus();
+  }
+
+  async function goToRequest() {
+    const card = pendingCard(state.activeBotId);
+    if (!card) return;
+    if (narrowLayout.matches) setInspectorOpen(false);
+    const room = card.channel_id || "ch-main";
+    if (room !== state.activeChannelId) await switchChannel(room);
+    focusRequest(card.id);
+  }
+
+  /* The next message goes to this bot alone, by the @ that says so in every room. */
+  function askOnly(bot) {
+    setRailOpen(false);
+    if (narrowLayout.matches) setInspectorOpen(false);
+    dropAskMark();
+    for (const tagged of mentionedBots(dom.composerInput.value.trim())) if (tagged !== bot) dropMention(tagged);
+    if (!mentionedBots(dom.composerInput.value.trim()).length) return appendMention(bot);
+    syncComposerTarget();
+    dom.composerInput.focus();
   }
 
   /* Folded, the list is one line of faces: who waits, works or failed still shows on them. */
@@ -3434,7 +3497,7 @@
    * button does not drop the person's place to the page. */
   function replaceKeepingFocus(host, buttons) {
     const focused = document.activeElement;
-    const key = host.contains(focused) && ["data-bot-id", "data-bot-edit", "data-channel-id", "data-channel-edit", "data-channel-delete", "data-answer-room", "data-go-room"]
+    const key = host.contains(focused) && ["data-bot-id", "data-bot-ask", "data-bot-chair", "data-channel-id", "data-channel-edit", "data-channel-delete", "data-answer-room", "data-go-room"]
       .find((attr) => focused.hasAttribute(attr));
     host.replaceChildren(buttons);
     if (key) host.querySelector(`[${key}="${CSS.escape(focused.getAttribute(key))}"]`)?.focus({ preventScroll: true });
@@ -3807,14 +3870,21 @@
     return avatar;
   }
 
-  /* The room's header: its topic in a line, and its bots as chips — the first is the chair, and pressing another
-   * makes it the chair. Redrawn only when something it shows changed, so a streaming turn leaves a hovered chip be. */
+  /* A room's bots as the few faces that fit beside its name. */
+  function roomFaces(members) {
+    const faces = document.createElement("span");
+    faces.className = "bots-room-faces";
+    faces.setAttribute("aria-hidden", "true");
+    faces.append(...members.slice(0, 4).map((bot) => roomAvatar(bot, "idle")));
+    return faces;
+  }
+
+  /* The one bar over the talk: the room's name, how it stands, and its bots behind their faces. Redrawn only when
+   * something it shows changed, so a streaming turn leaves a hovered row be. */
   let roomBarSig = "";
   function renderRoomBar() {
     const members = roomMembers();
-    const noBots = state.registry.bots.length === 0;
-    dom.roomBar.hidden = noBots;
-    if (noBots) return;
+    for (const part of [dom.roomRoster, dom.roomDetails, dom.btnRoomSettings]) part.hidden = !state.registry.bots.length;
     renderRoomForkBadge();
     renderWorkspaceChip();
     renderRoomUsageRollup();
@@ -3827,45 +3897,39 @@
       ...members.map((bot) => [bot.id, recipientName(bot), bot.appearance?.shape, bot.appearance?.palette, roomMemberMood(bot)].join(":"))].join("|");
     if (sig === roomBarSig) return;
     roomBarSig = sig;
-    if (members.length) tintByAvatar(dom.roomBar, members[0].appearance);
-    else dom.roomBar.classList.remove("bots-identity");
     dom.roomLabel.textContent = `#${label}`;
     dom.roomTopic.textContent = channelTopic(state.activeChannelId);
     dom.roomTopic.title = dom.roomTopic.textContent;
-    const chips = document.createDocumentFragment();
-    const moderated = state.roomModes.find((option) => option.id === mode)?.uses_chair !== false;
+    dom.btnRoomMembers.replaceChildren(roomFaces(members), t("bots.membersCount", "봇 {{count}}명", { count: members.length }));
+    const chaired = members.length > 1 && state.roomModes.find((option) => option.id === mode)?.uses_chair !== false;
+    const rows = document.createDocumentFragment();
     members.forEach((bot, index) => {
-      const canPromote = members.length > 1 && moderated && members.length <= state.maxRoomMembers;
-      const chair = members.length > 1 && moderated && index === 0;
-      const mood = roomMemberMood(bot);
-      const interactive = canPromote || (!moderated && members.length > 1);
-      const chip = document.createElement(interactive ? "button" : "span");
-      chip.className = chair ? "bots-room-chip is-chair" : "bots-room-chip";
-      chip.dataset.mood = mood;
-      tintByAvatar(chip, bot.appearance);
-      if (interactive) {
-        chip.type = "button";
-        chip.dataset.botId = bot.id;
-        if (canPromote) chip.setAttribute("aria-pressed", String(chair));
-      }
+      const row = document.createElement("li");
       const name = document.createElement("span");
       name.textContent = recipientName(bot);
-      chip.append(roomAvatar(bot, mood), name);
-      if (chair) {
+      row.append(roomAvatar(bot, roomMemberMood(bot)), name);
+      if (chaired && index === 0) {
         const role = document.createElement("span");
         role.className = "bots-room-chair";
-        role.textContent = t("bots.roomChair", "진행자 · 맺는 이");
-        chip.appendChild(role);
-      } else if (canPromote) {
-        chip.title = t("bots.roomPromote", "눌러서 진행자로 바꾸기");
-        chip.addEventListener("click", (ev) => void promoteMember(bot.id, ev));
-      } else if (interactive) {
-        chip.title = `@${recipientName(bot)}`;
-        chip.addEventListener("click", () => appendMention(bot));
+        role.textContent = t("bots.roomChair", "진행자");
+        row.appendChild(role);
+      } else if (chaired && members.length <= state.maxRoomMembers) {
+        const promote = document.createElement("button");
+        promote.type = "button";
+        promote.className = "bots-btn bots-btn-ghost";
+        promote.dataset.botChair = bot.id;
+        promote.textContent = t("bots.roomPromote", "진행자로 바꾸기");
+        promote.setAttribute("aria-label", `${recipientName(bot)}: ${promote.textContent}`);
+        promote.addEventListener("click", (ev) => void promoteMember(bot.id, ev));
+        row.appendChild(promote);
       }
-      chips.appendChild(chip);
+      rows.appendChild(row);
     });
-    replaceKeepingFocus(dom.roomMembers, chips);
+    replaceKeepingFocus(dom.roomMembers, rows);
+    dom.roomMembersHelp.textContent = chaired
+      ? t("bots.chairHelp", "진행자는 @ 없이 보낸 말을 먼저 받고, 토론의 결론을 정리합니다.")
+      : members.length ? "" : t("bots.membersNone", "아직 이 방에 넣은 봇이 없습니다.");
+    dom.roomMembersHelp.hidden = !dom.roomMembersHelp.textContent;
   }
 
   /* Saves what a room carries; what the change leaves out stays as it was. */
@@ -3894,6 +3958,8 @@
     const ids = roomMembers().map((bot) => bot.id);
     try {
       await saveRoom(state.activeChannelId, { member_bot_ids: [botId, ...ids.filter((id) => id !== botId)] }, ev);
+      // The pressed button went with the old order.
+      if (!dom.roomRoster.contains(document.activeElement)) dom.btnRoomMembers.focus();
     } catch (err) {
       dom.compileInfo.textContent = plainError(err);
     }
@@ -4641,83 +4707,64 @@
       const acpId = bot.binding.acp_agent_id ?? bot.acp_agent_id ?? "";
       return acpAgentLabel(acpId) || t("bots.acpAgentLabel", "ACP 에이전트");
     }
-    const accounts = state.accounts.filter((account) => account.provider === bot.binding.provider);
-    const acc = bot.binding.account_id
-      ? accounts.find((account) => account.id === bot.binding.account_id)
-      : activeIdeAccount(accounts);
+    const acc = botAccount(bot);
     return acc
       ? accountLabel(acc, { withId: false })
       : bot.binding.account_id || t("bots.followIdeAccount", "IDE 선택을 따름");
   }
 
+  /* The account a bot runs on: its own, or the one the IDE uses. A bot on an endpoint has none. */
+  function botAccount(bot) {
+    if (isEndpointProvider(bot.binding.provider)) return undefined;
+    const accounts = state.accounts.filter((account) => account.provider === bot.binding.provider);
+    return bot.binding.account_id
+      ? accounts.find((account) => account.id === bot.binding.account_id)
+      : activeIdeAccount(accounts);
+  }
+
   function renderStageBanner() {
     const bot = activeBot();
-    if (dom.app) dom.app.dataset.stageKind = isDiscussionRoom() ? "room" : "direct";
     syncRoutineForm();
     renderTranscriptEmpty();
     renderRoomBar();
     renderDiscussionCost();
+    renderEndpointCard();
+    renderBotsRail();
     dom.inspectorNoBot.hidden = Boolean(bot);
     dom.inspectorDocs.hidden = !bot;
-    dom.btnTakeControl.hidden = !bot;
-    if (dom.btnToggleYolo) {
-      const supportsYolo = Boolean(bot) && !isEndpointProvider(bot.binding.provider);
-      dom.btnToggleYolo.hidden = !supportsYolo;
-      if (supportsYolo) {
-        const isYolo = Boolean(bot.binding?.yolo);
-        dom.btnToggleYolo.setAttribute("aria-pressed", String(isYolo));
-        dom.btnToggleYolo.textContent = isYolo
-          ? t("bots.yoloToggleOn", "YOLO 켜짐")
-          : t("bots.yoloToggleOff", "YOLO 꺼짐");
-      }
-    }
-    if (!bot) {
-      renderEndpointCard();
-      dom.routineSubscriptionNote.hidden = true;
-      dom.activeName.textContent = `#${channelLabel(state.activeChannelId)}`;
-      dom.activeWire.hidden = true;
-      dom.activeAccount.hidden = true;
-      dom.activeStatus.hidden = true;
-      dom.activeDetails.hidden = true;
-      dom.activeSummary.textContent = "";
-      dom.activeSummary.title = "";
-      dom.activeAvatar.innerHTML = "";
-      return;
-    }
+    dom.botCard.hidden = !bot;
+    dom.activeAvatar.hidden = !bot;
+    dom.activeName.textContent = bot ? recipientName(bot) : t("bots.sharedTab", "IDE 공유 설정");
+    if (!bot) return;
 
     renderAvatar(dom.activeAvatar, { ...bot.appearance, mood: faceMood(bot) }, true);
-    dom.activeName.textContent = bot.name;
+    dom.activeSummary.textContent = bot.summary?.trim() ?? "";
+    dom.activeSummary.hidden = !dom.activeSummary.textContent;
+    dom.btnToggleYolo.parentElement.hidden = isEndpointProvider(bot.binding.provider);
+    paintSwitch(dom.btnToggleYolo, bot.binding.yolo);
+    paintSwitch(dom.btnTakeControl, state.takeoverByBot.has(bot.id));
+    dom.activeModel.textContent = [bot.binding.model, bot.binding.effort].filter(Boolean).join(" · ");
     dom.activeWire.textContent = bot.binding.provider === "acp"
       ? "ACP"
       : wireBadge(providerMeta(bot.binding.provider));
     dom.activeWire.hidden = !dom.activeWire.textContent;
-    const accounts = state.accounts.filter((account) => account.provider === bot.binding.provider);
-    const acc = isEndpointProvider(bot.binding.provider)
-      ? undefined
-      : bot.binding.account_id
-        ? accounts.find((account) => account.id === bot.binding.account_id)
-        : activeIdeAccount(accounts);
+    const acc = botAccount(bot);
+    dom.activeAccount.textContent = acc ? accountLabel(acc) : botAccountDisplay(bot);
     dom.activeStatus.textContent = acc ? accountStateLabel(acc) : "";
     dom.activeStatus.hidden = !acc;
-    dom.activeAccount.hidden = false;
-    dom.activeAccount.textContent = `${bot.name} · ${acc ? accountLabel(acc) : botAccountDisplay(bot)}`;
-    dom.routineTarget.textContent = `${dom.activeAccount.textContent} · #${channelLabel(state.activeChannelId)}`;
-    // The same resolved account drives both displays. Only the backend's
-    // subscription OAuth kind counts, not an API key or generic Google OAuth.
-    const usesSubscription = acc?.active && acc.signed_in && acc.auth_kind === "oauth";
-    dom.routineSubscriptionNote.hidden = !usesSubscription;
-    if (usesSubscription) {
-      dom.routineSubscriptionNote.textContent = t("bots.routineSubscription", "구독 계정으로 실행되는 루틴은 정해진 시각마다 구독 한도를 사용합니다");
-    }
-    const summary = typeof bot.summary === "string" ? bot.summary.trim() : "";
-    dom.activeSummary.textContent = [bot.binding.model, bot.binding.effort].filter(Boolean).join(" · ");
-    dom.activeSummary.title = dom.activeSummary.textContent;
-    dom.activeDetails.textContent = [summary, bot.workspace_path].filter(Boolean).join("\n");
-    dom.activeDetails.hidden = !dom.activeDetails.textContent;
+    dom.activeFolder.textContent = bot.workspace_path ?? "";
+    dom.activeFolder.hidden = dom.activeFolder.previousElementSibling.hidden = !bot.workspace_path;
+  }
 
-    const isTaken = state.takeoverByBot.has(bot.id);
-    dom.btnTakeControl.setAttribute("aria-pressed", String(isTaken));
-    renderEndpointCard();
+  function paintSwitch(button, on) {
+    button.setAttribute("aria-pressed", String(Boolean(on)));
+    button.textContent = on ? t("bots.switchOn", "켜짐") : t("bots.switchOff", "꺼짐");
+  }
+
+  /* What a press on the card could not do is said on the card: on a narrow window it covers the message box. */
+  function showCardError(err) {
+    dom.cardError.textContent = err ? plainError(err) : "";
+    dom.cardError.hidden = !err;
   }
 
   /* One card for each request a bot waits on. A card stays where it is while it is pending, so what the person has
@@ -5021,7 +5068,38 @@
     renderRoutines();
   }
 
+  /* A new routine goes to the bot picked in its form. The form opens on the bot that would answer here. */
+  let routineBotsSig = "";
+  function paintRoutineBot(botId = dom.routineBot.value) {
+    const bots = state.registry.bots;
+    const sig = JSON.stringify(bots.map((bot) => [bot.id, recipientName(bot)]));
+    if (sig !== routineBotsSig) {
+      routineBotsSig = sig;
+      dom.routineBot.replaceChildren(...bots.map((bot) => new Option(recipientName(bot), bot.id)));
+    }
+    const bot = bots.find(({ id }) => id === botId) ?? composerTarget([]);
+    dom.routineBot.value = bot?.id ?? "";
+    dom.btnNewRoutine.hidden = !bot;
+    if (!bot) dom.routineForm.hidden = true;
+    const acc = bot && botAccount(bot);
+    dom.routineTarget.textContent = bot ? `${acc ? accountLabel(acc) : botAccountDisplay(bot)} · #${channelLabel(state.activeChannelId)}` : "";
+    // Only the backend's subscription OAuth kind counts, not an API key or generic Google OAuth.
+    const usesSubscription = acc?.active && acc.signed_in && acc.auth_kind === "oauth";
+    dom.routineSubscriptionNote.hidden = !usesSubscription;
+    dom.routineSubscriptionNote.textContent = usesSubscription
+      ? t("bots.routineSubscription", "구독 계정으로 실행되는 루틴은 정해진 시각마다 구독 한도를 사용합니다") : "";
+  }
+
+  function openRoutineForm(open) {
+    dom.routineForm.hidden = !open;
+    dom.btnNewRoutine.setAttribute("aria-expanded", String(open));
+    if (!open) return;
+    paintRoutineBot(composerTarget([])?.id);
+    dom.routinePrompt.focus();
+  }
+
   function syncRoutineForm() {
+    paintRoutineBot();
     const count = state.routines.filter((r) => r.spec.enabled).length;
     const max = state.maxActiveRoutines;
     const pending = pendingRoutines.has(null);
@@ -5030,8 +5108,7 @@
     });
     if (dom.routineLimits.textContent !== limits) dom.routineLimits.textContent = limits;
     dom.routineForm.setAttribute("aria-busy", String(pending));
-    dom.routineSubmit.disabled = pending || !state.activeBotId || !dom.routinePrompt.value.trim() || count >= max;
-    if (!state.activeBotId) dom.routineTarget.textContent = t("bots.onboardTitle", "첫 봇 만들기");
+    dom.routineSubmit.disabled = pending || !dom.routineBot.value || !dom.routinePrompt.value.trim() || count >= max;
   }
 
   async function changeRoutine(id, request) {
@@ -5132,7 +5209,7 @@
       frag.appendChild(li);
     }
     dom.routinesList.replaceChildren(frag);
-    if (focusedCard) (focusAfter ?? document.querySelector("#routine-create > summary")).focus({ preventScroll: true });
+    if (focusedCard) (focusAfter ?? dom.btnNewRoutine).focus({ preventScroll: true });
   }
 
   /* The composer has one button. It sends while the bot is free and adds to the queue while the bot is busy; it says
@@ -6449,6 +6526,7 @@
   }
 
   async function selectBot(botId, { restoreDraft = true } = {}) {
+    if (botId !== state.activeBotId) showCardError(null);
     state.activeBotId = botId;
     if (restoreDraft) restoreFailedDraft();
     syncSendButtonState();
@@ -7314,9 +7392,13 @@
 
   function paintInspectorVisibility() {
     const open = narrowLayout.matches ? narrowInspectorOpen : desktopInspectorOpen;
-    if (!open && dom.inspector.contains(document.activeElement)) dom.btnToggleInspector.focus();
+    const leaving = !open && dom.inspector.contains(document.activeElement);
     dom.inspector.hidden = !open;
-    dom.btnToggleInspector.setAttribute("aria-expanded", String(open));
+    renderBotsRail();
+    if (!leaving) return;
+    // On a phone-wide window the rows are put away, and the button that brings them stands in.
+    if (mobileRail.matches) dom.btnToggleRail.focus();
+    else dom.botsList.querySelector(`[data-bot-id="${CSS.escape(state.activeBotId ?? "")}"]`)?.focus();
   }
 
   function setRailOpen(open) {
@@ -8088,9 +8170,23 @@
 
     narrowLayout.addEventListener("change", paintInspectorVisibility);
     paintInspectorVisibility();
-    dom.btnToggleInspector.addEventListener("click", () => {
-      setInspectorOpen(dom.inspector.hidden);
-      if (!dom.inspector.hidden) inspectorTabs[state.inspectorTab].focus();
+    dom.btnCloseCard.addEventListener("click", () => setInspectorOpen(false));
+    dom.btnAskThisBot.addEventListener("click", () => askOnly(activeBot()));
+    // The two lists under the room's name close as a menu does: a press elsewhere, or Escape.
+    const pops = [dom.roomRoster, dom.roomDetails];
+    document.addEventListener("pointerdown", ({ target }) => {
+      for (const pop of pops) if (!pop.contains(target)) pop.open = false;
+    });
+    for (const pop of pops) {
+      pop.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Escape" || !pop.open) return;
+        pop.open = false;
+        pop.firstElementChild.focus();
+      });
+    }
+    dom.btnEditMembers.addEventListener("click", () => {
+      dom.roomRoster.open = false;
+      openRoomModal(state.activeChannelId, dom.btnRoomMembers);
     });
     dom.inspector.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape" && !ev.isComposing) setInspectorOpen(false);
@@ -8126,30 +8222,29 @@
       const bot = activeBot();
       if (bot) openBotModal(bot, ev.currentTarget);
     });
-    if (dom.btnToggleYolo) {
-      dom.btnToggleYolo.addEventListener("click", async (ev) => {
-        const bot = activeBot();
-        if (!bot || isEndpointProvider(bot.binding.provider)) return;
-        const nextYolo = !Boolean(bot.binding?.yolo);
-        dom.btnToggleYolo.disabled = true;
-        try {
-          const updated = await invokePerson("bots_set_yolo", { bot_id: bot.id, yolo: nextYolo }, ev);
-          if (updated && updated.id) {
-            const idx = state.registry.bots.findIndex((b) => b.id === updated.id);
-            if (idx >= 0) state.registry.bots[idx] = updated;
-          } else {
-            bot.binding.yolo = nextYolo;
-          }
-          renderBotsRail();
-          renderStageBanner();
-          vlist.refreshNow();
-        } catch (err) {
-          dom.compileInfo.textContent = plainError(err);
-        } finally {
-          dom.btnToggleYolo.disabled = false;
+    dom.btnToggleYolo.addEventListener("click", async (ev) => {
+      const bot = activeBot();
+      if (!bot || isEndpointProvider(bot.binding.provider)) return;
+      const nextYolo = !Boolean(bot.binding?.yolo);
+      dom.btnToggleYolo.disabled = true;
+      showCardError(null);
+      try {
+        const updated = await invokePerson("bots_set_yolo", { bot_id: bot.id, yolo: nextYolo }, ev);
+        if (updated && updated.id) {
+          const idx = state.registry.bots.findIndex((b) => b.id === updated.id);
+          if (idx >= 0) state.registry.bots[idx] = updated;
+        } else {
+          bot.binding.yolo = nextYolo;
         }
-      });
-    }
+        renderBotsRail();
+        renderStageBanner();
+        vlist.refreshNow();
+      } catch (err) {
+        showCardError(err);
+      } finally {
+        dom.btnToggleYolo.disabled = false;
+      }
+    });
     dom.btnCloseModal.addEventListener("click", () => closeModal(false));
     dom.btnCancelModal.addEventListener("click", () => closeModal(false));
     dom.btnBotKeepEditing.addEventListener("click", () => {
@@ -8192,7 +8287,10 @@
         rememberChannel(mainRoom);
         if (editor === modalCtrl.active) closeModal(true);
         const removedSelection = state.activeBotId === botId;
-        if (removedSelection) state.activeBotId = state.registry.bots[0]?.id || null;
+        if (removedSelection) {
+          state.activeBotId = state.registry.bots[0]?.id || null;
+          setInspectorOpen(false);
+        }
         if (state.activeBotId) await selectBot(state.activeBotId, { restoreDraft: removedSelection });
         else {
           renderBotsRail();
@@ -8974,6 +9072,7 @@
       const bot = activeBot();
       if (!bot) return;
       const next = !state.takeoverByBot.has(bot.id);
+      showCardError(null);
       try {
         const mood = await invokePerson("bots_take_control", { bot_id: bot.id, active: next }, ev);
         if (next) {
@@ -8986,7 +9085,7 @@
         renderBotsRail();
         renderStageBanner();
       } catch (err) {
-        dom.compileInfo.textContent = plainError(err);
+        showCardError(err);
       }
     });
 
@@ -9034,6 +9133,8 @@
       }
     });
 
+    dom.btnNewRoutine.addEventListener("click", () => openRoutineForm(dom.routineForm.hidden));
+    dom.routineBot.addEventListener("change", syncRoutineForm);
     dom.routinePrompt.addEventListener("input", syncRoutineForm);
     dom.routineForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
@@ -9041,14 +9142,14 @@
       const draft = dom.routinePrompt.value;
       const spec = {
         id: `r-${crypto.randomUUID()}`,
-        bot_id: state.activeBotId,
+        bot_id: dom.routineBot.value,
         channel_id: state.activeChannelId,
         prompt: draft.trim(),
         interval_ms: dom.routineMinutes.valueAsNumber * MINUTE_MS,
         enabled: true,
       };
       const saved = await changeRoutine(null, () => invokePerson("bots_routine_save", { spec }, ev));
-      if (saved && dom.routinePrompt.value === draft && spec.bot_id === state.activeBotId
+      if (saved && dom.routinePrompt.value === draft && spec.bot_id === dom.routineBot.value
         && spec.channel_id === state.activeChannelId && spec.interval_ms === dom.routineMinutes.valueAsNumber * MINUTE_MS) {
         dom.routinePrompt.value = "";
       }
