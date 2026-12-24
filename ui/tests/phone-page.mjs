@@ -2779,7 +2779,7 @@ export async function testPhonePage(browser, ok) {
         ...instructList(NOW, panes), workVersion: 2, canReview: true, canStart,
       });
       const agents = [
-        { id: "claude", name: "Claude" }, { id: "codex", name: "Codex", efforts: ["low", "high"] }, { id: "gemini", name: "Gemini" },
+        { id: "claude", name: "Claude" }, { id: "codex", name: "Codex" }, { id: "gemini", name: "Gemini" },
         { id: "zo", name: "Zo" }, { id: "antigravity", name: "Antigravity" },
       ];
       const tasks = agents.map(({ id }, i) => ({
@@ -2868,13 +2868,7 @@ export async function testPhonePage(browser, ok) {
         await answer(path, 200, { created: "새 프로젝트" });
         await pick("에이전트 선택");
         await capture("phone-agent-picker");
-        await pick("Claude");
-        const plain = (await sheet.innerText()).includes("추론 노력");
-        await pick("Claude");
         await pick("Codex");
-        ok("an effort row shows only for an agent the PC offers efforts for", !plain && (await sheet.innerText()).includes("추론 노력"));
-        await pick("추론 노력");
-        await pick("높음");
         await pick("기본 모델");
         await answer(path, 200, { models: [{ id: "test-id", provider: "openai", display_name: "Test model" }] });
         await pick("Test model");
@@ -2890,8 +2884,9 @@ export async function testPhonePage(browser, ok) {
         const launch = launches[0];
         ok("one press pair launches the chosen model in exactly the new folder once", launches.length === 1 &&
           launch.folder.path.join("/") === "existing/새 프로젝트" && launch.folder.root === "extra" &&
-          launch.text === draft && launch.agent === "codex" && launch.model === "test-id" && launch.effort === "high" &&
-          UUID.test(launch.requestId));
+          launch.text === draft && launch.agent === "codex" && launch.model === "test-id" && UUID.test(launch.requestId) &&
+          // The PC refuses a request with anything more in it.
+          Object.keys(launch).sort().join() === "action,agent,folder,model,requestId,text", JSON.stringify(launch));
         await answer(path, 200, { pane: tasks[1].id });
         await answer("/api/panes", 200, desk(tasks));
         const opened = page.locator(".work-detail .work-title");
@@ -8361,7 +8356,7 @@ export async function testPhonePage(browser, ok) {
           emptyText.includes(await said(page, "assistant.phoneNone")) &&
           emptyText.includes(await said(page, "assistant.accounts")) &&
           !emptyText.includes(await said(page, "assistant.none")) &&
-          !emptyText.includes(await said(page, "assistant.grant")) &&
+          !emptyText.includes(await said(page, "work.pcGrant")) &&
           (await headerGear.count()) === 0, emptyText);
 
         // Once signed in with existing history and automation == null, CTA appears without any blanket OS permission request.
@@ -9996,10 +9991,10 @@ export async function testPhonePage(browser, ok) {
           !(await sheet.locator('[data-app-action="takeAppInput"]').isDisabled()) &&
           (await sheet.locator('[data-app-action="gmailConnect"]').count()) === 1);
 
-        // 409 gmail-cancelled shows localized cancellation (not error, no raw error text); other 409 shows generic failure without raw error text.
+        // 409 cancelled shows localized cancellation (not error, no raw error text); other 409 shows generic failure without raw error text.
         await page.clock.runFor(400);
         await sheet.locator('[data-app-action="gmailConnect"]').click();
-        await answer(endpoint, 409, { error: "gmail-cancelled" });
+        await answer(endpoint, 409, { error: "cancelled" });
         const gmailCancelStatus = await sheet.evaluate(() => {
           const box = document.querySelector('[data-app-status="cancelled"]');
           return {
@@ -10020,9 +10015,9 @@ export async function testPhonePage(browser, ok) {
             xss: Boolean(window.__xssErr),
           };
         });
-        ok("409 gmail-cancelled shows localized cancellation while other 409 errors show generic failure without raw error text",
+        ok("409 cancelled shows localized cancellation while other 409 errors show generic failure without raw error text",
           gmailCancelStatus.text.includes(await said(page, "apps.cancelled")) && !gmailCancelStatus.hasErrorAttr &&
-          !gmailCancelStatus.sheetText.includes("gmail-cancelled") &&
+          !gmailCancelStatus.sheetText.includes("cancelled") &&
           gmailRawErrStatus.text.includes(await said(page, "apps.error")) && gmailRawErrStatus.hasErrorAttr &&
           !gmailRawErrStatus.sheetText.includes("gmail-raw-backend-fault") && !gmailRawErrStatus.xss,
           JSON.stringify({ gmailCancelStatus, gmailRawErrStatus }));
@@ -12007,10 +12002,17 @@ export async function testPhonePage(browser, ok) {
         await sheet.locator('[data-hub-tab="mcp"]').click();
         await sheet.locator('[data-hub-action="pasteImage"]').click();
         await answer("pasteImage", 204, null);
-        const hubNoClip = (await sheet.locator('[data-hub-apps-status="true"]').innerText()).trim();
-        await page.keyboard.press("Escape");
+        const hubSaid = async () => (await sheet.locator('[data-hub-apps-status="true"]').innerText()).trim();
+        const hubNoClip = await hubSaid();
+        await sheet.locator('[data-hub-action="pasteText"]').click();
+        await answer(endpoint, 200, { key: "hub-k1", empty: true });
+        const hubNoText = await hubSaid();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-hub-action="pasteText"]').click();
+        await answer(endpoint, 200, { key: "hub-k1", text: "복사한 글" });
         await page.clock.runFor(400);
         await sheet.waitFor({ state: "detached" });
+        const pasted = await editor.inputValue();
 
         ok("Email tab connects via preset, reads inbox/message, inserts draft without auto-sending, opens from Settings, and disconnects",
           connectedText.includes(expectedGmail) &&
@@ -12018,12 +12020,12 @@ export async function testPhonePage(browser, ok) {
           previewBody === "Project milestone completed." &&
           draftValue.includes("Weekly Update") && draftValue.includes("Project milestone completed.") &&
           sendsBeforeDraft === sendsAfterDraft &&
-          backToForm && hubNoClip === await said(page, "assistant.noClipboardImage") && !phone.faults.length,
-          JSON.stringify({ connectedText, previewBody, draftValue, sendsBeforeDraft, sendsAfterDraft, backToForm, hubNoClip, faults: phone.faults }));
+          backToForm && hubNoClip === await said(page, "assistant.noClipboardImage") &&
+          hubNoText === await said(page, "apps.emptyResult") && pasted.endsWith("복사한 글") && !phone.faults.length,
+          JSON.stringify({ connectedText, previewBody, draftValue, sendsBeforeDraft, sendsAfterDraft, backToForm, hubNoClip, hubNoText, pasted, faults: phone.faults }));
 
         // 2g. Assistant pendingAction with allowAlways: true renders [data-allow-always="true"] and sends mode: "always" on click,
-        // while default confirm button omits mode.
-        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        // while default confirm button omits mode. The pasted words led back to the conversation.
         await answer(endpoint, 200, {
           ...directAssistant,
           page: {

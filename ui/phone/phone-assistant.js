@@ -1160,7 +1160,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const available = !!binding?.providers?.length;
       const explanation = binding
         ? t(available ? "assistant.separate" : binding.direct ? "assistant.phoneNone" : "assistant.none")
-        : device ? t("assistant.phoneNone") : context.accessHint("assistant.grant");
+        : device ? t("assistant.phoneNone") : context.accessHint("work.pcGrant");
       // Offer each account directly and keep sign-in local to the phone.
       log.append(node("div", "work-greeting", robot(),
         node("h3", "", t("assistant.pick")), empty(explanation)),
@@ -2390,14 +2390,12 @@ self.phoneAssistant = function phoneAssistant(context) {
           const res = await request(endpoint, { action: "pasteAppText", key: hubKey() });
           if (!sameHub(seq)) return;
           appsBusy = false;
-          if (res.status === 200 && typeof res.value?.text === "string" && res.value.text.trim()) {
+          if (res.value?.text) {
             const out = insertDraftText(res.value.text);
-            if (!out.ok) appsStatus = { text: out.error, error: true };
-            else return;
-          } else if (res.status === 204 || res.value?.empty === true || res.value?.text === "") {
-            appsStatus = { text: t("apps.emptyResult"), error: false };
+            if (out.ok) return;
+            appsStatus = { text: out.error, error: true };
           } else {
-            appsStatus = { text: t("apps.error"), error: true };
+            appsStatus = res.value?.empty ? { text: t("apps.emptyResult"), error: false } : { text: t("apps.error"), error: true };
           }
           renderPanel();
         }), "edit");
@@ -3292,12 +3290,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       busy = true;
       status = null;
       renderView();
-      let answer;
-      try {
-        answer = await request(endpoint, { action, key, ...payload });
-      } catch {
-        answer = { status: 0, value: null };
-      }
+      const answer = await request(endpoint, { action, key, ...payload });
       const isCurrent = activeRequestSeq === seq;
       if (isCurrent) activeRequestSeq = 0;
       const stillValid = start === generation && seq === appSeq && isSheetLive() &&
@@ -3313,29 +3306,18 @@ self.phoneAssistant = function phoneAssistant(context) {
         return { ignored: true };
       }
       busy = false;
-      if (answer.status === 204) return { state: "cancelled" };
-      if (answer.status === 409 &&
-          (answer.value?.error === "cancelled" || answer.value?.error === "gmail-cancelled")) {
-        return { state: "cancelled" };
-      }
-      if (answer.status === 501 || answer.status === 503) return { state: "unavailable" };
-      if (answer.status !== 200 || !answer.value || typeof answer.value !== "object") {
-        return { state: "error" };
-      }
+      if (answer.value?.error === "cancelled") return { state: "cancelled" };
+      if (answer.status !== 200) return { state: "error" };
       if (answer.value.key !== key) return { state: "stale" };
-      if (answer.value.cancelled === true || answer.value.canceled === true) return { state: "cancelled" };
-      if (answer.value.unavailable === true) return { state: "unavailable" };
       return { state: "ok", value: answer.value, key, scope, agent };
     }
 
     function handleOutcome(res, retryFn) {
       if (res.ignored) return false;
       if (res.state === "ok") return true;
-      const messageKey = res.state === "cancelled" ? "apps.cancelled"
-        : res.state === "unavailable" ? "apps.unavailable" : "apps.error";
       status = {
         kind: res.state,
-        text: t(messageKey),
+        text: t(res.state === "cancelled" ? "apps.cancelled" : "apps.error"),
         tone: res.state === "cancelled" ? "info" : "error",
         retry: retryFn,
       };
@@ -3343,75 +3325,38 @@ self.phoneAssistant = function phoneAssistant(context) {
       return false;
     }
 
+    // What was read waits for a look before it goes into the draft.
+    function reviewImport({ value, key, scope, agent }, retry) {
+      const photo = validPhotoData(value.photo);
+      if (photo || value.text) {
+        previewData = photo ? { kind: "photo", photo, key, scope, agent }
+          : { kind: "text", text: value.text.replace(/\r\n?/g, "\n"), truncated: false, key, scope, agent };
+        status = null;
+        view = "preview";
+      } else {
+        status = value.empty ? { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry }
+          : { kind: "error", text: t("apps.error"), tone: "error", retry };
+      }
+      renderView();
+    }
+
     async function doTakeAppInput() {
       const res = await runAppRequest("takeAppInput");
-      if (!handleOutcome(res, doTakeAppInput)) return;
-      const { value, key, scope, agent } = res;
-      const img = validPhotoData(value.photo);
-      if (img) {
-        previewData = { kind: "photo", photo: img, key, scope, agent };
-        status = null;
-        view = "preview";
-        renderView();
-        return;
-      }
-      if (typeof value.text === "string" && value.text.trim()) {
-        previewData = { kind: "text", text: value.text.replace(/\r\n?/g, "\n"), truncated: false, key, scope, agent };
-        status = null;
-        view = "preview";
-        renderView();
-        return;
-      }
-      if (value.empty === true || value.text === "" || (value.text == null && value.photo == null)) {
-        status = { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry: doTakeAppInput };
-        renderView();
-        return;
-      }
-      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doTakeAppInput };
-      renderView();
+      if (handleOutcome(res, doTakeAppInput)) reviewImport(res, doTakeAppInput);
     }
 
     async function doPasteAppText() {
       const res = await runAppRequest("pasteAppText");
-      if (!handleOutcome(res, doPasteAppText)) return;
-      const { value, key, scope, agent } = res;
-      if (typeof value.text === "string" && value.text.trim()) {
-        previewData = { kind: "text", text: value.text.replace(/\r\n?/g, "\n"), truncated: false, key, scope, agent };
-        status = null;
-        view = "preview";
-        renderView();
-        return;
-      }
-      if (value.empty === true || value.text === "" || value.text == null) {
-        status = { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry: doPasteAppText };
-        renderView();
-        return;
-      }
-      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doPasteAppText };
-      renderView();
+      if (handleOutcome(res, doPasteAppText)) reviewImport(res, doPasteAppText);
     }
 
     async function doOpenApp(appId) {
       if (!appIdsFor(initialPlatform).includes(appId)) return;
       const res = await runAppRequest("openApp", { app: appId });
       if (!handleOutcome(res, () => doOpenApp(appId))) return;
-      const { value } = res;
-      if (value.opened === true) {
-        const appName = t(`app.${appId}`);
-        status = {
-          kind: "ok",
-          text: t(value.web === true ? "apps.openedWeb" : "apps.openedApp", { app: appName }),
-          tone: "info",
-        };
-        renderView();
-        return;
-      }
-      if (value.opened === false) {
-        status = { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doOpenApp(appId) };
-        renderView();
-        return;
-      }
-      status = { kind: "error", text: t("apps.error"), tone: "error", retry: () => doOpenApp(appId) };
+      status = res.value.opened
+        ? { kind: "ok", text: t(res.value.web ? "apps.openedWeb" : "apps.openedApp", { app: t(`app.${appId}`) }), tone: "info" }
+        : { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doOpenApp(appId) };
       renderView();
     }
 
@@ -3420,19 +3365,10 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!exactName || exactName.length > SHORTCUT_MAX || [...exactName].length > SHORTCUT_MAX || HAS_CTRL.test(exactName)) return;
       const res = await runAppRequest("runShortcut", { name: exactName });
       if (!handleOutcome(res, () => doRunShortcut(exactName))) return;
-      const { value } = res;
-      if (value.opened === true) {
-        shortcutPending = "";
-        status = { kind: "ok", text: t("apps.shortcutOpened", { name: exactName }), tone: "info" };
-        renderView();
-        return;
-      }
-      if (value.opened === false) {
-        status = { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doRunShortcut(exactName) };
-        renderView();
-        return;
-      }
-      status = { kind: "error", text: t("apps.error"), tone: "error", retry: () => doRunShortcut(exactName) };
+      if (res.value.opened) shortcutPending = "";
+      status = res.value.opened
+        ? { kind: "ok", text: t("apps.shortcutOpened", { name: exactName }), tone: "info" }
+        : { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doRunShortcut(exactName) };
       renderView();
     }
 
@@ -3958,8 +3894,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     return word !== key ? word : String(status || "");
   }
 
-  function osPermissionsPanel({ autoLoad = false } = {}) {
-    if (!device) return empty(t("device.osPermissionsEmpty"));
+  function osPermissionsPanel() {
     const block = node("section", "work-os-perm-block");
     block.dataset.osPermBlock = "1";
     const summary = node("p", "work-sub", "");
@@ -3968,8 +3903,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     const requestAll = button("work-primary", t("device.requestAllPermissions"),
       once(() => void runRequest(null)), "ok");
     requestAll.dataset.osPermRequestAll = "1";
-    requestAll.hidden = !!autoLoad;
-    requestAll.disabled = !!autoLoad;
     const settingsBtn = button("work-choice", t("device.openSystemSettings"),
       once(() => void openDeviceSettings()), "settings");
     settingsBtn.dataset.osPermSettings = "1";
@@ -3986,7 +3919,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     let busy = false;
     let requesting = false;
     let loaded = false;
-    let interacted = !!autoLoad;
+    let interacted = false;
     let rows = [];
 
     const getDialog = () => block.closest("dialog");
@@ -3996,7 +3929,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     };
 
     function syncRequestAll() {
-      const show = loaded ? rows.some((one) => one.status === "notDetermined") : !autoLoad;
+      const show = !loaded || rows.some((one) => one.status === "notDetermined");
       requestAll.hidden = !show;
       requestAll.disabled = busy || !show;
     }
@@ -4106,18 +4039,9 @@ self.phoneAssistant = function phoneAssistant(context) {
         osPermSeq++;
         if (osPermRefresh === refreshList) osPermRefresh = null;
       }, { once: true });
-      if (autoLoad && isLive()) void loadPermissions();
     });
 
     return block;
-  }
-
-  function openOsPermissions() {
-    if (!device) {
-      sheet(t("device.osPermissions"), empty(t("device.osPermissionsEmpty")));
-      return;
-    }
-    sheet(t("device.osPermissions"), osPermissionsPanel({ autoLoad: true }));
   }
 
   function onResume() {
@@ -4456,7 +4380,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       rows.push(voiceRow);
     }
     if (binding.direct) {
-      if (device) rows.push(osPermissionsPanel({ autoLoad: false }));
+      if (device) rows.push(osPermissionsPanel());
       rows.push(appBox, screenBox, storageBox);
       if (Array.isArray(binding.tools)) {
         details.append(toolList());
@@ -6427,11 +6351,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),
     openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },
-    openVoiceSettings,
     osPermissionsPanel: device ? osPermissionsPanel : null,
-    openOsPermissions,
     openConnectionsHub,
-    openToolsHub: openConnectionsHub,
     onResume,
     isAutomated: () => automated(),
   };

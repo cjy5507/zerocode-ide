@@ -1108,7 +1108,7 @@ self.phoneWork = function phoneWork(context) {
   const current = () => panes().find((p) => identity(p) === selected);
   const canRead = () => context.supportsWork(board) && board.canReview === true;
   const accessHint = (key) => {
-    if (!context.supportsWork(board)) return t(device ? "work.updatePcWork" : "work.updatePc");
+    if (!context.supportsWork(board)) return t("work.updatePcWork");
     return t(typeof board.mobileAccess === "boolean" && key !== "work.statusOnly" ? "work.pcGrant" : key);
   };
   const empty = (s) => node("p", "work-empty", s);
@@ -1725,7 +1725,7 @@ self.phoneWork = function phoneWork(context) {
         label: t("work.permissions"),
         state: t("settings.updateNeeded"),
         tone: "warn",
-        sub: [pcName, t(device ? "work.updatePcWork" : "work.updatePc")].filter(Boolean).join(" · "),
+        sub: [pcName, t("work.updatePcWork")].filter(Boolean).join(" · "),
         run: permissions,
       };
     }
