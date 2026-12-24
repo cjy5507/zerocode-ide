@@ -471,6 +471,11 @@ void main() {
       final done = await settled(direct);
       expect(done['status'], 'idle');
       expect(lastToolResult(provider), 'The person chose: Morning');
+
+      // A choice a line may hold a comma, as an amount does.
+      provider.replies.add(chatCall('c2', 'clarify', {'question': 'How much?', 'options': '10,000원\n20,000원\n\n30,000원'}));
+      await post(direct, {'action': 'send', 'text': 'pick a present'});
+      expect(((await settled(direct))['pendingAction'] as Map)['options'], ['10,000원', '20,000원', '30,000원']);
     });
 
     test('MCP allowAlways + mode=always skips confirmation on second call and clears on newThread and setAutomation(false)', () async {

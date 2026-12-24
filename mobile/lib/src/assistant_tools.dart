@@ -1283,7 +1283,8 @@ Future<ToolOutput> _reminderComplete(Map<String, dynamic> _, ToolRuntime rt, Too
 Future<ToolCard> _clarifyCard(Map<String, dynamic> args, ToolRuntime _) async {
   final seen = <String>{};
   final options = <String>[];
-  for (final raw in (args['options'] as String).split(',')) {
+  final asked = args['options'] as String;
+  for (final raw in asked.split(asked.contains('\n') ? '\n' : ',')) {
     final trimmed = raw.trim();
     if (trimmed.isNotEmpty && seen.add(trimmed)) {
       options.add(trimmed);
@@ -1291,7 +1292,7 @@ Future<ToolCard> _clarifyCard(Map<String, dynamic> args, ToolRuntime _) async {
     }
   }
   if (options.length < 2) {
-    throw const ToolInputError('options must contain 2 to 4 comma-separated choices.');
+    throw const ToolInputError('options must contain 2 to 4 choices, one on each line.');
   }
   return ToolCard(args['question'] as String, data: options);
 }
@@ -2211,7 +2212,7 @@ final assistantTools = <ToolSpec>[
     description: 'Asks the person one short clarifying question with 2 to 4 tap options and waits for their choice.',
     params: [
       ToolParam('question', 'Short question to ask the person.', maxLength: 240),
-      ToolParam('options', 'Comma-separated 2 to 4 concise tap choices.', maxLength: 320),
+      ToolParam('options', '2 to 4 concise tap choices, one on each line.', maxLength: 320),
     ],
     prepare: _clarifyCard,
     run: _clarifyUnreachable,

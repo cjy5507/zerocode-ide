@@ -5483,6 +5483,7 @@ class _Runtime implements ToolRuntime {
     // Those kept before a conversation said whose it was are still found.
     return threads.search(
       query,
+      asking: alertOrigin,
       where: (thread) =>
           thread.account == null || thread.account == _service._accountOf(thread, _service._credentials[_service._agent]),
     );

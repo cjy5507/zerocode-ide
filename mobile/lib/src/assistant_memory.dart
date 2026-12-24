@@ -5,6 +5,7 @@ import 'dart:math';
 import 'answer_choices.dart' show answerRules;
 import 'oauth_flow.dart' show DirectProvider;
 import 'places.dart' show keptPlaces;
+import 'proactive_alerts.dart' show AlertOrigin;
 import 'protocol.dart' show maxAssistantTextBytes;
 import 'store.dart';
 import 'web_evidence.dart' show WebEvidence;
@@ -912,10 +913,13 @@ class AssistantThreadStore {
 
   /// Searches saved threads by case-insensitive query tokens against thread
   /// titles and turn texts, returning up to [limit] hits with 240-char excerpts.
+  /// The question [asking], and all after it in its thread, is not looked at:
+  /// it holds the very words it looks for.
   Future<List<Map<String, String>>> search(
     String query, {
     int limit = 8,
     bool Function(AssistantThread thread)? where,
+    AlertOrigin? asking,
   }) async {
     final tokens = query
         .trim()
@@ -930,13 +934,14 @@ class AssistantThreadStore {
     for (final thread in sorted) {
       final title = thread.title;
       final titleLower = title.toLowerCase();
-      var threadMatched = false;
       for (final entry in thread.log.reversed) {
         final role = entry['role'];
         final text = entry['text'];
         if (role is! String || text is! String) continue;
+        if (thread.id == asking?.thread && (entry['at'] as int? ?? 0) >= (asking?.asked ?? 0)) continue;
         final textLower = text.toLowerCase();
-        if (tokens.every((tok) => textLower.contains(tok) || titleLower.contains(tok))) {
+        if (tokens.any(textLower.contains) &&
+            tokens.every((tok) => textLower.contains(tok) || titleLower.contains(tok))) {
           final atMs = entry['at'] is int && (entry['at'] as int) > 0 ? entry['at'] as int : thread.at;
           hits.add({
             'threadId': thread.id,
@@ -945,24 +950,9 @@ class AssistantThreadStore {
             'excerpt': _excerptAround(text, tokens, maxChars: 240),
             'at': DateTime.fromMillisecondsSinceEpoch(atMs).toIso8601String(),
           });
-          threadMatched = true;
           if (hits.length >= limit) return hits;
           break;
         }
-      }
-      if (!threadMatched && tokens.every(titleLower.contains) && thread.log.isNotEmpty) {
-        final first = thread.log.first;
-        final role = first['role'] as String? ?? 'user';
-        final text = first['text'] as String? ?? '';
-        final atMs = first['at'] is int && (first['at'] as int) > 0 ? first['at'] as int : thread.at;
-        hits.add({
-          'threadId': thread.id,
-          'title': title,
-          'role': role,
-          'excerpt': _excerptAround(text, tokens, maxChars: 240),
-          'at': DateTime.fromMillisecondsSinceEpoch(atMs).toIso8601String(),
-        });
-        if (hits.length >= limit) return hits;
       }
     }
     return hits;
