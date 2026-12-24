@@ -197,40 +197,21 @@ pub struct SessionCompaction {
 
 impl SessionCompaction {
     pub fn to_json(&self) -> Result<JsonValue, SessionError> {
-        let mut object = BTreeMap::new();
-        object.insert(
-            "count".to_string(),
-            JsonValue::Number(i64::from(self.count)),
-        );
-        object.insert(
-            "removed_message_count".to_string(),
-            JsonValue::Number(i64_from_usize(
-                self.removed_message_count,
-                "removed_message_count",
-            )?),
-        );
-        object.insert(
-            "summary".to_string(),
-            JsonValue::String(self.summary.clone()),
-        );
-        if let Some(first_kept) = self.first_kept_message_index {
-            object.insert(
-                "first_kept_message_index".to_string(),
-                JsonValue::Number(i64::from(first_kept)),
-            );
-        }
-        if let Some(anchor) = &self.anchor {
-            object.insert("anchor".to_string(), anchor.to_json());
-        }
-        Ok(JsonValue::Object(object))
+        Ok(JsonValue::Object(self.fields()?))
     }
 
     pub fn to_jsonl_record(&self) -> Result<JsonValue, SessionError> {
-        let mut object = BTreeMap::new();
+        let mut object = self.fields()?;
         object.insert(
             "type".to_string(),
             JsonValue::String("compaction".to_string()),
         );
+        Ok(JsonValue::Object(object))
+    }
+
+    /// The keys both session forms carry.
+    fn fields(&self) -> Result<BTreeMap<String, JsonValue>, SessionError> {
+        let mut object = BTreeMap::new();
         object.insert(
             "count".to_string(),
             JsonValue::Number(i64::from(self.count)),
@@ -255,7 +236,7 @@ impl SessionCompaction {
         if let Some(anchor) = &self.anchor {
             object.insert("anchor".to_string(), anchor.to_json());
         }
-        Ok(JsonValue::Object(object))
+        Ok(object)
     }
 
     pub(super) fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
