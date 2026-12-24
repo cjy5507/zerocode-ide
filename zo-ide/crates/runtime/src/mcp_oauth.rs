@@ -1573,6 +1573,7 @@ mod tests {
             headers: std::collections::BTreeMap::new(),
             headers_helper: None,
             oauth: None,
+            tool_call_timeout_ms: None,
         };
 
         let result =

@@ -53,82 +53,6 @@ impl DiscoveryFailure {
     }
 }
 
-/// Wall-clock ceiling for ONE MCP `tools/call` dispatch, applied at the single
-/// seam every MCP tool call crosses ([`RuntimeMcpState::call_tool`]).
-///
-/// The manager already bounds each individual RPC (`initialize` 15s/45s,
-/// `tools/call` 60s — see `runtime::mcp_stdio`), but the *aggregate* call path
-/// was unbounded: `call_tool_once` awaits `ensure_server_ready` → respawn /
-/// transport connect, and the `with_reset_retry!` skeleton awaits a
-/// kill-and-`wait` reset before retrying, none of which carry a deadline. A
-/// server that wedges in one of those legs stalls the tool call forever — the
-/// measured 22-minute `browser_resize` hang, where the `tool_use` stayed
-/// orphaned until the user cancelled the turn.
-///
-/// 120s is deliberately generous: legitimately slow MCP tools (browser
-/// navigation, large database queries) must still complete normally. It only
-/// has to be *bounded*.
-///
-/// Override with `ZO_MCP_TOOL_TIMEOUT_SECS=<seconds>`; `0` disables the ceiling
-/// entirely (restoring the old unbounded behavior). Anything unparseable falls
-/// back to this default rather than failing the call. Env-only on purpose: a
-/// `settings.json` key would need slash/modal writer wiring to actually take
-/// effect, which this escape hatch does not warrant.
-const MCP_TOOL_CALL_TIMEOUT_SECS: u64 = 120;
-
-/// Env override for [`MCP_TOOL_CALL_TIMEOUT_SECS`].
-const MCP_TOOL_CALL_TIMEOUT_ENV: &str = "ZO_MCP_TOOL_TIMEOUT_SECS";
-
-/// Resolve the per-call ceiling; `None` = disabled (`…=0`).
-fn mcp_tool_call_timeout() -> Option<std::time::Duration> {
-    let seconds = std::env::var(MCP_TOOL_CALL_TIMEOUT_ENV)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(MCP_TOOL_CALL_TIMEOUT_SECS);
-    (seconds > 0).then(|| std::time::Duration::from_secs(seconds))
-}
-
-/// The tool-result text a timed-out MCP call resolves to. Phrased for the model,
-/// not the user: it is delivered as a normal `tool_result` (error flavor), so the
-/// turn keeps running and the model can pick another route.
-fn mcp_tool_call_timeout_message(
-    qualified_tool_name: &str,
-    budget: std::time::Duration,
-) -> String {
-    format!(
-        "MCP tool `{qualified_tool_name}` timed out after {}s — the server may be hung. \
-         The turn continues; consider an alternative approach.",
-        budget.as_secs()
-    )
-}
-
-/// Drive one MCP call to completion under [`MCP_TOOL_CALL_TIMEOUT_SECS`].
-///
-/// `Err` means the ceiling fired: the caller turns it into an ordinary tool
-/// error result, never a turn abort. On expiry `tokio::time::timeout` drops
-/// `call`, which cancels the in-flight request — nothing is spawned, so no task
-/// or future leaks — and the stdio/ws readers discard the late reply because
-/// they skip frames whose JSON-RPC id does not match the one they await, so the
-/// next call cannot desync onto a stale response.
-///
-/// This stays async-shaped rather than parking a thread: the turn loop sends
-/// every tool through `spawn_blocking`, so this whole call already runs there
-/// and the TUI spinner/elapsed keeps ticking while it waits.
-fn run_mcp_call_bounded<T>(
-    qualified_tool_name: &str,
-    call: impl Future<Output = T>,
-) -> Result<T, runtime::ToolError> {
-    let Some(budget) = mcp_tool_call_timeout() else {
-        return Ok(run_blocking(call));
-    };
-    // The `Timeout` (and its `Sleep`) is constructed *inside* the async block so
-    // it is only ever created under the runtime `run_blocking` enters, never on a
-    // bare sync thread with no time driver registered.
-    run_blocking(async move { tokio::time::timeout(budget, call).await }).map_err(|_elapsed| {
-        bounded_tool_error(mcp_tool_call_timeout_message(qualified_tool_name, budget))
-    })
-}
-
 pub(crate) struct RuntimeMcpState {
     pub(crate) manager: McpServerManager,
     pub(crate) pending_servers: Vec<String>,
@@ -437,14 +361,13 @@ impl RuntimeMcpState {
         qualified_tool_name: &str,
         arguments: Option<serde_json::Value>,
     ) -> Result<String, runtime::ToolError> {
-        let outcome = run_mcp_call_bounded(
-            qualified_tool_name,
-            self.manager.call_tool(qualified_tool_name, arguments),
-        );
+        // Every step the manager takes for a call has a limit of its own, so
+        // the call always comes back.
+        let outcome = run_blocking(self.manager.call_tool(qualified_tool_name, arguments));
         // The call may have started a server this session opened on a
         // remembered listing, and found it offering something else.
         self.advertise_relisted();
-        let response = outcome?.map_err(|error| {
+        let response = outcome.map_err(|error| {
             // The background pass has the server out while it lists it again.
             let out = match &error {
                 runtime::McpServerManagerError::UnknownServer { server_name } => {
@@ -1302,13 +1225,12 @@ fn mcp_annotation_flag(tool: &McpTool, key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiscoveryFailure, DiscoveryPassGuard, GlobalToolRegistry, MCP_TOOL_CALL_TIMEOUT_ENV,
-        MCP_TOOL_CALL_TIMEOUT_SECS, RuntimeMcpState,
+        DiscoveryFailure, DiscoveryPassGuard, GlobalToolRegistry, RuntimeMcpState,
         RuntimeToolDefinition, begin_pending_discovery, detach_scheduled_discovery_units,
         discover_pending_mcp_tools, finish_pending_discovery, join_discovery_class_futures,
-        mcp_tool_call_timeout, mcp_tool_result_text, mcp_wrapper_tool_definitions, run_blocking,
+        mcp_tool_result_text, mcp_wrapper_tool_definitions, run_blocking,
         permission_mode_for_mcp_tool, release_unused_servers_after,
-        render_tool_call_result, run_mcp_call_bounded,
+        render_tool_call_result,
         splice_server_tools,
         take_tool_call_images,
     };
@@ -1365,6 +1287,7 @@ mod tests {
                 headers: std::collections::BTreeMap::new(),
                 headers_helper: None,
                 oauth: None,
+                tool_call_timeout_ms: None,
             }),
         }
     }
@@ -2222,123 +2145,6 @@ mod tests {
             let folder = tempfile::tempdir().expect("an artifact store");
             let env = crate::support::EnvVarGuard::set(tools::ARTIFACT_STORE_ENV, folder.path().to_str());
             Self { _folder: folder, _env: env }
-        }
-    }
-
-    /// Set `ZO_MCP_TOOL_TIMEOUT_SECS` for the test's lifetime, restoring the
-    /// previous value on drop. Callers must hold [`crate::test_env_lock`] first
-    /// so the mutation cannot race sibling tests that read the same var.
-    struct TimeoutEnvGuard {
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl TimeoutEnvGuard {
-        fn capture() -> Self {
-            Self {
-                previous: std::env::var_os(MCP_TOOL_CALL_TIMEOUT_ENV),
-            }
-        }
-
-        fn set(value: Option<&str>) {
-            match value {
-                Some(value) => std::env::set_var(MCP_TOOL_CALL_TIMEOUT_ENV, value),
-                None => std::env::remove_var(MCP_TOOL_CALL_TIMEOUT_ENV),
-            }
-        }
-    }
-
-    impl Drop for TimeoutEnvGuard {
-        fn drop(&mut self) {
-            Self::set(self.previous.take().as_deref().and_then(|v| v.to_str()));
-        }
-    }
-
-    #[test]
-    fn mcp_tool_call_timeout_parses_the_env_override_and_falls_back_on_garbage() {
-        let _env_lock = crate::test_env_lock();
-        let _guard = TimeoutEnvGuard::capture();
-
-        let default = std::time::Duration::from_secs(MCP_TOOL_CALL_TIMEOUT_SECS);
-
-        TimeoutEnvGuard::set(None);
-        assert_eq!(
-            mcp_tool_call_timeout(),
-            Some(default),
-            "unset falls back to the {MCP_TOOL_CALL_TIMEOUT_SECS}s default"
-        );
-
-        TimeoutEnvGuard::set(Some("45"));
-        assert_eq!(
-            mcp_tool_call_timeout(),
-            Some(std::time::Duration::from_secs(45)),
-            "a parseable value wins over the default"
-        );
-
-        TimeoutEnvGuard::set(Some(" 30 "));
-        assert_eq!(
-            mcp_tool_call_timeout(),
-            Some(std::time::Duration::from_secs(30)),
-            "surrounding whitespace is trimmed before parsing"
-        );
-
-        TimeoutEnvGuard::set(Some("0"));
-        assert_eq!(
-            mcp_tool_call_timeout(),
-            None,
-            "0 disables the ceiling entirely"
-        );
-
-        for garbage in ["banana", "", "-5", "12.5"] {
-            TimeoutEnvGuard::set(Some(garbage));
-            assert_eq!(
-                mcp_tool_call_timeout(),
-                Some(default),
-                "unparseable `{garbage}` falls back to the default instead of failing the call"
-            );
-        }
-    }
-
-    #[test]
-    fn run_mcp_call_bounded_resolves_a_never_finishing_call_as_a_tool_error() {
-        let _env_lock = crate::test_env_lock();
-        let _guard = TimeoutEnvGuard::capture();
-        TimeoutEnvGuard::set(Some("1"));
-
-        let started = std::time::Instant::now();
-        let error = run_mcp_call_bounded(
-            "mcp__playwright__browser_resize",
-            std::future::pending::<()>(),
-        )
-        .expect_err("a call that never resolves must hit the ceiling");
-        let elapsed = started.elapsed();
-
-        assert_eq!(
-            error.to_string(),
-            "MCP tool `mcp__playwright__browser_resize` timed out after 1s — the server may be \
-             hung. The turn continues; consider an alternative approach.",
-            "the timeout surfaces as a tool error result the model can act on"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(10),
-            "the ceiling must fire near its budget, not hang: {elapsed:?}"
-        );
-    }
-
-    #[test]
-    fn run_mcp_call_bounded_passes_completed_calls_through_unchanged() {
-        let _env_lock = crate::test_env_lock();
-        let _guard = TimeoutEnvGuard::capture();
-
-        // Default ceiling, an explicit large ceiling, and the disabled ceiling
-        // must all be pure pass-throughs for a call that actually completes.
-        for setting in [None, Some("600"), Some("0")] {
-            TimeoutEnvGuard::set(setting);
-            assert_eq!(
-                run_mcp_call_bounded("mcp__alpha__echo", async { Ok::<_, ()>("payload") })
-                    .expect("a completed call never trips the ceiling"),
-                Ok("payload"),
-                "the wrapper returns the call's own value verbatim (ZO_MCP_TOOL_TIMEOUT_SECS={setting:?})"
-            );
         }
     }
 }

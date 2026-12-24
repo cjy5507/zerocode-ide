@@ -9,9 +9,7 @@ use tokio::time::timeout;
 
 use crate::config::{McpTransport, RuntimeConfig, ScopedMcpServerConfig};
 use crate::mcp::mcp_tool_name;
-use crate::mcp_client::{
-    DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS, McpClientBootstrap, McpClientTransport,
-};
+use crate::mcp_client::{McpClientBootstrap, McpClientTransport};
 use crate::mcp_http::McpHttpProcess;
 use crate::mcp_sse::McpSseProcess;
 use crate::mcp_tool_listings::ToolListings;
@@ -38,6 +36,10 @@ const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 300;
 // out before any tools could surface.
 #[cfg(not(test))]
 const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 30_000;
+
+/// How long a server may take to end when it is stopped: a killed child to be
+/// gone, a remote one to answer the goodbye.
+const MCP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hard ceiling on pages fetched for one paginated listing (`tools/list`,
 /// `resources/list`, …). A broken or hostile server can hand back a non-null
@@ -255,14 +257,20 @@ impl ManagedMcpProcess {
         delegate_to_transport!(self, send_notification(method))
     }
 
+    /// Stop the server. One that does not end within [`MCP_SHUTDOWN_TIMEOUT`]
+    /// is let go of: neither a call that resets it nor the end of the session
+    /// waits for it longer.
     async fn shutdown(&mut self) -> io::Result<()> {
-        // Not delegated: the SSE arm's shutdown is synchronous.
-        match self {
-            Self::Stdio(process) => process.shutdown().await,
-            Self::Sse(process) => process.shutdown(),
-            Self::Http(process) => process.shutdown().await,
-            Self::Ws(process) => process.shutdown().await,
-        }
+        let stopping = async {
+            // Not delegated: the SSE arm's shutdown is synchronous.
+            match self {
+                Self::Stdio(process) => process.shutdown().await,
+                Self::Sse(process) => process.shutdown(),
+                Self::Http(process) => process.shutdown().await,
+                Self::Ws(process) => process.shutdown().await,
+            }
+        };
+        timeout(MCP_SHUTDOWN_TIMEOUT, stopping).await.unwrap_or(Ok(()))
     }
 
     fn has_exited(&mut self) -> io::Result<bool> {
@@ -570,12 +578,11 @@ impl McpServerManager {
         route: &ToolRoute,
         arguments: Option<JsonValue>,
     ) -> Result<JsonRpcResponse<McpToolCallResult>, McpServerManagerError> {
-        let timeout_ms = self.tool_call_timeout_ms(&route.server_name)?;
-
         self.mark_used(&route.server_name);
         self.ensure_server_ready(&route.server_name).await?;
         let request_id = self.take_request_id();
         let server = self.server_mut(&route.server_name)?;
+        let timeout_ms = server.bootstrap.resolved_tool_call_timeout_ms();
         let process =
             server
                 .process
@@ -1052,26 +1059,6 @@ impl McpServerManager {
                 .map(|server| &server.bootstrap.transport),
             Some(McpClientTransport::Stdio(transport)) if is_stdio_remote_bridge(transport)
         )
-    }
-
-    fn tool_call_timeout_ms(&self, server_name: &str) -> Result<u64, McpServerManagerError> {
-        let server =
-            self.servers
-                .get(server_name)
-                .ok_or_else(|| McpServerManagerError::UnknownServer {
-                    server_name: server_name.to_string(),
-                })?;
-        match &server.bootstrap.transport {
-            McpClientTransport::Stdio(transport) => Ok(transport.resolved_tool_call_timeout_ms()),
-            McpClientTransport::Sse(_)
-            | McpClientTransport::Http(_)
-            | McpClientTransport::WebSocket(_) => Ok(DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS),
-            other => Err(McpServerManagerError::InvalidResponse {
-                server_name: server_name.to_string(),
-                method: "tools/call",
-                details: format!("unsupported MCP transport for MCP manager: {other:?}"),
-            }),
-        }
     }
 
     fn server_process_exited(&mut self, server_name: &str) -> Result<bool, McpServerManagerError> {
@@ -1566,7 +1553,13 @@ impl McpServerManager {
         // and some servers may not handle it.
         let server = self.server_mut(server_name)?;
         if let Some(process) = server.process.as_mut() {
-            let _ = process.send_notification("notifications/initialized").await;
+            let _ = Self::run_process_request(
+                server_name,
+                "notifications/initialized",
+                timeout_ms,
+                process.send_notification("notifications/initialized"),
+            )
+            .await;
         }
 
         server.initialized = true;

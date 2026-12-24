@@ -838,6 +838,7 @@ fn server_from_spec(name: &str, spec: &AddSpec) -> Result<McpServerConfig, Strin
         headers: spec.headers.clone(),
         headers_helper: None,
         oauth: None,
+        tool_call_timeout_ms: None,
     };
     Ok(match transport {
         McpTransport::Sse => McpServerConfig::Sse(remote),
@@ -845,6 +846,7 @@ fn server_from_spec(name: &str, spec: &AddSpec) -> Result<McpServerConfig, Strin
             url: remote.url,
             headers: remote.headers,
             headers_helper: None,
+            tool_call_timeout_ms: None,
         }),
         _ => McpServerConfig::Http(remote),
     })

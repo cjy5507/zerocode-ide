@@ -431,6 +431,7 @@ mod tests {
                     )]),
                     headers_helper: None,
                     oauth: None,
+                    tool_call_timeout_ms: None,
                 }),
             },
         );

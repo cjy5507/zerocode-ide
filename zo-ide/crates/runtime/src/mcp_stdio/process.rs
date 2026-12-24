@@ -238,8 +238,8 @@ impl McpStdioProcess {
         // 허용한다. 구버전은 첫 프레임 1개만 읽고 id 불일치 시 즉시
         // InvalidData 로 실패해, 그런 스펙 준수 서버를 transport 오류 →
         // 서버 재시작 루프로 몰아넣었다. notification 은 건너뛰고 매칭 응답만
-        // 반환한다. (무한 대기는 호출부의 with_timeout 가드가 끊는다 —
-        // `mcp_stdio::mod.rs` 의 tool_call timeout 등.)
+        // 반환한다. (무한 대기는 호출부의 `McpServerManager::
+        // run_process_request` 가 끊는다.)
         let expected_id = serde_json::to_value(&id)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
@@ -523,7 +523,6 @@ mod tests {
             command: "sh".to_string(),
             args: vec!["-c".to_string(), script.to_string()],
             env: std::collections::BTreeMap::new(),
-            tool_call_timeout_ms: None,
         };
         McpStdioProcess::spawn(&transport).expect("spawn sh child")
     }

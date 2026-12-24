@@ -4,7 +4,14 @@ use std::path::PathBuf;
 use crate::config::{ConfigSource, McpOAuthConfig, McpServerConfig, ScopedMcpServerConfig};
 use crate::mcp::{mcp_tool_prefix, normalize_name_for_mcp};
 
-pub const DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS: u64 = 60_000;
+/// The limit of one `tools/call` when nobody set another. A call holds the
+/// lock every MCP call of the session goes through, so it is no longer than
+/// it has to be.
+const DEFAULT_TOOL_CALL_TIMEOUT_MS: u64 = 60_000;
+
+/// Seconds one `tools/call` may take, for every server without a
+/// `toolCallTimeoutMs` of its own.
+const TOOL_CALL_TIMEOUT_ENV: &str = "ZO_MCP_TOOL_TIMEOUT_SECS";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpClientTransport {
@@ -21,7 +28,6 @@ pub struct McpStdioTransport {
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
-    pub tool_call_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +67,8 @@ pub struct McpClientBootstrap {
     /// Only then may a `${NAME}` reference read the window's keychain
     /// ([`crate::mcp_references`]).
     pub keychain_grant: Option<PathBuf>,
+    /// The server's own `toolCallTimeoutMs`.
+    pub tool_call_timeout_ms: Option<u64>,
 }
 
 impl McpClientBootstrap {
@@ -73,6 +81,29 @@ impl McpClientBootstrap {
             transport: McpClientTransport::from_config(&config.config),
             is_project_scoped: config.scope == ConfigSource::Project,
             keychain_grant: config.keychain_grant.clone(),
+            tool_call_timeout_ms: match &config.config {
+                McpServerConfig::Stdio(stdio) => stdio.tool_call_timeout_ms,
+                McpServerConfig::Sse(remote) | McpServerConfig::Http(remote) => {
+                    remote.tool_call_timeout_ms
+                }
+                McpServerConfig::Ws(ws) => ws.tool_call_timeout_ms,
+                McpServerConfig::Sdk(_) | McpServerConfig::ManagedProxy(_) => None,
+            },
+        }
+    }
+
+    /// The limit of one `tools/call`, whatever the transport: the server's
+    /// own number, else the one in [`TOOL_CALL_TIMEOUT_ENV`], else
+    /// [`DEFAULT_TOOL_CALL_TIMEOUT_MS`]. `0` in either place is no limit.
+    pub(crate) fn resolved_tool_call_timeout_ms(&self) -> u64 {
+        let set = self.tool_call_timeout_ms.or_else(|| {
+            let seconds = std::env::var(TOOL_CALL_TIMEOUT_ENV).ok()?;
+            Some(seconds.trim().parse::<u64>().ok()?.saturating_mul(1_000))
+        });
+        match set {
+            None => DEFAULT_TOOL_CALL_TIMEOUT_MS,
+            Some(0) => u64::MAX,
+            Some(limit) => limit,
         }
     }
 }
@@ -85,7 +116,6 @@ impl McpClientTransport {
                 command: config.command.clone(),
                 args: config.args.clone(),
                 env: config.env.clone(),
-                tool_call_timeout_ms: config.tool_call_timeout_ms,
             }),
             McpServerConfig::Sse(config) => Self::Sse(McpRemoteTransport {
                 url: config.url.clone(),
@@ -116,14 +146,6 @@ impl McpClientTransport {
     }
 }
 
-impl McpStdioTransport {
-    #[must_use]
-    pub fn resolved_tool_call_timeout_ms(&self) -> u64 {
-        self.tool_call_timeout_ms
-            .unwrap_or(DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS)
-    }
-}
-
 impl McpClientAuth {
     #[must_use]
     pub fn from_oauth(oauth: Option<McpOAuthConfig>) -> Self {
@@ -145,7 +167,68 @@ mod tests {
         McpStdioServerConfig, McpWebSocketServerConfig, ScopedMcpServerConfig,
     };
 
-    use super::{McpClientAuth, McpClientBootstrap, McpClientTransport};
+    use super::{McpClientAuth, McpClientBootstrap, McpClientTransport, TOOL_CALL_TIMEOUT_ENV};
+
+    /// How long one `tools/call` may take, for a server of each transport
+    /// whose settings hold `own`: stdio, sse, http, ws.
+    fn call_limits(own: Option<u64>) -> Vec<u64> {
+        let remote = McpRemoteServerConfig {
+            url: "https://vendor.example/mcp".to_string(),
+            headers: BTreeMap::new(),
+            headers_helper: None,
+            oauth: None,
+            tool_call_timeout_ms: own,
+        };
+        [
+            McpServerConfig::Stdio(McpStdioServerConfig {
+                command: "uvx".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                tool_call_timeout_ms: own,
+            }),
+            McpServerConfig::Sse(remote.clone()),
+            McpServerConfig::Http(remote),
+            McpServerConfig::Ws(McpWebSocketServerConfig {
+                url: "wss://vendor.example/mcp".to_string(),
+                headers: BTreeMap::new(),
+                headers_helper: None,
+                tool_call_timeout_ms: own,
+            }),
+        ]
+        .into_iter()
+        .map(|config| {
+            let scoped = ScopedMcpServerConfig {
+                scope: ConfigSource::User,
+                keychain_grant: None,
+                config,
+            };
+            McpClientBootstrap::from_scoped_config("server", &scoped).resolved_tool_call_timeout_ms()
+        })
+        .collect()
+    }
+
+    #[test]
+    fn one_number_limits_a_call_on_every_transport() {
+        let _lock = crate::test_env_lock();
+        let before = std::env::var_os(TOOL_CALL_TIMEOUT_ENV);
+        let mut seen = Vec::new();
+        for seconds in ["", "banana", " 600 ", "0"] {
+            std::env::set_var(TOOL_CALL_TIMEOUT_ENV, seconds);
+            seen.push((seconds, call_limits(None), call_limits(Some(360_000)), call_limits(Some(0))));
+        }
+        match before {
+            Some(value) => std::env::set_var(TOOL_CALL_TIMEOUT_ENV, value),
+            None => std::env::remove_var(TOOL_CALL_TIMEOUT_ENV),
+        }
+
+        for ((seconds, unset, own, zero), expected) in
+            seen.into_iter().zip([60_000, 60_000, 600_000, u64::MAX])
+        {
+            assert_eq!(unset, [expected; 4], "no number of its own, variable {seconds:?}");
+            assert_eq!(own, [360_000; 4], "its own number wins over {seconds:?}");
+            assert_eq!(zero, [u64::MAX; 4], "0 is no limit, variable {seconds:?}");
+        }
+    }
 
     #[test]
     fn bootstraps_stdio_servers_into_transport_targets() {
@@ -163,6 +246,7 @@ mod tests {
         let bootstrap = McpClientBootstrap::from_scoped_config("stdio-server", &config);
         assert_eq!(bootstrap.normalized_name, "stdio-server");
         assert_eq!(bootstrap.tool_prefix, "mcp__stdio-server__");
+        assert_eq!(bootstrap.tool_call_timeout_ms, Some(15_000));
         match bootstrap.transport {
             McpClientTransport::Stdio(transport) => {
                 assert_eq!(transport.command, "uvx");
@@ -171,7 +255,6 @@ mod tests {
                     transport.env.get("TOKEN").map(String::as_str),
                     Some("secret")
                 );
-                assert_eq!(transport.tool_call_timeout_ms, Some(15_000));
             }
             other => panic!("expected stdio transport, got {other:?}"),
         }
@@ -194,6 +277,7 @@ mod tests {
                     ),
                     xaa: Some(true),
                 }),
+                tool_call_timeout_ms: None,
             }),
         };
 
@@ -224,6 +308,7 @@ mod tests {
                 url: "wss://vendor.example/mcp".to_string(),
                 headers: BTreeMap::new(),
                 headers_helper: None,
+                tool_call_timeout_ms: None,
             }),
         };
         let sdk = ScopedMcpServerConfig {

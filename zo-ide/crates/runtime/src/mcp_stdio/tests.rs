@@ -502,7 +502,6 @@ fn script_transport_with_env(
         command: "python3".to_string(),
         args: vec![script_path.to_string_lossy().into_owned()],
         env,
-        tool_call_timeout_ms: None,
     }
 }
 
@@ -1241,7 +1240,6 @@ fn direct_spawn_uses_transport_env() {
             command: "python3".to_string(),
             args: vec![script_path.to_string_lossy().into_owned()],
             env: BTreeMap::from([("MCP_TEST_TOKEN".to_string(), "direct-secret".to_string())]),
-            tool_call_timeout_ms: None,
         };
         let mut process = McpStdioProcess::spawn(&transport).expect("spawn transport directly");
         let ready = process.read_available().await.expect("read ready");
@@ -2161,6 +2159,7 @@ fn manager_records_only_truly_unsupported_servers_without_panicking() {
                     headers: BTreeMap::new(),
                     headers_helper: None,
                     oauth: None,
+                    tool_call_timeout_ms: None,
                 }),
             },
         ),
@@ -2183,6 +2182,7 @@ fn manager_records_only_truly_unsupported_servers_without_panicking() {
                     url: "wss://example.test/mcp".to_string(),
                     headers: BTreeMap::new(),
                     headers_helper: None,
+                    tool_call_timeout_ms: None,
                 }),
             },
         ),
@@ -2316,6 +2316,7 @@ fn oauth_server_name_surfaces_the_name_for_remote_servers() {
                     headers: BTreeMap::new(),
                     headers_helper: None,
                     oauth,
+                    tool_call_timeout_ms: None,
                 }),
             },
         )
@@ -2400,6 +2401,7 @@ fn remote_http_server_config(url: &str) -> ScopedMcpServerConfig {
             headers: BTreeMap::new(),
             headers_helper: None,
             oauth: None,
+            tool_call_timeout_ms: None,
         }),
     }
 }

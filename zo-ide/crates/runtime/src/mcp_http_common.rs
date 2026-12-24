@@ -51,6 +51,11 @@ impl InboundBuffer {
 ///
 /// Building the client up-front means every request automatically carries the
 /// configured headers without callers having to remember to add them.
+///
+/// The client itself limits only the connecting. A limit on the whole response
+/// would also end the SSE transport's event stream, which is open for the life
+/// of the connection, and cut a call its server's own limit still allows: the
+/// manager limits each request.
 pub(crate) fn build_http_client(headers: &BTreeMap<String, String>) -> io::Result<reqwest::Client> {
     let mut default_headers = reqwest::header::HeaderMap::new();
     for (key, value) in headers {
@@ -64,7 +69,6 @@ pub(crate) fn build_http_client(headers: &BTreeMap<String, String>) -> io::Resul
     reqwest::Client::builder()
         .default_headers(default_headers)
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
         .build()
         .map_err(io::Error::other)
 }
@@ -230,6 +234,13 @@ pub(crate) fn select_jsonrpc_response_frame<'a>(
     None
 }
 
+/// A response that broke off while it was read. It is a lost connection, not a
+/// bad answer: for `tools/call` that is the difference between telling the
+/// model that the tool may have run and not telling it.
+pub(crate) fn broken_stream(error: reqwest::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, error)
+}
+
 /// Read a response body to a `String`, rejecting one that would exceed the
 /// shared MCP message cap. Both the Streamable HTTP and the SSE transport read
 /// their POST replies through it. `reqwest::Response::text` is unbounded, so a
@@ -252,7 +263,7 @@ pub(crate) async fn read_bounded_body_capped(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        .map_err(broken_stream)?
     {
         crate::mcp_limits::guard_mcp_read_growth_capped(
             body.len(),

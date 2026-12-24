@@ -506,6 +506,7 @@ pub struct McpRemoteServerConfig {
     pub headers: BTreeMap<String, String>,
     pub headers_helper: Option<String>,
     pub oauth: Option<McpOAuthConfig>,
+    pub tool_call_timeout_ms: Option<u64>,
 }
 
 /// Configuration for an MCP server reached over WebSocket.
@@ -514,6 +515,7 @@ pub struct McpWebSocketServerConfig {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub headers_helper: Option<String>,
+    pub tool_call_timeout_ms: Option<u64>,
 }
 
 /// Configuration for an MCP server addressed through an SDK name.

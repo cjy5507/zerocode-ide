@@ -272,6 +272,7 @@ fn what_add_wrote_the_loader_reads_back_in_both_scopes_and_both_transports() {
         headers: BTreeMap::new(),
         headers_helper: None,
         oauth: None,
+        tool_call_timeout_ms: None,
     });
 
     let config = scratch.loader().load().expect("load");
