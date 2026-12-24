@@ -443,15 +443,24 @@ fn moved_since_look(label: &str) -> String {
 /// A look that came back without its page's answer — the page timed out,
 /// went away, or answered nothing readable — on a tab still in its agent's
 /// hands (t-67064): whether the page is busy loading, and the look to send
-/// again; a page that keeps not answering is the person's to hear of.
-fn look_unanswered(label: &str, loading: bool) -> String {
+/// again. A tab whose page keeps not answering is closed by its agent where
+/// it `closes` without a look ([`closes_unread`]) and nothing is lost by it;
+/// of any other the person hears.
+fn look_unanswered(label: &str, loading: bool, closes: bool) -> String {
     let why = if loading {
         "페이지가 아직 로딩 중입니다"
     } else {
         "페이지가 답하지 않았습니다"
     };
+    let then = if closes {
+        format!(
+            "{BROWSER_CLI} close {label}로 닫고 새로 여세요 — 닫으면 잃을 것이 있거나 방금 보낸 것이 어떻게 됐는지 모르면 닫지 말고 사람에게 알리세요"
+        )
+    } else {
+        format!("{BROWSER_CLI} tabs로 상태를 보고 사람에게 알리세요")
+    };
     format!(
-        "{WORKSPACE_LOOK_UNANSWERED}: {why} — 1초 뒤 {}로 다시 보세요. 다시 답이 없으면 {BROWSER_CLI} tabs로 상태를 보고 사람에게 알리세요",
+        "{WORKSPACE_LOOK_UNANSWERED}: {why} — 1초 뒤 {}로 다시 보세요. 다시 답이 없으면 {then}",
         look_at(label)
     )
 }
@@ -482,7 +491,7 @@ fn paused(label: &str, resume: Resume) -> String {
         Resume::Observe => (
             "결과를 모르는 변경 뒤 일시정지됐습니다",
             format!(
-                "{}(또는 read·fields·screenshot)로 새로 본 뒤 이어 가세요",
+                "{}(또는 read·fields·screenshot)로 새로 본 뒤 이어 가세요. 페이지가 계속 답하지 않으면 사람에게 알리세요",
                 look_at(label)
             ),
         ),
@@ -636,6 +645,17 @@ fn own_look(state: &State, actor: &str, label: &str) -> Result<(), String> {
             }
         }
         _ => Err(look_first(label)),
+    }
+}
+
+/// Whether an agent may close this tab without another look: it stands as it
+/// was opened, or as this agent saw it last - nobody has had it or changed it
+/// since. A page that hangs answers no look, and would keep its tab and a
+/// whole core busy.
+fn closes_unread(state: &State, actor: &str, label: &str) -> bool {
+    match state.seen {
+        None => state.revision == OPENED_REVISION,
+        Some(_) => own_look(state, actor, label).is_ok(),
     }
 }
 
@@ -1038,15 +1058,17 @@ impl Workspaces {
         if state.person_controlled && zerocode_core::agent_browser::reads_history(verb) {
             return Err(history_unsupported());
         }
+        let needs_look =
+            row.changes_page && !(verb == "close" && closes_unread(&state, actor, label));
         // A change that names no revision is judged at the one its own
         // agent's last look issued (t-67064) — never another agent's.
-        if row.changes_page && expected_revision.is_none() {
+        if needs_look && expected_revision.is_none() {
             own_look(&state, actor, label)?;
         }
         if state.in_flight != 0 {
             return Err(busy(label));
         }
-        if row.changes_page && state.needs_observation {
+        if needs_look && state.needs_observation {
             return Err(look_first(label));
         }
         state.in_flight = 1;
@@ -1183,11 +1205,12 @@ impl Workspaces {
     ) -> Option<String> {
         let workspace = self.get(label).ok()??;
         let state = workspace.lock().ok()?;
-        if state.closed || actor.is_none() || state.owner.as_deref() != actor {
+        let actor = actor?;
+        if state.closed || state.owner.as_deref() != Some(actor) {
             return None;
         }
         Some(if state.mode == Mode::Agent {
-            look_unanswered(label, loading)
+            look_unanswered(label, loading, closes_unread(&state, actor, label))
         } else {
             out_of_hands(label, &state)
         })
