@@ -1055,7 +1055,10 @@ function macOptionSendsAlt(event) {
   if (mode === "left") return heldMacOptionLocations.has(1);
   if (mode === "right") return heldMacOptionLocations.has(2);
   if (mode === "false") return false;
-  return terminalKeyboardLayoutCategory === "us";
+  // Auto keeps the characters Option composes. Where it gives the key's own
+  // character it composed none (`UCKeyTranslate`: ⌥A is `a` on 2SetHangul, `å`
+  // on ABC), so it is Alt there, or a program's Option keys only type a letter.
+  return terminalKeyboardLayoutCategory === "us" || event.key === physicalPrintableKey(event);
 }
 
 /* A control chord is a POSITION, not a glyph.
