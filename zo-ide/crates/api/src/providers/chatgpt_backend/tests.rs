@@ -4620,8 +4620,8 @@ async fn websocket_transport_streams_the_same_events_and_ends_at_the_terminal_fr
     assert!(create["input"].is_array(), "the HTTP body rides the frame: {create}");
 }
 
-/// Under `auto` only an https backend takes the socket, and only until a
-/// handshake has failed in this process; `ws` forces it, `sse` refuses it.
+/// Under `auto` only an https backend takes the socket, and only until it is
+/// given up in this process; `ws` forces it, `sse` refuses it.
 #[test]
 fn the_websocket_is_wanted_for_https_under_auto_and_follows_the_knob() {
     use super::websocket::Transport;
@@ -4636,7 +4636,7 @@ fn the_websocket_is_wanted_for_https_under_auto_and_follows_the_knob() {
     assert!(https.websocket_wanted(), "auto + https");
     assert!(!http.websocket_wanted(), "auto + http stays on SSE (mocks, proxies)");
     super::WEBSOCKET_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(!https.websocket_wanted(), "one failed handshake turns the session to SSE");
+    assert!(!https.websocket_wanted(), "a socket given up turns the session to SSE");
     super::WEBSOCKET_FALLBACK.store(false, std::sync::atomic::Ordering::Relaxed);
     let forced = super::ChatGptBackendClient::new("token", None)
         .with_base_url("http://127.0.0.1:1/responses")
@@ -4646,6 +4646,22 @@ fn the_websocket_is_wanted_for_https_under_auto_and_follows_the_knob() {
         .with_base_url("https://chatgpt.com/backend-api/codex/responses")
         .with_transport(Transport::Sse);
     assert!(!refused.websocket_wanted(), "refused");
+}
+
+/// A network that is away takes both roads with it and comes back for both.
+/// A session that lost it for a moment sent the whole conversation with every
+/// request from then on.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_lost_network_does_not_end_the_websocket_for_the_session() {
+    let _guard = env_lock();
+    super::WEBSOCKET_FALLBACK.store(false, std::sync::atomic::Ordering::Relaxed);
+    let client = super::ChatGptBackendClient::new("token", None)
+        .with_base_url("https://127.0.0.1:1/responses")
+        .with_transport(super::websocket::Transport::Auto);
+    let request = request(vec![InputMessage::user_text("hi")], None, None);
+    assert!(client.open_transport(&request, false).await.is_err(), "nothing listens there");
+    assert!(client.websocket_wanted(), "the next request tries the socket again");
 }
 
 /// A forced socket whose handshake fails is the error it met — no silent

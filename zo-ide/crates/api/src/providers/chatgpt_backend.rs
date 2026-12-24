@@ -1677,8 +1677,8 @@ impl ChatGptBackendClient {
 
     /// Whether this request goes out on a WebSocket: forced by
     /// `ZO_CHATGPT_TRANSPORT=ws`, refused by `=sse`, and under `auto` taken
-    /// for an https backend until a handshake fails in this process. Plain
-    /// http backends (local mocks, proxies) stay on SSE.
+    /// for an https backend until it is given up ([`WEBSOCKET_FALLBACK`]).
+    /// Plain http backends (local mocks, proxies) stay on SSE.
     fn websocket_wanted(&self) -> bool {
         match self.transport_choice() {
             websocket::Transport::Websocket => true,
@@ -1690,32 +1690,33 @@ impl ChatGptBackendClient {
         }
     }
 
-    /// Open the response's transport: a WebSocket when wanted and reachable,
-    /// else the SSE body. A failed handshake under `auto` is reported once and
-    /// turns the rest of the process to SSE; under `ws` it is the error.
     /// Open the stream for `request`: the socket when it is wanted (riding the
     /// held connection as a continuation when `continue_held` and the request
-    /// extends the response it completed), else the SSE response.
+    /// extends the response it completed), else the SSE response. A socket
+    /// that failed is the error under `ws`; under `auto` it is given up, and
+    /// said once, when the SSE request gets through without it.
     async fn open_transport(
         &self,
         request: &MessageRequest,
         continue_held: bool,
     ) -> Result<ChatGptTransport, ApiError> {
+        let mut failed_socket = None;
         if self.websocket_wanted() {
             match self.open_websocket(request, continue_held).await {
                 Ok(socket) => return Ok(ChatGptTransport::Ws(Box::new(socket))),
                 Err(error) if self.transport_choice() == websocket::Transport::Websocket => {
                     return Err(error);
                 }
-                Err(error) => {
-                    WEBSOCKET_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!(
-                        "[zo] chatgpt websocket unavailable ({error}); using the SSE stream for the rest of this session"
-                    );
-                }
+                Err(error) => failed_socket = Some(error),
             }
         }
         let response = self.open_stream_response(request).await?;
+        if let Some(error) = failed_socket {
+            WEBSOCKET_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[zo] chatgpt websocket unavailable ({error}); using the SSE stream for the rest of this session"
+            );
+        }
         Ok(ChatGptTransport::Sse {
             response,
             parser: ResponsesSseParser::new(),
@@ -2207,9 +2208,10 @@ fn completed_response_from_sse(body: &str) -> Option<Value> {
 /// deltas and tool-call argument deltas are not. The Codex backend forces
 /// `store: false`, so there is no server-side cursor to resume from — a restart
 /// re-runs the whole turn, which is only safe before the commit point.
-/// Once a WebSocket handshake fails under `auto`, the rest of this process
-/// speaks SSE: one failed attempt per session, not one per request (codex's
-/// `disable_websockets` has the same scope).
+/// Set under `auto` once an SSE request got through where the WebSocket had
+/// failed: the rest of this process speaks SSE, one failed attempt per session
+/// and not one per request (codex's `disable_websockets` has the same scope).
+/// When neither gets through the network is away, and it comes back for both.
 static WEBSOCKET_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How the response reaches this stream: the SSE body of an HTTP response, or
