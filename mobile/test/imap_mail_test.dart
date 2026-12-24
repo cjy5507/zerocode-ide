@@ -154,6 +154,7 @@ class _FakeImapServer {
           final body = switch (uid) {
             '101' => '<html><body><p>Hello <b>team</b>!</p><br/>Line &amp; 2</body></html>',
             '103' => limit == null ? _report.body : _report.body.substring(0, int.parse(limit.group(1)!)),
+            '104' => '<p>Hi</p>${'<br>' * 50000}<p>End</p>'.substring(0, int.parse(limit!.group(1)!)),
             _ => 'Plain body ${'x' * 9000}',
           };
           final hBytes = utf8.encode(h);
@@ -276,6 +277,11 @@ void main() {
       final mail = await client.fetchMessage(config, 'p@ss "quote" \\slash', '103');
       expect(mail['subject'], '가 report');
       expect(mail['text'], '가');
+      expect(mail['truncated'], isFalse, reason: 'only the picture after it is cut');
+
+      final long = await client.fetchMessage(config, 'p@ss "quote" \\slash', '104');
+      expect(long['text'], startsWith('Hi'));
+      expect(long['truncated'], isTrue);
     });
 
     test('fails with auth-failed on bad password and invalid on non-numeric uid', () async {

@@ -2102,12 +2102,12 @@ self.phoneAssistant = function phoneAssistant(context) {
 
     // Nothing brings these back: the first press only asks.
     const deleteButton = (run) => {
-      const press = button("work-choice", t("hub.mcpDelete"), () => {
+      const press = button("work-choice", t("hub.mcpDelete"), once(() => {
         if (press.dataset.sure) return run();
         press.dataset.sure = "true";
         press.className = "work-primary work-halt";
         press.textContent = t("hub.deleteSure");
-      });
+      }));
       return press;
     };
 
@@ -2138,8 +2138,8 @@ self.phoneAssistant = function phoneAssistant(context) {
         const tabBtn = button("work-hub-tab", t(labelKey), () => {
           if (activeTab === id) return;
           activeTab = id;
-          // A list that was not read is asked for again.
-          mcpError = skillsError = miniappsError = emailError = "";
+          // A list that was not read is asked for again. The inbox is not.
+          mcpError = skillsError = miniappsError = "";
           renderHub();
         });
         tabBtn.setAttribute("role", "tab");

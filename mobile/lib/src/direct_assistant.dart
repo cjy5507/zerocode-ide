@@ -3272,8 +3272,8 @@ class DirectAssistantService extends ChangeNotifier {
     _ => 'gmail-unavailable',
   };
 
-  /// Explicit local-only Gmail read-only preview sign-in; never touches legacy
-  /// `mail_recent`, provider requests, chat history, or the paired PC.
+  /// Explicit local-only Gmail read-only preview sign-in; never touches
+  /// provider requests, chat history, or the paired PC.
   Future<Reply> _gmailConnect(Map<String, dynamic> body) async {
     final refusal = _gmailEntryRefusal(requireGrant: true);
     if (refusal != null) return _refuse(refusal);
@@ -3811,7 +3811,7 @@ class DirectAssistantService extends ChangeNotifier {
       final result = await spec.run(args, _Runtime(this, _run), null);
       if (key != _key || scope != _scope || epoch != _appAccessEpoch) return _refuse('assistant-changed');
       if (!permitted()) return _refuse('phone-access-off');
-      final sources = WebEvidence()..add(result.text, read: page);
+      final sources = WebEvidence()..add(result.text, asked: page ? input.trim() : null);
       return _ok(null, {
         'sources': sources.rows,
         'excerpt': ?sources.excerpt,
@@ -5174,7 +5174,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (output != null) {
       if ((spec.wire == 'web_search' || spec.wire == 'web_fetch') &&
           accessEpoch == _appAccessEpoch && pageOpen() && tools.granted) {
-        _evidence.add(output.text, read: spec.wire == 'web_fetch');
+        _evidence.add(output.text, asked: spec.wire == 'web_fetch' ? args['url'] as String : null);
       }
       _found.addAll(output.places ?? const {});
       if (spec.wire == 'skill_save' || spec.wire == 'skill_install' || spec.wire == 'skill_delete') {

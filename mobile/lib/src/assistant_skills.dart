@@ -585,14 +585,17 @@ class AssistantRoutineStore {
 
   String nextId() => 'r${_random.nextInt(1 << 32).toRadixString(36)}';
 
+  /// The routines that still ring. One set to ring once does so within a day
+  /// of being saved, so after two it is over and leaves its place.
   Future<List<AssistantRoutine>> load() async {
     final record = _decodeJson(await _vault.read(key));
     if (record is! Map || record['v'] != 1 || record['routines'] is! List) {
       return const <AssistantRoutine>[];
     }
+    final over = _clock().subtract(const Duration(days: 2)).millisecondsSinceEpoch;
     return [
       for (final one in record['routines'] as List) ?AssistantRoutine.fromJson(one),
-    ];
+    ].where((one) => one.schedule != 'once' || one.createdAtMs > over).toList();
   }
 
   Future<void> _write(List<AssistantRoutine> routines) async {

@@ -1290,14 +1290,18 @@ self.phoneWork = function phoneWork(context) {
   let full = 0;
   let pressed = false;
   let shrunk = false;
+  // Android's Back puts the keyboard away and leaves the field its focus.
+  let dismissed = false;
   const keyboard = (event) => {
     const height = self.visualViewport?.height ?? innerHeight;
+    const was = shrunk && innerWidth === width;
     if (innerWidth !== width || height > full) [width, full] = [innerWidth, height];
     shrunk = shrunk ? height < full - KEYBOARD_BACK_PX : height < full * 0.85;
+    dismissed = event?.type !== "focusin" && !shrunk && (was || dismissed);
     const leaving = event?.type === "focusout";
     const field = leaving ? event.relatedTarget : document.activeElement;
     const folded = document.body.classList.contains("kb-open");
-    const composer = !!field?.closest?.(".work-editor") && (typing(field) || folded && !!event?.type.startsWith("focus"));
+    const composer = !dismissed && !!field?.closest?.(".work-editor") && (typing(field) || folded && !!event?.type.startsWith("focus"));
     const open = composer || typing(field) && shrunk;
     if (folded && !open && (leaving && shrunk || pressed)) return;
     document.body.classList.toggle("kb-open", open);

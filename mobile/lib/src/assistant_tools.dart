@@ -1191,7 +1191,8 @@ Future<ToolCard> _routineScheduleCard(Map<String, dynamic> args, ToolRuntime rt)
     hour: hour,
     minute: minute,
     weekday: weekday,
-    createdAtMs: rt.now().millisecondsSinceEpoch,
+    // The store writes the time it is saved: the card may wait for its answer.
+    createdAtMs: 0,
   );
   if (routine == null) throw const ToolInputError('invalid routine title, prompt, or schedule.');
   final hh = routine.hour.toString().padLeft(2, '0');

@@ -8,13 +8,18 @@ class WebEvidence {
   static const limit = 8;
   final _rows = <String, Map<String, String>>{};
 
+  /// What a page that has moved was asked for by.
+  final _asked = <String, String>{};
+
   List<Map<String, String>> get rows => _rows.values.take(limit).toList(growable: false);
   List<String> get urls => _rows.keys.take(limit).toList(growable: false);
 
   /// Those that stand under [answer]: first the pages it links, then the
   /// others that were read, then what else was found.
   List<Map<String, String>> under(String answer) {
-    int rank(Map<String, String> row) => answer.contains('(${row['url']})') ? 0 : (row['kind'] == 'page' ? 1 : 2);
+    bool linked(String? url) => url != null && answer.contains('($url)');
+    int rank(Map<String, String> row) =>
+        linked(row['url']) || linked(_asked[row['url']]) ? 0 : (row['kind'] == 'page' ? 1 : 2);
     return [
       for (var at = 0; at < 3; at++) ..._rows.values.where((row) => rank(row) == at),
     ].take(limit).toList(growable: false);
@@ -23,7 +28,8 @@ class WebEvidence {
   String? excerpt;
   bool truncated = false;
 
-  void add(String? raw, {bool read = false}) {
+  /// Takes in what a search gave, or a read of the page [asked] for.
+  void add(String? raw, {String? asked}) {
     if (raw == null) return;
     Object? result;
     try {
@@ -32,9 +38,13 @@ class WebEvidence {
       return;
     }
     if (result is! Map) return;
-    if (read) {
+    if (asked != null) {
       final text = result['text'];
       if (text is! String || text.trim().isEmpty || !_record(result, read: true)) return;
+      if (result['url'] case final String url when url != asked) {
+        _rows.remove(asked);
+        _asked[url] = asked;
+      }
       excerpt = text;
       truncated = result['truncated'] == true;
       return;

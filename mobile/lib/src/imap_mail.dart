@@ -333,7 +333,7 @@ class ImapMailClient {
         'subject': headers['subject'] ?? '',
         'date': headers['date'] ?? '',
         'text': truncateUtf8(text, _maxBodyBytes),
-        'truncated': body.length >= _maxTextBytes || utf8.encode(text).length > _maxBodyBytes,
+        'truncated': body.length >= _maxTextBytes && (found?.last ?? true) || utf8.encode(text).length > _maxBodyBytes,
       };
     });
   }
@@ -653,10 +653,11 @@ String _sanitizeHeaderValue(String value) {
   return buffer.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
 }
 
-typedef _Text = ({List<int> bytes, String? charset, bool html});
+typedef _Text = ({List<int> bytes, String? charset, bool html, bool last});
 
 /// The text of a mail part, one letter a byte: its own, or that of the parts
-/// inside it. Plain text goes before HTML, and an attachment has none.
+/// inside it. Plain text goes before HTML, and an attachment has none. The
+/// [last] one runs to the end of [body], where a long mail is cut.
 _Text? _textOf(String head, String body) {
   String? field(String name) =>
       RegExp('^$name:\\s*([^;\\s]+)', multiLine: true, caseSensitive: false).firstMatch(head)?.group(1)?.toLowerCase();
@@ -669,11 +670,15 @@ _Text? _textOf(String head, String body) {
   final type = field('content-type') ?? 'text/plain';
   if (type.startsWith('multipart/')) {
     _Text? html;
-    for (final part in '\n$body'.split('\n--${setting('boundary')}').skip(1)) {
+    final parts = '\n$body'.split('\n--${setting('boundary')}');
+    for (var i = 1; i < parts.length; i++) {
+      final part = parts[i];
       final at = part.indexOf('\n\n');
       if (part.startsWith('--') || at < 0) continue;
-      final text = _textOf(_unfold(part.substring(0, at)), part.substring(at + 2));
-      if (text == null || !text.bytes.any((byte) => byte > 32)) continue;
+      final inner = _textOf(_unfold(part.substring(0, at)), part.substring(at + 2));
+      if (inner == null || !inner.bytes.any((byte) => byte > 32)) continue;
+      final (:bytes, :charset, html: isHtml, :last) = inner;
+      final text = (bytes: bytes, charset: charset, html: isHtml, last: last && i == parts.length - 1);
       if (!text.html) return text;
       html ??= text;
     }
@@ -685,7 +690,7 @@ _Text? _textOf(String head, String body) {
     'quoted-printable' => _quotedPrintable(body),
     _ => latin1.encode(body),
   };
-  return (bytes: bytes, charset: setting('charset'), html: type == 'text/html');
+  return (bytes: bytes, charset: setting('charset'), html: type == 'text/html', last: true);
 }
 
 bool _looksHtml(String text) => RegExp(r'<(?:!doctype|html|body|div|p|br|table|span)\b', caseSensitive: false).hasMatch(text);

@@ -468,7 +468,9 @@ external resources. Saving code from chat never starts it automatically.
 
 **Delete** in this sheet asks once more. The phone keeps up to 24 mini-apps,
 40 skills, 24 routines and 16 MCP servers. When a list is full, delete one
-first: the app never drops a kept one by itself.
+first: the app never drops a kept one by itself. Routines have no list here:
+the assistant shows and deletes them when asked, and a one-time routine
+leaves by itself after it has rung.
 
 ### Bring content from another app
 

@@ -3420,6 +3420,16 @@ export async function testPhonePage(browser, ok) {
           ok(`focus on the composer folds the tabs and hints away with no shrink seen, and the keyboard rising keeps the last line in view, offers Send, rings the pill alone and stays inside the screen (${at})`,
             unmoved && open.kb && open.tabs === "none" && open.hints === "none" && open.gap <= 1 && open.key === "send" && open.ring === "none" &&
             typed.doc <= typed.wide && typed.body <= typed.wide, JSON.stringify({ unmoved, ...open, typed }));
+          // Android's Back puts the keyboard away and leaves the field its focus.
+          await page.setViewportSize(viewport);
+          await page.waitForFunction((tall) => innerHeight === tall, viewport.height);
+          await page.waitForFunction(() => !document.body.classList.contains("kb-open"), null, { timeout: 2000 }).catch(() => {});
+          const back = await page.evaluate(() => ({ kb: document.body.classList.contains("kb-open"),
+            focus: document.activeElement === document.querySelector(".work-detail .work-editor input") }));
+          await page.setViewportSize({ width: viewport.width, height: short });
+          await page.waitForFunction(() => document.body.classList.contains("kb-open"));
+          ok(`a keyboard put away without leaving the field brings the tabs back, and one called again folds them (${at})`,
+            !back.kb && back.focus, JSON.stringify(back));
           await input.blur();
           const held = await page.evaluate(() => document.body.classList.contains("kb-open"));
           await page.setViewportSize(viewport);
@@ -12861,13 +12871,26 @@ export async function testPhonePage(browser, ok) {
           unread.every((one) => one.said && !one.empty) && await sheet.locator('[data-miniapp-card="quick-counter"]').count() === 1,
           JSON.stringify(unread));
 
+        // The inbox isn't asked for again by itself, so its error waits there.
+        await sheet.locator('[data-hub-tab="email"]').click();
+        await answer("/api/assistant", 200, { connected: true, email: "dev@example.com", host: "imap.example.com", port: 993 });
+        await sheet.locator('[data-email-action="inbox"]').click();
+        await answer("/api/assistant", 502, null);
+        const mailError = sheet.locator('[data-error="true"]');
+        const failed = await mailError.innerText();
+        await sheet.locator('[data-hub-tab="miniapps"]').click();
+        await sheet.locator('[data-hub-tab="email"]').click();
+        ok("an inbox that couldn't be read still says so after a look at another tab",
+          failed && await mailError.count() === 1 && await mailError.innerText() === failed, JSON.stringify({ failed, left: await mailError.count() }));
+        await sheet.locator('[data-hub-tab="miniapps"]').click();
+
         const press = sheet.locator('[data-miniapp-delete="quick-counter"]');
-        await press.click();
+        await press.dblclick();
         await page.clock.runFor(400);
         const asked = { label: await press.innerText(), sent: await posts(`${apps}/delete`),
           small: await smallControls(page), wide: await sheet.evaluate((el) => el.scrollWidth - el.clientWidth) };
         await shootMobile(page, "hub-delete-asks");
-        ok("the first press on Delete only asks", asked.label === await said(page, "hub.deleteSure") &&
+        ok("the first press on Delete only asks, a double tap too", asked.label === await said(page, "hub.deleteSure") &&
           asked.sent === 0 && !asked.small.length && asked.wide <= 0, JSON.stringify(asked));
 
         await sheet.locator('[data-miniapp-action="new"]').click();

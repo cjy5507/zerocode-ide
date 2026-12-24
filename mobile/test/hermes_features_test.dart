@@ -10,6 +10,7 @@ import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/mcp_client.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
+import 'package:zeroide_mobile/src/store.dart' show ListFullError;
 
 import 'assistant_tools_test.dart' show FakePhone, lastToolResult, phoneService;
 import 'direct_assistant_test.dart' show FakeDevice, FakeProvider, chatCall, chatText, post, secret, settled;
@@ -316,6 +317,22 @@ void main() {
       expect(await store.load(), hasLength(1));
       expect(await store.delete('r1'), isTrue);
       expect(await store.load(), isEmpty);
+    });
+
+    test('a one-time routine that has rung makes room for the next', () async {
+      var now = DateTime(2026, 12, 18, 8);
+      final store = AssistantRoutineStore(FakeVault(), clock: () => now);
+      Future<void> set(String id, String schedule) => store.save(
+        AssistantRoutine(id: id, title: id, prompt: id, schedule: schedule, hour: 9, minute: 0, createdAtMs: 0),
+      );
+      await set('every', 'daily');
+      for (var i = 1; i < AssistantRoutineStore.maxRoutines; i++) {
+        await set('r$i', 'once');
+      }
+      await expectLater(set('more', 'once'), throwsA(isA<ListFullError>()));
+      now = now.add(const Duration(days: 3));
+      await set('more', 'once');
+      expect([for (final one in await store.load()) one.id], ['every', 'more']);
     });
   });
 

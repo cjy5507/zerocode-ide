@@ -551,12 +551,17 @@ void main() {
     String at(int page) => 'https://example.com/$page';
     final evidence = WebEvidence()
       ..add(jsonEncode({'results': [for (final page in [1, for (var next = 10; next < 22; next++) next]) {'url': at(page)}]}))
-      ..add(jsonEncode({'url': at(20), 'text': 'words'}), read: true);
+      ..add(jsonEncode({'url': at(20), 'text': 'words'}), asked: at(20));
     List<int> under(String answer) => [
       for (final row in evidence.under(answer)) int.parse(row['url']!.split('/').last),
     ];
     expect(under('Try [one](${at(21)}) or [two](${at(12)}).'), [12, 21, 20, 1, 10, 11, 13, 14]);
     expect(under('No link.'), [20, 1, 10, 11, 12, 13, 14, 15]);
+
+    // A page that moved is one page, by whichever address the answer links it.
+    evidence.add(jsonEncode({'url': at(30), 'text': 'words'}), asked: at(11));
+    expect(under('No link.'), [20, 30, 1, 10, 12, 13, 14, 15]);
+    expect(under('Try [it](${at(11)}).'), [30, 20, 1, 10, 12, 13, 14, 15]);
   });
 
   test('only a successful tool read upgrades a result, and a local-only account reads the page too', () async {
