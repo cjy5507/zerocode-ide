@@ -18283,6 +18283,48 @@ fn a_repeated_held_denial_keeps_naming_the_hold() {
     assert!(!repeat.contains("ask the user to change it"), "{repeat}");
 }
 
+/// A change of the permission mode reaches the two that keep a copy of it:
+/// what a hook is told, and the cell the tools read for the file boundary, the
+/// shell's proof and a helper's mode. A turn held read-only reaches them too,
+/// so a helper it starts is held with it.
+#[test]
+fn a_change_of_the_permission_mode_reaches_the_hooks_and_the_tools() {
+    struct KeepsTheMode(Arc<Mutex<Option<PermissionMode>>>);
+    impl ToolExecutor for KeepsTheMode {
+        fn live_permission_mode(&self) -> Option<Arc<Mutex<Option<PermissionMode>>>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn execute(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+            Ok(String::new())
+        }
+    }
+    let cell = Arc::new(Mutex::new(Some(PermissionMode::DangerFullAccess)));
+    let mut runtime = ConversationRuntime::new_with_features(
+        Session::new(),
+        NoopApiClient,
+        KeepsTheMode(Arc::clone(&cell)),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+        &RuntimeFeatureConfig::default()
+            .with_hooks(RuntimeHookConfig::new(vec![shell_snippet("cat")], Vec::new(), Vec::new())),
+    );
+    // The hook prints its own stdin, so its message is what it was told.
+    let told = |runtime: &mut ConversationRuntime<NoopApiClient, KeepsTheMode>| {
+        let stdin = runtime.run_pre_tool_use_hook("write_file", "{}").messages().join("");
+        let stdin: serde_json::Value = serde_json::from_str(&stdin).expect("the hook's stdin");
+        let hook = stdin["permission_mode"].as_str().and_then(PermissionMode::parse);
+        (hook, *cell.lock().expect("the tools' cell"))
+    };
+    let both = |mode| (Some(mode), Some(mode));
+
+    runtime.set_active_permission_mode(PermissionMode::WorkspaceWrite);
+    assert_eq!(told(&mut runtime), both(PermissionMode::WorkspaceWrite), "a change between turns");
+    let saved = runtime.begin_read_only_hold(crate::permissions::ReadOnlyHold::RunWithoutAllowWrites);
+    assert_eq!(told(&mut runtime), both(PermissionMode::ReadOnly), "a turn held read-only");
+    runtime.end_read_only_hold(saved);
+    assert_eq!(told(&mut runtime), both(PermissionMode::WorkspaceWrite), "after the held turn");
+}
+
 #[test]
 fn exceptional_denial_notice_remains_a_warning() {
     let (level, notice) = super::permission_denial_notice(

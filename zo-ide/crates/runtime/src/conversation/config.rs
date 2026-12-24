@@ -971,7 +971,20 @@ where
     /// `authorize_with_context` reads the active mode live on every tool call,
     /// so the override takes effect immediately.
     pub fn set_active_permission_mode(&mut self, mode: PermissionMode) -> PermissionMode {
-        self.permission_policy.set_active_mode(mode)
+        let previous = self.permission_policy.set_active_mode(mode);
+        self.tell_permission_mode();
+        previous
+    }
+
+    /// Tell the policy's mode to the two that keep a copy of it: the hooks,
+    /// which hand it to every hook they run, and the cell the tools read for
+    /// the file boundary, the shell's proof and a helper's mode.
+    fn tell_permission_mode(&mut self) {
+        let mode = self.permission_policy.active_mode();
+        self.hook_runner.set_permission_mode(mode.as_str());
+        if let Some(cell) = self.tool_executor.live_permission_mode() {
+            *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mode);
+        }
     }
 
     /// Hold an unattended `/goal` or `/loop` turn read-only for `hold`'s
@@ -980,16 +993,14 @@ where
     /// session's mode (t-117004).
     pub fn begin_read_only_hold(&mut self, hold: crate::permissions::ReadOnlyHold) -> PermissionMode {
         let saved = self.permission_policy.begin_read_only_hold(hold);
-        self.hook_runner
-            .set_permission_mode(self.permission_policy.active_mode().as_str());
+        self.tell_permission_mode();
         saved
     }
 
     /// Give back the mode [`Self::begin_read_only_hold`] held below.
     pub fn end_read_only_hold(&mut self, saved: PermissionMode) {
         self.permission_policy.end_read_only_hold(saved);
-        self.hook_runner
-            .set_permission_mode(self.permission_policy.active_mode().as_str());
+        self.tell_permission_mode();
     }
 
     /// Add ephemeral allow rules for the duration of a scoped phase, returning an

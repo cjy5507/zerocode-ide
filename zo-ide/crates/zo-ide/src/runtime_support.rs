@@ -399,8 +399,9 @@ pub(crate) fn build_runtime_with_plugin_state(
     // carries no `PermissionEnforcer` (tool gating is enforced at the runtime
     // layer below via `policy` + the prompter), so without this a full-access
     // user would be wrongly denied an outside `read_file`/`write_file` with
-    // "escapes workspace boundary". A live Shift+Tab / `/permission` switch
-    // refreshes it through the same shared cell (see `apply_permission_change`).
+    // "escapes workspace boundary". A later change reaches the same cell: from
+    // `ConversationRuntime::set_active_permission_mode`, and at once from the
+    // screen while a turn runs.
     tool_registry.context().set_permission_mode(permission_mode);
     if config_load == RuntimeConfigLoad::Session {
         let plugin_initialize_started = std::time::Instant::now();
