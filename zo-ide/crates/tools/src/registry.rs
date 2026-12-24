@@ -2337,6 +2337,7 @@ mod tests {
             .expect("empty registry");
         let resolvable = registry.resolvable_tool_names();
         for name in [
+            "MCPTool",
             "TaskCreate",
             "RunTaskPacket",
             "Monitor",

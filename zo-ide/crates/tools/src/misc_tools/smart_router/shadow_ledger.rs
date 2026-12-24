@@ -110,10 +110,11 @@ pub fn try_read_shadow_rows<T: DeserializeOwned>(path: &Path) -> io::Result<Vec<
     }
 }
 
-/// How much of a ledger's end is read for its last row. A row is fingerprints,
-/// tokens and at most a recall's dozen note names with their readings — a few
-/// kilobytes — so this holds the last row with room to spare, and a row that
-/// somehow outgrew it reads as a torn line rather than as a wrong one.
+/// The least of a ledger's end that is read for its last rows. A row is
+/// fingerprints, tokens and at most a recall's dozen note names with their
+/// readings — a few kilobytes — so this holds the last row with room to spare,
+/// and a row that somehow outgrew it reads as a torn line rather than as a
+/// wrong one.
 const LAST_ROW_WINDOW_BYTES: u64 = 64 * 1024;
 
 /// Bytes a tail of several rows allows for each of them.
@@ -124,13 +125,6 @@ const LAST_ROW_WINDOW_BYTES: u64 = 64 * 1024;
 /// either with room, so a window of this times the rows asked for holds them
 /// all and the reader never has to guess whether it saw the last of them.
 pub(super) const TAIL_ROW_BYTES: u64 = 2_560;
-
-/// A ledger's last row, read from its end rather than the whole file: `None`
-/// for a missing or empty ledger.
-#[must_use]
-pub fn last_shadow_line(path: &Path) -> Option<String> {
-    last_shadow_lines(path, 1).pop()
-}
 
 /// A ledger's last `rows` rows, oldest first, read from its end rather than
 /// the whole file — a shadow ledger runs to megabytes and a reader of its
@@ -257,16 +251,6 @@ mod tests {
         }
         assert!(!left, "an unarmed process wrote a row into the person's own home");
         assert!(right, "a path the process chose is still written");
-    }
-
-    #[test]
-    fn the_last_row_is_read_from_the_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ledger.jsonl");
-        assert_eq!(last_shadow_line(&path), None);
-        append_shadow_row(&path, &serde_json::json!({"n": 1}), u64::MAX).unwrap();
-        append_shadow_row(&path, &serde_json::json!({"n": 2}), u64::MAX).unwrap();
-        assert_eq!(last_shadow_line(&path).as_deref(), Some(r#"{"n":2}"#));
     }
 
     #[test]

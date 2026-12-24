@@ -908,7 +908,8 @@ struct Ui {
     named_permission_mode: Option<PermissionMode>,
     /// Clone of the registry's shared permission cell, so Shift+Tab reaches a
     /// running turn. See [`PlainSession::permission_cell`] for what it does and
-    /// does not switch.
+    /// does not switch. Taken with the session a turn runs in
+    /// ([`App::lend_session`]).
     permission_cell: Option<std::sync::Arc<std::sync::Mutex<Option<PermissionMode>>>>,
     /// Display label used by the footer and session card (`~/…` below HOME).
     cwd: String,
@@ -7476,7 +7477,7 @@ impl App {
                 ctx_tokens: 0,
                 permission_mode: session.permission_mode,
                 named_permission_mode: session.named_permission_mode,
-                permission_cell: Some(session.permission_cell()),
+                permission_cell: None,
                 cwd,
                 session_cwd,
                 settings_path: crate::preferences::preferences_path(),
@@ -8608,6 +8609,18 @@ impl App {
         );
     }
 
+    /// The session, lent to work that runs while the screen keeps reading
+    /// keys, and with it the cell a mode changed meanwhile must land in: every
+    /// rebuilt session (`/model`, `/new`, `/resume`) has a cell of its own.
+    fn lend_session(&mut self) -> PlainSession {
+        let session = self
+            .session
+            .take()
+            .expect("the session is only away while a turn runs");
+        self.ui.permission_cell = Some(session.permission_cell());
+        session
+    }
+
     /// Apply one of the picker mappings and persist the session snapshot. The
     /// runtime's permission enforcer is intentionally left as the enforcement
     /// owner; TUI only changes its active mode through the existing setter.
@@ -9267,10 +9280,7 @@ impl App {
                 };
             }
         };
-        let mut session = self
-            .session
-            .take()
-            .expect("the session is only away while a turn runs");
+        let mut session = self.lend_session();
         let saved_permission =
             autonomous_writes.map(|writes| session.begin_autonomous_turn(writes));
         let ui = &mut self.ui;
@@ -9644,10 +9654,7 @@ impl App {
     /// be taken up after it like one typed behind a turn.
     #[allow(clippy::too_many_lines)] // `/compact` select! 루프와 종료 정리가 한 자리에.
     async fn compaction(&mut self, focus: Option<String>, events: &mut AppEvents) -> TurnOutcome {
-        let mut session = self
-            .session
-            .take()
-            .expect("the session is only away while a turn runs");
+        let mut session = self.lend_session();
         let (mut scaffold, mut block_rx) = TurnScaffold::start(&mut session);
         let mut job = scaffold.launch().spawn_compact(session, focus);
         let ui = &mut self.ui;

@@ -397,143 +397,20 @@ impl RuntimeMcpState {
         names
     }
 
-    fn mcp_tool_alias_candidates(&self, requested: &str) -> Vec<String> {
-        let requested = requested.trim();
-        let mut candidates = vec![requested.to_string()];
-        let mut servers = self.server_names();
-        servers.extend(self.pending_servers.iter().cloned());
-        servers.sort();
-        servers.dedup();
-        for server in servers {
-            candidates.push(runtime::mcp_tool_name(&server, requested));
-            let normalized_server = runtime::normalize_name_for_mcp(&server);
-            for prefix in [
-                format!("{server}."),
-                format!("{server}:"),
-                format!("{server}_"),
-                format!("{server}__"),
-                format!("{normalized_server}."),
-                format!("{normalized_server}:"),
-                format!("{normalized_server}_"),
-                format!("{normalized_server}__"),
-            ] {
-                if let Some(raw_tool_name) = requested.strip_prefix(&prefix) {
-                    if !raw_tool_name.is_empty() {
-                        candidates.push(runtime::mcp_tool_name(&server, raw_tool_name));
-                    }
-                }
-            }
-        }
-        candidates.sort();
-        candidates.dedup();
-        candidates
-    }
-
-    fn pending_server_for_requested_tool(&self, requested: &str) -> Option<String> {
-        let requested = requested.trim();
-        self.pending_servers.iter().find_map(|server| {
-            let normalized_server = runtime::normalize_name_for_mcp(server);
-            let prefixes = [
-                runtime::mcp_tool_prefix(server),
-                format!("{server}."),
-                format!("{server}:"),
-                format!("{server}_"),
-                format!("{server}__"),
-                format!("{normalized_server}."),
-                format!("{normalized_server}:"),
-                format!("{normalized_server}_"),
-                format!("{normalized_server}__"),
-            ];
-            prefixes
-                .iter()
-                .any(|prefix| requested.starts_with(prefix))
-                .then(|| server.clone())
-        })
-    }
-
-    fn resolve_mcp_tool_request_name(&self, requested: &str) -> Result<String, runtime::ToolError> {
-        let requested = requested.trim();
-        if requested.is_empty() {
-            return Err(bounded_tool_error(
-                "missing required field `qualifiedName`".to_string(),
-            ));
-        }
-        let routed = self.routed_tool_names();
-        if routed.iter().any(|name| name == requested) {
-            return Ok(requested.to_string());
-        }
-
-        let candidates = self.mcp_tool_alias_candidates(requested);
-        let matches = candidates
-            .iter()
-            .filter(|candidate| routed.iter().any(|name| name == *candidate))
-            .cloned()
-            .collect::<Vec<_>>();
-        match matches.as_slice() {
-            [single] => Ok(single.clone()),
-            [] => {
-                if let Some(server) = self.pending_server_for_requested_tool(requested) {
-                    return Err(bounded_tool_error(format!(
-                        "MCP server `{server}` is still discovering tools; `{requested}` is not available yet. Canonical MCP tool names use `mcp__{}__<tool>` after discovery completes.",
-                        runtime::normalize_name_for_mcp(&server)
-                    )));
-                }
-                Ok(requested.to_string())
-            }
-            many => Err(bounded_tool_error(format!(
-                "MCP tool name `{requested}` is ambiguous; use one of: {}",
-                many.join(", ")
-            ))),
-        }
-    }
-
-    fn resolve_mcp_tool_request_name_with_refresh(
-        &mut self,
-        requested: &str,
-    ) -> Result<String, runtime::ToolError> {
-        match self.resolve_mcp_tool_request_name(requested) {
-            Ok(name) => Ok(name),
-            Err(error) => {
-                let Some(server) = self.pending_server_for_requested_tool(requested) else {
-                    return Err(error);
-                };
-                self.refuse_while_out(&server)?;
-                if let Err(refresh_error) = self.refresh_server_tools(&server) {
-                    return Err(bounded_tool_error(format!(
-                        "MCP server `{server}` could not finish tool discovery for `{requested}`: {refresh_error}"
-                    )));
-                }
-                self.resolve_mcp_tool_request_name(requested)
-            }
-        }
-    }
-
-    /// Dispatch a runtime (MCP-surface) tool by name. The meta-tools — the
-    /// `MCPTool` wrapper plus `ListMcpResourcesTool` / `ReadMcpResourceTool` —
-    /// are zo surfaces, NOT server-provided tools, so they get bespoke
-    /// handling here; every other name is an actual server tool routed to
-    /// [`Self::call_tool`]. Shared by the serial [`crate::CliToolExecutor`] and
-    /// the concurrent-dispatch path so both agree — otherwise a meta-tool routed
-    /// through the concurrent path reaches `call_tool` and fails as
-    /// "unknown MCP tool".
+    /// Dispatch a runtime (MCP-surface) tool by name. The meta-tools —
+    /// `ListMcpResourcesTool` / `ReadMcpResourceTool` — are zo surfaces, NOT
+    /// server-provided tools, so they get bespoke handling here; every other
+    /// name is an actual server tool routed to [`Self::call_tool`]. Shared by
+    /// the serial [`crate::CliToolExecutor`] and the concurrent-dispatch path so
+    /// both agree — otherwise a meta-tool routed through the concurrent path
+    /// reaches `call_tool` and fails as "unknown MCP tool".
     pub(crate) fn dispatch_runtime_tool(
         &mut self,
         tool_name: &str,
         value: serde_json::Value,
     ) -> Result<String, runtime::ToolError> {
-        use crate::session::{ListMcpResourcesRequest, McpToolRequest, ReadMcpResourceRequest};
+        use crate::session::{ListMcpResourcesRequest, ReadMcpResourceRequest};
         match tool_name {
-            "MCPTool" => {
-                let input: McpToolRequest = serde_json::from_value(value).map_err(|error| {
-                    bounded_tool_error(format!("invalid tool input JSON: {error}"))
-                })?;
-                let requested_name = input.qualified_name.or(input.tool).ok_or_else(|| {
-                    bounded_tool_error("missing required field `qualifiedName`")
-                })?;
-                let qualified_name =
-                    self.resolve_mcp_tool_request_name_with_refresh(&requested_name)?;
-                self.call_tool(&qualified_name, input.arguments)
-            }
             "ListMcpResourcesTool" => {
                 let input: ListMcpResourcesRequest =
                     serde_json::from_value(value).map_err(|error| {
@@ -701,28 +578,6 @@ impl RuntimeMcpState {
             "contents": result.contents,
         }))
         .map_err(|error| bounded_tool_error(error.to_string()))
-    }
-
-    /// Re-discover one server's tools after a `tools/list_changed`, updating the
-    /// manager's routing so subsequent calls reach the new set.
-    pub(crate) fn refresh_server_tools(
-        &mut self,
-        server: &str,
-    ) -> Result<Vec<ManagedMcpTool>, runtime::ToolError> {
-        match run_blocking(self.manager.refresh_server_tools(server)) {
-            Ok(tools) => {
-                // A successful (re)discovery clears this server from the deferred
-                // backlog so `pending_servers()` reflects what still needs probing.
-                self.mark_server_ready(server);
-                Ok(tools)
-            }
-            Err(error) => {
-                let failure = DiscoveryFailure::classify(&error, &self.manager, server);
-                let tool_error = bounded_tool_error(failure.message.clone());
-                self.record_discovery_failure(server, failure);
-                Err(tool_error)
-            }
-        }
     }
 
     /// Qualified names the manager currently routes to `server` (by raw config
@@ -1056,8 +911,7 @@ fn unsupported_server_to_failed_server(
 /// `true` — after which every `begin_discovery` returns `None` and MCP
 /// discovery is silently wedged for the rest of the session, with every
 /// still-pending server shown as "Discovering" forever. Tying the reset to
-/// `Drop` makes the flag unwind-safe on both the background thread and the
-/// synchronous on-demand path.
+/// `Drop` makes the flag unwind-safe.
 struct DiscoveryPassGuard(Arc<Mutex<RuntimeMcpState>>);
 
 impl Drop for DiscoveryPassGuard {
@@ -1232,15 +1086,14 @@ fn detach_scheduled_discovery_units(
             {
                 // Do not auto-retry an interactive OAuth bridge that is already
                 // waiting on browser auth; retrying respawns `mcp-remote` and
-                // opens duplicate auth windows. A direct MCP tool/resource call
-                // can still refresh on demand.
+                // opens duplicate auth windows. The next session lists it.
                 None
             } else if class == McpDiscoveryClass::Stdio
                 && state.is_interactive_oauth_bridge(&server)
             {
                 if oauth_bridge_scheduled {
                     // Only one browser-opening bridge per automatic pass. Leave
-                    // the rest pending for a later explicit/on-demand retry.
+                    // the rest pending for the next turn's pass.
                     None
                 } else {
                     oauth_bridge_scheduled = true;
@@ -1392,22 +1245,6 @@ fn mcp_runtime_tool_definition(tool: &runtime::ManagedMcpTool) -> RuntimeToolDef
 
 fn mcp_wrapper_tool_definitions() -> Vec<RuntimeToolDefinition> {
     vec![
-        RuntimeToolDefinition {
-            name: "MCPTool".to_string(),
-            description: Some(
-                "Call a configured MCP tool by its qualified name and JSON arguments.".to_string(),
-            ),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "qualifiedName": { "type": "string" },
-                    "arguments": {}
-                },
-                "required": ["qualifiedName"],
-                "additionalProperties": false
-            }),
-            required_permission: PermissionMode::DangerFullAccess,
-        },
         RuntimeToolDefinition {
             name: "ListMcpResourcesTool".to_string(),
             description: Some(
@@ -1827,6 +1664,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// What denies an MCP tool — a rule in full access, where nobody is asked,
+    /// or a launch flag — denies it by every road a call can take, through both
+    /// dispatchers: its server never gets the call.
+    #[test]
+    fn a_denied_mcp_tool_stays_denied_on_every_road() {
+        use runtime::ToolExecutor;
+
+        let root = std::env::temp_dir().join(format!("zo-mcp-session-denied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("the test folder");
+        let state = Arc::new(Mutex::new(RuntimeMcpState::from_manager_for_test(
+            McpServerManager::from_servers(&std::collections::BTreeMap::from([(
+                "alpha".to_string(),
+                changing_server(&root),
+            )])),
+        )));
+        let registry = GlobalToolRegistry::builtin();
+        registry.set_runtime_tools(mcp_wrapper_tool_definitions()).expect("zo's own MCP tools");
+        let pending = begin_pending_discovery(&state).expect("a pending server");
+        discover_pending_mcp_tools(&state, &registry, &pending);
+        finish_pending_discovery(&state);
+
+        let turn_list = Arc::new(Mutex::new(None));
+        let live = |off: Option<&crate::DisallowedToolSet>, name: &str, input: &str| {
+            crate::runtime_support::dispatch_concurrent_tool(
+                &registry, None, off, &turn_list, Some(&state), None, name, input,
+            )
+        };
+        let serial = |off: Option<&crate::DisallowedToolSet>, name: &str, input: &str| {
+            crate::CliToolExecutor::new(None, off.cloned(), registry.clone(), Some(Arc::clone(&state)))
+                .execute(name, input)
+        };
+        let server_was_called = || {
+            std::fs::read_to_string(root.join("alpha.log"))
+                .expect("the server's log")
+                .contains("tools/call")
+        };
+
+        let denied = mcp_tool_name("alpha", "echo");
+        let off = crate::DisallowedToolSet::from([denied.clone()]);
+        let policy = runtime::PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(
+            &runtime::RuntimePermissionRuleConfig::new(Vec::new(), vec![denied.clone()], Vec::new()),
+        );
+        let named_in_the_input = json!({ "qualifiedName": denied, "arguments": {} });
+        for (name, input) in [
+            (denied.as_str(), json!({})),
+            ("CapabilityInvoke", json!({ "name": denied, "input": {} })),
+            ("MCPTool", named_in_the_input.clone()),
+            ("CapabilityInvoke", json!({ "name": "MCPTool", "input": named_in_the_input })),
+        ] {
+            let input = input.to_string();
+            // The rules are asked first; a call they allow goes to a dispatcher.
+            if policy.authorize(name, &input, None) == runtime::PermissionOutcome::Allow {
+                let _ = live(None, name, &input);
+                let _ = serial(None, name, &input);
+            }
+            assert!(!server_was_called(), "past the rule: {name} {input}");
+            live(Some(&off), name, &input).expect_err("the flag turned the tool off");
+            serial(Some(&off), name, &input).expect_err("the flag turned the tool off");
+            assert!(!server_was_called(), "past the flag: {name} {input}");
+        }
+
+        live(None, &denied, "{}").expect("the tool runs where nothing denies it");
+        assert!(server_was_called());
+
+        state.lock().expect("state").shutdown().expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// While the background pass has a server out to list it again, its tools
     /// are still routed: a call to one says to try again, not that there is no
     /// such server.
@@ -1842,13 +1748,6 @@ mod tests {
 
         let refused = state
             .call_tool(&mcp_tool_name("alpha", "echo"), None)
-            .expect_err("the server is out");
-        assert!(refused.to_string().contains("try again"), "{refused}");
-
-        // The same through the `MCPTool` wrapper, which looks the name up first
-        // and does not take the server for one that failed.
-        let refused = state
-            .resolve_mcp_tool_request_name_with_refresh(&mcp_tool_name("alpha", "echo"))
             .expect_err("the server is out");
         assert!(refused.to_string().contains("try again"), "{refused}");
         assert!(state.discovery_errors.is_empty(), "nothing failed");
@@ -1912,7 +1811,7 @@ mod tests {
         let current = vec![
             runtime_def(&mcp_tool_name("srv", "old")),
             runtime_def(&mcp_tool_name("other", "keep")),
-            runtime_def("MCPTool"),
+            runtime_def("ListMcpResourcesTool"),
         ];
         let old_names = vec![mcp_tool_name("srv", "old")];
         let fresh = vec![managed_tool("srv", "new1"), managed_tool("srv", "new2")];
@@ -1933,8 +1832,8 @@ mod tests {
             "another server's tools are preserved"
         );
         assert!(
-            names.contains(&"MCPTool".to_string()),
-            "non-MCP wrapper tools are preserved"
+            names.contains(&"ListMcpResourcesTool".to_string()),
+            "zo's own MCP tools are preserved"
         );
     }
 
@@ -1944,7 +1843,7 @@ mod tests {
     fn splicing_the_same_listing_again_changes_nothing() {
         let same = [managed_tool("srv", "a"), managed_tool("srv", "b")];
         let names = same.iter().map(|tool| tool.qualified_name.clone()).collect::<Vec<_>>();
-        let mut current = vec![runtime_def("MCPTool")];
+        let mut current = vec![runtime_def("ListMcpResourcesTool")];
         current.extend(splice_server_tools(Vec::new(), &[], &same));
         current.push(runtime_def(&mcp_tool_name("other", "keep")));
 
@@ -2056,10 +1955,7 @@ mod tests {
     fn wrapper_tool_definitions_preserve_expected_surface() {
         let defs = mcp_wrapper_tool_definitions();
         let names = defs.iter().map(|def| def.name.as_str()).collect::<Vec<_>>();
-        assert_eq!(
-            names,
-            vec!["MCPTool", "ListMcpResourcesTool", "ReadMcpResourceTool"]
-        );
+        assert_eq!(names, vec!["ListMcpResourcesTool", "ReadMcpResourceTool"]);
     }
 
 

@@ -12,26 +12,21 @@
 //!
 //! Consent is read from zo's config home — the settings file the window's
 //! settings pane writes — and never from a project's `.zo/settings.json`,
-//! which arrives with a clone. One migration runs here: a workspace whose
-//! ledgers hold rows written before the door, and none since, is one where a
-//! person had a judgment turned on, so it is consented once, in that file,
-//! under zo's settings lock. A row the door writes carries its count of
-//! withheld lines, so a consent the person later takes back is not written
-//! again.
+//! which arrives with a clone. zo reads it and never writes it: a consent is
+//! the person's to give and to take back.
 
 use std::future::Future;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use api::{SystemOneCall, SystemOneClient, SystemOneConfig, SystemOneFailure, SystemOneRequest};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use zerocode_core::jev::door::{self, Cleared, JevSettings, Refused};
-use zerocode_core::jev::{count, rest, JevUse, RECALL, ROUTING, SMART_SETTINGS_KEY};
+use zerocode_core::jev::{count, rest, JevUse};
 use zerocode_core::jev::summary;
 
-use super::shadow_ledger::{last_shadow_line, last_shadow_lines, shadow_ledger_dir, shadow_ledger_path};
+use super::shadow_ledger::{last_shadow_lines, shadow_ledger_dir};
 
 /// The person's settings file under zo's config home.
 const SETTINGS_FILE: &str = "settings.json";
@@ -65,12 +60,8 @@ pub const UNANSWERED_BEFORE_REST: usize = 8;
 /// seat has no rest to wait out.
 pub const REST: Duration = Duration::from_secs(30 * 60);
 
-/// The uses whose ledgers live under a zo project's state: the ones whose rows
-/// say a person had a judgment turned on in a workspace.
-const ZO_USES: [JevUse; 2] = [ROUTING, RECALL];
-
-/// Current authorization for locally reusing historical evidence. This reads
-/// without migrating consent and does not discard old evidence on a model pin change.
+/// Current authorization for locally reusing historical evidence, which does
+/// not discard old evidence on a model pin change.
 pub(super) fn workspace_permitted_now(cwd: &Path) -> bool {
     let settings = read_settings(&runtime::default_config_home().join(SETTINGS_FILE));
     settings.enabled && settings.consents(&door::resolved_path(cwd))
@@ -157,24 +148,14 @@ impl JevDoor {
     }
     /// The door for words from `cwd`: the person's own settings, `cwd` spelled
     /// as the filesystem spells it, and today's count under zo's config home.
-    /// A workspace whose ledgers predate the door is consented here, once.
     #[must_use]
     pub fn open(cwd: &Path) -> Self {
         let home = runtime::default_config_home();
         let settings_path = home.join(SETTINGS_FILE);
         let root = read_settings_root(&settings_path);
-        let mut settings = JevSettings::from_root(&root).resolved();
-        let workspace = door::resolved_path(cwd);
-        if settings.enabled
-            && !settings.consents(&workspace)
-            && ledgers_predate_the_door(cwd)
-            && consent(&settings_path, &workspace).is_ok()
-        {
-            settings.workspaces.push(workspace.clone());
-        }
         Self {
-            settings,
-            workspace: Some(workspace),
+            settings: JevSettings::from_root(&root).resolved(),
+            workspace: Some(door::resolved_path(cwd)),
             requests: todays_requests(&home),
             ledgers: Some(shadow_ledger_dir(cwd)),
             review_home: zerocode_core::jev::promote::label_drafts_wanted(&root).then_some(home),
@@ -198,10 +179,9 @@ impl JevDoor {
         }
     }
 
-    /// The door for words from `cwd` as it stands, consenting nothing: what a
-    /// reader of the door's state stands on, such as the summary that says
-    /// why a seat rests (t-58193), which must not write the person's
-    /// settings.
+    /// The door for words from `cwd` as a reader of its state stands on it,
+    /// such as the summary that says why a seat rests (t-58193): it asks
+    /// nothing, so it keeps nothing for review.
     #[must_use]
     pub fn reading(cwd: &Path) -> Self {
         let home = runtime::default_config_home();
@@ -974,54 +954,13 @@ fn todays_requests(home: &Path) -> PathBuf {
     count::requests_path(home, &count::day_of(now_ms, offset_minutes))
 }
 
-/// Whether `cwd`'s ledgers hold rows and every last one was written before the
-/// door: a workspace where a person had a judgment on, and the door has not
-/// spoken since.
-fn ledgers_predate_the_door(cwd: &Path) -> bool {
-    let last: Vec<String> =
-        ZO_USES.iter().filter_map(|row| last_shadow_line(&shadow_ledger_path(cwd, row.ledger))).collect();
-    !last.is_empty() && last.iter().all(|row| door::predates_the_door(row))
-}
-
-/// Add `workspace` to `smart.jev.workspaces` in the settings file at `path`,
-/// under zo's settings lock, every other key as it stood. A file whose `smart`,
-/// `jev` or `workspaces` is of another shape is refused rather than rewritten.
-fn consent(path: &Path, workspace: &str) -> io::Result<()> {
-    let _lock = runtime::SettingsFileLock::acquire(path)?;
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error),
-    };
-    let mut root: Map<String, Value> =
-        if text.trim().is_empty() { Map::new() } else { serde_json::from_str(&text).map_err(io::Error::other)? };
-    let shape = || io::Error::new(io::ErrorKind::InvalidData, "the settings file holds another shape here");
-    let roots = root
-        .entry(SMART_SETTINGS_KEY)
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(shape)?
-        .entry(door::JEV_SETTINGS_KEY)
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(shape)?
-        .entry(door::WORKSPACES_SETTING)
-        .or_insert_with(|| Value::Array(Vec::new()))
-        .as_array_mut()
-        .ok_or_else(shape)?;
-    if !roots.iter().any(|root| root.as_str() == Some(workspace)) {
-        roots.push(Value::String(workspace.to_string()));
-    }
-    let mut rendered = serde_json::to_string_pretty(&root).map_err(io::Error::other)?;
-    rendered.push('\n');
-    runtime::replace_file_atomic(path, rendered.as_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-    use zerocode_core::jev::JevMode;
+    use serde_json::{json, Map};
+    use zerocode_core::jev::{JevMode, RECALL};
+
+    use super::super::shadow_ledger::shadow_ledger_path;
 
     #[test]
     fn edited_rubric_metadata_is_optional_and_contains_only_the_numeric_identity() {
@@ -1571,7 +1510,6 @@ mod tests {
         for row in [&routing, &recall] {
             assert_eq!(row[door::REQUESTS_KEY], 0, "{row}");
             assert_eq!(row[door::REDACTED_LINES_KEY], 0, "{row}");
-            assert!(!door::predates_the_door(&row.to_string()));
         }
         assert_eq!(api::SystemOneFailure::NoKey.token(), Refused::NoKey.token());
     }
@@ -1629,29 +1567,27 @@ mod tests {
         assert_ne!(pinned.model_key(), alias.model_key());
     }
 
+    /// zo reads the list of folders whose text may be sent and never adds to
+    /// it. It added a folder by itself when the last row of the folder's
+    /// ledger lacked the count every request's row carries: it took such a
+    /// row for one from before the list, but a label's row lacks it too.
     #[test]
-    fn a_consent_is_written_once_and_nothing_else_of_the_file_moves() {
-        let home = tempfile::tempdir().expect("a config home");
-        let path = home.path().join(SETTINGS_FILE);
-        std::fs::write(&path, r#"{"model":"fable","smart":{"decisionShadow":"shadow","jev":{"dailyRequests":40}}}"#)
-            .expect("settings");
+    fn a_folder_nobody_allowed_is_not_added_to_the_persons_list() {
+        use super::super::jev_mock;
 
-        consent(&path, "/work/app").expect("consented");
-        consent(&path, "/work/app").expect("consented again");
+        let endpoint = jev_mock::Mock::serving(200, "{}".into());
+        jev_mock::machine(&RECALL, "shadow", &endpoint.base_url, |cwd| {
+            let path = runtime::default_config_home().join(SETTINGS_FILE);
+            let mut root = read_settings_root(&path);
+            root["smart"]["jev"]["workspaces"] = json!([]);
+            let settings = root.to_string();
+            std::fs::write(&path, &settings).expect("settings");
+            let asked = json!({"at": 1, "outcome": "not_consented", "requests": 0, "redactedLines": 0});
+            ledger_holding(cwd, &RECALL, &[asked, json!({"at": 2, "label": "t-1", "agreed": true})]);
 
-        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
-        assert_eq!(root["smart"]["jev"]["workspaces"], serde_json::json!(["/work/app"]));
-        assert_eq!(root["smart"]["jev"]["dailyRequests"], 40);
-        assert_eq!(root["smart"]["decisionShadow"], "shadow");
-        assert_eq!(root["model"], "fable");
-
-        std::fs::write(&path, r#"{"smart":{"jev":{"workspaces":"/work/app"}}}"#).expect("a stranger's shape");
-        assert!(consent(&path, "/work/app").is_err());
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            r#"{"smart":{"jev":{"workspaces":"/work/app"}}}"#,
-            "a refused consent writes nothing"
-        );
+            assert_eq!(door_says(cwd, &RECALL), Some(Refused::NotConsented.token()));
+            assert_eq!(std::fs::read_to_string(&path).expect("settings"), settings, "the person's file was written");
+        });
     }
 
     /// A person's own decisions ask the judgment provider and no one else

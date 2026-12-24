@@ -2,7 +2,8 @@
 //! 2026-10-28). The runtime already counted what fills the window and where
 //! each compaction tier sits (`ConversationRuntime::context_breakdown_report`),
 //! but `/context` answered "is not in zo". Both front ends answer it now,
-//! from the session, without asking the model.
+//! from the session, without asking the model. And `/plan` · `/permissions`:
+//! the mode they set holds for the tools, not only for the footer.
 
 use super::*;
 
@@ -125,4 +126,75 @@ async fn e2e_plan_off_approves_the_plan_the_card_shows() {
     assert!(footer_row_one(&run).contains("Plan mode"), "/plan on goes back to plan mode");
     let _ = run.finish();
     assert_eq!(service.request_bodies().await.len(), 2, "only the plan turn reached the model");
+}
+
+/// The two writes the permission scenes script: one outside the session's
+/// folder, one in it.
+fn writes_out_and_in(layout: &Layout) -> (PathBuf, PathBuf, [(&'static str, serde_json::Value); 2]) {
+    let outside = layout.root.path().join("outside.txt");
+    let inside = layout.cwd.join("inside.txt");
+    let calls = [&outside, &inside]
+        .map(|path| ("write_file", serde_json::json!({"path": path, "content": "written\n"})));
+    (outside, inside, calls)
+}
+
+/// `/permissions workspace-write` typed between turns holds for the file tools
+/// too. They read a cell of their own that kept the mode the session was
+/// opened with, so a session opened with full access went on writing outside
+/// its folder, unasked, under a footer that said it would not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_permissions_narrowed_between_turns_keep_writes_in_the_folder() {
+    let layout = Layout::new();
+    let (outside, inside, calls) = writes_out_and_in(&layout);
+    let service = ScriptedAnthropicService::tool_calls(&calls, "both writes were tried")
+        .await
+        .expect("start write script");
+    let mut run = pty(&layout, service.base_url(), &interactive_args());
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"/permissions workspace-write\r").expect("send /permissions");
+    run.wait_for_history_row("permissions → workspace-write", TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
+
+    run.send(b"Write both files\r").expect("send prompt");
+    run.wait_for_history_row("both writes were tried", TEST_TIMEOUT);
+    let _ = run.finish();
+    assert!(inside.exists(), "a write in the folder runs");
+    assert!(!outside.exists(), "a workspace-write session wrote outside its folder");
+}
+
+/// Shift+Tab during a turn reaches that turn after `/model` too. The switch
+/// builds a new session with a new cell, and the screen kept writing the old
+/// one: it said "file access now" and the turn's tools went on refusing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_permissions_widened_during_a_turn_reach_it_after_a_model_switch() {
+    let layout = Layout::new();
+    let (outside, inside, calls) = writes_out_and_in(&layout);
+    let first_reply = std::sync::Arc::new(tokio::sync::Notify::new());
+    let service = ScriptedAnthropicService::spawn_tool_calls(
+        &calls,
+        "both writes were tried",
+        false,
+        Some(std::sync::Arc::clone(&first_reply)),
+    )
+    .await
+    .expect("start write script");
+    let mut run = pty(&layout, service.base_url(), &["--permission-mode", "workspace-write"]);
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"/model haiku\r").expect("send /model");
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+
+    run.send(b"Write both files\r").expect("send prompt");
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while service.request_bodies().await.is_empty() {
+        assert!(Instant::now() < deadline, "the turn never asked the model");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let at = run.output_len();
+    run.send(b"\x1b[Z").expect("shift+tab");
+    run.wait_for_after("file access now", at, TEST_TIMEOUT);
+    first_reply.notify_one();
+    run.wait_for_history_row("both writes were tried", TEST_TIMEOUT);
+    let _ = run.finish();
+    assert!(inside.exists(), "a write in the folder runs");
+    assert!(outside.exists(), "the screen said the file access was open and the turn's tools refused");
 }

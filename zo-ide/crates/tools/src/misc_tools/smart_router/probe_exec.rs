@@ -1503,11 +1503,6 @@ mod live_path_tests {
                     .expect("write settings");
             }
 
-            fn settings(&self) -> serde_json::Value {
-                serde_json::from_str(&std::fs::read_to_string(self.home.path().join("settings.json")).expect("settings"))
-                    .expect("json")
-            }
-
             /// The working directory the funnel runs in, as the door spells it.
             fn workspace() -> String {
                 zerocode_core::jev::door::resolved_path(&std::env::current_dir().expect("cwd"))
@@ -1756,39 +1751,6 @@ mod live_path_tests {
             let rows = env.rows();
             assert_eq!(rows[0].redacted_lines, Some(2));
             assert_eq!(rows[0].requests, Some(1));
-        }
-
-        /// A workspace whose ledger holds rows from before the door was one a
-        /// person had the judgment on in: it is consented once, in the
-        /// person's own settings, and a consent taken back stays taken back.
-        #[test]
-        fn a_workspace_whose_ledger_predates_the_door_is_consented_once() {
-            let probe = MockCodex::sse(responses_sse(PROBE_ANSWER));
-            let judgment = judging(judgment_answer());
-            let env = ShadowEnv::new(probe.addr, judgment.addr, Some("test-key"));
-            std::fs::create_dir_all(env.ledger.parent().expect("a ledger dir")).expect("ledger dir");
-            std::fs::write(
-                &env.ledger,
-                "{\"at\":1,\"task\":\"0000000000000001\",\"rubricVersion\":1,\"outcome\":\"no_key\",\"elapsedMs\":0,\"retries\":0,\"cached\":false,\"probe\":\"timeout\"}\n",
-            )
-            .expect("a row from before the door");
-            env.set_smart(&serde_json::json!({ "decisionShadow": "shadow" }));
-
-            funnel(&[("", unique("migrated").as_str())], UNHURRIED);
-
-            assert_eq!(judgment.requests().len(), 1, "the migrated workspace sent");
-            assert_eq!(env.settings()["smart"]["jev"]["workspaces"], serde_json::json!([ShadowEnv::workspace()]));
-            assert_eq!(env.settings()["smart"]["decisionShadow"], "shadow", "nothing else of the file moved");
-
-            // The person takes the consent back: the ledger now holds the door's
-            // own rows, so nothing is written again.
-            env.set_smart(&serde_json::json!({ "decisionShadow": "shadow", "jev": { "workspaces": [] } }));
-            funnel(&[("", unique("taken-back").as_str())], UNHURRIED);
-
-            assert_eq!(judgment.requests().len(), 1, "a consent taken back sends nothing");
-            assert_eq!(env.settings()["smart"]["jev"]["workspaces"], serde_json::json!([]));
-            let rows = env.rows();
-            assert_eq!(rows.last().map(|row| row.outcome.as_str()), Some(Refused::NotConsented.token()));
         }
 
         #[test]
