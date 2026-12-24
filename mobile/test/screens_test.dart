@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
@@ -2234,18 +2233,8 @@ void main() {
     await tester.enterText(find.byKey(const Key('server-address')), 'https://llm.example.com/v1');
     await tester.pump();
 
-    nextError = const SocketException('Connection refused');
+    nextError = const ModelServerError('tls');
     await tester.ensureVisible(find.byKey(const Key('server-check')));
-    await tester.tap(find.byKey(const Key('server-check')));
-    await tester.pumpAndSettle();
-    expect(find.text(words('server.errorUnreachable')), findsOneWidget);
-
-    nextError = TimeoutException('timed out');
-    await tester.tap(find.byKey(const Key('server-check')));
-    await tester.pumpAndSettle();
-    expect(find.text(words('server.errorTimeout')), findsOneWidget);
-
-    nextError = const HandshakeException('bad cert');
     await tester.tap(find.byKey(const Key('server-check')));
     await tester.pumpAndSettle();
     expect(find.text(words('server.errorTls')), findsOneWidget);

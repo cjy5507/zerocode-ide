@@ -231,6 +231,8 @@ Future<List<String>> modelServerModels(
     rethrow;
   } on TimeoutException {
     throw const ModelServerError('timeout');
+  } on TlsException {
+    throw const ModelServerError('tls');
   } catch (_) {
     throw const ModelServerError('network');
   } finally {

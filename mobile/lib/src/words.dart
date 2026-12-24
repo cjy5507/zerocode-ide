@@ -194,7 +194,7 @@ class Words {
       'direct.moreConnections': '더 많은 연결',
       'direct.homeServerTitle': '홈 서버',
       'direct.customTitle': '사용자 지정 서버',
-      'server.hostHint': '이 폰에서 닿는 서버 주소(사설 IP, Tailscale, HTTPS)를 입력하세요. PC의 localhost는 이 폰에서 연결되지 않습니다.',
+      'server.hostHint': '이 폰에서 닿는 사설 IP나 HTTPS 주소를 입력하세요. Tailscale이면 Serve가 주는 ts.net 주소를 쓰세요. PC의 localhost는 이 폰에서 연결되지 않습니다.',
       'server.hostHintHome':
           '같은 Wi-Fi나 신뢰하는 VPN에서 이 폰이 닿는 홈 서버 주소를 입력하세요(HTTPS 도메인 권장, 암호화 없는 HTTP는 동의 후 사설 숫자 IP만 키 없이 허용, 폰의 localhost 불가). 사용자 지정 기본 경로도 입력할 수 있습니다.',
       'server.dataWarning': '대화와 도구 결과, 이 폰에서 공유한 데이터가 선택한 서버로 전송됩니다.',
@@ -213,7 +213,7 @@ class Words {
       'server.checkEmpty': '서버에 연결됐지만 모델 목록이 비어 있습니다. 서버에 모델을 불러오거나 아래에 모델 이름을 직접 입력하세요.',
       'server.modelHint': '모델 이름 (예: llama3.2)',
       'server.errorEmptyAddress': '서버 주소를 입력하세요.',
-      'server.errorLocalhost': 'localhost는 PC가 아니라 이 폰을 가리킵니다. 폰에서 닿는 사설 IP, Tailscale 또는 HTTPS 주소를 입력하세요.',
+      'server.errorLocalhost': 'localhost는 PC가 아니라 이 폰을 가리킵니다. 폰에서 닿는 사설 IP나 HTTPS 주소를 입력하세요.',
       'server.errorHttpHost': '암호화 없는 HTTP는 사설 네트워크의 숫자 IP에서만 허용됩니다. 도메인이나 외부 서버는 HTTPS를 쓰세요.',
       'server.errorBadAddress': '올바른 HTTPS 주소나 사설 네트워크 IP를 입력하세요.',
       'server.errorHttpKey': '암호화 없는 HTTP에서는 API 키를 보낼 수 없습니다. 키를 비우거나 HTTPS 주소를 쓰세요.',
@@ -460,7 +460,7 @@ class Words {
       'direct.homeServerTitle': 'Home server',
       'direct.customTitle': 'Custom server',
       'server.hostHint':
-          'Enter an address this phone can reach (LAN IP, Tailscale, or HTTPS). Your PC\'s localhost will not work from this phone.',
+          'Enter a LAN IP or HTTPS address this phone can reach. For Tailscale, use the ts.net address that Tailscale Serve gives. Your PC\'s localhost will not work from this phone.',
       'server.hostHintHome':
           'On the same Wi-Fi or a trusted VPN, enter a home host or address this phone can reach (HTTPS domain preferred; keyless HTTP works only with a literal LAN IP after consent; not phone localhost). You can include a custom base path.',
       'server.dataWarning':
@@ -485,7 +485,7 @@ class Words {
       'server.modelHint': 'Model name (e.g. llama3.2)',
       'server.errorEmptyAddress': 'Enter a server address.',
       'server.errorLocalhost':
-          'localhost points to this phone, not your PC. Enter a reachable LAN IP, Tailscale address, or HTTPS URL.',
+          'localhost points to this phone, not your PC. Enter a LAN IP or HTTPS address this phone can reach.',
       'server.errorHttpHost':
           'Plain HTTP is allowed only for a private literal IP address. Use HTTPS for hostnames and public servers.',
       'server.errorBadAddress': 'Enter a valid HTTPS URL or private network IP address.',
@@ -734,7 +734,7 @@ class Words {
       'direct.moreConnections': 'その他の接続',
       'direct.homeServerTitle': 'ホームサーバー',
       'direct.customTitle': 'カスタムサーバー',
-      'server.hostHint': 'この端末から到達できるアドレス（LAN IP、Tailscale、HTTPS）を入力してください。PCの localhost には接続できません。',
+      'server.hostHint': 'この端末から到達できる LAN IP か HTTPS のアドレスを入力してください。Tailscale では Serve が示す ts.net のアドレスを使います。PCの localhost には接続できません。',
       'server.hostHintHome':
           '同じ Wi-Fi または信頼できる VPN 上で、この端末から到達できる自宅サーバーのホストやアドレスを入力してください（HTTPS ドメイン推奨。キーなしの HTTP は同意後の数値 LAN IP のみ許可、端末の localhost は不可）。カスタムベースパスも指定できます。',
       'server.dataWarning': '会話やツール結果、この端末から共有したデータは選択したサーバーに送信されます。',
@@ -753,7 +753,7 @@ class Words {
       'server.checkEmpty': '接続しましたがモデル一覧が空です。サーバーにモデルを用意するか、下にモデル名を直接入力してください。',
       'server.modelHint': 'モデル名（例: llama3.2）',
       'server.errorEmptyAddress': 'サーバーアドレスを入力してください。',
-      'server.errorLocalhost': 'localhost は PC ではなくこの端末を指します。到達できる LAN IP、Tailscale、または HTTPS アドレスを入力してください。',
+      'server.errorLocalhost': 'localhost は PC ではなくこの端末を指します。到達できる LAN IP か HTTPS のアドレスを入力してください。',
       'server.errorHttpHost': '暗号化なしの HTTP はプライベート網の数値 IP でのみ許可されます。ホスト名や外部サーバーは HTTPS を使ってください。',
       'server.errorBadAddress': '有効な HTTPS アドレスまたはプライベート網の IP を入力してください。',
       'server.errorHttpKey': '暗号化なしの HTTP では API キーを送信できません。キーを空にするか HTTPS を使ってください。',
@@ -988,7 +988,7 @@ class Words {
       'direct.moreConnections': '更多连接',
       'direct.homeServerTitle': '家庭服务器',
       'direct.customTitle': '自定义服务器',
-      'server.hostHint': '请输入此手机可访问的地址（局域网 IP、Tailscale 或 HTTPS）。手机无法访问电脑的 localhost。',
+      'server.hostHint': '请输入此手机可访问的局域网 IP 或 HTTPS 地址。使用 Tailscale 时，请填写 Serve 提供的 ts.net 地址。手机无法访问电脑的 localhost。',
       'server.hostHintHome':
           '在同一 Wi-Fi 或受信任的 VPN 下，请输入此手机可访问的家庭主机或地址（优先使用 HTTPS 域名；无密钥 HTTP 仅在同意后允许用于局域网纯数字 IP，不可填手机 localhost）。可包含自定义基础路径。',
       'server.dataWarning': '你的消息、工具结果以及聊天中分享的手机数据都会发送到所选服务器。',
@@ -1007,7 +1007,7 @@ class Words {
       'server.checkEmpty': '已连接，但服务器未返回模型列表。请在服务器加载模型，或在下方手动输入模型名称。',
       'server.modelHint': '模型名称（例如：llama3.2）',
       'server.errorEmptyAddress': '请输入服务器地址。',
-      'server.errorLocalhost': 'localhost 指向这台手机，而不是你的电脑。请输入可访问的局域网 IP、Tailscale 或 HTTPS 地址。',
+      'server.errorLocalhost': 'localhost 指向这台手机，而不是你的电脑。请输入可访问的局域网 IP 或 HTTPS 地址。',
       'server.errorHttpHost': '明文 HTTP 仅允许用于私网纯数字 IP。域名或公网服务器请使用 HTTPS。',
       'server.errorBadAddress': '请输入有效的 HTTPS 地址或私网 IP 地址。',
       'server.errorHttpKey': '不能通过未加密的 HTTP 发送 API 密钥。请清空密钥或改用 HTTPS。',
@@ -1257,7 +1257,7 @@ class Words {
       'direct.homeServerTitle': 'Servidor doméstico',
       'direct.customTitle': 'Servidor personalizado',
       'server.hostHint':
-          'Introduce una dirección accesible desde este teléfono (IP local, Tailscale o HTTPS). El localhost del PC no funciona aquí.',
+          'Introduce una IP local o una dirección HTTPS accesible desde este teléfono. Con Tailscale, usa la dirección ts.net que da Serve. El localhost del PC no funciona aquí.',
       'server.hostHintHome':
           'En el mismo Wi-Fi o en una VPN de confianza, introduce un host o dirección doméstica accesible desde este teléfono (preferible dominio HTTPS; HTTP sin clave solo con IP numérica de red local tras dar consentimiento; no uses localhost del teléfono). Puedes incluir una ruta base personalizada.',
       'server.dataWarning':
@@ -1282,7 +1282,7 @@ class Words {
       'server.modelHint': 'Nombre del modelo (ej.: llama3.2)',
       'server.errorEmptyAddress': 'Introduce la dirección del servidor.',
       'server.errorLocalhost':
-          'localhost apunta a este teléfono, no a tu PC. Usa una IP de red local, Tailscale o una URL HTTPS accesible.',
+          'localhost apunta a este teléfono, no a tu PC. Usa una IP local o una dirección HTTPS accesible.',
       'server.errorHttpHost':
           'HTTP sin cifrar solo se permite con una IP privada numérica. Usa HTTPS para dominios o servidores públicos.',
       'server.errorBadAddress': 'Introduce una URL HTTPS válida o una IP de red privada.',
