@@ -49,98 +49,15 @@
 
     <div class="bots-app" id="bots-app">
       <h1 class="sr-only" data-i18n="bots.windowTitle">ZeroCode 봇</h1>
-      <header class="bots-topbar">
-        <div class="bots-topbar-left">
-          <button
-            type="button"
-            class="bots-btn bots-btn-ghost bots-mobile-only"
-            id="btn-toggle-rail"
-            aria-expanded="false"
-            aria-controls="bots-rail"
-            aria-label="봇 목록 열기"
-            data-i18n-aria="bots.toggleRail"
-          >
-            ☰
-          </button>
-          <span class="bots-pill bots-pill-warn" id="oauth-sync-pill" role="status" hidden></span>
-        </div>
-
-        <div class="bots-stage-header">
-          <div class="bots-stage-active" id="active-bot-banner">
-            <div id="active-bot-avatar"></div>
-            <div>
-              <div class="bots-stage-title-row">
-                <strong id="active-bot-name" data-i18n="bots.selectBotPrompt">봇을 선택하세요</strong>
-                <span class="bots-pill" id="active-bot-wire" hidden></span>
-                <span class="bots-stage-sub" id="active-bot-status" hidden></span>
-              </div>
-              <div class="bots-stage-sub" id="active-bot-summary"></div>
-            </div>
-          </div>
-          <div class="bots-stage-controls">
-            <button
-              type="button"
-              class="bots-btn bots-btn-ghost bots-yolo-toggle"
-              id="btn-toggle-yolo"
-              hidden
-              aria-pressed="false"
-              title="도구·계획 권한 요청을 묻지 않고 자동 허용합니다 (질문은 그대로 묻습니다)"
-              data-i18n="bots.yoloToggleOff"
-              data-i18n-title="bots.yoloToggleTitle"
-            >
-              YOLO 꺼짐
-            </button>
-            <button
-              type="button"
-              class="bots-btn bots-btn-you"
-              id="btn-take-control"
-              hidden
-              title="켜면 이 봇의 대기 줄에 있던 글이 멈춥니다. 끈 뒤 「다시 보내기」를 눌러야 나갑니다."
-              data-i18n="bots.takeControl"
-              data-i18n-title="bots.takeControlHelp"
-            >
-              직접 제어
-            </button>
-          </div>
-        </div>
-        <div class="bots-topbar-actions">
-          <button
-            type="button"
-            class="bots-btn bots-btn-secondary"
-            id="btn-focus-ide"
-            aria-label="IDE로 전환"
-            data-i18n="bots.switchToIde"
-            data-i18n-aria="bots.switchToIde"
-          >
-            IDE로 전환
-          </button>
-          <button
-            type="button"
-            class="bots-btn bots-btn-primary"
-            id="btn-new-bot"
-            data-i18n="bots.newBot"
-          >
-            + 새 봇 만들기
-          </button>
-          <button
-            type="button"
-            class="bots-btn bots-btn-ghost"
-            id="btn-toggle-inspector"
-            aria-expanded="false"
-            aria-controls="bots-inspector"
-            data-i18n="bots.roleMemory"
-          >
-            역할 · 기억
-          </button>
-        </div>
-      </header>
-
       <div class="bots-workspace" id="bots-workspace">
         <aside class="bots-rail" id="bots-rail" aria-labelledby="bots-list-label channels-list-label">
           <div class="bots-section-head">
             <button type="button" class="bots-fold" id="btn-fold-bots" aria-expanded="true" aria-controls="bots-list">
               <span id="bots-list-label" data-i18n="bots.botsSection">내 봇</span>
               <span class="bots-count-badge" id="bots-count">0</span>
+            </button>
+            <button type="button" class="bots-btn bots-btn-ghost bots-section-add" id="btn-new-bot" data-i18n="bots.newBot">
+              + 새 봇
             </button>
           </div>
           <ul class="bots-list" id="bots-list" aria-labelledby="bots-list-label"></ul>
@@ -160,69 +77,113 @@
 
           <div class="bots-section-head">
             <span data-i18n="bots.routinesSection">루틴 자동화</span>
+            <button
+              type="button"
+              class="bots-btn bots-btn-ghost bots-section-add"
+              id="btn-new-routine"
+              aria-expanded="false"
+              aria-controls="routine-form"
+              data-i18n="bots.newRoutine"
+              hidden
+            >
+              + 새 루틴
+            </button>
           </div>
           <div class="bots-routines-box">
             <ul class="bots-routines-list" id="routines-list" aria-live="polite"></ul>
             <p id="routines-none" data-i18n="bots.routinesNone" hidden>
               정해 둔 간격마다 봇에게 같은 일을 맡깁니다. 이 앱이 켜져 있을 때 돕니다.
             </p>
-            <details class="bots-disclosure" id="routine-create">
-              <summary data-i18n="bots.newRoutine">새 루틴</summary>
-              <form class="bots-routine-form" id="routine-form">
-                <div class="bots-field-hint" id="routine-target"></div>
+            <form class="bots-routine-form" id="routine-form" hidden>
+              <div class="bots-routine-row">
+                <label for="routine-bot" data-i18n="bots.routineBot">맡길 봇</label>
+                <select class="bots-select" id="routine-bot" aria-describedby="routine-target routine-subscription-note"></select>
+              </div>
+              <div class="bots-field-hint" id="routine-target"></div>
+              <input
+                type="text"
+                class="bots-input"
+                id="routine-prompt"
+                required
+                placeholder="반복할 작업"
+                aria-label="반복할 작업"
+                data-i18n-aria="bots.routinePlaceholder"
+                data-i18n-placeholder="bots.routinePlaceholder"
+              />
+              <div class="bots-routine-row">
+                <label for="routine-minutes" data-i18n="bots.routineEvery">반복 간격</label>
                 <input
-                  type="text"
+                  type="number"
                   class="bots-input"
-                  id="routine-prompt"
+                  id="routine-minutes"
                   required
-                  aria-describedby="routine-target routine-subscription-note"
-                  placeholder="반복할 작업"
-                  aria-label="반복할 작업"
-                  data-i18n-aria="bots.routinePlaceholder"
-                  data-i18n-placeholder="bots.routinePlaceholder"
+                  aria-describedby="routine-limits"
                 />
-                <div class="bots-routine-row">
-                  <label for="routine-minutes" data-i18n="bots.routineEvery">반복 간격</label>
-                  <input
-                    type="number"
-                    class="bots-input"
-                    id="routine-minutes"
-                    required
-                    aria-describedby="routine-limits"
-                  />
-                  <span data-i18n="bots.routineUnit">분마다</span>
-                  <button type="submit" class="bots-btn bots-btn-secondary" data-i18n="bots.addRoutine" disabled>
-                    추가
-                  </button>
-                </div>
-                <div class="bots-field-hint" id="routine-limits"></div>
-                <p class="bots-field-hint bots-routine-subscription" id="routine-subscription-note" hidden></p>
-              </form>
-            </details>
+                <span data-i18n="bots.routineUnit">분마다</span>
+                <button type="submit" class="bots-btn bots-btn-secondary" data-i18n="bots.addRoutine" disabled>
+                  추가
+                </button>
+              </div>
+              <div class="bots-field-hint" id="routine-limits"></div>
+              <p class="bots-field-hint bots-routine-subscription" id="routine-subscription-note" hidden></p>
+            </form>
             <div class="bots-field-hint bots-error-text" id="routine-feedback" role="alert" hidden></div>
           </div>
         </aside>
 
         <main class="bots-stage" aria-label="봇 대화 무대" data-i18n-aria="bots.stageAria">
-          <div class="bots-room-bar" id="room-bar" hidden>
-            <h2 class="bots-room-topic" id="room-label" aria-labelledby="room-label room-topic"></h2>
+          <div class="bots-room-bar" id="room-bar">
             <button
               type="button"
-              class="bots-room-fork-badge"
-              id="room-fork-badge"
-              hidden
-            ></button>
-            <div class="bots-room-status">
-              <span id="room-status-text"></span>
-              <div class="bots-room-progress" id="room-discussion-progress" hidden role="status">
-                <span class="bots-room-progress-text" id="room-discussion-progress-text"></span>
-                <span class="bots-room-progress-track" aria-hidden="true">
-                  <span class="bots-room-progress-fill" id="room-discussion-progress-fill"></span>
-                </span>
+              class="bots-btn bots-btn-ghost bots-mobile-only"
+              id="btn-toggle-rail"
+              aria-expanded="false"
+              aria-controls="bots-rail"
+              aria-label="봇 목록 열기"
+              data-i18n-aria="bots.toggleRail"
+            >
+              ☰
+            </button>
+            <div class="bots-room-title">
+              <div class="bots-room-name">
+                <h2 class="bots-room-topic" id="room-label" aria-labelledby="room-label room-topic"></h2>
+                <button
+                  type="button"
+                  class="bots-room-fork-badge"
+                  id="room-fork-badge"
+                  hidden
+                ></button>
               </div>
-              <span id="room-topic"></span>
+              <div class="bots-room-status">
+                <span id="room-status-text"></span>
+                <div class="bots-room-progress" id="room-discussion-progress" hidden role="status">
+                  <span class="bots-room-progress-text" id="room-discussion-progress-text"></span>
+                  <span class="bots-room-progress-track" aria-hidden="true">
+                    <span class="bots-room-progress-fill" id="room-discussion-progress-fill"></span>
+                  </span>
+                </div>
+                <span id="room-topic"></span>
+              </div>
             </div>
-            <div class="bots-room-members" id="room-members" role="group" aria-label="방 참여 봇" data-i18n-aria="bots.roomMembersGroup"></div>
+            <span class="bots-pill bots-pill-warn" id="oauth-sync-pill" role="status" hidden></span>
+            <details class="bots-pop" id="room-roster" name="room-pop">
+              <summary class="bots-btn bots-btn-ghost" id="btn-room-members"></summary>
+              <div class="bots-pop-body">
+                <ul class="bots-room-members" id="room-members" aria-label="방 참여 봇" data-i18n-aria="bots.roomMembersGroup"></ul>
+                <p class="bots-field-hint" id="room-members-help" hidden></p>
+                <button type="button" class="bots-btn bots-btn-secondary" id="btn-edit-members" data-i18n="bots.editMembers">
+                  봇 넣고 빼기
+                </button>
+              </div>
+            </details>
+            <details class="bots-pop" id="room-details" name="room-pop">
+              <summary class="bots-btn bots-btn-ghost" data-i18n="bots.roomDetails">사용량</summary>
+              <div class="bots-pop-body bots-room-facts">
+                <div id="room-cost-details" hidden></div>
+                <div id="room-workspace-chip" hidden></div>
+                <div id="room-usage-rollup" hidden></div>
+              </div>
+            </details>
             <button
               type="button"
               class="bots-btn bots-btn-ghost"
@@ -234,16 +195,14 @@
             >
               방 설정
             </button>
-            <details class="bots-disclosure" id="room-details">
-              <summary data-i18n="bots.roomDetails">계정 · 사용량</summary>
-              <div class="bots-room-facts">
-                <div id="active-bot-account" hidden></div>
-                <div id="active-bot-details" hidden></div>
-                <div id="room-cost-details" hidden></div>
-                <div id="room-workspace-chip" hidden></div>
-                <div id="room-usage-rollup" hidden></div>
-              </div>
-            </details>
+            <button
+              type="button"
+              class="bots-btn bots-btn-secondary"
+              id="btn-focus-ide"
+              data-i18n="bots.switchToIde"
+            >
+              IDE로 전환
+            </button>
           </div>
 
           <section class="bots-room-clear-panel" id="room-clear-panel" role="region" aria-labelledby="room-clear-title" hidden>
@@ -291,8 +250,6 @@
             </div>
           </section>
 
-          <section class="bots-approvals" id="approvals-strip" hidden aria-label="승인 요청 및 질문" data-i18n-aria="bots.requests"></section>
-
           <div class="bots-transcript-wrap">
             <div class="bots-transcript-viewport" id="transcript-viewport" tabindex="0">
               <div class="bots-transcript-spacer" id="transcript-spacer">
@@ -308,7 +265,28 @@
             </button>
             <p class="sr-only" id="live-stream-status" role="status" aria-live="polite"></p>
             <div class="bots-empty" id="transcript-empty" hidden>
-              <span data-i18n="bots.emptyTranscript">아직 대화가 없습니다. 첫 메시지를 보내 보세요.</span>
+              <strong id="room-start-title"></strong>
+              <p id="room-start-how" data-i18n="bots.startHow">
+                진행자가 혼자 답할지, 모두에게 물을지, 일을 나눌지 정합니다. 직접 골라도 됩니다.
+              </p>
+              <div class="bots-start" id="room-start-list" role="group" aria-labelledby="room-start-title">
+                <button type="button" class="bots-start-row" data-start="everyone">
+                  <strong data-i18n="bots.startEveryone">모두에게 묻기</strong>
+                  <span data-i18n="bots.startEveryoneNote">봇마다 한 번씩 답합니다</span>
+                </button>
+                <button type="button" class="bots-start-row" data-start="discuss">
+                  <strong data-i18n="bots.startDiscussion">주제 토론</strong>
+                  <span data-i18n="bots.startDiscussNote">함께 결론을 내고, IDE에 초안으로 보낼 수 있습니다</span>
+                </button>
+                <button type="button" class="bots-start-row" data-start="split">
+                  <strong data-i18n="bots.startSplit">일 나눠 맡기기</strong>
+                  <span data-i18n="bots.startSplitNote">진행자에게 나눠 달라고 부탁합니다</span>
+                </button>
+                <button type="button" class="bots-start-row" data-start="one">
+                  <strong data-i18n="bots.startOne">한 봇과 이야기</strong>
+                  <span data-i18n="bots.startOneNote">@로 부른 봇만 답합니다</span>
+                </button>
+              </div>
             </div>
             <section class="bots-onboard" id="bots-onboard" aria-labelledby="bots-onboard-title" hidden>
               <h2 id="bots-onboard-title" data-i18n="bots.onboardTitle">첫 봇을 만들어 보세요</h2>
@@ -355,14 +333,51 @@
             <ol class="bots-queue-items" id="queue-items" role="list"></ol>
           </section>
 
-          <p class="bots-field-hint bots-queue-usage" id="queue-usage" data-i18n="bots.queueUsage" hidden>대기 메시지는 순서대로 전송되며 봇 계정의 사용량이나 구독 한도에 포함됩니다.</p>
-
           <section class="bots-failed-turn-strip" id="failed-turn-strip" role="status" hidden></section>
 
+          <div class="bots-elsewhere" id="requests-elsewhere" role="group" aria-label="승인 요청 및 질문" data-i18n-aria="bots.requests" hidden></div>
+          <section class="bots-approvals" id="approvals-strip" hidden aria-label="승인 요청 및 질문" data-i18n-aria="bots.requests"></section>
+
           <form class="bots-composer" id="composer-form">
-            <p class="bots-cost-line" id="discussion-cost" role="status" hidden></p>
-            <div class="bots-composer-top">
-              <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션" data-i18n-aria="bots.quickMentionAria"></div>
+            <div class="bots-composer-attachments" id="composer-attachments" hidden role="list" aria-label="첨부된 파일" data-i18n-aria="bots.attachmentsListLabel"></div>
+            <p class="bots-cost-line" id="attachment-audience" hidden></p>
+            <div
+              class="bots-composer-field"
+              role="combobox"
+              aria-expanded="false"
+              aria-controls="mention-popup"
+              aria-label="메시지 입력 또는 @봇 선택"
+              data-i18n-aria="bots.composerPlaceholder"
+            >
+              <textarea
+                id="composer-input"
+                class="bots-textarea"
+                rows="1"
+                placeholder="메시지 입력 또는 @봇 선택"
+                data-i18n-placeholder="bots.composerPlaceholder"
+                aria-describedby="discussion-cost attachment-audience"
+                aria-autocomplete="list"
+                aria-controls="mention-popup"
+              ></textarea>
+              <div class="bots-mention-popup" id="mention-popup" role="listbox" hidden></div>
+            </div>
+            <div class="bots-composer-bar">
+              <div class="bots-ask" id="ask-choice" role="radiogroup" aria-label="누가 답하나" data-i18n-aria="bots.askChoice" hidden>
+                <button type="button" class="bots-ask-one" id="btn-ask-room" role="radio"></button>
+                <button type="button" class="bots-ask-one" id="btn-reply-all" role="radio" data-i18n="bots.askEveryone">모두에게</button>
+                <button
+                  type="button"
+                  class="bots-ask-one"
+                  id="btn-discuss"
+                  role="radio"
+                  title="방의 참여 봇들이 이 주제로 함께 의견을 나누고 결론을 정리합니다 (Ctrl/Cmd+Shift+Enter)"
+                  data-i18n="bots.startDiscussion"
+                  data-i18n-title="bots.startDiscussionTitle"
+                >
+                  주제 토론
+                </button>
+                <button type="button" class="bots-ask-one" id="btn-ask-one" role="radio"></button>
+              </div>
               <div class="bots-composer-attach-actions">
                 <button
                   type="button"
@@ -375,6 +390,9 @@
                   data-i18n-aria="bots.attachVaultTitle"
                   data-i18n-title="bots.attachVaultTitle"
                 >
+                  <svg class="bots-attach-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3.5 3.25A1.25 1.25 0 0 1 4.75 2H12.5v9.5H4.75a1.25 1.25 0 0 0-1.25 1.25m0-9.5v9.5M3.5 12.75A1.25 1.25 0 0 0 4.75 14H12.5v-2.5" />
+                  </svg>
                   <span data-i18n="bots.attachVault">볼트 참고</span>
                 </button>
                 <div
@@ -415,34 +433,6 @@
                   <span data-i18n="bots.attachFiles">파일 첨부</span>
                 </button>
               </div>
-            </div>
-            <div class="bots-composer-attachments" id="composer-attachments" hidden role="list" aria-label="첨부된 파일" data-i18n-aria="bots.attachmentsListLabel"></div>
-            <p class="bots-cost-line" id="attachment-audience" hidden></p>
-            <div
-              class="bots-composer-field"
-              role="combobox"
-              aria-expanded="false"
-              aria-controls="mention-popup"
-              aria-label="메시지 입력 또는 @봇 선택"
-              data-i18n-aria="bots.composerPlaceholder"
-            >
-              <textarea
-                id="composer-input"
-                class="bots-textarea"
-                rows="2"
-                placeholder="메시지 입력 또는 @봇 선택"
-                data-i18n-placeholder="bots.composerPlaceholder"
-                aria-describedby="discussion-cost attachment-audience"
-                aria-autocomplete="list"
-                aria-controls="mention-popup"
-              ></textarea>
-              <div class="bots-mention-popup" id="mention-popup" role="listbox" hidden></div>
-            </div>
-            <div class="bots-composer-bar">
-              <div class="bots-composer-meta">
-                <span class="bots-field-hint" id="last-compile-info" role="status"></span>
-                <button type="button" class="bots-btn bots-btn-secondary" id="btn-reload-transcript" data-i18n="bots.reload" hidden>다시 읽기</button>
-              </div>
               <div class="bots-inline-actions bots-composer-actions">
                 <button type="button" class="bots-btn bots-btn-secondary" id="btn-more-round" hidden></button>
                 <button
@@ -456,34 +446,93 @@
                 >
                   중지
                 </button>
-                <button
-                  type="button"
-                  class="bots-btn bots-btn-secondary"
-                  id="btn-discuss"
-                  hidden
-                  title="방의 참여 봇들이 이 주제로 함께 의견을 나누고 결론을 정리합니다 (Ctrl/Cmd+Shift+Enter)"
-                  data-i18n="bots.startDiscussion"
-                  data-i18n-title="bots.startDiscussionTitle"
-                >
-                  주제 토론
-                </button>
-                <button type="button" class="bots-btn bots-btn-secondary" id="btn-reply-all" hidden>
-                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="8" cy="7" r="3" />
-                    <path d="M2 17v-1a6 4 0 0 1 12 0v1M13 4.3a3 3 0 0 1 0 5.4M16 12.7q2 1 2 3.3v1" />
-                  </svg>
-                  <span></span>
-                </button>
-                <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-mode="send" data-i18n="bots.sendBtn">
+                <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-mode="send" aria-describedby="discussion-cost" data-i18n="bots.sendBtn">
                   전송
                 </button>
               </div>
             </div>
           </form>
+          <div class="bots-composer-foot">
+            <p class="bots-cost-line" id="discussion-cost" role="status" hidden></p>
+            <div class="bots-composer-meta">
+              <span class="bots-field-hint" id="last-compile-info" role="status"></span>
+              <button type="button" class="bots-btn bots-btn-secondary" id="btn-reload-transcript" data-i18n="bots.reload" hidden>다시 읽기</button>
+            </div>
+          </div>
         </main>
 
-        <aside class="bots-inspector" id="bots-inspector" aria-labelledby="btn-toggle-inspector" hidden>
-          <div class="bots-insp-tabs" role="tablist" aria-labelledby="btn-toggle-inspector">
+        <aside class="bots-inspector" id="bots-inspector" aria-labelledby="active-bot-name" hidden>
+          <div class="bots-card-head">
+            <div id="active-bot-avatar"></div>
+            <div class="bots-card-id">
+              <strong id="active-bot-name"></strong>
+              <div class="bots-card-state" id="active-bot-state"></div>
+            </div>
+            <button
+              type="button"
+              class="bots-row-edit"
+              id="btn-close-card"
+              aria-label="닫기"
+              title="닫기"
+              data-i18n-aria="bots.roomClose"
+              data-i18n-title="bots.roomClose"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                <path d="m4 4 8 8m0-8-8 8" />
+              </svg>
+            </button>
+          </div>
+          <div class="bots-card" id="bot-card">
+            <p class="bots-card-summary" id="active-bot-summary" hidden></p>
+            <button type="button" class="bots-btn bots-btn-primary" id="btn-ask-this-bot" data-i18n="bots.askThisBot">
+              @ 이 봇에게만 말하기
+            </button>
+            <div class="bots-card-row">
+              <div>
+                <strong id="yolo-label" data-i18n="bots.yoloBadge">YOLO</strong>
+                <p class="bots-field-hint" id="yolo-help" data-i18n="bots.yoloHelp">
+                  도구 · 계획 권한을 묻지 않고 허용합니다. 질문은 그대로 묻습니다. 끄면 하던 답도 멈춥니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                class="bots-btn bots-btn-secondary"
+                id="btn-toggle-yolo"
+                aria-pressed="false"
+                aria-labelledby="yolo-label"
+                aria-describedby="yolo-help"
+              ></button>
+            </div>
+            <div class="bots-card-row">
+              <div>
+                <strong id="take-label" data-i18n="bots.takeControl">직접 제어</strong>
+                <p class="bots-field-hint" id="take-help" data-i18n="bots.takeControlHelp">
+                  켜면 이 봇의 대기 줄에 있던 글이 멈춥니다. 끈 뒤 「다시 보내기」를 눌러야 나갑니다.
+                </p>
+              </div>
+              <button
+                type="button"
+                class="bots-btn bots-btn-secondary"
+                id="btn-take-control"
+                aria-pressed="false"
+                aria-labelledby="take-label"
+                aria-describedby="take-help"
+              ></button>
+            </div>
+            <p class="bots-field-hint bots-error-text" id="card-error" role="alert" hidden></p>
+            <dl class="bots-card-facts">
+              <dt data-i18n="bots.modelLabel">실행 모델</dt>
+              <dd><span id="active-bot-model"></span> <span class="bots-pill" id="active-bot-wire" hidden></span></dd>
+              <dt data-i18n="bots.accountLabel">연결 계정</dt>
+              <dd><span id="active-bot-account"></span> <span class="bots-field-hint" id="active-bot-status" hidden></span></dd>
+              <dt data-i18n="bots.cardFolder">작업 폴더</dt>
+              <dd id="active-bot-folder"></dd>
+            </dl>
+            <button type="button" class="bots-btn bots-btn-ghost bots-card-edit" id="btn-edit-bot" data-i18n="bots.editBot">
+              봇 편집 · 삭제
+            </button>
+          </div>
+          <div class="bots-insp-tabs" role="tablist" aria-labelledby="active-bot-name">
             <button type="button" class="bots-insp-tab" id="inspector-tab-memory" role="tab" aria-selected="true" aria-controls="inspector-memory" data-i18n="bots.roleMemory">
               역할 · 기억
             </button>
@@ -497,12 +546,6 @@
               봇을 선택하면 역할과 기억을 볼 수 있습니다.
             </p>
             <div class="bots-insp-panel" id="inspector-bot-docs" hidden>
-              <div class="bots-section-head">
-                <button type="button" class="bots-btn bots-btn-ghost" id="btn-edit-bot" data-i18n="bots.editBot">
-                  봇 편집 · 삭제
-                </button>
-              </div>
-
               <div class="bots-doc-block">
                 <div class="bots-doc-label">
                   <label for="doc-role-md" data-i18n="bots.roleDocLabel">역할</label>

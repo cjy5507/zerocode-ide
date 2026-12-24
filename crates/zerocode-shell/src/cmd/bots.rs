@@ -47,11 +47,11 @@ use crate::bots_store::{
     RewindChannelOutcome, RoomEdit, RoomPreferenceEdit, append_channel_message, bot_workspace_dir,
     clear_channel, count_channel_messages, create_room, delete_channel, editable_memory,
     effective_channel_members, effective_meta, ensure_bot_docs, find_channel_message_by_seq,
-    fork_channel, is_memory_seq_saved, list_channel_infos, list_channel_infos_for_registry,
-    load_registry, load_routines, main_channel_info, read_bot_docs,
-    read_channel_messages_since_seq, read_channel_page, record_saved_memory_seq, registry_bot_ids,
-    remove_bot_dir, rewind_channel, room_discussion, save_bot_docs, save_registry,
-    undo_rewind_channel, update_channel_meta,
+    fork_channel, is_memory_seq_saved, last_said, list_channel_infos,
+    list_channel_infos_for_registry, load_registry, load_routines, main_channel_info,
+    read_bot_docs, read_channel_messages_since_seq, read_channel_page, record_saved_memory_seq,
+    registry_bot_ids, remove_bot_dir, rewind_channel, room_discussion, save_bot_docs,
+    save_registry, undo_rewind_channel, update_channel_meta,
 };
 use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
@@ -234,6 +234,8 @@ pub(crate) struct BotsBootstrapPayload {
     /// The same rooms with the names their person gave them.
     pub(crate) channel_infos: Vec<BotChannelInfo>,
     pub(crate) recent_page: WindowChannelPage,
+    /// The last thing said in each room that has one, for the rooms' list.
+    last_lines: HashMap<String, ChannelMessage>,
     pub(crate) moods: HashMap<String, BotMood>,
     pub(crate) approvals: Vec<BotApproval>,
     pub(crate) pending_relays: Vec<PendingRelaySummary>,
@@ -245,6 +247,8 @@ pub(crate) struct BotsBootstrapPayload {
     min_routine_interval_ms: i64,
     max_active_routines: usize,
     max_room_members: usize,
+    /// How long a request waits for the person, so its card can say until when.
+    approval_limit_ms: u64,
     room_modes: Vec<RoomModeOption>,
     pub(crate) runtime_budget: RuntimeBudgetSnapshot,
     pub(crate) endpoint_key_present: HashMap<String, bool>,
@@ -1260,6 +1264,10 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
         } = collect_shared_context(&state, &registry);
         let channel_infos = list_channel_infos_for_registry(state.config_root(), &registry);
         let channels: Vec<String> = channel_infos.iter().map(|info| info.id.clone()).collect();
+        let last_lines = channels
+            .iter()
+            .filter_map(|id| Some((id.clone(), last_said(state.config_root(), id)?)))
+            .collect();
         Ok(BotsBootstrapPayload {
             registry,
             reserved_bot_ids,
@@ -1273,6 +1281,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             channels,
             channel_infos,
             recent_page: WindowChannelPage(recent_page),
+            last_lines,
             moods,
             approvals: state.bots().approvals_snapshot(),
             pending_relays: state.bots().pending_relays_snapshot(),
@@ -1282,6 +1291,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             min_routine_interval_ms: zerocode_core::bots::MIN_INTERVAL_MS,
             max_active_routines: zerocode_core::bots::MAX_ACTIVE_ROUTINES,
             max_room_members: zerocode_core::bots::MAX_ROOM_MEMBERS,
+            approval_limit_ms: APPROVAL_LIMIT.as_secs() * 1_000,
             room_modes: RoomMode::ALL
                 .iter()
                 .map(|&id| RoomModeOption {
