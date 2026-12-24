@@ -4623,7 +4623,7 @@ impl BandDifficulty {
 }
 
 /// The difficulty signals of one ask (`last_user`) read against the text volume
-/// of the whole slice — the body both classifiers below share.
+/// of the whole slice.
 fn band_difficulty_from(last_user: &str, messages: &[crate::types::InputMessage]) -> BandDifficulty {
     use crate::types::InputContentBlock;
 
@@ -4641,21 +4641,6 @@ fn band_difficulty_from(last_user: &str, messages: &[crate::types::InputMessage]
         large_context: total_chars > 24_000,
         long_ask: last_user.chars().count() > 600,
     }
-}
-
-/// Classify a conversation slice for dynamic Advisor effort scaling. The ask is
-/// the newest user message that carries text, so the tool results the advisor
-/// call sits behind do not hide the person's request.
-#[must_use]
-pub fn band_difficulty_for_messages(messages: &[crate::types::InputMessage]) -> BandDifficulty {
-    let last_user = messages
-        .iter()
-        .rev()
-        .filter(|message| message.role == "user")
-        .map(message_plain_text)
-        .find(|text| !text.trim().is_empty())
-        .unwrap_or_default();
-    band_difficulty_from(&last_user, messages)
 }
 
 /// Classify a request's difficulty signals from its message content — the
@@ -7405,11 +7390,10 @@ mod tests {
     }
 
     #[test]
-    fn a_request_ending_in_tool_results_reads_no_ask_while_the_advisor_slice_reads_the_person() {
+    fn a_request_ending_in_tool_results_reads_no_ask() {
         // The main model's band reads the newest user message as it stands: in a
         // tool loop that is the tool results, so the person's heavy ask lifts only
-        // the turn's first request. The advisor's slice skips text-less user
-        // messages and still reads the ask.
+        // the turn's first request.
         let mut request = request_with_text("gpt-5.5", "please refactor this module");
         request.messages.push(crate::types::InputMessage {
             role: "assistant".to_string(),
@@ -7427,7 +7411,6 @@ mod tests {
             .push(crate::types::InputMessage::user_tool_result("t1", "fn main() {}", false));
 
         assert_eq!(band_difficulty_for_request(&request), BandDifficulty::default());
-        assert!(super::band_difficulty_for_messages(&request.messages).heavy_intent);
     }
 
     #[test]

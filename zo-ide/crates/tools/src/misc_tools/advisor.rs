@@ -63,12 +63,9 @@ const STILL_RUNNING: &str = "Still running when advice was asked; no result yet.
 /// is the bound Gemini Code Assist's own generation request keeps.
 const ADVICE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Dynamic reasoning-effort band when advisor effort is `auto` (`None`):
-/// 0 difficulty signals -> `Low`, 1 signal -> `Medium`, 2+ signals -> `High`.
-const ADVISOR_AUTO_FLOOR: api::EffortLevel = api::EffortLevel::Low;
-const ADVISOR_AUTO_CEILING: api::EffortLevel = api::EffortLevel::High;
-/// Conversation + tool-result trace threshold matching `band_difficulty_for_messages`.
-const ADVISOR_LARGE_TRACE_CHARS: usize = 24_000;
+/// The effort a call asks for when the person names no level (`auto`, blank
+/// or `smart`).
+const ADVISOR_EFFORT: api::EffortLevel = api::EffortLevel::High;
 
 /// Prose output allowance requested on top of any thinking budget.
 const ADVISOR_PROSE_TOKENS: u32 = 4_096;
@@ -80,67 +77,15 @@ const ADVISOR_NON_STREAM_MAX_TOKENS: u32 = 16_384;
 /// Minimum output tokens left for prose above legacy thinking `budget_tokens`.
 const ADVISOR_MIN_PROSE_HEADROOM: u32 = 1_024;
 
-fn conversation_before_advisor_ask(messages: &[api::InputMessage]) -> &[api::InputMessage] {
-    let has_ask_tail = messages.last().is_some_and(|message| {
-        message.role == "user"
-            && matches!(
-                message.content.as_slice(),
-                [api::InputContentBlock::Text { text, .. }] if text == ASK
-            )
-    });
-    if has_ask_tail {
-        &messages[..messages.len() - 1]
-    } else {
-        messages
+/// The effort a call to `model` goes out at: the level the person named, else
+/// [`ADVISOR_EFFORT`], clamped to what the model accepts; `None` for `off`.
+fn resolve_advisor_effort(raw: Option<&str>, model: &str) -> Option<api::EffortLevel> {
+    let word = raw.map_or("", str::trim);
+    if word.eq_ignore_ascii_case("off") || word.eq_ignore_ascii_case("none") {
+        return None;
     }
-}
-
-fn advisor_difficulty(messages: &[api::InputMessage]) -> api::BandDifficulty {
-    let conversation = conversation_before_advisor_ask(messages);
-    let mut difficulty = api::band_difficulty_for_messages(conversation);
-    if !difficulty.large_context {
-        let trace_chars: usize = conversation
-            .iter()
-            .flat_map(|message| &message.content)
-            .map(|block| match block {
-                api::InputContentBlock::Text { text, .. } => text.len(),
-                api::InputContentBlock::ToolResult { content, .. } => content
-                    .iter()
-                    .map(|part| match part {
-                        api::ToolResultContentBlock::Text { text } => text.len(),
-                        _ => 0,
-                    })
-                    .sum(),
-                _ => 0,
-            })
-            .sum();
-        difficulty.large_context = trace_chars > ADVISOR_LARGE_TRACE_CHARS;
-    }
-    difficulty
-}
-
-fn resolve_advisor_effort(
-    raw: Option<&str>,
-    model: &str,
-    difficulty: api::BandDifficulty,
-) -> Option<api::EffortLevel> {
-    let trimmed = raw.map(str::trim).filter(|word| !word.is_empty());
-    match trimmed {
-        Some(word) if word.eq_ignore_ascii_case("off") || word.eq_ignore_ascii_case("none") => {
-            None
-        }
-        Some(word) => match api::parse_effort_level(word) {
-            Some(level) => Some(api::effective_effort_for_model(level, model)),
-            None => Some(api::effective_effort_for_model(
-                api::resolve_effort_band(ADVISOR_AUTO_FLOOR, ADVISOR_AUTO_CEILING, model, difficulty),
-                model,
-            )),
-        },
-        None => Some(api::effective_effort_for_model(
-            api::resolve_effort_band(ADVISOR_AUTO_FLOOR, ADVISOR_AUTO_CEILING, model, difficulty),
-            model,
-        )),
-    }
+    let level = api::parse_effort_level(word).unwrap_or(ADVISOR_EFFORT);
+    Some(api::effective_effort_for_model(level, model))
 }
 
 fn advisor_thinking_and_max_tokens(
@@ -208,8 +153,7 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
     let mut wire_messages =
         runtime::convert_messages_for(&messages, runtime::WireTarget::for_model(&model));
     runtime::mark_conversation_cache_breakpoints_short_lived(&mut wire_messages);
-    let difficulty = advisor_difficulty(&wire_messages);
-    let resolved_effort = resolve_advisor_effort(choice.effort.as_deref(), &model, difficulty);
+    let resolved_effort = resolve_advisor_effort(choice.effort.as_deref(), &model);
     let (thinking, max_tokens) = advisor_thinking_and_max_tokens(&model, resolved_effort);
     let request = api::MessageRequest {
         model: api::wire_model_id(&model),
@@ -1026,25 +970,15 @@ mod tests {
     }
 
     #[test]
-    fn advisor_effort_scales_with_difficulty_and_caps_non_stream_tokens() {
-        let low_diff = api::BandDifficulty::default();
-        let one_signal = api::BandDifficulty { heavy_intent: true, ..Default::default() };
-        let two_signals = api::BandDifficulty {
-            heavy_intent: true,
-            large_context: true,
-            long_ask: false,
-        };
+    fn advisor_effort_is_high_unless_named_and_caps_non_stream_tokens() {
         let model = "claude-opus-4-6";
-        assert_eq!(resolve_advisor_effort(None, model, low_diff), Some(api::EffortLevel::Low));
-        assert_eq!(resolve_advisor_effort(Some("  "), model, low_diff), Some(api::EffortLevel::Low));
-        assert_eq!(resolve_advisor_effort(Some("auto"), model, low_diff), Some(api::EffortLevel::Low));
-        assert_eq!(resolve_advisor_effort(None, model, one_signal), Some(api::EffortLevel::Medium));
-        assert_eq!(resolve_advisor_effort(None, model, two_signals), Some(api::EffortLevel::High));
-        assert_eq!(resolve_advisor_effort(Some("smart"), model, one_signal), Some(api::EffortLevel::Medium));
-        assert_eq!(resolve_advisor_effort(Some("off"), model, two_signals), None);
-        assert_eq!(resolve_advisor_effort(Some("none"), model, two_signals), None);
-        assert_eq!(resolve_advisor_effort(Some("max"), model, low_diff), Some(api::EffortLevel::Max));
-        assert_eq!(resolve_advisor_effort(Some("low"), model, two_signals), Some(api::EffortLevel::Low));
+        for unnamed in [None, Some("  "), Some("auto"), Some("smart")] {
+            assert_eq!(resolve_advisor_effort(unnamed, model), Some(api::EffortLevel::High), "{unnamed:?}");
+        }
+        assert_eq!(resolve_advisor_effort(Some("off"), model), None);
+        assert_eq!(resolve_advisor_effort(Some("none"), model), None);
+        assert_eq!(resolve_advisor_effort(Some("max"), model), Some(api::EffortLevel::Max));
+        assert_eq!(resolve_advisor_effort(Some("low"), model), Some(api::EffortLevel::Low));
 
         let (adaptive_thinking, adaptive_max) =
             advisor_thinking_and_max_tokens("claude-opus-4-6", Some(api::EffortLevel::High));
@@ -1069,59 +1003,45 @@ mod tests {
         assert!(legacy_max > budget, "max_tokens ({legacy_max}) must exceed budget_tokens ({budget})");
     }
 
+    /// With no level named, a short and a long conversation are read at the
+    /// same effort.
     #[test]
-    fn advisor_difficulty_strips_ask_tail_and_counts_tool_trace() {
-        let user_msg = |text: &str| api::InputMessage {
-            role: "user".to_string(),
-            content: vec![api::InputContentBlock::Text {
-                text: text.to_string(),
-                cache_control: None,
-            }],
-            thought_signature: None,
-            reasoning_replay: None,
-        };
-        let simple = vec![user_msg("hi"), user_msg(ASK)];
-        assert_eq!(advisor_difficulty(&simple), api::BandDifficulty::default());
-
-        let heavy = vec![user_msg("아키텍처 분석해줘"), user_msg(ASK)];
-        assert_eq!(
-            advisor_difficulty(&heavy),
-            api::BandDifficulty { heavy_intent: true, ..Default::default() }
-        );
-
-        let long_ask = vec![user_msg(&"x".repeat(601)), user_msg(ASK)];
-        assert_eq!(
-            advisor_difficulty(&long_ask),
-            api::BandDifficulty { long_ask: true, ..Default::default() }
-        );
-
-        let big_trace = vec![
-            user_msg("아키텍처 분석해줘"),
-            api::InputMessage {
-                role: "user".to_string(),
-                content: vec![api::InputContentBlock::ToolResult {
-                    tool_use_id: "t1".to_string(),
-                    content: vec![api::ToolResultContentBlock::Text {
-                        text: "z".repeat(ADVISOR_LARGE_TRACE_CHARS + 1),
-                    }],
-                    is_error: false,
-                    cache_control: None,
-                }],
-                thought_signature: None,
-                reasoning_replay: None,
-            },
-            user_msg(ASK),
+    fn advice_is_asked_at_one_effort_however_long_the_conversation() {
+        use crate::tests::Var;
+        let env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _quota = crate::tests::isolated_quota();
+        let home = crate::tests::ConfigHome::empty(&env);
+        // The login is an API key, so the request carries no bearer.
+        let (base_url, _asked) = provider_that_takes("");
+        let _isolated = [
+            Var::set(&env, "HOME", home.path()),
+            Var::set(&env, core_types::paths::ZO_HOME_ENV, home.path()),
+            Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
+            Var::set(&env, "ANTHROPIC_API_KEY", "test-key"),
+            Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
+            Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
         ];
-        let diff = advisor_difficulty(&big_trace);
-        assert!(diff.heavy_intent && diff.large_context, "{diff:?}");
-        assert_eq!(resolve_advisor_effort(None, "claude-opus-4-6", diff), Some(api::EffortLevel::High));
-
-        let mut session_msgs = vec![ConversationMessage::user_text("아키텍처 분석해줘"), call("a1", ADVISOR)];
-        answer_pending_calls(&mut session_msgs);
-        let carried = carried_calls(session_msgs, &[], "claude-opus-4-6");
-        let wire = runtime::convert_messages_for(&carried, runtime::WireTarget::for_model("claude-opus-4-6"));
-        let wired_diff = advisor_difficulty(&wire);
-        assert!(wired_diff.heavy_intent, "wire ToolResult(ASKED) must not mask real prompt: {wired_diff:?}");
+        let effort_for = |ask: String| {
+            let transcript = home.path().join("advice.session.jsonl");
+            let mut session = Session::new();
+            for message in [ConversationMessage::user_text(ask), call("a1", ADVISOR)] {
+                session.push_message(message).expect("push");
+            }
+            session.save_to_path(&transcript).expect("save");
+            let ctx = ToolContext::new();
+            ctx.set_active_model("claude-opus-5-6");
+            ctx.set_advisor_model(Some(crate::HelperModel { model: "claude-opus-5-6".into(), effort: None }));
+            ctx.install_fork_source(crate::ForkSource {
+                transcript,
+                system_prompt: vec!["system".into()],
+                tools: Vec::new(),
+            });
+            let answer = run_advisor(&ctx).expect("advice");
+            let answer: serde_json::Value = serde_json::from_str(&answer).expect("json");
+            answer["advisor"]["effort"].clone()
+        };
+        assert_eq!(effort_for("hi".to_string()), "high", "a short conversation");
+        assert_eq!(effort_for("please refactor this. ".repeat(2_000)), "high", "a long one");
     }
 
     #[test]
