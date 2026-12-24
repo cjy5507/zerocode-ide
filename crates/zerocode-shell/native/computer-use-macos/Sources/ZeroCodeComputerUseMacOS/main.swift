@@ -628,6 +628,8 @@ final class Provider {
     private var webAccessibilityAsked: Set<pid_t> = []
     /// When each app's web accessibility was switched on.
     private var webAccessibilityOnAt: [pid_t: Date] = [:]
+    /// The page each window showed at its last look ([`UnseenPage`]).
+    private var pages: [pid_t: [CGWindowID: AXUIElement]] = [:]
 
     private func isMarkNamespace(_ namespace: String) -> Bool {
         namespace == Self.markNamespace
@@ -728,6 +730,7 @@ final class Provider {
         markShownTo[pid] = nil
         webAccessibilityAsked.remove(pid)
         webAccessibilityOnAt[pid] = nil
+        pages[pid] = nil
     }
 
     private func windowOwner(_ app: AppDescriptor) throws -> WindowOwner {
@@ -2250,6 +2253,28 @@ final class Provider {
         if app.isKnownBrowser { noteWebAccessibilityOn(app.pid) }
     }
 
+    /// Whether the windows above it leave nothing of a window to be seen.
+    private func isUnseen(_ window: WindowCapture) -> Bool {
+        let above = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements], window.windowId) as? [[String: Any]] ?? []
+        var displays = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
+        CGGetActiveDisplayList(UInt32(displays.count), &displays, &count)
+        return UnseenPage.isUnseen(
+            window.bounds,
+            above: above.compactMap { ($0[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) } },
+            displays: displays.prefix(Int(count)).map { CGDisplayBounds($0) }
+        )
+    }
+
+    /// Asks the page of a window nobody sees for its words as they stand now
+    /// ([`UnseenPage`]). False for one that is seen, is gone, or is not Chromium's.
+    private func askUnseenPage(_ page: AXUIElement, in window: WindowCapture) -> Bool {
+        guard isUnseen(window), stringAttribute(page, UnseenPage.chromiumMark) != nil,
+              AXUIElementPerformAction(page, UnseenPage.ask as CFString) == .success
+        else { return false }
+        usleep(UnseenPage.onTheirWayMicros)
+        return true
+    }
+
     private func noteWebAccessibilityOn(_ pid: pid_t) {
         cacheLock.lock()
         webAccessibilityOnAt[pid] = Date()
@@ -2416,27 +2441,41 @@ final class Provider {
         cacheLock.lock()
         let switchedOnAt = shape.surface == nil && shape.root == nil ? webAccessibilityOnAt[app.pid] : nil
         cacheLock.unlock()
+        let walk = { () -> TreeRenderer in
+            book.beginWalk()
+            let renderer = TreeRenderer(
+                windowBounds: capture.bounds,
+                focused: focusedElement(appElement: appElement),
+                compactBrowserTabs: app.isKnownBrowser,
+                book: book,
+                rootKey: rootKey,
+                onSurface: onSurface,
+                observedWindow: window,
+                maxDepth: shape.maxDepth,
+                deadline: Date().addingTimeInterval(LookShape.walkBudgetSeconds)
+            )
+            renderer.render(startsAt)
+            renderer.tellApart()
+            let wholeWalk = shape.complete && !renderer.truncated
+            fileRecords(pid: app.pid, namespace: namespace, records: renderer.records, gone: wholeWalk ? book.endCompleteWalk(root: rootKey) : book.endCutWalk())
+            return renderer
+        }
+        // A page nobody sees tells what changed in it only when it is asked:
+        // the one this window showed last, before the walk; another one it
+        // shows by now, once the walk has met it.
+        var asked = shape.surface == nil ? cacheLock.withLock { pages[app.pid]?[capture.windowId] } : nil
+        if let known = asked, !askUnseenPage(known, in: capture) { asked = nil }
         let settled = WebTreeSettling.settle(
             switchedOnAt: switchedOnAt,
             now: { Date() },
             read: { () -> TreeRenderer in
-                book.beginWalk()
-                let renderer = TreeRenderer(
-                    windowBounds: capture.bounds,
-                    focused: focusedElement(appElement: appElement),
-                    compactBrowserTabs: app.isKnownBrowser,
-                    book: book,
-                    rootKey: rootKey,
-                    onSurface: onSurface,
-                    observedWindow: window,
-                    maxDepth: shape.maxDepth,
-                    deadline: Date().addingTimeInterval(LookShape.walkBudgetSeconds)
-                )
-                renderer.render(startsAt)
-                renderer.tellApart()
-                let wholeWalk = shape.complete && !renderer.truncated
-                fileRecords(pid: app.pid, namespace: namespace, records: renderer.records, gone: wholeWalk ? book.endCompleteWalk(root: rootKey) : book.endCutWalk())
-                return renderer
+                let look = walk()
+                guard shape.surface == nil, let page = look.firstWebArea, asked.map({ CFEqual($0, page) }) != true,
+                      askUnseenPage(page, in: capture)
+                else { return look }
+                asked = page
+                cacheLock.withLock { pages[app.pid, default: [:]][capture.windowId] = page }
+                return walk()
             },
             frameOnly: { self.showsOnlyItsFrame($0) },
             pause: { usleep(WebAccessibility.pollMicros) },
@@ -6291,6 +6330,7 @@ private final class TreeRenderer {
     /// The address the walk's first web area reads (`AXURL`): the page a
     /// window shows when it names no document of its own (t-69973).
     private(set) var firstWebAreaURL: String?
+    private(set) var firstWebArea: AXUIElement?
     private var metWebArea = false
     private let reader = AXSnapshotReader()
     private var rendered = 0
@@ -6403,6 +6443,7 @@ private final class TreeRenderer {
         if webAreaDepth == 0, !metWebArea {
             metWebArea = true
             firstWebAreaURL = url
+            firstWebArea = element
         }
         let node = SnapshotRenderNode(
             role: role,
