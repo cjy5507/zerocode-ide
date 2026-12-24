@@ -133,17 +133,13 @@ pub fn build_message_request(
     // history behind it.
     // A list that leaves nothing is sent as none: beside an empty one a provider
     // may refuse `tool_choice`.
-    let mut tools = enable_tools
+    let tools = enable_tools
         .then(|| filter_tool_specs(tool_registry, allowed_tools))
         .filter(|tools| !tools.is_empty());
-    if let Some(definition) = crate::autonomy::wakeup::tool_definition_if_active() {
-        tools.get_or_insert_with(Vec::new).push(definition);
-    }
     // Anthropic accepts historical tool names without requiring their schemas
     // on this request, so deferred/MCP/plugin calls remain linked. Strict
     // providers reconcile against the advertised subset to avoid a 400.
-    let mut resolvable = tool_registry.resolvable_tool_names();
-    resolvable.insert(crate::autonomy::wakeup::TOOL_NAME.to_string());
+    let resolvable = tool_registry.resolvable_tool_names();
     let advertised = known_tool_names(tools.as_deref());
     // The wider Anthropic set applies only while tools ride the request: a
     // request that advertises no tools cannot carry tool blocks at all, so the
@@ -965,24 +961,6 @@ pub(in crate::session) mod tests {
             .collect()
     }
 
-    #[test]
-    fn loop_schedule_changes_only_the_loop_turn_request() {
-        let _lock = crate::test_env_lock();
-        let registry = GlobalToolRegistry::builtin();
-        let outside = advertised_tool_names(&registry, "claude-sonnet-4-6");
-        assert!(!outside.contains(crate::autonomy::wakeup::TOOL_NAME));
-
-        let _scope = crate::autonomy::wakeup::begin_scope();
-        let inside = advertised_tool_names(&registry, "claude-sonnet-4-6");
-
-        // Named, not counted: a count that is off by one says nothing about which tool came or went.
-        let want = crate::autonomy::wakeup::TOOL_NAME.to_string();
-        let added: Vec<&String> = inside.difference(&outside).collect();
-        let gone: Vec<&String> = outside.difference(&inside).collect();
-        assert_eq!(added, vec![&want], "inside the scope exactly the loop tool is added (gone: {gone:?})");
-        assert!(gone.is_empty(), "the scope takes nothing away: {gone:?}");
-    }
-
     /// The governor's per-request effort replaces the turn's, and re-sizes
     /// the legacy budget from the ladder preset that sends the new level —
     /// which is what lets a step go DOWN past the budget merge.
@@ -1351,41 +1329,6 @@ pub(in crate::session) mod tests {
         assert_eq!(openai, anthropic);
         for name in ["WebFetch", "Workflow", "TaskList", "REPL"] {
             assert!(!openai.contains(name), "{name} stays deferred on both");
-        }
-    }
-
-    /// Tests that read the advertised tools hold the env lock: the loop tool
-    /// rides a process-wide scope, so a reader without it can see the extra tool.
-    #[test]
-    fn advertisement_readers_wait_out_a_loop_scope() {
-        type Reader = fn();
-        let readers: [Reader; 4] = [
-            a_lookup_never_lifts_deferral_on_any_provider,
-            builtin_advertisement_is_identical_across_a_model_swap,
-            a_turns_words_do_not_change_the_advertised_tool_set,
-            tools_disabled_request_lowers_every_tool_block_even_on_anthropic,
-        ];
-        for reader in readers {
-            let lock = crate::test_env_lock();
-            let scope = crate::autonomy::wakeup::begin_scope();
-            let (started_tx, started_rx) = std::sync::mpsc::channel();
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let checker = std::thread::spawn(move || {
-                started_tx.send(()).expect("main is waiting");
-                let outcome = std::panic::catch_unwind(reader);
-                let _ = done_tx.send(());
-                outcome
-            });
-            let entered = started_rx.recv_timeout(std::time::Duration::from_secs(10));
-            // A reader holding the lock cannot finish while this thread holds it.
-            let finished = entered.is_ok()
-                && done_rx.recv_timeout(std::time::Duration::from_millis(500)).is_ok();
-            drop(scope);
-            drop(lock);
-            let outcome = checker.join().expect("checker thread");
-            assert!(entered.is_ok(), "the reader never started");
-            assert!(!finished, "a reader finished while a loop scope was open");
-            assert!(outcome.is_ok(), "the reader failed once the scope closed");
         }
     }
 

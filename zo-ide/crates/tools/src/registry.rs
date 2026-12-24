@@ -2141,6 +2141,7 @@ mod tests {
             "find_symbol",
             "impact",
             "InstrumentLog",
+            "loop_schedule",
             "LSP",
             "MCPTool",
             "TaskCreate",

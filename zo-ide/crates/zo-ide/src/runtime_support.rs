@@ -91,10 +91,6 @@ fn dispatch_concurrent_tool_result(
         );
     }
     check_disallowed_tools(disallowed_tools, tool_name)?;
-    if tool_name == crate::autonomy::wakeup::TOOL_NAME {
-        let value = parse_tool_input_json(tool_name, input)?;
-        return crate::autonomy::wakeup::execute(value).map(runtime::ToolExecutionResult::from);
-    }
     if let Some(allowed) = allowed_tools {
         if !allowed.contains(tool_name) {
             return Err(runtime::ToolError::new(format!(

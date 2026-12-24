@@ -7,7 +7,6 @@ pub mod limits;
 pub mod loops;
 pub mod runner;
 pub mod scheduler;
-pub mod wakeup;
 
 use std::io;
 use std::path::{Path, PathBuf};

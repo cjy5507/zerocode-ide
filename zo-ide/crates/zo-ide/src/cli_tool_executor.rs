@@ -286,10 +286,6 @@ impl ToolExecutor for CliToolExecutor {
             return self.execute_result(&call.name, &call.input);
         }
         check_disallowed_tools(self.disallowed_tools.as_ref(), tool_name)?;
-        if tool_name == crate::autonomy::wakeup::TOOL_NAME {
-            let value = parse_tool_input_json(tool_name, input)?;
-            return crate::autonomy::wakeup::execute(value).map(ToolExecutionResult::from);
-        }
         if self
             .allowed_tools
             .as_ref()

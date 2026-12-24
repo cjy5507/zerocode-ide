@@ -1502,7 +1502,7 @@ impl PlainSession {
             return Ok(());
         };
         let connection_note = inner.api_client_mut().refresh_connections(&self.cwd).await?;
-        let persons_turn = !inner.is_autonomous_surface() && !crate::autonomy::wakeup::scope_active();
+        let persons_turn = !inner.is_autonomous_surface();
         let account_note = crate::runtime_support::refresh_oauth_if_near_expiry(inner.api_client_mut(), persons_turn).await;
         for said in [connection_note, account_note].into_iter().flatten() {
             let _ = block_tx.send(RenderBlock::System {
@@ -2610,18 +2610,22 @@ impl PlainSession {
         self.autonomy.loops.expected_gate(turn)
     }
 
+    /// The turn's notice, and whether a `/loop <text>` iteration was quiet.
     pub fn record_loop_turn(
         &mut self,
         turn: &LoopTurn,
         mut receipt: TurnReceipt,
-    ) -> Result<String, String> {
-        // A wakeup loop's own iteration schedules itself through the records
-        // it wrote; any other turn's records are adopted after it is recorded.
+    ) -> Result<(String, bool), String> {
+        // A self-paced loop's own iteration schedules itself through the
+        // records it wrote; any other turn's records are adopted after it is
+        // recorded.
         let records = self.take_wakeup_records();
         let folded = self
             .autonomy
             .loops
             .fold_wakeups_into_receipt(turn, &mut receipt, &records);
+        let quiet = receipt.loop_schedule.as_ref().is_some_and(|schedule| schedule.noop)
+            && !self.autonomy.loops.is_wakeup(&turn.id);
         let usage = (receipt.output_tokens, receipt.active_millis);
         let result = self
             .autonomy
@@ -2635,7 +2639,7 @@ impl PlainSession {
             .record_usage(usage.0, usage.1)
             .map_err(|error| error.to_string())?;
         self.pause_on_spent_budget()?;
-        Ok(result)
+        Ok((result, quiet))
     }
 
     /// The earliest moment any armed autonomous work is due: the goal, a
