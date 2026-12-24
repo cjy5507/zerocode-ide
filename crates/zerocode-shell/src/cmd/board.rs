@@ -178,6 +178,7 @@ pub(crate) fn pane_agents(state: State<'_, AppState>) -> Vec<PaneAgent> {
     // Collected before the `agent_terms` lock so the two guards never overlap.
     let living: std::collections::HashSet<TermId> = state.terminals().terms().into_iter().collect();
     let screen_cards = screen_cards(&state, &states);
+    let choices = crate::composer_empty::choices().standing();
     // What the LEDGER says about the seats it summoned, gathered once for the
     // whole paint rather than per pane. A pane the ledger never seated is
     // absent from this map, and absence leaves the agent's own report standing.
@@ -231,6 +232,7 @@ pub(crate) fn pane_agents(state: State<'_, AppState>) -> Vec<PaneAgent> {
                 ask_from_hook: held.is_some_and(|one| one.ask_prompt.is_some()),
                 approval: held.and_then(|one| one.approval.clone()),
                 autonomy: held.and_then(|one| one.autonomy.clone()),
+                choice: choices.contains(term),
                 parent: parents.get(term).copied(),
                 // The same question `pane_sessions` answers, asked through the
                 // same table: whether the vendor offers a way back into this

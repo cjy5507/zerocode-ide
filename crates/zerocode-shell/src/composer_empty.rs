@@ -1,5 +1,8 @@
 //! Positive evidence that a supported TUI's live input field is empty.
 
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use zerocode_core::zo_composer::{PLACEHOLDER, after_caret};
 use zerocode_pty::{Cell, TerminalGrid};
 
@@ -104,6 +107,42 @@ pub(crate) fn offers_a_choice(agent: &str, grid: &TerminalGrid) -> bool {
             .filter(|beside| *beside < grid.rows())
             .map(|beside| grid.line(beside))
             .any(|beside| !beside.trim().is_empty() && indent(&beside) >= inset + 2)
+}
+
+/// The panes whose screen offers a choice, each with how many looks in a row found it there.
+#[derive(Default)]
+pub(crate) struct Choices(BTreeMap<u32, u8>);
+
+impl Choices {
+    /// One look over the panes: `offering` are those whose screen offers a choice now, and no other
+    /// has one. Answers whether a pane came to stand on one, or left it.
+    pub(crate) fn look(&mut self, offering: impl IntoIterator<Item = u32>) -> bool {
+        let before = self.standing();
+        self.0 = offering
+            .into_iter()
+            .map(|term| {
+                let looks = self.0.get(&term).copied().unwrap_or_default();
+                (term, looks.saturating_add(1))
+            })
+            .collect();
+        self.standing() != before
+    }
+
+    /// The panes that stand on one: two looks in a row found it, as a frame drawn halfway is one
+    /// look at most.
+    pub(crate) fn standing(&self) -> Vec<u32> {
+        self.0
+            .iter()
+            .filter(|(_, looks)| **looks > 1)
+            .map(|(term, _)| *term)
+            .collect()
+    }
+}
+
+/// The window's own, looked over by the pump (`pane_runtime::sweep_choices`).
+pub(crate) fn choices() -> MutexGuard<'static, Choices> {
+    static CHOICES: Mutex<Choices> = Mutex::new(Choices(BTreeMap::new()));
+    CHOICES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The agents whose input field [`observed`] can read as empty — its two arms
@@ -1182,6 +1221,18 @@ mod tests {
         let theme = "  ❯ ✔ Dark mode\r\n      Light mode";
         assert!(offers_a_choice("claude", caught(theme).grid()));
         assert!(!offers_a_choice("claude", caught(draft).grid()));
+    }
+
+    #[test]
+    fn a_choice_stands_from_its_second_look_until_one_misses_it() {
+        let mut choices = Choices::default();
+        assert!(!choices.look([7, 9]), "one look may be half a frame");
+        assert!(choices.standing().is_empty());
+        assert!(choices.look([7]));
+        assert_eq!(choices.standing(), [7]);
+        assert!(!choices.look([7]), "nothing moved");
+        assert!(choices.look([]));
+        assert!(choices.standing().is_empty());
     }
 
     /// The probe of the hand-over on a real field (t-86909 r3): a space typed on the empty field

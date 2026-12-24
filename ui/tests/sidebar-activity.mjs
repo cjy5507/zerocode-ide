@@ -189,6 +189,26 @@ export async function testSidebarActivity({ browser, origin, ok, faults }) {
       JSON.stringify({ saying, of: PANES.length, rows: rows.map((one) => ({ term: one.term, want: one.want, aria: one.got?.aria ?? null })) }),
     );
 
+    // A choice on the screen of a pane at rest, one the ledger holds nothing of and one it does.
+    const choice = await page.evaluate(async (terms) => {
+      const told = async (standing) => {
+        for (const handler of window.__LISTENERS__["pane:choices"] ?? []) handler({ payload: standing });
+        await window.__PAINTED__();
+        return terms.map((term) => ({
+          asking: document.querySelector(`.wt-agent[data-term="${term}"]`)?.classList.contains("is-asking") ?? null,
+          aria: window.__ROW__(term)?.aria ?? "",
+        }));
+      };
+      return { stands: await told(terms), left: await told([]) };
+    }, [9306, 9203]);
+    ok(
+      "a pane that stands on its agent's own choice says it waits for the person, and no longer once the choice is gone",
+      choice.stands.every((one) => one.asking && one.aria.includes("사람의 답을 기다리는 중")) &&
+        choice.left.every((one) => one.asking === false && !one.aria.includes("사람의 답을 기다리는 중")) &&
+        choice.left[1].aria.includes("검토를 기다리는 중"),
+      JSON.stringify(choice),
+    );
+
     /* ② — the worktree rows. */
     const wt = await page.evaluate((path) => window.__WT__(path), FINISHED);
     const empty = await page.evaluate((path) => window.__WT__(path), "/r/empty-wt");

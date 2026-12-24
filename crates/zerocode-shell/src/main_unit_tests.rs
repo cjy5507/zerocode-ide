@@ -10747,7 +10747,8 @@ fn an_agent_that_left_its_shell_behind_stops_being_drawn_as_running() {
     assert!(
         pumping.contains(
             "if looked.is_none_or(|last| now.duration_since(last) >= FOREGROUND_LOOK_EVERY) {"
-        ) && pumping.contains("sweep_departed_agents(app);"),
+        ) && pumping.contains("sweep_departed_agents(app);")
+            && pumping.contains("sweep_choices(app);"),
         "the foreground look lost its gate, or left the pump:\n{pumping}"
     );
 
