@@ -312,6 +312,16 @@ const unkeyedView = (page) => page.evaluate(() => ({
   focus: document.activeElement?.tagName ?? "",
 }));
 
+// Whether the keyboard is on the element. A sheet says that it closed a frame after it left the page, and only then does a
+// button drawn anew beneath it get the focus: read at once, a busy machine answers "not yet".
+async function keysOn(locator) {
+  for (let tries = 0; tries < 40; tries += 1) {
+    if (await locator.evaluate((el) => document.activeElement === el)) return true;
+    await new Promise((done) => setTimeout(done, 25));
+  }
+  return false;
+}
+
 // The page's own words for a key, its time line read on the page's clock now.
 const said = (page, key, vars = {}) => page.evaluate(([name, more]) => {
   const lang = document.documentElement.lang;
@@ -2876,7 +2886,7 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, desk([pane], [bot, { ...bot, id: "bot-2" }]));
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
         ok("one more request puts the open list away and leaves the keyboard on its button", asked && (await open.innerText()).includes("3") &&
-          await open.evaluate((el) => document.activeElement === el));
+          await keysOn(open));
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, desk([pane], [bot]));
         await page.locator(`.work-list button[aria-label="${await said(page, "work.search")}"]`).click();
@@ -5010,7 +5020,7 @@ export async function testPhonePage(browser, ok) {
           await answer(path, 200, { ...agent, key: "looks-2", saved: true, page: null, teamProfiles: { names: {}, links: [], looks: { [agent.agent]: look } } });
           await page.keyboard.press("Escape");
           await sheet.waitFor({ state: "detached" });
-          back.push(await ways[at].evaluate((el) => document.activeElement === el));
+          back.push(await keysOn(ways[at]));
         }
         await page.keyboard.press("Escape");
         ok("by key, a saved look leads back to where it was asked for, and from there to the chat", back.join() === "true,true" &&
@@ -5061,7 +5071,7 @@ export async function testPhonePage(browser, ok) {
           await answer(path, 200, { ...agent, model: "gpt-5.6-mini", key: "head-2", page: null });
           await sheet.getByRole("button", { name: await said(page, "effort.high") }).press("Enter");
           await answer(path, 200, { ...agent, model: "gpt-5.6-mini", effort: "high", key: "head-2", page: null });
-          ok(width + " and by key the choice ends where it began", await line.evaluate((el) => document.activeElement === el) && !await sheet.count());
+          ok(width + " and by key the choice ends where it began", await keysOn(line) && !await sheet.count());
 
           const team = page.locator(".work-team-pick");
           ok(width + " lit faces and their number say the team answers", await team.getAttribute("aria-pressed") === "true" &&
@@ -5084,13 +5094,13 @@ export async function testPhonePage(browser, ok) {
           await page.keyboard.press("Escape");
           await sheet.waitFor({ state: "detached" });
           ok(width + " and what it did, closed after the answer, leaves the keyboard on the model that is back there",
-            await line.evaluate((el) => document.activeElement === el));
+            await keysOn(line));
           await line.press("Enter");
           await answer(path, 200, { ...agent, key: "head-4", page: null });
           await sheet.getByRole("button", { name: "Gemini" }).press("Enter");
           await answer(path, 200, { ...agent, agent: providers[1].id, key: "other", page: null });
           ok(width + " and so does the choice of another AI", (await line.getAttribute("aria-label")).includes("Gemini") &&
-            await line.evaluate((el) => document.activeElement === el));
+            await keysOn(line));
         } finally { await phone.close(); }
       }
 
@@ -6527,7 +6537,7 @@ export async function testPhonePage(browser, ok) {
         await menu.press("Enter");
         await page.keyboard.press("Escape");
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
-        ok("a sheet put away gives the focus back to the button that opened it", await menu.evaluate((el) => document.activeElement === el));
+        ok("a sheet put away gives the focus back to the button that opened it", await keysOn(menu));
         await menu.press("Enter");
         await page.getByRole("button", { name: await said(page, "mention.invite"), exact: true }).click();
         await page.clock.runFor(400);
@@ -8201,7 +8211,7 @@ export async function testPhonePage(browser, ok) {
           await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
           ok(`${width}: the one on screen just closes the list`, !(await sent()).some((m) => m.body?.action === "openThread"));
 
-          const keyed = (at) => page.locator(at).evaluate((el) => document.activeElement === el);
+          const keyed = (at) => keysOn(page.locator(at));
           const turnTo = async (key) => {
             await answer(endpoint, 200, { ...mine, key, scope: key, page: null });
             await answer(endpoint, 200, { ...mine, key, scope: key, page: quiet() });
@@ -9190,7 +9200,7 @@ export async function testPhonePage(browser, ok) {
         ok("toggling phone access in the sheet immediately updates the Settings state badge on close",
           (await stateOf("assistant-access")).trim() === await said(page, "work.off"), await stateOf("assistant-access"));
         ok("and leaves the keyboard on its row, though the list was drawn anew meanwhile",
-          await row("assistant-access").evaluate((el) => document.activeElement === el));
+          await keysOn(row("assistant-access")));
 
         // The PC row opens existing permissions() sheet without posting to PC.
         const beforePerms = (await sent()).length;
@@ -11646,7 +11656,7 @@ export async function testPhonePage(browser, ok) {
           (await actions("send")).length === 0,
           JSON.stringify({ switchTitle, ideHeaderTitle, ideRenameButtons, idePickerText, idePlaceholder, ideControlsLabel, ideStarters, ideSmall, ideWide }));
         ok("by key, the switch leaves the keyboard on the choice of an AI, though the IDE's header holds other controls",
-          await page.locator(".work-private .work-picker").evaluate((el) => document.activeElement === el));
+          await keysOn(page.locator(".work-private .work-picker")));
 
         // Verify device menu in pairedIde has no App Connect/Gmail, and manual actions require opt-in without auto-send.
         await page.locator(".work-private .work-editor .work-icon").first().click();
@@ -12269,7 +12279,7 @@ export async function testPhonePage(browser, ok) {
         const draftValue = await editor.inputValue();
         const sendsAfterDraft = (await actions(sent, "send")).length;
         // The message is ready to be typed on, so the keyboard covers the tabs until it is put away.
-        const typedOn = await editor.evaluate((el) => document.activeElement === el);
+        const typedOn = await keysOn(editor);
         await editor.blur();
 
         // Reopen from Settings [data-setting="connections-hub"] (opens on mcp default) and disconnect email.
