@@ -11484,10 +11484,12 @@ private func keyPressLabels(_ chord: String, focused: AXUIElement?, window: AXUI
 }
 
 /// The buttons of the page's form that a Return in `field`, or a confirm that
-/// stands for one, may send (`ConfirmationTarget.formButtons`).
+/// stands for one, may send (`ConfirmationTarget.formButtons`): those read
+/// within one messaging interval, which is as long as a key waits for them.
 private func formSends(_ field: AXUIElement) -> String? {
-    let said = ConfirmationTarget.formButtons(around: field, role: { stringAttribute($0, kAXRoleAttribute as String) }, parent: axParent,
-                                              children: { copyArray($0, kAXChildrenAttribute as String) ?? [] },
+    let deadline = MenuShortcut.Deadline(now: { ProcessInfo.processInfo.systemUptime })
+    let said = ConfirmationTarget.formButtons(around: field, role: { deadline.expired() ? nil : stringAttribute($0, kAXRoleAttribute as String) }, parent: axParent,
+                                              children: { deadline.expired() ? [] : copyArray($0, kAXChildrenAttribute as String) ?? [] },
                                               same: { CFEqual($0, $1) }, label: keyWords)
     return said.isEmpty ? nil : said.joined(separator: "\n")
 }

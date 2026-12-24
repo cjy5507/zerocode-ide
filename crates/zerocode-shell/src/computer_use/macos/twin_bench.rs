@@ -895,7 +895,11 @@ const TREES: [&str; 10] = [
     "Alder", "Birch", "Cedar", "Dogwood", "Elm", "Fir", "Ginkgo", "Hazel", "Ivy", "Juniper",
 ];
 
-/// One page of the Chrome scene: its word, the ten buttons, one more under a
+/// Two more, under a box of the page's own: one under its words, and one under
+/// its blank part.
+const UNDER_A_BOX: [&str; 2] = ["Under", "Blank"];
+
+/// One page of the Chrome scene: its word, the ten buttons, the two under a
 /// box of the page's own, and a line that names every button pressed.
 fn page(word: &str) -> String {
     let buttons: String = TREES
@@ -904,12 +908,64 @@ fn page(word: &str) -> String {
         .collect();
     format!(
         "<title>Home | Fixture</title><style>.t{{width:120px;height:36px;margin:8px}}\
-         .o{{position:absolute;left:40px;top:420px;width:200px;height:60px}}</style>\
+         .o{{position:absolute;left:40px;top:420px;width:200px;height:60px}}.b{{left:280px}}</style>\
          <button>{word}</button><p id=said>said:</p><div style=width:720px>{buttons}</div>\
          <button class=o>Under</button>\
          <div class=o role=dialog aria-label=Question style='background:#fff;text-align:center;line-height:60px'>A question over it</div>\
+         <button class='o b'>Blank</button><div class='o b' role=dialog aria-label=Notice style='background:#fff'>Hi</div>\
          <script>for (const b of document.querySelectorAll('button')) b.onclick = () => said.textContent += ' ' + b.textContent</script>"
     )
+}
+
+/// The fields a Return is asked about in: one beside its form's button, one
+/// with 900 elements in five boxes between them, near the most the question
+/// reads before it takes a box for the page, and one among 40 more buttons.
+const FIELDS: [&str; 3] = ["Short reason", "Long reason", "Busy reason"];
+
+/// A page of three forms that delete something, one for each of `FIELDS`.
+fn forms() -> String {
+    let lines: String = (0..90).map(|n| format!("<p>Line {n}</p>")).collect();
+    let options: String = (0..40)
+        .map(|n| format!("<button type=button>Option {n}</button>"))
+        .collect();
+    let [short, long, busy] = FIELDS.map(|field| format!("<input aria-label='{field}'>"));
+    let long = (0..5).fold(long, |inside, _| {
+        format!("<div role=group>{inside}{lines}</div>")
+    });
+    let forms: String = [short, long, busy + &options]
+        .iter()
+        .map(|inside| {
+            format!("<form onsubmit='return false'>{inside}<button>Delete account</button></form>")
+        })
+        .collect();
+    format!("<title>Forms | Fixture</title>{forms}")
+}
+
+/// Ten Returns in one field of `window`, each held by its form's own button, so
+/// that none is sent: how many were, and how long the answer took.
+fn return_held(session: &Session, app: &str, window: u64, field: &str) -> Value {
+    let mut key = json!({"app": app, "windowId": window, "noScreenshot": true, "background": true});
+    let look = call(session, "getAppState", &key).1.ok();
+    let Some(number) = look.and_then(|state| number_of(&state, field)) else {
+        return json!({"held": 0, "why": "the look does not show the field"});
+    };
+    key["key"] = json!("Return");
+    key["elementIndex"] = json!(number);
+    key["confirmGuard"] = delete_guard();
+    let (mut took, mut held) = (Vec::new(), 0);
+    for _ in 0..10 {
+        let (ms, answer) = call(session, "pressKey", &key);
+        took.push(ms.round());
+        if !answer
+            .as_ref()
+            .is_err_and(|words| words.starts_with("confirmation_required: delete"))
+        {
+            return json!({"held": held, "why": format!("{answer:?}"), "ms": took});
+        }
+        held += 1;
+    }
+    took.sort_by(f64::total_cmp);
+    json!({"held": held, "median_ms": took[5], "longest_ms": took[9]})
 }
 
 /// What the page in `window` says was pressed in it.
@@ -933,7 +989,7 @@ fn app_in_front() -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// The ten buttons of the Chrome window behind and the one under a box of its
+/// The ten buttons of the Chrome window behind and the two under a box of its
 /// own page, each asked for once by its words; None when the person came back.
 fn press_behind(
     session: &Session,
@@ -943,7 +999,7 @@ fn press_behind(
 ) -> Option<Value> {
     let (before, app_before) = (standing(session, app), app_in_front());
     let mut presses = Vec::new();
-    for name in TREES.into_iter().chain(["Under"]) {
+    for name in TREES.into_iter().chain(UNDER_A_BOX) {
         if touched() {
             return None;
         }
@@ -991,8 +1047,11 @@ fn press_behind(
 ///
 /// Then the ten buttons of the window behind are pressed there by their words
 /// (m-221501): the built helper presses each once, none in the window in
-/// front, and refuses the one under a box of its own page, with both windows
+/// front, and refuses the two under a box of its own page, with both windows
 /// and the person's app in front where they were.
+///
+/// Last, a Return in a form's field is held by the form's own button, and how
+/// long that takes in a short form, a long one and a busy one (m-222427).
 #[test]
 #[ignore = "opens Chrome with a throwaway profile while the person is away; run by reports/cu-handoff-1222/tools/behind.sh"]
 fn twin_bench_chrome() {
@@ -1082,6 +1141,27 @@ fn twin_bench_chrome() {
             break;
         };
         report[label]["behind"] = behind;
+        if label == "built" {
+            if touched() {
+                stopped = true;
+                break;
+            }
+            let forms_page = root.join("forms.html");
+            std::fs::write(&forms_page, forms()).expect("a page");
+            let (_, window) = chrome_window(
+                &session,
+                &chrome,
+                &profile,
+                &forms_page,
+                frame,
+                Some(&app),
+                &mut launched,
+            );
+            std::thread::sleep(Duration::from_millis(500));
+            for field in FIELDS {
+                report["return"][field] = return_held(&session, &app, window, field);
+            }
+        }
     }
     report["stopped_by_the_person"] = json!(stopped);
     drop(launched);
@@ -1096,8 +1176,16 @@ fn twin_bench_chrome() {
     assert_eq!(behind["said_in_front"], json!(""));
     assert_eq!(behind["windows_stood"], json!(true));
     assert_eq!(behind["same_app_in_front"], json!(true));
-    let refused = behind["presses"][TREES.len()]["refused"].as_str();
-    assert!(refused.is_some_and(|words| words.contains("is covered at its centre")));
+    for (n, name) in UNDER_A_BOX.iter().enumerate() {
+        let refused = behind["presses"][TREES.len() + n]["refused"].as_str();
+        assert!(
+            refused.is_some_and(|words| words.contains("is covered at its centre")),
+            "{name}: {refused:?}"
+        );
+    }
+    for field in FIELDS {
+        assert_eq!(report["return"][field]["held"], json!(10), "{field}");
+    }
 }
 
 /// The third review's condition (t-122045): one key sent in the foreground to
