@@ -1,6 +1,6 @@
 {
-  "hit_cap": 200,
-  "max_file_bytes": 1048576,
+  "hit_cap": 1000,
+  "max_file_bytes": 4194304,
   "max_hit_line_chars": 200,
   "search_timeout_ms": 2000,
   "regex_size_limit": 1048576,

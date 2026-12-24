@@ -132,8 +132,8 @@ import { testDimInk } from "./terminal-dim-ink.mjs";
 import { installHarnessWaits } from "./harness-waits.mjs";
 import { installBoardWaits, testBoardWaits } from "./board-waits.mjs";
 
-import { testExplorer } from "./explorer.mjs";
-import { testExplorerAgentActivity, testExplorerAgentBurst, testExplorerGit, testExplorerKeys, testExplorerMentions, testExplorerRoot, testExplorerSelection, testExplorerVcs, testExplorerWriting, testExplorerAgentMemory } from "./explorer-agent.mjs";
+import { testExplorer, testSearchHitLine } from "./explorer.mjs";
+import { testExplorerAgentActivity, testExplorerAgentBurst, testExplorerGit, testExplorerKeys, testExplorerMentions, testExplorerRoot, testExplorerRows, testExplorerSelection, testExplorerVcs, testExplorerWriting, testExplorerAgentMemory } from "./explorer-agent.mjs";
 import { testPathBrowser } from "./path-browser.mjs";
 import { testNativeFolderPicker } from "./native-folder-picker.mjs";
 import { testSftpAndTeam } from "./sftp.mjs";
@@ -159,8 +159,10 @@ import { testRightColumnGeist } from "./right-column-geist.mjs";
 import { testDialogShellsGeist } from "./dialog-shells-geist.mjs";
 import { testPhoneAwake } from "./phone-awake.mjs";
 import { testChatList, testChatListKeyed, testNewChat, testNewChatStart } from "./chat-list.mjs";
+import { testAsideFold, testChatListFolds, testSidebarMarks } from "./sidebar-marks.mjs";
 import { testConversationSurfaces } from "./conversation-surfaces.mjs";
 import { testSelfAct } from "./self-act.mjs";
+import { testCommitWorkspace } from "./commit-workspace.mjs";
 import { testComputerShare } from "./computer-share.mjs";
 import { testExplain } from "./explain.mjs";
 import { testAskPopup } from "./ask-popup.mjs";
@@ -706,6 +708,7 @@ suite("explorer", async ({ browser, origin, ok }) => {
   const { page } = await openWindowTestPage(browser, origin);
   try {
     await testExplorer(page, ok, PRIMARY_EVENT, process.env.EXPLORER_CAPTURE);
+    await testSearchHitLine(page, ok);
   } finally {
     await page.close();
   }
@@ -723,6 +726,7 @@ suite("explorer-git", ({ browser, origin, ok }) => testExplorerGit(browser, orig
 suite("explorer-mentions", ({ browser, origin, ok }) => testExplorerMentions(browser, origin, ok));
 suite("explorer-keys", ({ browser, origin, ok }) => testExplorerKeys(browser, origin, ok));
 suite("explorer-root", ({ browser, origin, ok }) => testExplorerRoot(browser, origin, ok));
+suite("explorer-rows", ({ browser, origin, ok }) => testExplorerRows(browser, origin, ok));
 suite("explorer-vcs", ({ browser, origin, ok }) => testExplorerVcs(browser, origin, ok));
 suite("explorer-selection", ({ browser, origin, ok }) => testExplorerSelection(browser, origin, ok));
 suite("crash", ({ browser, origin, ok }) => testCrashReport(browser, origin, standBackend, ok));
@@ -759,6 +763,9 @@ suite("phone-awake", ({ browser, origin, ok }) => testPhoneAwake(browser, origin
 // The T3 Code chat view, stages 2 and 3 (2026-11-08): the sidebar's conversation list, and the 「새 대화」 start page.
 suite("chat-list", ({ browser, origin, ok }) => testChatList(browser, origin, ok));
 suite("chat-list-keyed", ({ browser, origin, ok }) => testChatListKeyed(browser, origin, ok));
+suite("chat-list-folds", ({ browser, origin, ok }) => testChatListFolds(browser, origin, ok));
+suite("aside-fold", ({ browser, origin, ok }) => testAsideFold(browser, origin, ok));
+suite("sidebar-marks", ({ browser, origin, ok }) => testSidebarMarks(browser, origin, ok));
 suite("new-chat", ({ browser, origin, ok }) => testNewChat(browser, origin, ok));
 suite("new-chat-start", ({ browser, origin, ok }) => testNewChatStart(browser, origin, ok));
 // One ground, one box and one send wherever a person talks to an agent: the start page, the conversation, a helper's page (2026-12-21).
@@ -772,6 +779,7 @@ suite("computer-share", ({ browser, origin, ok }) => testComputerShare(browser, 
 suite("explain", ({ browser, origin, ok }) => testExplain(browser, origin, ok));
 // Vault state stays local to this fixture, just like the explorer fixture.
 suite("task-board", ({ browser, origin, ok }) => testTaskBoard(browser, origin, ok));
+suite("commit-workspace", ({ browser, origin, ok }) => testCommitWorkspace(browser, origin, ok));
 suite("scm-health", ({ browser, origin, ok }) => testScmHealth(browser, origin, ok));
 suite("scm-notice-window", ({ browser, origin, ok }) => testScmNoticeWindow(browser, origin, ok));
 suite("artifact-preferences", ({ browser, origin, ok }) => testArtifactPreferences(browser, origin, ok));
@@ -1726,7 +1734,7 @@ await page.evaluate(() => setSettingsOpen(true));
 await page.waitForTimeout(250);
 await page.evaluate(() => showSettingsPane("appearance"));
 const box = await page.evaluate(() => {
-  const input = document.getElementById("show-tasks");
+  const input = document.getElementById("chat-list-sidebar");
   const label = input.nextElementSibling.getBoundingClientRect();
   const panel = document.getElementById("settings-view").getBoundingClientRect();
   return { width: input.getBoundingClientRect().width, label: label.right, panel: panel.right };
@@ -3780,17 +3788,16 @@ ok(
   JSON.stringify(covered),
 );
 
-// Orca 1.4.180 keeps both sidebar-door switches together in Appearance's
-// Window & Sidebar section, while their destination panes stay independent.
 await page.evaluate(() => showSettingsPane("appearance"));
 const settle = 250;
+const switchStood = await page.evaluate(() => document.getElementById("chat-list-sidebar").checked);
 const readSwitch = async (thrown) => {
   await page.evaluate((on) => {
-    document.getElementById("show-tasks").checked = on;
+    document.getElementById("chat-list-sidebar").checked = on;
   }, thrown);
   await page.waitForTimeout(settle);
   return page.evaluate(() => {
-    const box = document.getElementById("show-tasks");
+    const box = document.getElementById("chat-list-sidebar");
     const face = getComputedStyle(box);
     const thumb = getComputedStyle(box, "::before");
     const rect = box.getBoundingClientRect();
@@ -3805,9 +3812,9 @@ const readSwitch = async (thrown) => {
 };
 const thrownOn = await readSwitch(true);
 const thrownOff = await readSwitch(false);
-await page.evaluate(() => {
-  document.getElementById("show-tasks").checked = true;
-});
+await page.evaluate((stood) => {
+  document.getElementById("chat-list-sidebar").checked = stood;
+}, switchStood);
 const toggle = { on: thrownOn, off: thrownOff, wide: thrownOn.wide, tall: thrownOn.tall };
 ok(
   "a sidebar switch is drawn by this window, not by the platform",
@@ -15874,17 +15881,17 @@ await page.evaluate(() => {
 });
 await page.waitForFunction(() => typeof window.__SEARCH_RESOLVERS__.newer === "function");
 await page.evaluate(() => {
-  window.__SEARCH_RESOLVERS__.newer([
+  window.__SEARCH_RESOLVERS__.newer({ cut: false, hits: [
     { path: "src/newer.rs", line: 2, text: "newer result" },
-  ]);
+  ] });
 });
 await page.waitForFunction(
   () => document.querySelector("#file-text-hits .hit-path")?.textContent === "src/newer.rs",
 );
 await page.evaluate(() => {
-  window.__SEARCH_RESOLVERS__.older([
+  window.__SEARCH_RESOLVERS__.older({ cut: false, hits: [
     { path: "src/older.rs", line: 1, text: "older result" },
-  ]);
+  ] });
 });
 await page.waitForTimeout(50);
 const searchOwner = await page.evaluate(async () => {
@@ -25137,8 +25144,8 @@ const termMenuFaces = await page.evaluate(async () => {
   const tab = [...tabs].reverse().find((one) => one.kind === "term");
   setActiveTab(tab.id);
   await new Promise((done) => setTimeout(done, 100));
-  let slot = document.querySelector(`[data-term="${tab.term}"]`);
-  if (!slot) { renderPanes(tab); slot = document.querySelector(`[data-term="${tab.term}"]`); }
+  let slot = document.querySelector(`.pane-slot[data-term="${tab.term}"]`);
+  if (!slot) { renderPanes(tab); slot = document.querySelector(`.pane-slot[data-term="${tab.term}"]`); }
   if (!slot) {
     return { open: false, rows: [],
       debugTabs: tabs.map((one) => one.id),
@@ -26706,15 +26713,25 @@ ok(
 const floatDoor = await page.evaluate(async () => {
   const settle = () => new Promise((done) => setTimeout(done, 60));
   const button = el("float-toggle");
+  // Read in Korean, this page speaks English by now: the tip was half English in every other language.
+  const tipSays = (words) => {
+    const held = locale;
+    locale = "ko";
+    paintFloatToggleState();
+    const tip = button.dataset.tip ?? "";
+    locale = held;
+    paintFloatToggleState();
+    return tip.startsWith(`${words} (`);
+  };
   const seen = {};
   seen.stands = !button.hidden && button.style.left !== "" && button.style.top !== "";
   seen.saysShow = button.getAttribute("aria-pressed") === "false" &&
-    (button.dataset.tip ?? "").startsWith("Show");
+    tipSays("플로팅 워크스페이스 표시");
   seen.chordNamed = /⌥|Alt/.test(button.dataset.tip ?? "");
   button.click();
   await settle();
   seen.openedFloat = !termFloat.hidden && button.getAttribute("aria-pressed") === "true" &&
-    (button.dataset.tip ?? "").startsWith("Minimize");
+    tipSays("플로팅 워크스페이스 최소화");
   button.click();
   await settle();
   seen.closedFloat = termFloat.hidden && button.getAttribute("aria-pressed") === "false";
@@ -35404,6 +35421,7 @@ const commitBlocked = await page.evaluate(async () => {
     throw new Error("commit refused");
   };
   window.__ANSWER__.commit_failure_card = () => window.__CARD__;
+  await refreshScm();
 
   // Our own refusal: the note speaks, the card does not appear.
   window.__CARD__ = null;
@@ -37234,6 +37252,7 @@ const composerRun = await page.evaluate(async () => {
   // what THIS repository runs and the picker opens on "이 저장소", so a save
   // does not silently land in the scope the override outranks.
   activeWorktreePath = "/w/scoped";
+  await refreshScm();
   window.__ANSWER__.launch_recipes = (args) => ({
     resolveConflicts: {
       agent: "claude",
@@ -37263,6 +37282,7 @@ const composerRun = await page.evaluate(async () => {
   // And with no workspace open there is no repository to scope to, so the
   // option that could not be honoured is not offered.
   activeWorktreePath = null;
+  await refreshScm();
   document.getElementById("conflicts-pick").click();
   await new Promise((done) => setTimeout(done, 80));
   seen.repoOfferedWithoutWorkspace = !document

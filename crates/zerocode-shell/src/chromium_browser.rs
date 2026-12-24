@@ -144,6 +144,7 @@ pub(crate) fn install_application() -> Result<(), String> {
     }
     LOADED.store(true, Ordering::Release);
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    crate::boot_timeline::mark(crate::boot_timeline::Phase::EngineLoaded);
     Ok(())
 }
 
@@ -1553,10 +1554,10 @@ fn sysctl<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
     (answered == 0 && size == std::mem::size_of::<T>()).then(|| unsafe { value.assume_init() })
 }
 
-/// The machine as a birth ends (t-169218): the one-minute load average, the
-/// kernel's memory pressure level (1 normal, 2 warn, 4 critical) and the swap
-/// in use. A value the machine does not give reads `-`.
-fn machine() -> String {
+/// The machine as a birth ends (t-169218), or as a hang is seen: the one-minute
+/// load average, the kernel's memory pressure level (1 normal, 2 warn, 4
+/// critical) and the swap in use. A value the machine does not give reads `-`.
+pub(crate) fn machine() -> String {
     let load =
         crate::orchestration::desk::load_average().map(|load| format!("{:.1}", load.one_minute));
     let pressure = sysctl::<libc::c_int>(c"kern.memorystatus_vm_pressure_level")

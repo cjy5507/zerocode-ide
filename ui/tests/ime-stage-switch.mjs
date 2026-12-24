@@ -20,7 +20,8 @@
  *   3. 조합은 시작한 판으로 — 나란히 선 판 C로 키보드를 옮겨도(`term:focus-pane`)
  *      A가 보이는 동안 조합의 확정 글자와 이어 친 글은 A로 간다.
  *   4. 입력칸에서 치던 중에 프로그램이 키보드를 터미널로 가져가도 그 글은 어느
- *      판으로도 가지 않는다.
+ *      판으로도 가지 않는다. 사람이 찾기창에서 Escape로 스스로 나온 뒤에는 다르다 —
+ *      곧바로 친 한글은 앞의 판으로 간다(1초 안에 치면 아무 데도 가지 않았다).
  *   5. 사람의 판 A에서 한글을 치는 중에 코디가 워커를 띄우고, 자리 판단의 답이
  *      그 판을 A 옆에 붙이며 키보드를 가져간다(t-97132). 그 답은 백엔드 사건의
  *      `await` 뒤에 오므로 예전에는 프로그램의 이동으로 읽히지 않았다 — 조합 중인
@@ -51,7 +52,7 @@ import { BOOT, openWindowTestPage } from "./window-boot.mjs";
 const SCRIPT = Object.freeze({
   /* 판 번호들 — 이 수트만 쓰는 자리. */
   terms: Object.freeze({
-    person: 9901, worker: 9902, splitA: 9911, splitC: 9912, field: 9921, fieldWorker: 9922, latency: 9931,
+    person: 9901, worker: 9902, splitA: 9911, splitC: 9912, field: 9921, fieldWorker: 9922, finder: 9923, latency: 9931,
     summoner: 9941, summoned: 9942, pauseA: 9951, pauseC: 9952, fieldSummoner: 9961, fieldSummoned: 9962,
     clickA: 9971, clickC: 9972, capA: 9981, capC: 9982, bellPerson: 9991, bellWorker: 9992,
     firstBellPerson: 9993, firstBellWorker: 9994, movedBellWorker: 9995, movedBellShell: 9996,
@@ -361,6 +362,14 @@ export async function sceneFieldTypingIsNotYanked(script) {
   return { sinkHasFocus, toWorker: textTo(fieldWorker, texts), toPane: textTo(pane, texts) };
 }
 
+/* 장면 4의 다른 쪽: 판 위에 찾기창을 연다. 치고 Escape로 나오는 것은 진짜 글쇠다. */
+export function sceneFinderOverAPane(script) {
+  mountTermTab(script.terms.finder, { agent: "Zo", worktree: activeWorktreePath }, { placement: "tab", focus: true });
+  window.__IME_HANDS__.sink.focus();
+  window.__ANSWER__.search_files = () => [];
+  openPalette("file");
+}
+
 /* 백엔드의 말: 워커 판에 사람의 글이 들어갔다 — 두 번 말해도 토스트는 하나. */
 export async function sceneTakenOverIsSaidOnce(script) {
   const { wait, tell, toasts } = window.__IME_HANDS__;
@@ -660,6 +669,12 @@ export async function testImeStageSwitch(browser, origin, ok) {
     });
     const three = await page.evaluate(sceneCompositionKeepsItsPane, SCRIPT);
     const four = await page.evaluate(sceneFieldTypingIsNotYanked, SCRIPT);
+    await page.waitForTimeout(SCRIPT.pauseMs);
+    await page.evaluate(sceneFinderOverAPane, SCRIPT);
+    for (const key of ["a", "Escape"]) await page.keyboard.press(key);
+    await page.evaluate(typeOneSyllable, { first: "ㅁ", whole: "마", keys: ["ㅁ", "ㅏ"] });
+    await page.waitForTimeout(SCRIPT.settleMs);
+    const fourLeft = await page.evaluate((term) => window.__IME_HANDS__.textTo(term), SCRIPT.terms.finder);
     const takenToast = await page.evaluate(sceneTakenOverIsSaidOnce, SCRIPT);
     const five = await page.evaluate(sceneSummonedWorkerTakesNothing, SCRIPT);
     const fiveField = await page.evaluate(sceneSummonedWorkerTakesNothingFromAField, SCRIPT);
@@ -741,6 +756,7 @@ export async function testImeStageSwitch(browser, origin, ok) {
       four.sinkHasFocus && four.toWorker === "" && four.toPane === "",
       JSON.stringify(four),
     );
+    ok("장면 4: 찾기창에서 치다가 Escape로 스스로 나와 곧바로 친 한글은 앞의 판으로 간다", fourLeft === "마", JSON.stringify({ fourLeft }));
     ok("백엔드가 워커 판에 사람의 글이 들어갔다고 두 번 말해도 토스트는 한 번이다", takenToast === 1, JSON.stringify({ takenToast }));
     ok(
       "장면 5: 치는 중에 소환된 워커가 옆에 붙으며 키보드를 가져가도, 띄어쓰기와 Enter까지 사람의 판으로 가고 워커 판은 넘겨받음이 되지 않는다",

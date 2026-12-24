@@ -2402,7 +2402,11 @@ impl WakeWindow for ResumeDoor<'_> {
     }
 
     fn standing(&self, wanted: &zerocode_core::ConversationKey) -> Option<TermId> {
-        conversation_wake::holding_pane(self.state, wanted)
+        if self.road.puts_a_pane_back() {
+            conversation_wake::pane_put_back(self.state, wanted)
+        } else {
+            conversation_wake::holding_pane(self.state, wanted)
+        }
     }
 
     fn wire_holding(
@@ -2626,6 +2630,7 @@ impl WakeWindow for ResumeDoor<'_> {
     }
 
     fn record(&self, term: TermId, session: zerocode_core::ProviderSession) {
+        conversation_wake::PANE_LAUNCHES.opened_on(term, &session);
         self.state.pane_sessions().insert(term, session);
     }
 

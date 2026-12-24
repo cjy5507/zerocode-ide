@@ -5293,6 +5293,14 @@ function paintAsk() {
   paintAskCount();
   if (kind.clock) askClockTimer = setInterval(paintAskClock, ASK_CLOCK_TICK_MS);
   const changed = ask !== askPainted;
+  // A question that comes up while a hand is typing starts on its frame: the sentence's own Enter or Space was
+  // pressing 「한 번 허용」. A field asked for by the very pane they type in does not: what comes next is the password.
+  // Nor does one asked for right after the last one was sent: `passwd` asks three times in a row.
+  const typing = midSentence() || typingRunHolds(typingRun);
+  const theirs = Boolean(view.focus) &&
+    (sameInputTarget(typingRun?.target ?? null, { kind: "term", term: ask.term }) ||
+      (handSentLast && askFrame.contains(typingRun?.field ?? null)));
+  if (changed && !docked && backendEventNow && typing && !theirs) askFocus = askFrame;
   askPainted = ask;
   if (docked) {
     // Out of the modal stack first: a docked card has no focus trap and no
@@ -6366,22 +6374,24 @@ function spokenTitleOf(term) {
 /* Claude Code goes on in a copy of a conversation when the login changed, and titles the copy with this
  * mark alone: every pane a restart brought back said 「Branched session (Branch 4)」. It names nothing, so
  * the pane keeps the name it wore and its conversation is asked for its own, once — by the hook that names
- * the conversation (`hook:agent`) when the title came first. */
+ * the conversation (`hook:agent`) when the title came first. A branch a person asked for (`/branch try-b`)
+ * wears the mark too, and its conversation answers with it: that is its name. */
 const COPY_TITLE = / \(Branch(?: \d+)?\)$/;
-const copiedPanes = new Map(); // term → the conversation asked about
+const copiedPanes = new Map(); // term → { id: the conversation asked about, title: what it answered }
 
 async function nameCopiedPane(term) {
   const id = paneSessions.get(term)?.session?.id ?? null;
-  if (copiedPanes.get(term) === id) return;
-  copiedPanes.set(term, id);
+  if (copiedPanes.get(term)?.id === id) return;
+  const asked = { id, title: null };
+  copiedPanes.set(term, asked);
   if (id === null) return;
-  const title = await invoke("conversation_title", { term }).catch(() => null);
-  if (title && copiedPanes.get(term) === id) noteTermTitle(term, title);
+  asked.title = await invoke("conversation_title", { term }).catch(() => null);
+  if (asked.title && copiedPanes.get(term) === asked) noteTermTitle(term, asked.title);
 }
 
 function noteTermTitle(term, title) {
   const said = String(title ?? "").trim();
-  if (COPY_TITLE.test(said)) return void nameCopiedPane(term);
+  if (COPY_TITLE.test(said) && copiedPanes.get(term)?.title !== said) return void nameCopiedPane(term);
   if (!said || termTitles.get(term) === said) return;
   termTitles.set(term, said);
   // The strip and the card's session row (1-g68b) both wear this word, and
@@ -7355,7 +7365,7 @@ function setActivePane(tab, term) {
   if (handNow() === "person") notePanePick(tab, term);
   if (tab.activePane === term) return;
   tab.activePane = term;
-  paintActivePane(tab);
+  showActivePane(tab);
   paintViewToggle();
   paintStatusModel();
   // The sidebar's focused-row fill follows the stage — same beat as a tab
@@ -7365,6 +7375,14 @@ function setActivePane(tab, term) {
   // keyboard lands in a different pane than it left is a restore that moved
   // somebody's hands.
   persistPaneLayouts(tab.worktree);
+}
+
+/* The keyboard never goes to a pane an enlarged one hides: the enlarged one gives its room back, as in `focusPane`. */
+function showActivePane(tab) {
+  const grown = expandedPaneOf(tab);
+  if (grown === null || grown === activePaneOf(tab)) return paintActivePane(tab);
+  tab.expandedPane = null;
+  renderPanes(tab);
 }
 
 /* Which slot wears the active mark. Repainted on its own rather than through
@@ -8595,8 +8613,8 @@ async function restoreStageLayout(worktree) {
           const seen = visit?.seen.has(id);
           if (ready && !seen && (!held || (held.worktree !== worktree && !isDirty(held)))) {
             if (tab.path || tab.kind === "artifacts") {
-              // A saved preview must not displace a newer preview.
-              if (tab.path && tabs.some((one) => one.worktree === worktree && one.preview)) ready.preview = false;
+              // A saved preview must not displace a newer preview of its own family.
+              if (tab.path && tabs.some((one) => one.worktree === worktree && one.preview && previewReplaceable(one.kind) === previewReplaceable(tab.kind))) ready.preview = false;
               if (tab.kind === "artifacts") artifactAskedAt = 0;
               openTab({ ...ready, pane: ids[at] }, { focus: false });
             } else if (tab.kind === "changes") {

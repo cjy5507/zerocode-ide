@@ -1236,7 +1236,7 @@
                project, on one page — the questions, hand-ins, blocks and notices that
                the 「나를 기다림」 list and the 「주의 필요」 row used to split between
                them. The number is Rust's (`board_inbox`): what waits, not the notices. -->
-          <button class="nav-row" id="nav-inbox" type="button" data-i18n-title="inbox.title" data-tip="받은 편지함">
+          <button class="nav-row" id="nav-inbox" type="button" data-i18n-title="inbox.title" data-tip="받은 편지함" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-bell"></use></svg>
             <span data-i18n="inbox.title">받은 편지함</span>
             <span class="nav-badge is-attention" id="inbox-badge" hidden>0</span>
@@ -1254,7 +1254,7 @@
                something that sits beside the work. Orca's own nav carries no
                such row — this one is the recorded deviation until the vault
                finds its original home. -->
-          <button class="nav-row" id="nav-vault" type="button" data-i18n-title="view.vaultTitle" data-tip="세션 보관함">
+          <button class="nav-row" id="nav-vault" type="button" data-i18n-title="view.vaultTitle" data-tip="세션 보관함" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-archive"></use></svg>
             <span data-i18n="sidebar.vault">보관함</span>
           </button>
@@ -1262,17 +1262,17 @@
                Orca 갭 #1). Orca는 세션 하나를 출처로 삼는 그리드를 두고, 이 창은
                런·작업·워커·워크트리로 잇는다. 보관함 옆에 서는 것은 둘 다
                「지나간 것을 열어 읽는」 표면이기 때문이다. -->
-          <button class="nav-row" id="nav-artifacts" type="button" data-i18n-title="view.artifactsTitle" data-tip="아티팩트 — 에이전트가 만든 것">
+          <button class="nav-row" id="nav-artifacts" type="button" data-i18n-title="view.artifactsTitle" data-tip="아티팩트 — 에이전트가 만든 것" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-nav-artifacts"></use></svg>
             <span data-i18n="sidebar.artifacts">아티팩트</span>
           </button>
           <!-- 세컨드 브레인 볼트의 지식 그래프. 볼트가 설정되어 있을 때만 서고
                (`paintKnowledgeEntry`), 없을 때 이 줄이 여는 화면은 「설정에서
                폴더를 고르세요」 한 문장뿐이라 서지 않는 편이 낫다. -->
-          <button class="nav-row" id="nav-skills" type="button" data-i18n-title="skills.title" data-tip="스킬·MCP">
+          <button class="nav-row" id="nav-skills" type="button" data-i18n-title="skills.title" data-tip="스킬·MCP" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-sparkles"></use></svg><span data-i18n="skills.title">스킬·MCP</span>
           </button>
-          <button class="nav-row" id="nav-bots" type="button" data-i18n-title="bots.navTitle" data-tip="봇 워크스페이스">
+          <button class="nav-row" id="nav-bots" type="button" data-i18n-title="bots.navTitle" data-tip="봇 워크스페이스" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-bot"></use></svg><span data-i18n="bots.navLabel">봇</span>
           </button>
           <button class="nav-row" id="nav-knowledge" type="button" hidden
@@ -1281,20 +1281,20 @@
             <span data-i18n="sidebar.knowledge">지식 그래프</span>
           </button>
           <!-- Task status, Jev, workspace board and mobile pairing. -->
-          <button class="nav-row" id="nav-agents" type="button" aria-pressed="false" data-i18n-title="board.tasks.heading" data-tip="작업 상황판">
+          <button class="nav-row" id="nav-agents" type="button" aria-pressed="false" data-i18n-title="board.tasks.heading" data-tip="작업 상황판" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-nav-agents"></use></svg>
             <span data-i18n="board.tasks.heading">작업 상황판</span>
             <span class="nav-badge" id="board-badge" hidden></span>
           </button>
-          <button class="nav-row" id="nav-jev" type="button" aria-pressed="false" data-i18n-title="jev.tab" data-tip="의사결정 모델">
+          <button class="nav-row" id="nav-jev" type="button" aria-pressed="false" data-i18n-title="jev.tab" data-tip="의사결정 모델" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-brain"></use></svg>
             <span data-i18n="jev.tab">의사결정 모델</span>
           </button>
-          <button class="nav-row" id="nav-board" type="button" aria-pressed="false" data-i18n-title="workspaceBoard.label" data-tip="워크스페이스 보드">
+          <button class="nav-row" id="nav-board" type="button" aria-pressed="false" data-i18n-title="workspaceBoard.label" data-tip="워크스페이스 보드" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-folder-kanban"></use></svg>
             <span data-i18n="sidebar.workspaceBoard">워크스페이스 보드</span>
           </button>
-          <button class="nav-row" id="nav-mobile" type="button" data-i18n-title="sidebar.mobileQr" data-tip="모바일 연결 · QR 코드">
+          <button class="nav-row" id="nav-mobile" type="button" data-i18n-title="sidebar.mobileQr" data-tip="모바일 연결 · QR 코드" hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-qr"></use></svg>
             <span data-i18n="sidebar.mobile">모바일 연결</span>
           </button>
@@ -7979,27 +7979,15 @@
                     data-i18n="settings.sidebar.workspaceCardCompact">간결하게</button>
           </div>
         </div>
-        <div class="settings-option-row settings-option-row--copy">
-          <label class="settings-check" for="show-tasks">
-            <input type="checkbox" id="show-tasks" />
-            <span>
-              <span class="settings-label" data-i18n="settings.sources.showButton">작업 버튼 표시</span>
-              <span class="settings-row-desc" data-i18n="settings.sources.showButtonHint">
-                사이드바에서 작업 화면으로 가는 버튼을 표시합니다.
-              </span>
-            </span>
-          </label>
-        </div>
-        <div class="settings-option-row settings-option-row--copy">
-          <label class="settings-check" for="show-automations">
-            <input type="checkbox" id="show-automations" />
-            <span>
-              <span class="settings-label" data-i18n="settings.automations.showButton">자동화 버튼 표시</span>
-              <span class="settings-row-desc" data-i18n="settings.automations.showButtonHint">
-                사이드바에서 자동화 화면으로 가는 버튼을 표시합니다.
-              </span>
-            </span>
-          </label>
+        <div class="settings-subhead settings-subhead--acts">
+          <div>
+            <h4 class="settings-subhead-title" data-i18n="settings.sidebar.icons">사이드바 아이콘</h4>
+            <p class="settings-subhead-desc" data-i18n="settings.sidebar.iconsHint">
+              사이드바에 보일 아이콘을 고릅니다. 숨긴 화면은 사이드바의 「검색」에 이름을 치면 열립니다.
+            </p>
+          </div>
+          <button class="btn" id="sidebar-icons" type="button" aria-haspopup="menu"
+                  data-i18n="settings.sidebar.iconsChoose">고르기</button>
         </div>
         <div class="settings-option-row settings-option-row--copy">
           <label class="settings-check" for="chat-list-sidebar">
@@ -8429,7 +8417,6 @@
     </div>
 
     <footer class="statusbar">
-      <span class="sb-item" id="sb-project"></span>
       <!-- 사람을 기다리는 일의 수 — 받은 편지함의 `counts.waiting`과 같은 수로, 누르면 그 목록이
            연다. 이 창에서 가장 급한 수가 「지금」 탭 안에 갇히지 않게(11-23 시안). 0이면 서지 않는다. -->
       <button class="sb-item sb-button" id="sb-owed" type="button" hidden>

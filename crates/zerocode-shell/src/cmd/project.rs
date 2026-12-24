@@ -362,7 +362,7 @@ pub(crate) async fn search_text(
     state: State<'_, AppState>,
     query: String,
     options: Option<project_search::SearchOptions>,
-) -> Result<Vec<project_search::TextHit>, String> {
+) -> Result<project_search::TextHits, String> {
     let root = state.active_root();
     let policy = explorer_policy::ExplorerPolicy::overlay(
         &load_settings(state.settings())?.document.explorer,

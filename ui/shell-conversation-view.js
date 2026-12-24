@@ -3812,7 +3812,8 @@ function nowSaidOf(list, run) {
  * left as it stands. */
 function helperReportOf(run) {
   const id = run.helper?.id;
-  if (run.status !== "done" || id === WIRE_LOG_ID || id === PANE_LOG_ID) return null;
+  // While its file is still being read to the end, what stands last is not its last word.
+  if (run.status !== "done" || run.helper.readingOn || id === WIRE_LOG_ID || id === PANE_LOG_ID) return null;
   // The report is the last thing the helper SAID. What it did after saying it — a
   // hand-in call, a closing thought — leaves it standing, so long as every call
   // came back and no person cut the helper short: a call with no answer, or the
@@ -3905,8 +3906,10 @@ function dropHelperReport(list, card) {
 }
 
 /* Keeps the list's report as the run has it. Returns true when the report has
- * just been put up — the list then starts at its top, where the report is. */
-function syncHelperReport(list, run) {
+ * just been put up — the list then starts at its top, where the report is.
+ * `follow` is whether the list stood at its foot before this paint put its rows
+ * in: a last answer taller than the page has already left the foot behind. */
+function syncHelperReport(list, run, follow = chatFollows(list)) {
   const turn = helperReportOf(run);
   const held = list.__report ?? null;
   if (turn === null) {
@@ -3917,7 +3920,7 @@ function syncHelperReport(list, run) {
     paintReportDoor(list, held);
     return false;
   }
-  if (!held && !chatFollows(list)) return false;
+  if (!held && !follow) return false;
   if (held) dropHelperReport(list, held);
   const card = reportNode(list, run, turn);
   const anchor = [...list.children].find((child) => child.dataset.turn !== undefined && !child.classList.contains("is-user")) ?? null;

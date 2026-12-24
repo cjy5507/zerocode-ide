@@ -3244,7 +3244,8 @@ async function openBoardConversation(card) {
   if (kind === "sub") {
     const sub = boardHelperOf(card);
     if (!sub) return;
-    if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return;
+    if (tab.worktree !== activeWorktreePath &&
+        !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return;
     await openHelperPage({ term, agent: paneAgents.get(term) ?? card.agent, worktree: tab.worktree, tab }, sub);
     return;
   }
@@ -3424,8 +3425,10 @@ function closeBoardPeek() {
 async function openPaneFromBoard(term) {
   const tab = tabOfTerm(term);
   if (!tab) return;
-  if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return;
+  if (tab.worktree !== activeWorktreePath &&
+      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return;
   setActiveTab(tab.id);
+  setActivePane(tab, term);
 }
 
 /* A footer door and the inspector's third button wear the same door
@@ -12993,6 +12996,8 @@ function makeAgentRow(row, gutter = false) {
 const FOCUS_FOLLOW_HOPS = 3;
 
 async function focusAgentPane(worktree, tabId, term, agent = null) {
+  // An agent put aside has no tab that says its workspace: the list of those does.
+  worktree ??= detachedAgents.get(term) ?? null;
   const navigation = beginNavigation(term);
   const pressed = document.activeElement;
   // The tab says where the terminal stands now; the row says where it stood
@@ -13050,7 +13055,7 @@ async function focusAgentPane(worktree, tabId, term, agent = null) {
   }
   tab.activePane = term;
   setActiveTab(tab.id);
-  paintActivePane(tab);
+  showActivePane(tab);
   if (termFloat.hidden) keySink.focus();
 }
 
@@ -14784,7 +14789,8 @@ async function openHelperPage(row, sub) {
     }
     // Read from its first line (its brief, and a finished helper's report at
     // the top), so it holds from there until the page lets its oldest go.
-    const helper = { id: sub.id, next: first.next ?? 0, turns: [], seq: 0, skipped: first.skipped === true, from: 0 };
+    const helper = { id: sub.id, next: first.next ?? 0, turns: [], seq: 0, skipped: first.skipped === true, from: 0,
+      readingOn: first.more === true };
     holdHelperTurns(helper, first.turns ?? []);
     holdHelperAbout(helper, first.about);
     run = {
@@ -14817,6 +14823,7 @@ async function openHelperPage(row, sub) {
   });
   helperRuns.delete(tabId);
   helperClock.sync();
+  if (run.helper.readingOn) void pollHelperPages();
 }
 
 /* A wire tab shows a fresh chat or takes over a pane's session, history and
@@ -14896,7 +14903,8 @@ function wirePageOf(wire) {
  * (`focusAgentPane`) — a tab chosen behind the checkout in front is a tab
  * nobody sees. */
 async function showWirePage(page) {
-  if (page.worktree && page.worktree !== activeWorktreePath && !(await activateWorktree(page.worktree))) return;
+  if (page.worktree && page.worktree !== activeWorktreePath &&
+      !(await activateWorktree(page.worktree, { navigation: beginNavigation(null, page.id) }))) return;
   setActiveTab(page.id);
 }
 
@@ -16673,8 +16681,17 @@ async function pollHelperPages() {
         // the composer read it there), and a change repaints with no new turn.
         const wireMoved = held.id === WIRE_LOG_ID ? holdWireState(tab.worker, more) : { state: false, live: false };
         const wireChanged = wireMoved.state || wireMoved.live;
+        // The file goes on past this chunk (a page opened late on a long
+        // transcript): read on now, chunk after chunk, rather than one chunk a
+        // beat — the history a person asked for must not stream in as if it were
+        // being said. Only while the cursor moves; a chunk that yielded nothing
+        // (one oversized line) waits for the beat like any other. Until the end is
+        // reached no turn is a finished helper's report (`helperReportOf`).
+        const readingOn = more.more === true && (after === null || more.next > after);
+        const endReached = held.readingOn === true && !readingOn;
+        held.readingOn = readingOn;
         const dataMoved = Boolean(more?.turns?.length) || replaced || skippedNow || wireChanged ||
-          usageMoved || modelMoved || aboutMoved || firstAnswer || liveMoved;
+          usageMoved || modelMoved || aboutMoved || firstAnswer || liveMoved || endReached;
         // What a read nobody looks at brought is held and drawn by the next read
         // of a page on screen (`dirtyPaint`), whatever that read brings itself.
         if (dataMoved && (document.hidden || activeHelperPage() !== tab)) held.dirtyPaint = true;
@@ -16700,12 +16717,7 @@ async function pollHelperPages() {
           !usageMoved && !hooksMoved && !aboutMoved && !liveMoved && !dirtyPaint;
         if (wordsOnly) paintHelperWords(tab);
         else paintHelperSurface(tab);
-        // The file goes on past this chunk (a page opened late on a long
-        // transcript): read on now, chunk after chunk, rather than one chunk a
-        // beat — the history a person asked for must not stream in as if it were
-        // being said. Only while the cursor moves; a chunk that yielded nothing
-        // (one oversized line) waits for the beat like any other.
-        if (more.more === true && (after === null || more.next > after)) {
+        if (readingOn) {
           queueMicrotask(() => void pollHelperPages());
         } else if (activeHelperPage() === tab) {
           const term = tab.worker?.term;
@@ -18678,7 +18690,7 @@ function syncHelperTurns(list, run) {
   syncHelperTasks(list, run);
   syncStreamingTurns(list, run);
   // A finished helper's page opens on its report, at the top (t-15682).
-  const reported = syncHelperReport(list, run);
+  const reported = syncHelperReport(list, run, follow);
   // What the person said is cut at the clip when it stands taller — measured
   // once for every new row of this paint, in the frame the rows first stand
   // in and before it is drawn: a row built before the page took it in has no
@@ -21397,7 +21409,7 @@ async function goWithFollowedPane(term, worktree) {
   await paneSaveSettled(worktree);
   if (handMovedSince(began) || tabOfTerm(term)?.worktree !== worktree) return;
   if (worktree !== activeWorktreePath
-    && !(await activateWorktree(worktree, { answering: FOLLOW_EVENT }))) {
+    && !(await activateWorktree(worktree, { answering: FOLLOW_EVENT, navigation: beginNavigation(term) }))) {
     return;
   }
   if (handMovedSince(began)) return;
@@ -24250,6 +24262,7 @@ paintFloatToggleState();
 // The rails' first paint reaches into most parts (the checks' poller, the panel widths, the sidebar's rows, the
 // browser panes), so it waits for the last of them (t-84803 r2); before the boot, so the boot measures the folded window.
 paintWorkbenchRails();
+restoreAsideFold();
 
 // Fonts arriving after the first measurement change the cell box, and a pty
 // sized with the fallback font truncates the TUI mid-screen. Re-measure on

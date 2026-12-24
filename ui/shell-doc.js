@@ -1168,7 +1168,10 @@ async function openFile(path, opts = {}) {
   // typing would be gone, from a click that only meant "go there".
   const held = tabs.find((tab) => tab.id === `file:${path}`);
   if (isDirty(held)) {
-    if (!opts.prepareOnly) setActiveTab(held.id);
+    if (!opts.prepareOnly) {
+      setActiveTab(held.id);
+      if (opts.line !== undefined) revealLine(held.id, opts.line);
+    }
     return;
   }
   const worktree = activeWorktreePath;
@@ -1267,11 +1270,24 @@ function lineOfText(text, search) {
  * The editor is not necessarily built yet — `openTab` paints on its own beat —
  * so this waits a frame the way `restoreEditorPlace` does, and gives up
  * quietly if the tab moved on. A line past the end of the file clamps rather
- * than throws: the output naming it may be older than the file. */
+ * than throws: the output naming it may be older than the file. Markdown drawn
+ * as a page has no editor: the smallest block that holds the line is shown, at
+ * the line's share of it — a long code block or table is one block. */
 function revealLine(id, line) {
   requestAnimationFrame(() => {
     const tab = tabs.find((held) => held.id === id);
     if (!tab || tab.id !== activeTabId) return;
+    if (tab.mode === "markdown" && !tab.raw) {
+      const blocks = docHost(tab.pane, "file").querySelectorAll(".md-review-target[data-markdown-line]");
+      const block = markdownReviewTargetForLine([...blocks], line);
+      if (!block) return;
+      const { markdownStartLine: first, markdownLine: last } = block.dataset;
+      const body = block.closest(".file-body");
+      const box = block.getBoundingClientRect();
+      body.scrollTop += box.top - body.getBoundingClientRect().top - body.clientHeight / 2 +
+        box.height * (line - first + 0.5) / (last - first + 1);
+      return;
+    }
     const held = editorViews.get(tab.pane);
     if (!held || held.showing !== tab.id) return;
     const editor = held.editor;

@@ -281,6 +281,7 @@ function setActivityItem(name) {
     }
     refreshScm();
   }
+  if (name === "files") payTree();
   // Only on arrival. The panel spends three network reads to paint, so it
   // asks when somebody looks at it rather than on a timer nobody is watching
   // — and the timer that DOES run (t-2733) runs only while it is looked at,
@@ -398,12 +399,28 @@ function setPanelFolded(side, on) {
   });
 }
 
+/* The right column comes back as the person left it (`shell.js`, at the boot). Kept at their own press alone: a
+ * browser beside the terminal and 「집중 보기」 fold it for a while. */
+const ASIDE_FOLD_KEY = "zerocode.asideFolded";
+
+function keepAsideFold() {
+  try { localStorage.setItem(ASIDE_FOLD_KEY, folded.aside ? "1" : "0"); } catch { /* it lasts the window */ }
+}
+
+function restoreAsideFold() {
+  try { if (localStorage.getItem(ASIDE_FOLD_KEY) !== "1") return; } catch { return; /* it opens */ }
+  // Marked shut first: it never stood open in this window, so there is nothing to ease.
+  folded.aside = true;
+  setPanelFolded("aside", true);
+}
+
 /* Bring an activity to where it can actually be used: unfold the column it
  * lives in first, because switching a panel the person cannot see is the
  * shortcut appearing to do nothing. `searchMode` is for the chord that means
  * "search", which has to arrive with the field ready to type into. */
 function revealActivity(name, searchMode) {
   setPanelFolded("aside", false);
+  keepAsideFold();
   setActivityItem(name);
   openRailSheet("aside");
   if (searchMode) setFileSearchMode(searchMode);
@@ -494,6 +511,7 @@ function dressRails() {
     syncBrowserPanes();
   }
   if (typeof resumeWorktreeSpinIfVisible === "function") resumeWorktreeSpinIfVisible();
+  payTree();
 }
 
 /* The rail's tabs stand in a column and each says whether its panel is open. */
@@ -574,7 +592,10 @@ function closeRailSheetsOutside(event) {
 function pressPanelToggle(side) {
   if (railSheet[side]) closeRailSheet(side);
   else if (rails.away) openRailSheet(side);
-  else setPanelFolded(side, !folded[side]);
+  else {
+    setPanelFolded(side, !folded[side]);
+    if (side === "aside") keepAsideFold();
+  }
 }
 
 el("toggle-sidebar").addEventListener("click", () => pressPanelToggle("sidebar"));
@@ -1137,6 +1158,8 @@ function paintScmPrimary() {
  * only then choose between the lease push and pull-then-push. The fetch is not
  * housekeeping — a bare `--force-with-lease` compares against the
  * remote-tracking ref, so the fetch IS what the lease will be measured against.
+ * Before it pulls and before it pushes it asks whether the person is still in
+ * the workspace it began in: every step acts on the one in front.
  * Fetch and fast-forward are the menu's: `gitFetch` and `gitFastForward`
  * (`pull --ff-only`) in Orca's own argv. */
 async function runScmAction(action, started) {
@@ -1147,13 +1170,16 @@ async function runScmAction(action, started) {
   if (action === "pull") return invoke("scm_pull");
   if (action === "fetch") return invoke("scm_fetch");
   if (action === "fast_forward") return invoke("scm_pull", { ffOnly: true });
+  const home = activeWorktreePath;
   await invoke("scm_fetch");
   upstreamState = await invoke("upstream_status");
   paintScmPrimary();
+  if (stoppedByLeaving(home)) return null;
   if (shouldForcePushWithLease(upstreamState)) return invoke("scm_push", { forceWithLease: true }, { hand: flowHand(started) });
   await invoke("scm_pull");
   upstreamState = await invoke("upstream_status");
   paintScmPrimary();
+  if (stoppedByLeaving(home)) return null;
   if (upstreamState?.ahead > 0) return invoke("scm_push", { forceWithLease: false }, { hand: flowHand(started) });
   return null;
 }
@@ -1166,9 +1192,10 @@ async function runScmAction(action, started) {
  * copies) or demotes itself to Sync (somebody else's work is there now) on
  * the fresh answer. Nothing else re-arms the lease. */
 async function runScmRemote(action, started = handNow()) {
-  if (syncRunning) return;
+  if (syncRunning || stoppedByLeaving(scmStatusOf)) return;
   syncRunning = true;
   syncFailure = null;
+  const home = activeWorktreePath;
   paintScmPrimary();
   try {
     await runScmAction(action, started);
@@ -1177,7 +1204,7 @@ async function runScmRemote(action, started = handNow()) {
     // (a pull, a fetch) still answers as a sentence, so both shapes land here.
     const kind = failure?.kind ?? "other";
     const text = failure?.text ?? String(failure);
-    syncFailure = () => scmRefusalText(action, kind, text);
+    if (!leftWorkspace(home)) syncFailure = () => scmRefusalText(action, kind, text);
     showError(text);
     if (kind === "rejected" || kind === "stale-lease") {
       await invoke("scm_fetch").catch(() => {});
@@ -1387,7 +1414,10 @@ async function runScmMenuAction(kind) {
   if (kind === "commit_push" || kind === "commit_sync") {
     // 실측 순서(`runCompoundCommitAction`): 커밋이 서야 원격이 걷는다 — 그리고
     // push 쪽은 리스 승격감이면 강제 푸시로 승격해 걷는다.
+    const home = activeWorktreePath;
     if (!(await commitStaged())) return;
+    // A commit's hooks take seconds, and the push goes to the workspace in front.
+    if (leftWorkspace(home)) return void toast(t("sourceControl.leftBeforePush", "커밋은 끝났고, 다른 작업 공간으로 옮겨서 푸시하지 않았습니다."), "warn");
     if (kind === "commit_sync") return runScmRemote("sync", started);
     return runScmRemote(shouldForcePushWithLease(upstreamState) ? "force_push" : "push", started);
   }
@@ -2206,8 +2236,10 @@ async function refreshConflictCard() {
     conflictCard = null;
     return;
   }
+  const home = scmStatusOf;
   try {
-    conflictCard = (await invoke("conflict_card")) ?? null;
+    const card = await invoke("conflict_card");
+    conflictCard = card ? { ...card, home } : null;
   } catch {
     conflictCard = null;
   }
@@ -2280,6 +2312,7 @@ async function launchConflictFix() {
       "resolveConflicts",
       conflictCard.prompt,
       t("sourceControl.conflictsTab", "충돌 해결"),
+      conflictCard.home,
     );
   } catch (error) {
     showError(String(error));
@@ -2292,7 +2325,7 @@ async function launchConflictFix() {
  * backend can refuse if the checkout has moved on — an abort is not undoable,
  * and this button must never abort an operation it was not drawn for. */
 async function abortConflictOperation() {
-  if (!conflictCard?.canAbort) return;
+  if (!conflictCard?.canAbort || stoppedByLeaving(conflictCard.home)) return;
   const button = el("conflicts-abort");
   if (button.disabled) return;
   button.disabled = true;
@@ -3199,10 +3232,13 @@ function scmRow(entry, group) {
  * direction touches the file itself — the verbs that do are behind
  * `openScmDiscard`'s dialog and nowhere else. */
 async function moveStaging(path, command) {
+  // Just after a move the rows are still those of the workspace left behind.
+  if (stoppedByLeaving(scmStatusOf)) return;
+  const owner = commitDraftOwner;
   try {
     await invoke(command, { path });
   } catch (error) {
-    el("commit-note").textContent = String(error);
+    refuseCommitBox(owner, error);
     return;
   }
   el("commit-note").textContent = "";
@@ -3218,14 +3254,15 @@ async function moveStaging(path, command) {
  * flag: two bulk verbs racing each other is how a discard lands on paths a
  * stage-all just changed. */
 async function runScmBulk(work) {
-  if (scmBulkRunning) return;
+  if (scmBulkRunning || stoppedByLeaving(scmStatusOf)) return;
   scmBulkRunning = true;
+  const owner = commitDraftOwner;
   paintScm();
   try {
     await work();
     el("commit-note").textContent = "";
   } catch (error) {
-    el("commit-note").textContent = String(error);
+    refuseCommitBox(owner, error);
   } finally {
     scmBulkRunning = false;
   }
@@ -3331,7 +3368,7 @@ function scmDiscardCopy(ask) {
 
 function openScmDiscard(ask) {
   if (ask.kind === "area" && ask.paths.length === 0) return;
-  scmDiscardAsk = ask;
+  scmDiscardAsk = { ...ask, home: scmStatusOf };
   const copy = scmDiscardCopy(ask);
   el("scm-discard-title").textContent = copy.title;
   el("scm-discard-body").textContent = copy.body;
@@ -3360,6 +3397,8 @@ el("scm-discard-go").addEventListener("click", () => {
   closeScmDiscard();
   if (!ask) return;
   void runScmBulk(async () => {
+    // The paths are those of the workspace the question was asked in, and every step acts on the one in front.
+    if (stoppedByLeaving(ask.home)) return;
     if (ask.kind === "entry") {
       if (ask.group === "untracked")
         return invoke("delete_untracked", { paths: [ask.entry.path] }, { hand: flowHand(started) });
@@ -3376,6 +3415,7 @@ el("scm-discard-go").addEventListener("click", () => {
       // order for the same reason.
       await invoke("unstage_paths", { paths: ask.paths });
       const after = await invoke("scm_status", {});
+      if (stoppedByLeaving(ask.home)) return;
       const loose = new Set(
         (after?.changed ?? [])
           .filter((entry) => entry.code === "??")
@@ -3384,6 +3424,7 @@ el("scm-discard-go").addEventListener("click", () => {
       const doomed = ask.paths.filter((path) => loose.has(path));
       const tracked = ask.paths.filter((path) => !loose.has(path));
       if (doomed.length > 0) await invoke("delete_untracked", { paths: doomed }, { hand: flowHand(started) });
+      if (stoppedByLeaving(ask.home)) return;
       return invoke("discard_paths", { paths: tracked }, { hand: flowHand(started) });
     }
     return invoke("discard_paths", { paths: ask.paths }, { hand: flowHand(started) });
@@ -3823,15 +3864,17 @@ function sizeCommitMessage() {
  * `handleCommit`. */
 async function commitStaged() {
   const field = el("commit-message");
-  if (commitRunning) return false;
+  if (commitRunning || stoppedByLeaving(scmStatusOf)) return false;
   commitRunning = true;
+  const owner = commitDraftOwner;
   paintScmPrimary();
   el("commit-note").textContent = "";
   let landed;
   try {
     landed = await invoke("commit_staged", { message: field.value });
   } catch (error) {
-    el("commit-note").textContent = String(error);
+    commitRefusedIn = owner;
+    refuseCommitBox(owner, error);
     // The card is asked for after every refusal and answers with nothing for
     // the two that are ours — an empty message, an empty index. Those are the
     // person being told what to do next, not a failure to investigate, and an
@@ -3843,12 +3886,12 @@ async function commitStaged() {
     paintScm();
     return false;
   }
-  field.value = "";
-  sizeCommitMessage();
   // 착륙한 커밋은 초안도 데려간다 — 남은 지도 항목은 다음 방문 때 빈 칸에
   // 옛말을 도로 채운다.
-  if (commitDraftOwner !== null) commitDrafts.delete(commitDraftOwner);
-  el("commit-note").textContent = t("sourceControl.committed", "{{ref}} 로 커밋했습니다.", { ref: landed });
+  forgetCommitDraft(owner);
+  if (commitDraftOwner === owner) {
+    el("commit-note").textContent = t("sourceControl.committed", "{{ref}} 로 커밋했습니다.", { ref: landed });
+  }
   // COMMITS는 첫 페이지부터 다시 — 더 보기로 자란 한도가 커밋을 넘어
   // 살면 방금의 한 줄이 수백 줄 위에 얹혀 "끝까지" 펼쳐진다(라이브 보고
   // "커밋을하면 끝까지 표시", Image #25). Orca의 리더도 기본 50으로 새로
@@ -3871,15 +3914,24 @@ async function commitStaged() {
  * is to show it and to keep the two halves telling the same story: the pill
  * hides when there is no label, and Details hides when there is nothing more,
  * because a button that opens a dialog repeating the line above it is a button
- * that lied about having more. */
+ * that lied about having more.
+ *
+ * It stands in the workspace whose commit was refused (`commitRefusedIn`) and in
+ * no other: its briefing names the workspace in front. */
 let commitBlocked = null;
+let commitRefusedIn = null;
 
 async function paintCommitBlocked() {
+  const owner = commitDraftOwner;
+  let refused = null;
   try {
-    commitBlocked = (await invoke("commit_failure_card")) ?? null;
+    if (commitRefusedIn === owner) refused = (await invoke("commit_failure_card")) ?? null;
   } catch {
-    commitBlocked = null;
+    // No card to show.
   }
+  // The box went to another workspace meanwhile, and its own paint has said what stands there.
+  if (commitDraftOwner !== owner) return;
+  commitBlocked = refused;
   const card = el("commit-blocked");
   card.hidden = !commitBlocked;
   if (!commitBlocked) {
@@ -3913,8 +3965,11 @@ function closeCommitBlockedDialog() {
  * arguments ride along are all RUST's answers (`launch_plan_for_action`):
  * the saved recipe, the hard block when its agent is gone, the template
  * render. This side never assembles a prompt out of a template — two
- * renderers is how the preview and the launch drift apart. */
-async function launchSourceControlAction(actionId, basePrompt, tabTitle, overrides = null) {
+ * renderers is how the preview and the launch drift apart.
+ *
+ * The agent starts in the workspace in front, so it starts only while that is
+ * `home`, the one the prompt was written for. Answers whether it did. */
+async function launchSourceControlAction(actionId, basePrompt, tabTitle, home, overrides = null) {
   const plan = await invoke("launch_plan_for_action", {
     action: actionId,
     basePrompt,
@@ -3922,6 +3977,7 @@ async function launchSourceControlAction(actionId, basePrompt, tabTitle, overrid
     templateOverride: overrides?.template ?? null,
     argsOverride: overrides?.args ?? null,
   });
+  if (stoppedByLeaving(home)) return false;
   const term = await launchAgentTab({
     agent: plan.agent,
     prompt: plan.prompt,
@@ -3931,6 +3987,7 @@ async function launchSourceControlAction(actionId, basePrompt, tabTitle, overrid
     extraArgs: plan.args,
   });
   mountTermTab(term, { agent: tabTitle });
+  return true;
 }
 
 async function launchCommitFix() {
@@ -3939,14 +3996,15 @@ async function launchCommitFix() {
   if (buttons.some((one) => one.disabled)) return;
   for (const one of buttons) one.disabled = true;
   try {
-    await launchSourceControlAction(
+    const started = await launchSourceControlAction(
       "fixCommitFailure",
       commitBlocked.prompt,
       t("sourceControl.fixTab", "커밋 고치기"),
+      commitRefusedIn,
     );
     // Only once it is really running: a dialog that closed on a launch that
     // then failed would take the output away with it.
-    closeCommitBlockedDialog();
+    if (started) closeCommitBlockedDialog();
   } catch (error) {
     showError(String(error));
   } finally {
@@ -3979,7 +4037,7 @@ function sameRecipe(one, other) {
   );
 }
 
-async function openComposer(actionId, basePrompt, tabTitle) {
+async function openComposer(actionId, basePrompt, tabTitle, home) {
   const opener = document.activeElement;
   // Both scopes, because the dialog has to say which one a save would land in.
   // The fields are seeded from what THIS repository would actually run (its
@@ -4003,7 +4061,7 @@ async function openComposer(actionId, basePrompt, tabTitle) {
   // cannot be honoured is not offered.
   scopePick.querySelector('option[value="repo"]').disabled = !activeWorktreePath;
   scopePick.value = activeWorktreePath && !sameRecipe(here, global) ? "repo" : "global";
-  composer = { actionId, basePrompt, tabTitle };
+  composer = { actionId, basePrompt, tabTitle, home };
   const picker = el("composer-agent");
   picker.replaceChildren();
   if (agentRows.length === 0) await refreshAgents();
@@ -4044,7 +4102,7 @@ function paintComposerWarning() {
 }
 
 async function startComposer() {
-  if (!composer) return;
+  if (!composer || stoppedByLeaving(composer.home)) return;
   const button = el("composer-start");
   if (button.disabled) return;
   button.disabled = true;
@@ -4067,13 +4125,14 @@ async function startComposer() {
         scope: el("composer-scope").value === "repo" ? activeWorktreePath : null,
       });
     }
-    await launchSourceControlAction(
+    const started = await launchSourceControlAction(
       composer.actionId,
       composer.basePrompt,
       composer.tabTitle,
+      composer.home,
       overrides,
     );
-    closeComposer();
+    if (started) closeComposer();
   } catch (error) {
     el("composer-error").textContent = String(error);
   } finally {
@@ -4102,8 +4161,10 @@ el("pr-fix-pick").addEventListener("click", async () => {
     ["failure", "cancelled", "timed_out"].includes(checkVerdict(check)),
   );
   if (broken.length === 0) return;
+  const home = checksReportOf;
   await fetchBrokenDetailsForPrompt(broken);
-  void openComposer("fixChecks", fixChecksPrompt(review, broken), t("checks.fixTab", "검사 고치기"));
+  if (stoppedByLeaving(home)) return;
+  void openComposer("fixChecks", fixChecksPrompt(review, broken), t("checks.fixTab", "검사 고치기"), home);
 });
 el("commit-blocked-pick").addEventListener("click", () => {
   if (!commitBlocked) return;
@@ -4111,6 +4172,7 @@ el("commit-blocked-pick").addEventListener("click", () => {
     "fixCommitFailure",
     commitBlocked.prompt,
     t("sourceControl.fixTab", "커밋 고치기"),
+    commitRefusedIn,
   );
 });
 el("conflicts-pick").addEventListener("click", () => {
@@ -4119,6 +4181,7 @@ el("conflicts-pick").addEventListener("click", () => {
     "resolveConflicts",
     conflictCard.prompt,
     t("sourceControl.conflictsTab", "충돌 해결"),
+    conflictCard.home,
   );
 });
 
@@ -4134,10 +4197,10 @@ el("commit-blocked-details").addEventListener("click", () => {
 el("commit-blocked-close").addEventListener("click", closeCommitBlockedDialog);
 
 /* The tree's badges answer "how far is this from the last commit", and a
- * commit moves what they are measured against — so they are re-read. That
- * costs whatever folders were expanded, which is the lesser wrong: a badge
+ * commit moves what they are measured against — so they are re-read: a badge
  * still calling a committed file modified is a lie the panel would keep
- * telling until something else happened to redraw it. */
+ * telling until something else happened to redraw it. The files are read
+ * beside them, for one a save just made. */
 async function reloadBadges() {
   await refreshScm();
   await loadTree(fileTree, "");
@@ -4160,6 +4223,25 @@ function swapCommitDraft() {
   if (commitDraftOwner !== null) commitDrafts.set(commitDraftOwner, field.value);
   commitDraftOwner = activeWorktreePath;
   field.value = commitDrafts.get(activeWorktreePath) ?? "";
+  sizeCommitMessage();
+  // What stands around the box is the checkout's too: its notes, its refused commit, its refused push.
+  el("commit-note").textContent = "";
+  scmPrNote(null);
+  syncFailure = null;
+  void paintCommitBlocked();
+}
+
+/* A refusal stands under its own checkout's box; a person who went to another one meanwhile hears it as a toast. */
+function refuseCommitBox(owner, error) {
+  if (commitDraftOwner === owner) el("commit-note").textContent = String(error);
+  else showError(String(error));
+}
+
+/* The words that became a commit leave their own checkout's box, whichever one is in front by then. */
+function forgetCommitDraft(owner) {
+  commitDrafts.delete(owner);
+  if (commitDraftOwner !== owner) return;
+  el("commit-message").value = "";
   sizeCommitMessage();
 }
 
@@ -4188,11 +4270,22 @@ async function draftCommitMessage() {
   const button = el("commit-draft");
   const field = el("commit-message");
   if (button.disabled) return;
+  const owner = commitDraftOwner;
   button.disabled = true;
   button.classList.add("is-busy");
   el("commit-note").textContent = t("sourceControl.drafting", "스테이지된 변경을 읽고 초안을 쓰는 중…");
   try {
     const message = await invoke("generate_commit_message");
+    // It took seconds: the box may be another checkout's by now, or hold the person's own words.
+    if (commitDraftOwner !== owner) {
+      if (!commitDrafts.get(owner)?.trim()) commitDrafts.set(owner, message);
+      el("commit-note").textContent = "";
+      return;
+    }
+    if (field.value.trim()) {
+      el("commit-note").textContent = t("sourceControl.generateNeedsEmpty", "다시 생성하려면 메시지를 지우세요.");
+      return;
+    }
     field.value = message;
     sizeCommitMessage();
     el("commit-note").textContent = "";
@@ -4200,7 +4293,7 @@ async function draftCommitMessage() {
     // draft and fixing its words — it is a draft, not a commit.
     field.focus();
   } catch (error) {
-    el("commit-note").textContent = String(error);
+    refuseCommitBox(owner, error);
   } finally {
     button.classList.remove("is-busy");
     // Re-derived from the staged list, the same way the commit button is:
@@ -4396,6 +4489,9 @@ function diffLimitCard(path, limit) {
 /* What the backend last said. `null` before the first read, so the panel can
  * tell "nothing yet" from "nothing there". */
 let checksReport = null;
+/* The workspace that report is of. It stays on screen until the next one's
+ * answer comes, and what is started from it starts in the workspace in front. */
+let checksReportOf = null;
 let checksLoading = false;
 /* Which rows are open, and what their details pages hold. Keyed by the row
  * identity the backend's own `identity_key` builds, mirrored here — a Map
@@ -4477,6 +4573,7 @@ async function refreshChecks({ quiet = false } = {}) {
   if (checksLoading) return;
   checksLoading = true;
   if (!quiet) paintChecks();
+  const asked = activeWorktreePath;
   let report;
   try {
     report = await invoke("pr_checks");
@@ -4487,6 +4584,7 @@ async function refreshChecks({ quiet = false } = {}) {
     report = { checks: [], error: "unreadable", detail: String(error) };
   }
   checksLoading = false;
+  checksReportOf = asked;
   const key = JSON.stringify(report);
   if (quiet && key === checksReportKey) return;
   checksReportKey = key;
@@ -4667,7 +4765,8 @@ function paintHostedReview(report) {
     onReopen: async () => {
       try {
         await invoke("github_set_work_item_open", {
-          project: activeWorktreePath,
+          // One read at the window's start names no workspace: it is of the one in front.
+          project: checksReportOf ?? activeWorktreePath,
           kind: "pr",
           number: review.number,
           open: true,
@@ -4907,6 +5006,7 @@ async function launchReviewConflictFix() {
         worktreePath: activeWorktreePath ?? null,
       }),
       t("sourceControl.conflictsTab", "충돌 해결"),
+      checksReportOf,
     );
   } catch (error) {
     showError(String(error));
@@ -5473,12 +5573,19 @@ el("pr-fix").addEventListener("click", launchFixChecks);
  * to put in front of somebody. */
 let creatingPullRequest = false;
 let generatingPullRequest = false;
+/* The workspace the form was opened in. Its two commands act on the one in front. */
+let prFormHome = null;
 /* 사다리가 컴포저에 남긴 말 — blocked_reason의 문장. null이면 길이 열려 있다. */
 let prComposerBlocked = null;
 /* 빈 base가 착지하는 곳 — 저장소의 실제 기본 브랜치. 하드코딩 main은 트렁크
  * 이름이 다른 저장소에서 거짓말이므로(Orca BasePicker의 그 이유), seed가
  * 답할 때만 placeholder와 빈값-커밋의 목적지가 된다. */
 let prRepoDefaultBase = "";
+/* The title the last seed gave. A field that still says it was changed by nobody, so the next opening asks again:
+ * another workspace's title, or an older commit's, must not stay. */
+let prSeedTitle = "";
+/* What 「내용 생성」 wrote and the workspace it read: another one's branch does not wear it. */
+let prDrafted = null;
 
 /* 사다리의 거절을 사람의 문장으로 — `runScmPrIntent`와 컴포저가 같은 사전을
  * 읽는다. 두 문이 따로 사전을 들면 같은 거절이 두 말이 된다. */
@@ -5495,9 +5602,15 @@ function hostedReviewHaltWord(reason) {
 
 async function openPullRequestForm() {
   const opener = document.activeElement;
+  prFormHome = activeWorktreePath;
   el("pr-new-error").textContent = "";
-  showModal(el("pr-new-scrim"), { opener });
   const title = el("pr-new-title");
+  if (prDrafted && prDrafted.home !== prFormHome) {
+    if (title.value === prDrafted.title) title.value = "";
+    if (el("pr-new-body").value === prDrafted.body) el("pr-new-body").value = "";
+    prDrafted = null;
+  }
+  showModal(el("pr-new-scrim"), { opener });
   // Seeded before it is shown, so the fields are never briefly blank under
   // somebody's eyes — and seeded from what they would have typed anyway: the
   // repository's own base branch and this branch's newest subject. The
@@ -5511,13 +5624,15 @@ async function openPullRequestForm() {
     await refreshHostedReviewEligibility();
     prComposerBlocked = scmEligibility?.blocked_reason ?? null;
     const seed = (await invoke("pull_request_seed")) ?? {};
+    // Asked of the workspace in front: another one's branch and title must not fill this form.
+    if (stoppedByLeaving(prFormHome)) return void closePullRequestForm();
     prRepoDefaultBase = (seed.base ?? "").trim();
     // Orca's default (`resolveCreateReviewDefaultBaseRef`): the eligibility
     // ladder's remote-validated base first, the local seed second.
     el("pr-new-base").value = (scmEligibility?.base ?? "").trim() || prRepoDefaultBase;
     if (prRepoDefaultBase) el("pr-new-base").placeholder = prRepoDefaultBase;
     el("pr-new-branch").textContent = seed.branch ?? "";
-    if (!title.value) title.value = seed.title ?? "";
+    if (!title.value || title.value === prSeedTitle) title.value = prSeedTitle = seed.title ?? "";
   } catch (error) {
     el("pr-new-error").textContent = String(error);
   }
@@ -5584,8 +5699,16 @@ function paintPullRequestForm() {
   );
 }
 
+/* Says so and answers yes when the form stands over another workspace than its own. */
+function prFormLeft() {
+  if (!leftWorkspace(prFormHome)) return false;
+  el("pr-new-error").textContent = t("pr.ladder.left", "다른 작업 공간으로 옮겨서 {{pr}} 준비를 멈췄습니다.", { pr: "PR" });
+  return true;
+}
+
 async function generatePullRequestFields() {
-  if (generatingPullRequest) return;
+  if (generatingPullRequest || prFormLeft()) return;
+  const home = prFormHome;
   generatingPullRequest = true;
   paintPullRequestForm();
   el("pr-new-error").textContent = "";
@@ -5596,6 +5719,8 @@ async function generatePullRequestFields() {
       body: el("pr-new-body").value,
       draft: el("pr-new-draft").checked,
     });
+    // Closed and opened again for another workspace meanwhile: these are not its words.
+    if (prFormHome !== home) return;
     // Every field, including the base — the prompt tells the model to keep the
     // current base unless the diff clearly targets another, so a base that
     // came back changed is an answer rather than noise.
@@ -5603,6 +5728,7 @@ async function generatePullRequestFields() {
     el("pr-new-title").value = drafted.title;
     el("pr-new-body").value = drafted.body;
     el("pr-new-draft").checked = drafted.draft;
+    prDrafted = { home, title: el("pr-new-title").value, body: el("pr-new-body").value };
   } catch (error) {
     el("pr-new-error").textContent = String(error);
   } finally {
@@ -5612,7 +5738,7 @@ async function generatePullRequestFields() {
 }
 
 async function submitPullRequest() {
-  if (creatingPullRequest) return;
+  if (creatingPullRequest || prFormLeft()) return;
   creatingPullRequest = true;
   paintPullRequestForm();
   el("pr-new-error").textContent = "";
@@ -5680,10 +5806,23 @@ function scmPrNote(tone, words) {
   note.hidden = false;
 }
 
+/* Whether the window has gone, or is going, to another workspace than `home`. What was read at the window's start,
+ * before the workspace in front was known, names none (`null`), and nobody has left it. */
+function leftWorkspace(home) {
+  return (home !== null && activeWorktreePath !== home) || worktreeWrite !== null || projectMoving;
+}
+
+/* Asked before each step of a command that takes several: they act on the workspace in front. Says so when it stops. */
+function stoppedByLeaving(home) {
+  if (!leftWorkspace(home)) return false;
+  toast(t("sourceControl.left", "다른 작업 공간으로 옮겨서 하던 작업을 도중에 멈췄습니다."), "warn");
+  return true;
+}
+
 async function runScmPrIntent() {
   // The door's hand, carried to the push past the ladder's awaits (t-75209).
   const started = handNow();
-  if (scmPrBusy) return;
+  if (scmPrBusy || stoppedByLeaving(scmStatusOf)) return;
   if (scmEntries.some((one) => one.conflict)) {
     scmPrNote("halt", t("pr.ladder.conflicts", "{{pr}}을(를) 만들기 전에 충돌을 해결하세요.", { pr: "PR" }));
     return;
@@ -5691,6 +5830,14 @@ async function runScmPrIntent() {
   // 문은 이미 잠겨 있다 — 사다리를 다시 걷는 동안 두 번째 클릭이 두 번째
   // 준비를 시작할 수는 없다.
   scmPrBusy = true;
+  // Every step acts on the workspace in front, and writing a commit message takes seconds: a person who went to
+  // another one meanwhile had that one committed and pushed. Asked again before each step that changes something.
+  const home = activeWorktreePath;
+  const left = () => {
+    if (!leftWorkspace(home)) return false;
+    scmPrNote("halt", t("pr.ladder.left", "다른 작업 공간으로 옮겨서 {{pr}} 준비를 멈췄습니다.", { pr: "PR" }));
+    return true;
+  };
   paintScm();
   scmPrNote("muted", t("pr.ladder.preparing", "리뷰용 브랜치를 준비하는 중…"));
   try {
@@ -5705,6 +5852,7 @@ async function runScmPrIntent() {
       return;
     }
     await refreshUpstream();
+    if (left()) return;
     // behind-only이고 lease 승격감이 아니면 Orca의 이른 fast-forward.
     if (isBehindOnlyUpstream(upstreamState)) {
       scmPrNote("muted", t("pr.ladder.updating", "브랜치를 업데이트하는 중…"));
@@ -5720,6 +5868,7 @@ async function runScmPrIntent() {
     // 스테이지 가능한 전부 — Orca의 bulk stage(unstaged+untracked).
     const stageable = scmEntries.filter((one) => !one.conflict && !one.staged && (one.changed || one.code === "??"));
     for (const one of stageable) {
+      if (left()) return;
       try {
         await invoke("stage_path", { path: one.path });
       } catch {
@@ -5727,6 +5876,7 @@ async function runScmPrIntent() {
       }
     }
     if (stageable.length > 0) await refreshScm();
+    if (left()) return;
     const staged = scmEntries.filter((one) => one.staged && !one.conflict);
     if (staged.length > 0) {
       let message = el("commit-message").value.trim();
@@ -5737,6 +5887,7 @@ async function runScmPrIntent() {
         } catch {
           message = "";
         }
+        if (left()) return;
         if (!message) {
           scmPrNote("halt", t("pr.ladder.generateFailed", "commit 메시지를 생성할 수 없습니다. 메시지를 추가한 다음 다시 시도하세요."));
           return;
@@ -5746,15 +5897,19 @@ async function runScmPrIntent() {
       try {
         await invoke("commit_staged", { message });
       } catch {
+        commitRefusedIn = home;
         scmPrNote("halt", t("pr.ladder.commitFailed", "변경 사항을 commit 할 수 없습니다. 문제를 수정한 다음 Create PR을 다시 시도하세요."));
         return;
+      } finally {
+        // Refused or landed, the card says what became of the last commit.
+        void paintCommitBlocked();
       }
-      el("commit-message").value = "";
-      sizeCommitMessage();
-      if (commitDraftOwner !== null) commitDrafts.delete(commitDraftOwner);
+      forgetCommitDraft(home);
+      if (left()) return;
       await refreshScm();
       await refreshUpstream();
     }
+    if (left()) return;
     const ahead = upstreamState?.ahead ?? 0;
     const behind = upstreamState?.behind ?? 0;
     const needsPublish = !upstreamState?.upstream;
@@ -5781,6 +5936,7 @@ async function runScmPrIntent() {
       }
       await refreshUpstream();
     }
+    if (left()) return;
     scmPrNote(null);
     await openPullRequestForm();
   } finally {
@@ -5971,8 +6127,11 @@ async function launchFixChecks() {
   const button = el("pr-fix");
   if (button.disabled) return;
   button.disabled = true;
+  const home = checksReportOf;
   try {
     await fetchBrokenDetailsForPrompt(broken);
+    // The agent starts in the workspace in front, and the logs took seconds.
+    if (stoppedByLeaving(home)) return;
     const prompt = fixChecksPrompt(review, broken);
     // The measured road for a source-control launch action: the agent starts
     // with NO prompt and this is pasted and submitted once its TUI is ready
@@ -5981,7 +6140,7 @@ async function launchFixChecks() {
     // prompt carries CI log tails, and a few kilobytes of somebody's build
     // output on a command line is an argv limit waiting to be hit and a copy
     // of their logs in every `ps` on the machine.
-    await launchSourceControlAction("fixChecks", prompt, t("checks.fixTab", "검사 고치기"));
+    await launchSourceControlAction("fixChecks", prompt, t("checks.fixTab", "검사 고치기"), home);
   } catch (error) {
     showError(String(error));
   } finally {
@@ -8333,6 +8492,7 @@ async function openNoteAt(note) {
  * PendingDiffCommentsClear의 두 종류가 한 문을 쓰는 그 모양). */
 async function askClearNotes(filePath = null) {
   const started = handNow();
+  const workspace = activeWorktreePath;
   const count = filePath
     ? diffNotes.filter((note) => note.file_path === filePath).length
     : diffNotes.length;
@@ -8351,7 +8511,7 @@ async function askClearNotes(filePath = null) {
   });
   if (!yes) return;
   try {
-    await invoke("clear_diff_notes", { workspace: activeWorktreePath, filePath }, { hand: flowHand(started) });
+    await invoke("clear_diff_notes", { workspace, filePath }, { hand: flowHand(started) });
   } catch (error) {
     showError(error);
     return;

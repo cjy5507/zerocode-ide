@@ -492,6 +492,7 @@ export async function testExplorerGit(browser, origin, ok) {
       // The files panel is the one up, source control is not: an agent's
       // beat must still reach the tree's badges — settled, once per burst.
       setActivityItem("files");
+      const stood = row("src/main.rs");
       const before = counts();
       for (let at = 0; at < 20; at += 1) noteScmMayHaveChanged();
       await new Promise((done) => setTimeout(done, SCM_SETTLE_MS + 400));
@@ -501,6 +502,7 @@ export async function testExplorerGit(browser, origin, ok) {
         listed: delta(before, "list_dir"),
         tally: row("src/main.rs")?.querySelector(".tree-tally")?.textContent ?? null,
         stillOpen: row("src")?.getAttribute("aria-expanded"),
+        sameRow: row("src/main.rs") === stood,
       };
       // A folded column is nobody looking: nothing is asked.
       setPanelFolded("aside", true);
@@ -511,7 +513,7 @@ export async function testExplorerGit(browser, origin, ok) {
       setPanelFolded("aside", false);
       return seen;
     }, STATUS);
-    ok("while the tree is on screen an agent's burst re-reads git once, settled, and repaints the badges in place without listing the tree again", refresh.scm === 1 && refresh.upstream <= 1 && refresh.listed === 0 && refresh.tally?.includes("+7") && refresh.stillOpen === "true" && refresh.foldedAsks === 0, JSON.stringify(refresh));
+    ok("while the tree is on screen an agent's burst re-reads git and each folder on screen once, settled, and repaints the badges in place on the rows that stood", refresh.scm === 1 && refresh.upstream <= 1 && refresh.listed === 4 && refresh.sameRow && refresh.tally?.includes("+7") && refresh.stillOpen === "true" && refresh.foldedAsks === 0, JSON.stringify(refresh));
     ok("the git suite raised no renderer faults", faults.length === 0, faults.join(" | "));
   } finally {
     await page.close();
@@ -560,6 +562,116 @@ export async function testExplorerMentions(browser, origin, ok) {
     ok("an @path in the person's prompt unfolds the tree to that file even with follow off; paths outside the checkout are ignored", seen.followOff === "false" && seen.revealed === true && seen.outsideIgnored === true, JSON.stringify(seen));
     ok("the source-control row's menu ends with the same reveal: the files panel comes up and the row is revealed and focused", seen.offered === true && seen.menuRevealed === true, JSON.stringify(seen));
     ok("the mentions suite raised no renderer faults", faults.length === 0, faults.join(" | "));
+  } finally {
+    await page.close();
+  }
+}
+
+/* ---- the tree keeps its place, and shows what was just made ---------------
+ *
+ * A save, a commit and every other reload read the folders again. The rows
+ * that stood stay — the same elements, open where they were open — and a file
+ * that came or went moves its own row. */
+export async function testExplorerRows(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    await standTree(page);
+    const kept = await page.evaluate(async () => {
+      const { row, open } = window.__XT__;
+      await row("src")._treeUnfold(true);
+      await row("src/deep")._treeUnfold(true);
+      const names = ["docs", "src", "src/deep", "src/deep/x.rs", "src/main.rs", "README.md"];
+      const stood = names.map(row);
+      const scroller = fileTree.closest(".activity-item");
+      fileTree.style.paddingBottom = "3000px";
+      scroller.scrollTop = 40;
+      const top = scroller.scrollTop;
+      await reloadBadges();
+      const out = { open: open("src") && open("src/deep") && !open("docs"), same: names.every((name, at) => row(name) === stood[at]), top, after: scroller.scrollTop };
+      fileTree.style.paddingBottom = "";
+      return out;
+    });
+    ok("a save or a commit reads the tree again with its folders still open, on the same rows, scrolled where it was", kept.open && kept.same && kept.top > 0 && kept.after === kept.top, JSON.stringify(kept));
+
+    const made = await page.evaluate(async () => {
+      const { row, fire, act, root, settle, touch } = window.__XT__;
+      const listing = window.__ANSWER__.list_dir;
+      const extra = { src: [{ name: "made.rs", is_dir: false }], docs: [{ name: "later.md", is_dir: false }] };
+      window.__ANSWER__.scm_numstat = ({ paths }) => paths.map((path) => ({ path, code: "??", staged: false, changed: true, added: null, removed: null, conflict: null, origin: null }));
+      await row("docs")._treeUnfold(true);
+      await row("docs")._treeUnfold(false);
+      const stood = row("src/main.rs");
+      const target = `${root}/src/made.rs`;
+      fire("term:3", [act("write", target, "started", { call: "made" })]);
+      await settle();
+      window.__ANSWER__.list_dir = (args) => [...listing(args), ...(extra[args.path] ?? [])];
+      fire("term:3", [act("write", target, "finished", { call: "made" })]);
+      await new Promise((done) => setTimeout(done, TREE_NUMSTAT_WINDOW_MS + 200));
+      await settle();
+      const out = { shown: Boolean(row("src/made.rs")), badge: row("src/made.rs")?.querySelector(".badge").textContent, lit: touch("src/made.rs"), same: row("src/main.rs") === stood };
+      await row("docs")._treeUnfold(true);
+      out.inShut = Boolean(row("docs/later.md"));
+      return out;
+    });
+    ok("a file an agent makes in an open folder gets its row as the write lands, lit and marked new; one made in a shut folder is there when it opens", made.shown && made.badge === "U" && made.lit === "write" && made.same && made.inShut, JSON.stringify(made));
+
+    const moved = await page.evaluate(async () => {
+      const { row, open } = window.__XT__;
+      const listed = { "": [{ name: "docs", is_dir: true }, { name: "src", is_dir: true }, { name: "NEW.md", is_dir: false }, { name: "README.md", is_dir: false }], src: [{ name: "deep", is_dir: true }, { name: "main.rs", is_dir: false }], "src/deep": [{ name: "x.rs", is_dir: false }] };
+      window.__ANSWER__.list_dir = ({ path }) => listed[path] ?? [];
+      // A name being typed is not taken from under the person's hands.
+      startTreeRename({ row: row("README.md"), container: fileTree, path: "", relative: "README.md", entry: { name: "README.md", is_dir: false } });
+      const field = fileTree.querySelector(".tree-name-edit");
+      field.value = "READ";
+      refreshScmIfShowing();
+      await new Promise((done) => setTimeout(done, 120));
+      const top = [...fileTree.querySelectorAll(":scope > .tree-row")].map((one) => one.dataset.treePath);
+      const out = { top, gone: row("src/lib.rs") === null && row("docs/later.md") === null, open: open("src") && open("src/deep"), typing: document.activeElement === field && field.value === "READ" };
+      field.blur();
+      return out;
+    });
+    ok("when an agent goes quiet, files a command made or removed come and go in their order, and a name being typed is left alone", JSON.stringify(moved.top) === JSON.stringify(["docs", "src", "NEW.md", "README.md"]) && moved.gone && moved.open && moved.typing, JSON.stringify(moved));
+
+    const owed = await page.evaluate(async () => {
+      const { row, settle } = window.__XT__;
+      const listing = window.__ANSWER__.list_dir;
+      const made = [];
+      window.__ANSWER__.list_dir = (args) => [...listing(args), ...(args.path === "" ? made : [])];
+      window.__ANSWER__.search_files = () => ["README.md"];
+      // `refreshScmIfShowing` is what an agent going quiet calls.
+      const missed = async (name, hide, show) => {
+        await hide();
+        made.push({ name, is_dir: false });
+        refreshScmIfShowing();
+        await settle(8);
+        const before = Boolean(row(name));
+        show();
+        await settle(8);
+        return [before, Boolean(row(name))];
+      };
+      return {
+        tab: await missed("TAB.md", () => setActivityItem("scm"), () => setActivityItem("files")),
+        fold: await missed("FOLD.md", () => setPanelFolded("aside", true), () => setPanelFolded("aside", false)),
+        search: await missed("SEARCH.md", () => { fileSearch.value = "read"; return runFileSearch(); }, () => { fileSearch.value = ""; void runFileSearch(); }),
+      };
+    });
+    ok("a file made while the tree was behind another tab, a folded column or a search has its row when the tree shows again",
+      Object.values(owed).every(([before, after]) => !before && after), JSON.stringify(owed));
+
+    const shut = await page.evaluate(async () => {
+      const { open, row, settle } = window.__XT__;
+      fileSearch.value = "read";
+      await runFileSearch();
+      const searching = fileTree.hidden;
+      el("aside-root").click();
+      await settle();
+      const root = searching && !fileTree.hidden && fileHits.hidden && !open("src") && Boolean(row("src"));
+      await row("src")._treeUnfold(true);
+      await reloadFileSurfaces();
+      return { root, workspace: !open("src") && Boolean(row("src")) };
+    });
+    ok("the root button leaves a search and shuts every folder, and another workspace's tree starts shut", shut.root && shut.workspace, JSON.stringify(shut));
+    ok("the rows suite raised no renderer faults", faults.length === 0, faults.join(" | "));
   } finally {
     await page.close();
   }
@@ -1059,6 +1171,12 @@ export async function testExplorerWriting(browser, origin, ok) {
     const burst = await page.evaluate(async ({ windowMs, most }) => {
       const { root, fire, act, settle, sleep } = window.__XT__;
       const out = {};
+      // An edit is of a file the tree lists already.
+      const listing = window.__ANSWER__.list_dir;
+      const edited = Array.from({ length: 40 }, (_, at) => ({ name: `burst${at}.rs`, is_dir: false }));
+      window.__ANSWER__.list_dir = (args) => [...listing(args), ...(args.path === "src" ? edited : [])];
+      await loadTree(fileTree, "");
+      await treeRowOf("src")._treeUnfold(true);
       await sleep(windowMs + 300);
       const before = { ...window.__COUNTS__ };
       const askedBefore = window.__XT__.asked.length;

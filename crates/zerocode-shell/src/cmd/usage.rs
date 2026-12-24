@@ -284,7 +284,8 @@ pub(crate) fn claude_account_usage(
         .map(|pane| pane.account.clone())
         .collect();
     refresh_inactive_claude_accounts(state.config_root(), state.local_data_root(), why, &kept);
-    let plan = first;
+    let mut plan = first;
+    crate::live_account_switch::stand_persons_panes(&mut plan.panes);
     let store = accounts::read_store(state.config_root());
     let map = claude_account_usage_cache(state.local_data_root())
         .lock()

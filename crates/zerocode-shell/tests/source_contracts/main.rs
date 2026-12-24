@@ -7015,10 +7015,16 @@ mod tests {
             asking.contains("await askConfirm({")
                 && asking.contains("danger: true,")
                 && asking.contains(
-                    "invoke(\"clear_diff_notes\", { workspace: activeWorktreePath, filePath }, { hand: flowHand(started) })"
+                    "invoke(\"clear_diff_notes\", { workspace, filePath }, { hand: flowHand(started) })"
                 ),
             "clearing notes stopped asking first, or reaches past this \
              checkout:\n{asking}"
+        );
+        // Named before the question: the window may stand elsewhere by the answer.
+        let named = asking.find("const workspace = activeWorktreePath;");
+        assert!(
+            named.is_some() && named < asking.find("await askConfirm({"),
+            "the notes cleared are of whichever checkout is in front at the answer:\n{asking}"
         );
 
         // The send hand's two scopes.
@@ -19138,9 +19144,10 @@ mod tests {
              one:\n{adopting}"
         );
         assert!(
-            adopting.contains(
-                "  if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return tab;"
-            ),
+            adopting.contains(concat!(
+                "  if (tab.worktree !== activeWorktreePath &&\n",
+                "      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return tab;",
+            )),
             "the watching door stages a tab the active workspace does not draw, \
              which is a click that looks like nothing happened:\n{adopting}"
         );
@@ -20296,6 +20303,8 @@ mod tests {
         let watching = [
             "  if (tab.activePane !== term && paneLeaves(tab.layout).includes(term)) {",
             "    tab.activePane = term;",
+            // Not behind a pane the person enlarged in that tab.
+            "    tab.expandedPane = null;",
             "    renderPanes(tab);",
             "    updateStage();",
             "    keySink.focus();",
@@ -23265,9 +23274,10 @@ mod tests {
         // The door activates first.
         let door = block_after(window, "async function openPaneFromBoard(");
         assert!(
-            door.contains(
-                "if (tab.worktree !== activeWorktreePath && !(await activateWorktree(tab.worktree))) return;"
-            ),
+            door.contains(concat!(
+                "  if (tab.worktree !== activeWorktreePath &&\n",
+                "      !(await activateWorktree(tab.worktree, { navigation: beginNavigation(term) }))) return;",
+            )),
             "the door stages a foreign worktree's tab without activating it, \
              which is a tab the stage is not showing:\n{door}"
         );
@@ -29995,7 +30005,7 @@ mod tests {
         for door in [
             "openPath(relative, { preview: true })",
             "openPath(hit, { preview: true })",
-            "openPath(hit.path, { preview: true })",
+            "openPath(hit.path, { preview: true, line: hit.line })",
             "openDiff(entry.path, { preview: true })",
         ] {
             assert!(
