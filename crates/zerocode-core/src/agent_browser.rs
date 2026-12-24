@@ -2413,7 +2413,7 @@ pub fn usage() -> String {
         "  zerocode-browser eval <label> <expr>  게스트 페이지의 동기 식과 JSON 값",
         "  zerocode-browser eval <label> --value-stdin",
         "                                             식은 stdin에서 — 식 안의 zerocode.fields()·zerocode.fill({손잡이: 값})로 한 스크립트에 읽기·채우기·확인",
-        "  zerocode-browser read <label> [css]   보이는 텍스트와 고른 DOM (css 없이 읽으면 끝에 입력 칸의 손잡이와 글자 없는 버튼의 이름이 붙음)",
+        "  zerocode-browser read <label> [css]   보이는 텍스트와 고른 DOM (css 없이 읽으면 끝에 그림에 딸린 글, 입력 칸의 손잡이, 글자 없는 버튼의 이름이 붙음)",
         "  zerocode-browser read <label> --full  페이지 전체 텍스트",
         "  zerocode-browser click <label> <css>  보이는 첫 요소를 클릭",
         "  zerocode-browser click <label> --mark <n> [--settle-later]",

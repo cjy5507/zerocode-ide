@@ -4169,6 +4169,27 @@ await test("a_read_tells_the_fields_and_the_buttons_that_show_no_words", async (
   } finally { await shown.close(); }
 });
 
+/* A page that draws its answer says it in the picture's own words and in no others: one number of Wolfram's cost an
+ * agent five looks at pictures of the screen (2026-12-24). A read tells the words of each picture that is no control,
+ * with the last words drawn before it. */
+await test("a_read_tells_the_words_of_the_pictures_a_page_answers_with", async () => {
+  const shown = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  const drawn = `width="80" height="20" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='20'/%3E"`;
+  try {
+    await shown.setContent(`<!doctype html><title>answer</title>
+      <a href="/"><img ${drawn} alt="The logo"></a> <button><img ${drawn} alt="Go"></button>
+      <section><h2>Result:</h2><span style="display:none">unseen words</span><div><img ${drawn} alt="235 W/(m K)"></div></section>
+      <section><h2>Plot</h2><div role="img" aria-label="A rising line" style="width:80px;height:20px"></div></section>
+      <img ${drawn} alt=""><img ${drawn} alt="Folded" style="display:none"><x-deep></x-deep>
+      <script>document.querySelector("x-deep").attachShadow({ mode: "open" }).innerHTML = "<p>Deep</p><img width=80 height=20 alt='Deep words'>";</script>`);
+    const { pictures, wordless } = (await evalJson(shown, twin.asideScript())).value;
+    const told = pictures.map(({ after, words }) => `${after}|${words}`);
+    assert(JSON.stringify(told) === JSON.stringify(["Result:|235 W/(m K)", "Plot|A rising line", "Deep|Deep words"]), "the words of the pictures", told);
+    assert(JSON.stringify(wordless.map(({ name }) => name)) === JSON.stringify(["The logo", "Go"]), "a control's picture is told as the control", wordless);
+    return told.join(" · ");
+  } finally { await shown.close(); }
+});
+
 /* A title whose fold opens by a button beside it was pressed in vain, and the agent read the help twice to learn how to
  * press the button (a small-body database, 2026-12-23): a press on plain words names the few controls of the smallest
  * box around them, and none where there are many — a paragraph's links are not what its words do. */
