@@ -200,14 +200,6 @@ const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// yielding back so keyboard interrupts (`Esc`) and IDE commands never starve.
 const BLOCK_COALESCE_BATCH: usize = 64;
 
-/// `RenderBlock` 이 TUI 에 닿은 순서를 남기는 opt-in 계측 파일.
-///
-/// 값은 로그 파일 경로다. 환경변수가 없으면 파일도 락도 만들지 않는다.
-/// stdout/stderr 를 쓰지 않는 이유는 전체 화면 PTY 바이트와 계측을 섞지 않고,
-/// 두 실행의 화면 타이밍을 같은 방식으로 비교하기 위해서다.
-const PROFILE_TOOL_RESULTS_ENV: &str = "ZO_PROFILE_TOOL_RESULTS";
-static PROFILE_TOOL_RESULTS: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
-
 /// TUI 가 열릴 수 있는 화면인지. 아니면 호출자가 파이프 경로로 되돌린다.
 #[must_use]
 pub fn terminal_is_usable() -> bool {
@@ -6668,12 +6660,6 @@ impl Ui {
                     self.turn_tally.mode_hint_shown = true;
                     self.displayed_mode_notice = Some((id.0.saturating_add(1), notice));
                 }
-                write_tool_profile(|file| writeln!(file,
-                    "session=ui block=Outcome id={} ok={} change={}",
-                    tool_call_id.0,
-                    outcome.ok,
-                    outcome.change.is_some(),
-                ));
                 let effective_kind = result_kind
                     .as_ref()
                     .or_else(|| announced.as_ref().map(|pending| &pending.kind));
@@ -7164,7 +7150,6 @@ impl Ui {
 
     /// 훅 보고용 관찰 — 블록을 소비하지 않는다.
     fn observe(&self, block: &RenderBlock, session_id: &str, last_assistant: &mut String) {
-        self.profile_tool_block(block, session_id);
         let Some(reporter) = self.reporter.as_ref() else {
             return;
         };
@@ -7249,103 +7234,6 @@ impl Ui {
             }
             _ => {}
         }
-    }
-
-    /// 도구 블록이 화면 상태기계에 닿은 **그 순간**의 변종과 라우팅 상태.
-    ///
-    /// 이 계측은 [`PROFILE_TOOL_RESULTS_ENV`] 가 파일 경로로 주어졌을 때만
-    /// 열린다. 특히 결과를 소비하기 전에 찍으므로 `Diff` 가 위에서부터
-    /// 사라졌는지, 아니면 TUI 안에서 잃었는지를 한 줄로 가른다.
-    fn profile_tool_block(&self, block: &RenderBlock, session_id: &str) {
-        match block {
-            RenderBlock::ToolCall {
-                tool_call_id,
-                name,
-                status,
-                ..
-            } => {
-                write_tool_profile(|file| writeln!(file,
-                    "session={session_id} block=ToolCall id={} name={name} status={status:?} announced={}",
-                    tool_call_id.0,
-                    self.tools.contains_key(&tool_call_id.0),
-                ));
-            }
-            RenderBlock::ToolResult {
-                tool_call_id,
-                is_error,
-                body,
-                ..
-            } => {
-                write_tool_profile(|file| writeln!(file,
-                    "session={session_id} block=ToolResult id={} is_error={is_error} body={} announced={}",
-                    tool_call_id.0,
-                    tool_result_profile(body),
-                    self.tools.contains_key(&tool_call_id.0),
-                ));
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Defer formatting a tool result until the opt-in profile has a writer.
-fn write_tool_profile(write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) {
-    let Some(file) = PROFILE_TOOL_RESULTS
-        .get_or_init(|| {
-            let path = std::env::var_os(PROFILE_TOOL_RESULTS_ENV)?;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .ok()
-                .map(Mutex::new)
-        })
-        .as_ref()
-    else {
-        return;
-    };
-    let Ok(mut file) = file.lock() else {
-        return;
-    };
-    let _ = write(&mut file);
-}
-
-fn tool_result_profile(body: &ToolResultBody) -> String {
-    match body {
-        ToolResultBody::Text { content, truncated } => {
-            format!("Text(len={},truncated={truncated})", content.len())
-        }
-        ToolResultBody::Bash(result) => format!(
-            "Bash(exit={},stdout_len={},stderr_len={})",
-            result.exit_code,
-            result.stdout.len(),
-            result.stderr.len()
-        ),
-        ToolResultBody::Read {
-            path,
-            content,
-            truncated,
-            ..
-        } => format!(
-            "Read(path={path:?},len={},truncated={truncated})",
-            content.len()
-        ),
-        ToolResultBody::Diff(diff) => format!("Diff(hunks={})", diff.hunks.len()),
-        ToolResultBody::Listing { entries, truncated } => format!(
-            "Listing(entries={},truncated={truncated})",
-            entries.len()
-        ),
-        ToolResultBody::Todos(items) => format!("Todos(items={})", items.len()),
-        ToolResultBody::Declined { reason } => format!("Declined(len={})", reason.len()),
-        ToolResultBody::NotRun { reason } => format!("NotRun(len={})", reason.len()),
-        ToolResultBody::Generic {
-            name,
-            content,
-            truncated,
-        } => format!(
-            "Generic(name={name:?},len={},truncated={truncated})",
-            content.len()
-        ),
     }
 }
 
