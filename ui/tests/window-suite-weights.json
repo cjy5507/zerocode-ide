@@ -436,8 +436,8 @@
  },
  {
   "suite": "phone-page",
-  "ms": 189,
-  "checks": 5
+  "ms": 278000,
+  "checks": 1065
  },
  {
   "suite": "workspace-board",

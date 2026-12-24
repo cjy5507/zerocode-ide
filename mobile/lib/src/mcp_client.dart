@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'gmail_preview.dart' show truncateUtf8;
+import 'server_address.dart';
 import 'store.dart';
 
 /// Why an MCP server validation, discovery, or tool call failed.
@@ -31,15 +32,7 @@ const _maxMcpSessionIdChars = 512;
 final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
 final _whitespace = RegExp(r'\s');
 final _badToken = RegExp(r'[\r\n\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
-final _asciiAuthority = RegExp(r'^[\x21-\x7e]+$');
-final _ipv4 = RegExp(r'^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$');
-final _ipv6Chars = RegExp(r'^[0-9a-fA-F:]+$');
-final _portShape = RegExp(r'^[1-9][0-9]{0,4}$');
-final _label = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
-final _topLabel = RegExp(r'^[a-z][a-z0-9-]{0,61}[a-z0-9]$');
-final _pathChars = RegExp(r"^/[A-Za-z0-9._~:@!$&'()*+,;=%/-]*$");
 final _queryChars = RegExp(r"^[A-Za-z0-9._~:@!$&'()*+,;=/?%-]*$");
-final _hexPair = RegExp(r'^[0-9a-fA-F]{2}$');
 final _serverIdPattern = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
 
 String _sanitizeText(String raw, int maxChars) {
@@ -88,7 +81,7 @@ String normalizeMcpUrl(
   }
   if (rest.isEmpty) throw const McpError('invalid-url');
 
-  if (schemeEnd < 0 && !rest.contains('/') && !rest.contains('?') && !rest.startsWith('[') && _parseIpv6(rest) != null) {
+  if (schemeEnd < 0 && !rest.contains('/') && !rest.contains('?') && !rest.startsWith('[') && parseServerIpv6(rest) != null) {
     rest = '[$rest]';
   }
 
@@ -103,14 +96,7 @@ String normalizeMcpUrl(
 
   final authority = rest.substring(0, authEnd);
   final afterAuthority = rest.substring(authEnd);
-  if (authority.isEmpty || !_asciiAuthority.hasMatch(authority)) {
-    throw const McpError('invalid-url');
-  }
-  if (authority.contains('@') || authority.contains('%')) {
-    throw const McpError('invalid-url');
-  }
-
-  final parsedHost = _parseAuthority(authority);
+  final parsedHost = parseServerAuthority(authority);
   if (parsedHost == null) throw const McpError('invalid-url');
 
   var (:host, :bracketed, :port, :isLiteralIp, :isPrivateOrLoopback) = parsedHost;
@@ -135,7 +121,7 @@ String normalizeMcpUrl(
   final rawPath = qIdx < 0 ? afterAuthority : afterAuthority.substring(0, qIdx);
   final rawQuery = qIdx < 0 ? null : afterAuthority.substring(qIdx + 1);
 
-  final path = _normalizeMcpPath(rawPath);
+  final path = normalizeServerPath(rawPath, empty: '');
   if (path == null) throw const McpError('invalid-url');
   if (rawQuery != null && !_queryChars.hasMatch(rawQuery)) {
     throw const McpError('invalid-url');
@@ -319,6 +305,7 @@ class McpHttpClient {
     HttpClient Function()? clientFactory,
     this.timeout = const Duration(seconds: 20),
     this.maxBytes = 1024 * 1024,
+    this.maxResultBytes = _maxMcpCallResultBytes,
   }) : _clientFactory = clientFactory ?? (() => HttpClient()..connectionTimeout = timeout);
 
   static const protocolVersion = '2025-03-26';
@@ -326,6 +313,9 @@ class McpHttpClient {
   final HttpClient Function() _clientFactory;
   final Duration timeout;
   final int maxBytes;
+
+  /// Where a tool's answer is cut.
+  final int maxResultBytes;
 
   Future<List<McpToolSpec>> discover(String url, {String? authToken}) async {
     final uri = _prepareUri(url, authToken: authToken);
@@ -393,7 +383,7 @@ class McpHttpClient {
         throw const McpError('tool-failed');
       }
       final text = _extractToolText(result);
-      return truncateUtf8(text, _maxMcpCallResultBytes);
+      return truncateUtf8(text, maxResultBytes);
     } finally {
       client.close(force: true);
     }
@@ -722,180 +712,4 @@ class McpStore {
     if (_badToken.hasMatch(trimmed)) throw const McpError('invalid-url');
     await _vault.write(keyName, trimmed);
   });
-
-  Future<void> deleteAuth(String id) => _run(() async {
-    if (!_serverIdPattern.hasMatch(id)) return;
-    await _vault.delete(authKey(id));
-  });
-
-  Future<void> deleteServer(String id) => _run(() async {
-    final raw = await _vault.read(key);
-    if (raw != null && raw.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(raw);
-        final list = decoded is Map && decoded['v'] == 1 && decoded['servers'] is List
-            ? decoded['servers'] as List
-            : const <Object?>[];
-        final kept = <McpServerProfile>[];
-        for (final item in list) {
-          final profile = McpServerProfile.fromJson(item);
-          if (profile != null && profile.id != id) kept.add(profile);
-        }
-        if (kept.isEmpty) {
-          await _vault.delete(key);
-        } else {
-          await _vault.write(
-            key,
-            jsonEncode({
-              'v': 1,
-              'servers': [for (final server in kept) server.toJson()],
-            }),
-          );
-        }
-      } on FormatException {
-        await _vault.delete(key);
-      }
-    }
-    if (_serverIdPattern.hasMatch(id)) {
-      await _vault.delete(authKey(id));
-    }
-  });
-}
-
-({String host, bool bracketed, int? port, bool isLiteralIp, bool isPrivateOrLoopback})? _parseAuthority(
-  String authority,
-) {
-  if (authority.startsWith('[')) {
-    final close = authority.indexOf(']');
-    if (close < 2) return null;
-    final ipv6Text = authority.substring(1, close);
-    final tail = authority.substring(close + 1);
-    int? port;
-    if (tail.isNotEmpty) {
-      if (!tail.startsWith(':')) return null;
-      port = _parsePort(tail.substring(1));
-      if (port == null) return null;
-    }
-    final parsed = _parseIpv6(ipv6Text);
-    if (parsed == null) return null;
-    return (
-      host: parsed.host,
-      bracketed: true,
-      port: port,
-      isLiteralIp: true,
-      isPrivateOrLoopback: parsed.isPrivateOrLoopback,
-    );
-  }
-
-  if (authority.contains('[') || authority.contains(']')) return null;
-  String hostText;
-  int? port;
-  final colon = authority.indexOf(':');
-  if (colon >= 0) {
-    if (authority.indexOf(':', colon + 1) >= 0) return null;
-    hostText = authority.substring(0, colon);
-    port = _parsePort(authority.substring(colon + 1));
-    if (port == null) return null;
-  } else {
-    hostText = authority;
-  }
-
-  final hostLower = hostText.toLowerCase();
-  if (hostLower.isEmpty) return null;
-
-  final octets = _parseIpv4(hostLower);
-  if (octets != null) {
-    if (!_isAllowedIpv4(octets)) return null;
-    return (
-      host: hostLower,
-      bracketed: false,
-      port: port,
-      isLiteralIp: true,
-      isPrivateOrLoopback: _isPrivateOrLoopbackIpv4(octets),
-    );
-  }
-
-  if (!_isDnsHost(hostLower)) return null;
-  return (host: hostLower, bracketed: false, port: port, isLiteralIp: false, isPrivateOrLoopback: false);
-}
-
-int? _parsePort(String text) {
-  if (!_portShape.hasMatch(text)) return null;
-  final port = int.tryParse(text);
-  return port != null && port >= 1 && port <= 65535 ? port : null;
-}
-
-List<int>? _parseIpv4(String host) {
-  final match = _ipv4.firstMatch(host);
-  if (match == null) return null;
-  final octets = [for (var i = 1; i <= 4; i++) int.parse(match[i]!)];
-  return octets.every((octet) => octet <= 255) ? octets : null;
-}
-
-bool _isAllowedIpv4(List<int> o) => !(o[0] == 0 || (o[0] == 169 && o[1] == 254) || o[0] >= 224);
-
-bool _isPrivateOrLoopbackIpv4(List<int> o) =>
-    o[0] == 127 || o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || (o[0] == 192 && o[1] == 168);
-
-({String host, bool isPrivateOrLoopback})? _parseIpv6(String text) {
-  if (!text.contains(':') || !_ipv6Chars.hasMatch(text)) return null;
-  final addr = InternetAddress.tryParse(text);
-  if (addr == null || addr.type != InternetAddressType.IPv6) return null;
-  final bytes = addr.rawAddress;
-  if (bytes.length != 16) return null;
-
-  final isUnspecified = bytes.every((byte) => byte == 0);
-  if (isUnspecified) return null;
-  final isLoopback = _allZero(bytes, 0, 15) && bytes[15] == 1;
-  final isIpv4Mapped = _allZero(bytes, 0, 10) && bytes[10] == 0xff && bytes[11] == 0xff;
-  final isIpv4Compat = _allZero(bytes, 0, 12) && !isLoopback;
-  final isMulticast = bytes[0] == 0xff;
-  final isLinkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80;
-  if (isIpv4Mapped || isIpv4Compat || isMulticast || isLinkLocal) return null;
-
-  final isUla = (bytes[0] & 0xfe) == 0xfc;
-  final canonical = InternetAddress.fromRawAddress(bytes).address.toLowerCase();
-  return (host: canonical, isPrivateOrLoopback: isLoopback || isUla);
-}
-
-bool _allZero(Uint8List bytes, int start, int end) {
-  for (var i = start; i < end; i++) {
-    if (bytes[i] != 0) return false;
-  }
-  return true;
-}
-
-bool _isDnsHost(String host) {
-  if (host.length > 253 || host.startsWith('.') || host.endsWith('.')) return false;
-  if (host == 'metadata.google.internal') return false;
-  final labels = host.split('.');
-  if (labels.length < 2) return false;
-  if (!labels.every(_label.hasMatch) || !_topLabel.hasMatch(labels.last)) return false;
-  if (labels.last == 'localhost' || labels.last == 'invalid') return false;
-  return true;
-}
-
-String? _normalizeMcpPath(String rawPath) {
-  if (rawPath.isEmpty || rawPath == '/') return '';
-  if (!_pathChars.hasMatch(rawPath) || rawPath.contains('//')) return null;
-
-  for (var i = 0; i < rawPath.length; i++) {
-    if (rawPath.codeUnitAt(i) != 0x25 /* % */ ) continue;
-    if (i + 2 >= rawPath.length) return null;
-    final hex = rawPath.substring(i + 1, i + 3);
-    if (!_hexPair.hasMatch(hex)) return null;
-    final value = int.parse(hex, radix: 16);
-    if (value <= 0x1f || value == 0x7f || value == 0x2f || value == 0x5c || value == 0x2e) {
-      return null;
-    }
-    i += 2;
-  }
-
-  final stripped = rawPath.endsWith('/') ? rawPath.substring(0, rawPath.length - 1) : rawPath;
-  if (stripped.isEmpty) return '';
-  final segments = stripped.substring(1).split('/');
-  for (final segment in segments) {
-    if (segment.isEmpty || segment == '.' || segment == '..') return null;
-  }
-  return stripped;
 }

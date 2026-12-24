@@ -3,7 +3,6 @@
 class AppEntry {
   const AppEntry({
     required this.id,
-    required this.category,
     required this.schemeTemplate,
     required this.webFallbackTemplate,
     this.homeScheme,
@@ -12,14 +11,13 @@ class AppEntry {
 
   /// A verified HTTPS link can open the installed app or the public site
   /// without guessing a third-party custom scheme.
-  const AppEntry.universal({required this.id, required this.category, required String home, required String search})
+  const AppEntry.universal({required this.id, required String home, required String search})
     : schemeTemplate = search,
       homeScheme = home,
       webFallbackTemplate = search,
       homeWebFallback = home;
 
   final String id;
-  final String category;
   final String schemeTemplate;
 
   /// An https page that serves when the app is not installed.
@@ -51,31 +49,26 @@ class AppEntry {
 const appCatalog = <AppEntry>[
   AppEntry.universal(
     id: 'catchtable',
-    category: 'food',
     home: 'https://app.catchtable.co.kr/',
     search: 'https://app.catchtable.co.kr/ct/map/search-map?keyword={q}&keywordSearch={q}',
   ),
   AppEntry(
     id: 'baemin',
-    category: 'food',
     schemeTemplate: 'baemin://',
     webFallbackTemplate: 'https://www.baemin.com/',
   ),
   AppEntry(
     id: 'coupangeats',
-    category: 'food',
     schemeTemplate: 'coupangeats://',
     webFallbackTemplate: 'https://www.coupangeats.com/',
   ),
   AppEntry(
     id: 'kakaot',
-    category: 'ride',
     schemeTemplate: 'kakaot://',
     webFallbackTemplate: 'https://www.kakaomobility.com/',
   ),
   AppEntry(
     id: 'nmap',
-    category: 'maps',
     schemeTemplate: 'nmap://search?query={q}&appname=dev.zerocode.mobile',
     webFallbackTemplate: 'https://map.naver.com/p/search/{q}',
     homeScheme: 'nmap://',
@@ -83,7 +76,6 @@ const appCatalog = <AppEntry>[
   ),
   AppEntry(
     id: 'kakaomap',
-    category: 'maps',
     schemeTemplate: 'kakaomap://search?q={q}',
     webFallbackTemplate: 'https://map.kakao.com/?q={q}',
     homeScheme: 'kakaomap://',
@@ -91,7 +83,6 @@ const appCatalog = <AppEntry>[
   ),
   AppEntry(
     id: 'applemaps',
-    category: 'maps',
     schemeTemplate: 'maps://?q={q}',
     webFallbackTemplate: 'https://maps.apple.com/?q={q}',
     homeScheme: 'maps://',
@@ -99,19 +90,16 @@ const appCatalog = <AppEntry>[
   ),
   AppEntry(
     id: 'kakaotalk',
-    category: 'chat',
     schemeTemplate: 'kakaotalk://',
     webFallbackTemplate: 'https://www.kakaocorp.com/page/service/service/KakaoTalk',
   ),
   AppEntry(
     id: 'shortcuts',
-    category: 'tools',
     schemeTemplate: 'shortcuts://',
     webFallbackTemplate: 'https://support.apple.com/guide/shortcuts/welcome/ios',
   ),
   AppEntry(
     id: 'youtube',
-    category: 'media',
     schemeTemplate: 'youtube://results?search_query={q}',
     webFallbackTemplate: 'https://www.youtube.com/results?search_query={q}',
     homeScheme: 'youtube://',
@@ -119,7 +107,6 @@ const appCatalog = <AppEntry>[
   ),
   AppEntry(
     id: 'spotify',
-    category: 'media',
     schemeTemplate: 'spotify:search:{q}',
     webFallbackTemplate: 'https://open.spotify.com/search/{q}',
     homeScheme: 'spotify://',
@@ -127,13 +114,11 @@ const appCatalog = <AppEntry>[
   ),
   AppEntry(
     id: 'gmail',
-    category: 'mail',
     schemeTemplate: 'googlegmail://',
     webFallbackTemplate: 'https://mail.google.com/',
   ),
   AppEntry(
     id: 'googlemaps',
-    category: 'maps',
     schemeTemplate: 'comgooglemaps://?q={q}',
     webFallbackTemplate: 'https://www.google.com/maps/search/?api=1&query={q}',
     homeScheme: 'comgooglemaps://',
@@ -141,25 +126,21 @@ const appCatalog = <AppEntry>[
   ),
   AppEntry(
     id: 'whatsapp',
-    category: 'chat',
     schemeTemplate: 'whatsapp://',
     webFallbackTemplate: 'https://www.whatsapp.com/',
   ),
   AppEntry(
     id: 'telegram',
-    category: 'chat',
     schemeTemplate: 'tg://',
     webFallbackTemplate: 'https://web.telegram.org/',
   ),
   AppEntry(
     id: 'instagram',
-    category: 'media',
     schemeTemplate: 'instagram://',
     webFallbackTemplate: 'https://www.instagram.com/',
   ),
   AppEntry(
     id: 'naver',
-    category: 'tools',
     schemeTemplate: 'naversearchapp://keywordsearch?query={q}&version=1',
     webFallbackTemplate: 'https://search.naver.com/search.naver?query={q}',
     homeScheme: 'naversearchapp://',
@@ -167,7 +148,6 @@ const appCatalog = <AppEntry>[
   ),
   AppEntry(
     id: 'netflix',
-    category: 'media',
     schemeTemplate: 'nflx://',
     webFallbackTemplate: 'https://www.netflix.com/',
   ),
@@ -216,9 +196,13 @@ class AppLaunch {
   }
 }
 
+/// Page text the person chose to share, and the site it was on.
+typedef PageExcerpt = ({String host, String text});
+
 /// The native browser accepts only a search from the installed catalog.
 /// The page sees neither the local assistant bridge nor device credentials.
-typedef SearchBrowser = Future<String?> Function(Uri start, {required bool Function() active, required bool draft});
+typedef SearchBrowser =
+    Future<PageExcerpt?> Function(Uri start, {required bool Function() active, required bool draft});
 
 /// Directions in the phone's own maps app: Apple Maps on iOS, Google Maps
 /// elsewhere, both as https addresses the app answers.

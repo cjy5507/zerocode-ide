@@ -39,6 +39,29 @@ pub(crate) fn budget_for(memory: Option<u64>) -> Option<usize> {
         .map(|_| LOW_MEMORY_BOOT_CONVERSATIONS)
 }
 
+/// The most stored conversations the window ever wakes at once behind the tab
+/// in front: each is an agent process starting, and past this many they only
+/// slow each other and the pane somebody is already typing in.
+pub(crate) const MOST_WAKE_LANES: usize = 4;
+
+/// How many stored conversations wake at once on this machine (t-221555).
+#[must_use]
+pub(crate) fn stored_wake_lanes() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    wake_lanes_for(physical_memory(), cores)
+}
+
+/// The lanes of a machine of `memory` bytes and `cores`: one where memory is
+/// short, as the boot always woke them, else half the cores within
+/// [`MOST_WAKE_LANES`] — the other half is the window's and the front pane's.
+#[must_use]
+pub(crate) fn wake_lanes_for(memory: Option<u64>, cores: usize) -> usize {
+    if budget_for(memory).is_some() {
+        return 1;
+    }
+    (cores / 2).clamp(1, MOST_WAKE_LANES)
+}
+
 /// How long every conversation in a tab behind the front must have rested
 /// before such a machine puts the tab to sleep: long enough that a person
 /// who stepped away for a coffee comes back to the pane as they left it.
@@ -175,6 +198,15 @@ mod tests {
             "a machine that says nothing is not limited"
         );
         assert_eq!(budget_for(Some(0)), None);
+    }
+
+    #[test]
+    fn a_small_machine_wakes_one_conversation_at_a_time_and_a_larger_one_a_few() {
+        assert_eq!(wake_lanes_for(Some(8 * GIB), 8), 1);
+        assert_eq!(wake_lanes_for(Some(16 * GIB), 4), 2);
+        assert_eq!(wake_lanes_for(Some(48 * GIB), 12), MOST_WAKE_LANES);
+        assert_eq!(wake_lanes_for(Some(48 * GIB), 1), 1);
+        assert_eq!(wake_lanes_for(None, 2), 1);
     }
 
     #[test]

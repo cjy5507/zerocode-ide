@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import 'answer_link.dart';
+import 'app_catalog.dart' show PageExcerpt;
 import 'app_search.dart';
 import 'bridge.dart';
 import 'device_actions.dart';
@@ -97,7 +98,7 @@ class _PhonePageState extends State<PhonePage> {
       if (_openingLink || !valid()) return null;
       _openingLink = true;
       try {
-        return await Navigator.of(context).push<String>(
+        return await Navigator.of(context).push<PageExcerpt>(
           MaterialPageRoute(
             fullscreenDialog: true,
             builder: (_) => AppSearchPage(start: start, active: valid, draft: draft),

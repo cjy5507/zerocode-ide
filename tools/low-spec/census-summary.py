@@ -20,7 +20,7 @@ import sys
 MIB = 1024 * 1024
 BOOT_PHASES = ["engine_loaded", "settings_read", "ledger_ready", "webview_created", "renderer_up",
                "page_script_loaded", "first_paint", "chromium_ready", "stage_restored", "layouts_read",
-               "panes_restored", "browser_tabs_restored", "terminals_resumed"]
+               "panes_restored", "front_pane_ready", "browser_tabs_restored", "terminals_resumed"]
 
 
 def median(values):

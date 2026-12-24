@@ -208,8 +208,9 @@ class PhoneConnection {
   /// One call from [allowedRequests] or [pairingRequest]. Throws [ArgumentError] for any other call, a
   /// malformed token or a body over 8 KiB, before any connection; throws
   /// [PhoneException] when no answer came. A POST without a body sends `{}`.
-  /// A stop tries the route of the last answer first, then the others in
-  /// their order: it must not wait on a route that may still be offline.
+  /// A write tries the route of the last answer first, then the others in
+  /// their order: who pressed must not wait on a route that may still be
+  /// offline. The next read finds a better one.
   Future<PhoneReply> request(String method, String path, {String? token, Map<String, dynamic>? body}) async {
     if ((method, path) != pairingRequest && !allowedRequests.contains((method, path))) {
       throw ArgumentError.value('$method $path', 'call');
@@ -227,7 +228,7 @@ class PhoneConnection {
     if (_closed) throw const PhoneException('closed');
     final out = _requestBytes(method, path, token, payload);
     final wait = (method, path) == pairingRequest ? _pairWait : _answerWait;
-    final last = isStop((method, path), body) ? _route : null;
+    final last = method == 'POST' ? _route : null;
     var reason = 'unreachable';
     var lost = false;
     for (final route in [?last, ..._order().where((route) => route != last)]) {

@@ -308,10 +308,6 @@ void main() {
       expect(vault.data[McpStore.key], isNot(contains('secret-token-value')));
       expect(await store.readAuth('srv1'), 'secret-token-value');
       expect((await store.load()).single.name, 'Docs');
-
-      await store.deleteServer('srv1');
-      expect(await store.load(), isEmpty);
-      expect(await store.readAuth('srv1'), isNull);
     });
   });
 
@@ -336,24 +332,34 @@ void main() {
       // Configure MCP before selecting any chat/agent.
       final saved = await post(direct, {
         'action': 'mcpSave',
-        'id': 'docs',
         'name': 'Docs',
         'url': mcpServer.url(),
         'authToken': 'mcp-secret-token',
       });
-      expect(saved['mcpCount'], 1);
-      expect(saved['mcpToolCount'], 1);
-      expect((saved['server'] as Map)['hasAuth'], isTrue);
+      final docs = (saved['servers'] as List).single as Map;
+      expect(docs['tools'], hasLength(1));
+      expect(docs['hasAuth'], isTrue);
       expect(jsonEncode(saved), isNot(contains('mcp-secret-token')));
+      String? keySent() => mcpServer.requests.last.headers['authorization'];
+      Future<List<Object?>> save(Map<String, dynamic> server) async =>
+          (await post(direct, {'action': 'mcpSave', 'url': mcpServer.url(), ...server}))['servers'] as List;
 
-      // Updating same host without authToken preserves token; changing host clears it.
-      final updatedSameHost = await post(direct, {
-        'action': 'mcpSave',
-        'id': 'docs',
-        'name': 'Docs V2',
-        'url': mcpServer.url('/v2'),
-      });
-      expect((updatedSameHost['server'] as Map)['hasAuth'], isTrue);
+      // The same address again is the same server, read with the key kept for it.
+      final again = (await save({'name': 'Docs V2'})).single as Map;
+      expect([again['id'], again['name'], again['hasAuth']], [docs['id'], 'Docs V2', true]);
+      expect(keySent(), 'Bearer mcp-secret-token');
+      // Another key is another account, and another address gets no key.
+      final others = [
+        ...await save({'name': 'Second', 'authToken': 'other-token'}),
+        ...await save({'name': 'Elsewhere', 'url': mcpServer.url('/v2')}),
+      ];
+      expect([for (final one in others) (one as Map)['name']], ['Docs V2', 'Second', 'Docs V2', 'Second', 'Elsewhere']);
+      expect(keySent(), isNull);
+      for (final one in others.sublist(3)) {
+        await post(direct, {'action': 'mcpDelete', 'id': (one as Map)['id']});
+        expect(await McpStore(vault).readAuth(one['id'] as String), isNull);
+      }
+      expect([for (final one in await McpStore(vault).load()) one.name], ['Docs V2']);
 
       await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret));
       expect(direct.select('direct:openrouter').status, 200);
@@ -380,13 +386,24 @@ void main() {
       final done = await settled(direct);
       expect(done['status'], 'idle');
       expect((done['events'] as List).last['text'], 'MCP returned hello.');
-      expect(mcpServer.requests.last.headers['authorization'], 'Bearer mcp-secret-token');
+      expect(keySent(), 'Bearer mcp-secret-token');
+
+      // Asked for in the chat, the same address is the same server too.
+      provider.replies
+        ..add(chatCall('again', 'mcp_manage', {'action': 'install', 'url': mcpServer.url()}))
+        ..add(chatText('Connected.'));
+      await post(direct, {'action': 'send', 'text': 'connect the docs server again'});
+      final card = (await settled(direct))['pendingAction'] as Map<String, dynamic>;
+      await post(direct, {'action': 'confirmTool', 'actionId': card['actionId']});
+      await settled(direct);
+      expect(keySent(), 'Bearer mcp-secret-token');
+      final now = ((await post(direct, {'action': 'mcpList'}))['servers'] as List).single as Map;
+      expect([now['id'], now['name'], now['hasAuth']], [docs['id'], 'Docs V2', true]);
 
       // Toggle off and delete.
-      final toggled = await post(direct, {'action': 'mcpToggle', 'id': 'docs', 'enabled': false});
-      expect(toggled['mcpCount'], 0);
-      expect(toggled['mcpToolCount'], 0);
-      final deleted = await post(direct, {'action': 'mcpDelete', 'id': 'docs'});
+      final toggled = await post(direct, {'action': 'mcpToggle', 'id': docs['id'], 'enabled': false});
+      expect((toggled['servers'] as List).single['enabled'], isFalse);
+      final deleted = await post(direct, {'action': 'mcpDelete', 'id': docs['id']});
       expect(deleted['servers'], isEmpty);
     });
 
@@ -460,7 +477,7 @@ void main() {
         refreshPageOpen: () {},
       );
       expect(mcpReply.status, 200);
-      expect((mcpReply.value as Map)['mcpCount'], 1);
+      expect((mcpReply.value as Map)['servers'], hasLength(1));
       expect(pcSent, isEmpty, reason: 'MCP config must never be forwarded to PC');
 
       final imapStatus = await router.apply(

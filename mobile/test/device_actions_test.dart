@@ -18,6 +18,7 @@ class _FakeCalendar implements DeviceCalendar {
   List<Event> events = const [];
   Future<void> Function(String? title)? onShowCreateModal;
   final calls = <String>[];
+  Map<String, Object?> draft = const {};
 
   @override
   Future<CalendarPermissionStatus> hasPermissions() async {
@@ -50,6 +51,7 @@ class _FakeCalendar implements DeviceCalendar {
     EventAvailability? availability,
   }) async {
     calls.add('showCreateEventModal');
+    draft = {'title': title, 'start': startDate, 'end': endDate, 'allDay': isAllDay, 'place': location, 'notes': description};
     if (onShowCreateModal != null) await onShowCreateModal!(title);
   }
 
@@ -323,6 +325,14 @@ void main() {
       final device = DeviceActions(calendar: modern);
       expect((await device.run(DeviceAction.addEvent, {'title': 'Lunch'})).status, 200);
       expect(modern.calls, ['showCreateEventModal']);
+      expect(modern.draft, {'title': 'Lunch', 'start': null, 'end': null, 'allDay': null, 'place': null, 'notes': null});
+      final noon = DateTime(2026, 12, 30, 12), one = DateTime(2026, 12, 30, 13);
+      final full = {
+        'title': 'Lunch', 'start': noon.millisecondsSinceEpoch, 'end': one.millisecondsSinceEpoch, 'allDay': false, //
+        'place': 'Garam, 1 Example-ro', 'notes': '+1 202 555 0100',
+      };
+      expect((await device.run(DeviceAction.addEvent, full)).status, 200);
+      expect(modern.draft, {...full, 'start': noon, 'end': one});
       await device.dispose();
 
       // Pre-iOS 17 throws permissionDenied from the modal: request once and retry on grant.
@@ -626,6 +636,49 @@ void main() {
       await device.dispose();
     },
   );
+
+  test('hearing nothing is not a blocked microphone', () async {
+    const channel = MethodChannel('plugin.csdcorp.com/speech_to_text');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    void tell(String method, Object? value) => messenger.handlePlatformMessage(
+      channel.name,
+      const StandardMethodCodec().encodeMethodCall(MethodCall(method, value)),
+      (_) {},
+    );
+    void trouble(String error) => tell('notifyError', jsonEncode({'errorMsg': error, 'permanent': true}));
+    late void Function() heard;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'listen') scheduleMicrotask(heard);
+      return true;
+    });
+    DeviceActions.setSpeechForTest(SpeechToText.withMethodChannel());
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      DeviceActions.setSpeechForTest(SpeechToText());
+    });
+
+    final device = DeviceActions();
+    Future<int> listen(void Function() then) async {
+      heard = then;
+      return (await device.run(DeviceAction.listen, {})).status;
+    }
+
+    // iOS says it is done first, and what went wrong right after.
+    void ios(String? error) {
+      tell('notifyStatus', 'doneNoResult');
+      if (error != null) trouble(error);
+    }
+
+    expect(await listen(() => ios(null)), 204);
+    expect(await listen(() => ios('error_no_match')), 204);
+    expect(await listen(() => ios('error_speech_recognizer_disabled')), 503);
+    expect(await listen(() => ios('error_listen_failed')), 503, reason: 'a call holds the microphone');
+    // Android only sends the error.
+    expect(await listen(() => trouble('error_speech_timeout')), 204);
+    expect(await listen(() => trouble('error_network')), 204);
+    expect(await listen(() => trouble('error_permission')), 503);
+    await device.dispose();
+  });
 
   test('speech fails closed when initialize returns true but mic permission is still off', () async {
     const channel = MethodChannel('plugin.csdcorp.com/speech_to_text');

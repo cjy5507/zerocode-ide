@@ -35,6 +35,7 @@ const pageFiles = {
   '/phone-home.css': 'phone/phone-home.css',
   '/phone-home.js': 'phone/phone-home.js',
   '/phone-comparison.js': 'phone/phone-comparison.js',
+  '/phone-places.js': 'phone/phone-places.js',
   '/tokens.css': 'tokens.css',
   '/phone.css': 'phone/phone.css',
   '/phone-i18n.js': 'phone/phone-i18n.js',

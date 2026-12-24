@@ -11,6 +11,7 @@ import 'package:zeroide_mobile/src/assistant_team.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
+import 'package:zeroide_mobile/src/web_evidence.dart';
 
 import 'direct_assistant_test.dart'
     show
@@ -42,10 +43,10 @@ class _Web extends SafeHttp {
   }
 
   @override
-  Future<String?> lookup(String query, {String base = '', String? htmlBase, String? newsBase}) async {
+  Future<String?> lookup(String query) async {
     searches.add(query);
     return jsonEncode({
-      'news': [
+      'results': [
         {'title': 'Public facts', 'url': 'https://example.com/item'},
         {'title': 'Blocked', 'url': 'javascript:alert(1)'},
       ],
@@ -546,18 +547,63 @@ void main() {
     expect(gemini.asked, isEmpty);
   });
 
-  test('only a successful tool read upgrades a result, even for a local-only account', () async {
+  test('what stands under an answer begins with the pages it links', () {
+    String at(int page) => 'https://example.com/$page';
+    final found = [1, for (var next = 10; next < 22; next++) next];
+    final evidence = WebEvidence()
+      ..add(jsonEncode({'results': [for (final page in found) {'url': at(page), 'title': 'Page $page'}]}))
+      ..add(jsonEncode({'url': at(20), 'text': 'words'}), asked: at(20));
+    List<int> under(String answer) => [
+      for (final row in evidence.under(answer)) int.parse(row['url']!.split('/').last),
+    ];
+    expect(under('Try [one](${at(21)}) or [two](${at(12)}).'), [12, 21, 20, 1, 10, 11, 13, 14]);
+    expect(under('No link.'), [20, 1, 10, 11, 12, 13, 14, 15]);
+
+    // A page that moved is one page, by whichever address the answer links it. One that a search found
+    // stays as it was found: where it moved to may be a sign-in page.
+    evidence
+      ..add(jsonEncode({'url': at(30), 'title': 'Sign in', 'text': 'words'}), asked: at(21))
+      ..add(jsonEncode({'url': at(41), 'title': 'New home', 'text': 'words'}), asked: at(40));
+    expect(under('No link.'), [20, 21, 41, 1, 10, 11, 12, 13]);
+    expect(under('Try [it](${at(30)}).'), [21, 20, 41, 1, 10, 11, 12, 13]);
+    expect(under('Try [it](${at(40)}).'), [41, 20, 21, 1, 10, 11, 12, 13]);
+    expect([for (final row in evidence.under('').take(3)) row['title']], [null, 'Page 21', 'New home']);
+    // Found again, or read by its other address, it is still that one page.
+    evidence
+      ..add(jsonEncode({'results': [{'url': at(30)}, {'url': at(40)}]}))
+      ..add(jsonEncode({'url': at(30), 'text': 'words'}), asked: at(30));
+    expect(under('No link.'), [20, 21, 41, 1, 10, 11, 12, 13]);
+
+    // Read first, an article may lead to a sign-in page. Found by its name, it replaces that one,
+    // but not a page which was read for itself or which another address led to as well.
+    for (final (asked, left) in [
+      ([21], 'Page 21'),
+      ([30, 21], 'Home'),
+      ([21, 30], 'Home'),
+      ([21, 22], 'Home'),
+    ]) {
+      final evidence = WebEvidence();
+      for (final page in asked) {
+        evidence.add(jsonEncode({'url': at(30), 'title': 'Home', 'text': 'words'}), asked: at(page));
+      }
+      evidence.add(jsonEncode({'results': [{'url': at(21), 'title': 'Page 21'}]}));
+      expect([for (final row in evidence.rows) (row['kind'], row['title'])], [('page', left)], reason: '$asked');
+    }
+  });
+
+  test('only a successful tool read upgrades a result, and a local-only account reads the page too', () async {
     const url = 'https://example.com/item';
     gemini.replies
       ..add(geminiCall('web_search', {'query': 'public transport'}))
-      ..add(geminiCall('web_fetch', {'url': url}))
+      ..add(geminiCall('web_fetch', {'url': 'http://example.com/item'}))
       ..add(geminiReply({'text': 'Here is a different link https://example.org/other'}));
     await post(direct, {'action': 'send', 'text': 'Compare two routes'});
     final result = await settled(direct);
     expect(result['events'].last['sources'], [
       {'title': 'Article', 'url': url, 'kind': 'page'},
     ]);
-    expect(jsonEncode(gemini.asked.last.body), isNot(contains('Page contents')));
+    expect(jsonEncode(gemini.asked.last.body), contains('Page contents'));
+    expect(direct.localReadouts.value, isEmpty);
     gemini.replies.add(geminiReply({'text': 'hello'}));
     await post(direct, {'action': 'send', 'text': 'hello'});
     expect((await settled(direct))['events'].last['sources'], isNull);
@@ -1012,7 +1058,7 @@ void main() {
       expect(uri.host, 'app.catchtable.co.kr');
       expect(uri.queryParameters['keywordSearch'], 'lunch');
       reviews++;
-      return 'reviewed text';
+      return (host: uri.host, text: 'reviewed text');
     };
     anthropic.replies
       ..add([
@@ -1101,6 +1147,35 @@ void main() {
     expect(anthropic.asked, isEmpty);
     expect(openai.asked, isEmpty);
     expect(jsonEncode(gemini.asked.map((r) => r.body).toList()), isNot(contains('2025550101')));
+  });
+
+  test('what Claude thought while planning does not follow its phone action into the chat', () async {
+    List<String> thought(String signature, Map<String, Object?> block, String stop) => [
+      jsonEncode({
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'thinking', 'thinking': '', 'signature': signature},
+      }),
+      jsonEncode({'type': 'content_block_start', 'index': 1, 'content_block': block}),
+      jsonEncode({
+        'type': 'message_delta',
+        'delta': {'stop_reason': stop},
+      }),
+    ];
+    direct.device = FakeDevice((_, _) => (status: 200, value: <Object>[])).call;
+    direct.select(a.id);
+    anthropic.replies
+      ..add(thought('sig-chat', {'type': 'text', 'text': 'Hello.'}, 'end_turn'))
+      ..add(
+        thought('sig-plan', {'type': 'tool_use', 'id': 'toolu_1', 'name': 'calendar_list_today', 'input': {}}, 'tool_use'),
+      )
+      ..add(claudeText('Nothing today.'));
+    await post(direct, {'action': 'send', 'text': 'hi'});
+    await settled(direct);
+    await post(direct, {'action': 'send', 'team': [lead.id, b.id], 'text': 'my day?'});
+    expect((await settled(direct))['events'].last['text'], 'Nothing today.');
+    expect(anthropic.asked, hasLength(3));
+    expect(jsonEncode(anthropic.asked.last.body['messages']), allOf(contains('toolu_1'), isNot(contains('sig-'))));
   });
 
   test('auto keeps the roster but calls only the needed worker and answers a correction in one call', () async {

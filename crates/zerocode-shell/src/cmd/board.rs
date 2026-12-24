@@ -1739,9 +1739,12 @@ pub(crate) fn resume_session(
         root,
         road: WakeRoad::named(road.as_deref()),
         preserved_team_env: None,
+        asked: std::time::Instant::now(),
     };
     let term = state.take_term_id();
-    wake_conversation(&door, term, &agent, session, rows, cols)
+    // A zo's wake waits here until its channel is up, seconds of it, and a
+    // boot has several going: this thread's queue goes to another meanwhile.
+    tokio::task::block_in_place(|| wake_conversation(&door, term, &agent, session, rows, cols))
 }
 
 /// The folder a conversation's pane opens in (t-12063): the workspace the
@@ -2330,6 +2333,8 @@ pub(crate) struct ResumeDoor<'a> {
     road: WakeRoad,
     /// Existing team environment carried forward on a live in-place relaunch.
     preserved_team_env: Option<Vec<(String, String)>>,
+    /// When this wake was asked for: the log says how long its pane took.
+    asked: std::time::Instant,
 }
 
 impl<'a> ResumeDoor<'a> {
@@ -2346,6 +2351,7 @@ impl<'a> ResumeDoor<'a> {
             root,
             road: WakeRoad::Unnamed,
             preserved_team_env: Some(preserved_team_env),
+            asked: std::time::Instant::now(),
         }
     }
 }
@@ -2567,6 +2573,7 @@ impl WakeWindow for ResumeDoor<'_> {
         // conversation but omits --events-bind and never republishes the
         // private address, which is exactly the channel-less restart this
         // road exists to prevent.
+        let starting = std::time::Instant::now();
         let spawned = if caps.spawn == SpawnRoad::SocketPane {
             let addr_file = std::env::temp_dir().join(format!(
                 "zerocode-events-term-{term}-{}.addr",
@@ -2611,6 +2618,17 @@ impl WakeWindow for ResumeDoor<'_> {
             error
         })?;
         opening.opened();
+        // Where a restart's wakes spend their time (t-221555).
+        note_window_event(
+            state.local_data_root(),
+            &format!(
+                "term {term} {}: standing {} ms after its wake was asked, {} ms of it its \
+                 program's start",
+                kind.slug(),
+                self.asked.elapsed().as_millis(),
+                starting.elapsed().as_millis(),
+            ),
+        );
         if let Some(screen) = &self.restore {
             super::settings::replay_stored_screen(state.config_root(), screen, pty.terminal_mut());
         }

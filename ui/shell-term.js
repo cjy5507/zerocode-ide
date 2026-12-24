@@ -9666,19 +9666,32 @@ function putRestoredEyeInFront(eye, road) {
  *
  * Bounded on purpose. Only the tabs given, only the ones holding a
  * conversation — a stored plain shell is a shape and stays lazy, which is what
- * keeps opening a project of nine terminals cheap. One at a time and off the
- * critical path, so the stage settles at the same moment it did before and
+ * keeps opening a project of nine terminals cheap. A few at a time and off
+ * the critical path, so the stage settles at the same moment it did before and
  * the spawns arrive behind it. `staged` is the tab the stage itself wakes. */
-/* How many stored conversations wake at once behind the one in front. One:
- * t-14036 put them back one at a time on purpose, so the front's own wakes
- * settle first and a conversation that cannot come back says so in its own
- * pane. The number is named so a measurement can move it and a pin can hold it
- * (t-20078 measured 1, 2 and 3 on the synthetic profile). */
-const STORED_WAKE_CONCURRENCY = 1;
+/* How many stored conversations wake at once behind the tab in front, in the
+ * whole window: what this machine carries, as `boot_report` answers it
+ * (`low_memory.rs`), and one until it has. */
+let storedWakeLanes = 1;
+/* The conversations waiting for a lane, one line for every workspace (t-221555):
+ * a workspace somebody steps into stands at its head, the boot's put-back
+ * behind the front at its end. */
+const storedWakeLine = [];
+let storedWakesRunning = 0;
+
+function runStoredWakes() {
+  while (storedWakesRunning < storedWakeLanes && storedWakeLine.length > 0) {
+    storedWakesRunning += 1;
+    void storedWakeLine.shift()().finally(() => {
+      storedWakesRunning -= 1;
+      runStoredWakes();
+    });
+  }
+}
 
 function wakeStoredConversations(worktree, sleeping, staged) {
   // The turns, said where each tab waits: the front tab wakes through the
-  // stage, and the rest follow one at a time in the order they stand.
+  // stage, and the rest follow in the order they stand.
   const turns = sleeping.filter(
     (tab) => tab.id !== staged?.id && tab.asleep && storedLayoutsHoldProgram([tab.asleep]),
   );
@@ -9706,13 +9719,17 @@ function wakeStoredConversations(worktree, sleeping, staged) {
       renderTabs();
     }
   };
-  let next = 0;
-  const wakeLane = async () => {
-    while (next < turns.length) await wakeTurn(turns[next++]);
-  };
-  const eager = Promise.all(Array.from({ length: STORED_WAKE_CONCURRENCY }, wakeLane)).then(
-    () => {},
-  );
+  const eager = new Promise((settled) => {
+    let left = turns.length;
+    if (left === 0) settled();
+    const line = turns.map((tab) => () => wakeTurn(tab).finally(() => {
+      left -= 1;
+      if (left === 0) settled();
+    }));
+    storedWakeLine.splice(staged ? 0 : storedWakeLine.length, 0, ...line);
+  });
+  // The tab in front has the machine to itself until its program stands.
+  void Promise.allSettled([waking.get(staged?.id)]).then(runStoredWakes);
   // Held until it settles, for a door that opened this workspace to reach one
   // of these conversations (`storedWakesSettled`).
   eagerWakes.set(worktree, eager);
@@ -9725,14 +9742,15 @@ function wakeStoredConversations(worktree, sleeping, staged) {
  * when the window went, put back without anybody clicking them (t-14036).
  *
  * Asked for in so many words after the 2026-09-29 07:08 restart: the panes
- * that were open come back the same. The front goes first and its own wakes
- * settle before anything behind it starts; then one workspace at a time, each
- * waiting for the last one's wakes, through the same restore and the same
- * wake a click takes — so a conversation that cannot come back says so in its
- * own pane (t-12063), and a workspace the person has already stepped into is
- * theirs and is left alone. The backend names the workspaces: the ones whose
- * sets the exit found running a conversation. */
+ * that were open come back the same. The tab in front goes first; then every
+ * workspace's tabs go on the strip, and their conversations wake behind the
+ * front's in one line (`storedWakeLine`), through the same restore and the
+ * same wake a click takes — so a conversation that cannot come back says so in
+ * its own pane (t-12063), and a workspace the person has already stepped into
+ * is theirs and is left alone. The backend names the workspaces: the ones
+ * whose sets the exit found running a conversation. */
 async function restoreStandingWorkspaces() {
+  const woken = [activeWorktreePath];
   let standing = [];
   try {
     // The front is named so a machine with little memory can count its
@@ -9741,12 +9759,13 @@ async function restoreStandingWorkspaces() {
   } catch {
     return;
   }
-  await storedWakesSettled(activeWorktreePath);
+  await Promise.allSettled([waking.get(activeTabId)]);
   for (const worktree of Array.isArray(standing) ? standing : []) {
     if (worktree === activeWorktreePath || restoredWorkspaces.has(worktree)) continue;
     await restoreWorktreeLayouts(worktree, null, { behind: true });
-    await storedWakesSettled(worktree);
+    woken.push(worktree);
   }
+  await Promise.all(woken.map((worktree) => storedWakesSettled(worktree)));
 }
 
 /* ---- idle sleep (low-spec 6, in session) ----

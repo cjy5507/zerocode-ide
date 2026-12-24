@@ -202,7 +202,6 @@ pub(crate) fn register_main_thread() {
     crate::hang_sample::note_main_thread();
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn is_main_thread() -> bool {
     MAIN_THREAD.get() == Some(&std::thread::current().id())
 }

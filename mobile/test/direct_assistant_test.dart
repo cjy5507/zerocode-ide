@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/assistant_memory.dart';
+import 'package:zeroide_mobile/src/assistant_skills.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/claude_billing.dart';
@@ -597,7 +598,7 @@ void main() {
     final body = jsonEncode(provider.asked.single.body);
     expect(body, contains('fresh turn'));
     expect(body, isNot(contains('private-')));
-    expect(await memory.frozenSummary(), contains('private-note'));
+    expect(memory.summary(), contains('private-note'));
   });
 
   test(
@@ -608,6 +609,8 @@ void main() {
         ChatTurn.user('sent by user', photo: 'attached'),
         ChatTurn.tools([ToolResult(call, 'private-result', photo: 'private-photo')]),
         ChatTurn.tools([ToolResult(call, 'private-error', error: true)]),
+        ChatTurn.tools([ToolResult(ToolCall('page', 'web_fetch', {}), 'a public page')]),
+        ChatTurn.tools([ToolResult(ToolCall('search', 'web_search', {}), 'the search did not work', error: true)]),
       ];
       final contents = DirectLlmClient.geminiContents(history, localResults: true);
       expect(jsonEncode(contents), isNot(contains('private-')));
@@ -618,6 +621,8 @@ void main() {
         'response': {'success': true},
       });
       expect((contents[2]['parts'] as List).single['functionResponse']['response'], {'success': false});
+      expect((contents[3]['parts'] as List).single['functionResponse']['response'], {'result': 'a public page'});
+      expect((contents[4]['parts'] as List).single['functionResponse']['response'], {'result': 'the search did not work'});
       expect(jsonEncode(DirectLlmClient.geminiContents(history)), contains('private-photo'));
     },
   );
@@ -747,6 +752,41 @@ void main() {
     expect(identity['device_id'], hasLength(64));
     expect(identity['session_id'], request.headers['x-claude-code-session-id']);
     expect(request.body.containsKey('fallbacks'), isFalse);
+    expect(request.body.containsKey('cache_control'), isFalse);
+  });
+
+  test('the newest Claude models hand a refused request on, and one that has no other is not asked to', () async {
+    for (final (model, hands) in [('claude-opus-5-6', true), ('claude-sonnet-5-6', true), ('claude-haiku-5-5', false)]) {
+      provider.replies.add([
+        jsonEncode({
+          'type': 'content_block_start',
+          'index': 0,
+          'content_block': {'type': 'text', 'text': ''},
+        }),
+        jsonEncode({
+          'type': 'content_block_delta',
+          'index': 0,
+          'delta': {'type': 'text_delta', 'text': 'Hi.'},
+        }),
+        jsonEncode({
+          'type': 'message_delta',
+          'delta': {'stop_reason': 'end_turn'},
+        }),
+      ]);
+      await provider.client().complete(
+        credential: OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: secret, model: model),
+        system: 'Be brief.',
+        turns: const [ChatTurn.user('hello')],
+        tools: const [],
+        onText: (_) {},
+        abort: StreamAbort(),
+      );
+      final request = provider.asked.last;
+      expect(request.body['model'], model);
+      expect(request.body['fallbacks'], hands ? 'default' : null, reason: model);
+      expect(request.body.containsKey('cache_control'), isFalse, reason: 'nothing asks this again');
+      expect(request.headers['anthropic-beta'], hands ? 'server-side-fallback-2026-07-01' : null, reason: model);
+    }
   });
 
   test('Anthropic model lists use only the headers for the selected credential', () async {
@@ -861,6 +901,14 @@ void main() {
     expect(first.headers.containsKey('authorization'), isFalse);
     expect(first.headers['anthropic-beta'], 'server-side-fallback-2026-07-01');
     expect(first.body['fallbacks'], 'default');
+    // What the next request repeats is read back: nothing ahead of it moved.
+    final second = provider.asked.last;
+    for (final request in [first, second]) {
+      expect(request.body['cache_control'], {'type': 'ephemeral'});
+    }
+    expect(second.body['system'], first.body['system']);
+    expect(second.body['tools'], first.body['tools']);
+    expect(second.body['messages'], containsAllInOrder(first.body['messages'] as List));
     expect(first.headers['anthropic-version'], '2023-06-01');
     expect(first.body['model'], 'claude-opus-5-5');
     expect(first.body.containsKey('tool_choice'), isFalse);
@@ -878,6 +926,53 @@ void main() {
     expect(results.single['type'], 'tool_result');
     expect(results.single['tool_use_id'], 'toolu_1');
     expect(results.single['content'][0]['text'], contains('Design sync'));
+  });
+
+  test("Claude's thinking goes back only while what stood ahead of it is the same", () async {
+    final direct = await service(provider, kind: DirectProvider.anthropicApi);
+    List<dynamic> said() => [
+      for (final message in provider.asked.last.body['messages'] as List)
+        if (message['role'] == 'assistant') ...message['content'] as List,
+    ];
+    Future<List<dynamic>> thinking(String text, {bool voice = false}) async {
+      final n = provider.asked.length;
+      provider.replies.add([
+        jsonEncode({
+          'type': 'content_block_start',
+          'index': 0,
+          'content_block': {'type': 'thinking', 'thinking': '', 'signature': 'sig-$n'},
+        }),
+        jsonEncode({
+          'type': 'content_block_start',
+          'index': 1,
+          'content_block': {'type': 'text', 'text': 'Answer $n'},
+        }),
+        jsonEncode({
+          'type': 'message_delta',
+          'delta': {'stop_reason': 'end_turn'},
+        }),
+      ]);
+      await post(direct, {'action': 'send', 'text': text, if (voice) 'voiceTurn': true});
+      await settled(direct);
+      return [
+        for (final block in said())
+          if (block['type'] == 'thinking') block['signature'],
+      ];
+    }
+
+    expect(await thinking('zero'), isEmpty);
+    expect(await thinking('one'), ['sig-0']);
+    expect(await thinking('two'), ['sig-0', 'sig-1']);
+    await post(direct, {'action': 'setAutomation', 'on': true});
+    expect(await thinking('three'), isEmpty, reason: 'the tools and their words are new');
+    expect(await thinking('four'), ['sig-3']);
+    await thinking('five', voice: true);
+    expect(await thinking('six'), isEmpty, reason: "a spoken question's own rule went with it");
+    expect(await thinking('seven'), ['sig-6']);
+    expect([
+      for (final block in said())
+        if (block['type'] == 'text') block['text'],
+    ], [for (var n = 0; n < 7; n++) 'Answer $n']);
   });
 
   test('tier 1 runs at once and shows which tool works; the next request carries its result', () async {
@@ -1068,7 +1163,44 @@ void main() {
     expect((provider.asked.last.body['messages'] as List).last['content'], contains('Not dialed'));
   });
 
-  test('a read with nothing new waits at most its 120 ms, and a cancel cuts the stream', () async {
+  test('a read is held until there is news: a refused tool gone from the screen, the next words', () async {
+    final kept = FakeVault();
+    provider.replies
+      ..add([chat({'content': 'Looking. '}), hold, ...chatCall('gone', 'skill_delete', {'slug': 'not-there'})])
+      ..add([hold, ...chatText('There is none.')]);
+    final direct = DirectAssistantService(
+      store: OAuthCredentialStore(FakeVault()),
+      client: provider.client(),
+      skills: AssistantSkillStore(kept),
+    );
+    await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret));
+    expect(direct.select(DirectProvider.openRouter.id).status, 200);
+    direct.device = FakeDevice((_, _) => (status: 200, value: null)).call;
+    await post(direct, {'action': 'setAutomation', 'on': true});
+    await post(direct, {'action': 'send', 'text': 'delete that skill'});
+    await readUntil(direct, (page) => page['live'] == 'Looking. ');
+    // The tool looks the skill up before it can ask, and has not found it yet.
+    kept.holdRead = Completer<void>();
+    provider.release();
+    expect((await readUntil(direct, (page) => page['tool'] != null))['tool'], 'skill_delete');
+
+    Future<Map<String, dynamic>> heard(void Function() happens) async {
+      final watch = Stopwatch()..start();
+      final read = post(direct, {'action': 'read', 'after': 0, 'waitMs': DirectAssistantService.maxWaitMs});
+      happens();
+      final page = (await read)['page'] as Map<String, dynamic>;
+      // Loose, so a loaded machine passes; still well before the longest hold.
+      expect(watch.elapsedMilliseconds, lessThan(DirectAssistantService.maxWaitMs - 500));
+      return page;
+    }
+
+    expect((await heard(() => kept.holdRead!.complete())).containsKey('tool'), isFalse);
+    await provider.waitFor(2);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(jsonEncode(await heard(provider.release)), contains('There is none.'));
+  });
+
+  test('a read with nothing new waits as long as it asked to, and a cancel cuts the stream', () async {
     provider.replies.add([
       chat({'content': 'First part. '}),
       hold,
@@ -1352,9 +1484,10 @@ void main() {
       expect(await go({'tab': 'assistant'}), 204);
       await relaunch();
       expect((await opened())['startInAssistant'], isTrue);
-      for (final wrong in [null, {'tab': 'settings'}, {'tab': 'list', 'more': 1}]) {
+      for (final wrong in [null, {'tab': 'detail'}, {'tab': 'list', 'more': 1}]) {
         expect(await go(wrong), 0);
       }
+      expect(await go({'tab': 'settings'}), 204, reason: 'a look at Settings is no place to open at');
       await relaunch();
       expect((await opened())['startInAssistant'], isTrue);
       expect(await go({'tab': 'list'}), 204);
@@ -1849,9 +1982,10 @@ void main() {
     test('a road with a live list offers what it lists, and takes it; one without keeps its row', () async {
       final catalog = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final paths = <String>[];
+      var down = true;
       catalog.listen((request) async {
         paths.add('${request.method} ${request.uri}');
-        final answer = switch (request.uri.path) {
+        final answer = down ? null : switch (request.uri.path) {
           '/v1/models' => {
             'data': [
               {
@@ -1925,8 +2059,16 @@ void main() {
       ], reason: 'its row until the list answers');
       expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'model': 'claude-listed-1'})).status, 400);
       expect((await post(direct, {'action': 'setOptions', 'effort': 'xhigh'}))['effort'], 'xhigh');
+      final missed = await post(direct, {'action': 'options'});
+      expect(missed['models'], hasLength(4), reason: 'no list came');
+      expect(missed['modelListState'], openAiCatalogIdle);
+      down = false;
+      // A sheet opened while the list is on its way waits for that reading.
+      final ahead = direct.listModels(DirectProvider.anthropicApi);
       final listed = await post(direct, {'action': 'options'});
+      await ahead;
       expect(listed['models'], ['claude-opus-5-5', 'claude-listed-1'], reason: 'only models that take an effort');
+      expect(listed['modelListState'], openAiCatalogLive);
       // A model that takes no xhigh is asked at its own effort, and offers none.
       final moved = await post(direct, {'action': 'setOptions', 'model': 'claude-listed-1'});
       expect(
@@ -1939,7 +2081,7 @@ void main() {
       );
       expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'effort': 'xhigh'})).status, 400);
       await post(direct, {'action': 'options'});
-      expect(paths.where((path) => path.startsWith('GET /v1/models')), hasLength(1), reason: 'read once');
+      expect(paths.where((path) => path.startsWith('GET /v1/models')), hasLength(2), reason: 'not after it answered');
 
       // Both direct sign-in methods use the public Gemini model catalog.
       for (final credential in [
@@ -1965,7 +2107,13 @@ void main() {
         'claude-no-effort',
         'claude-no-capabilities',
       ]);
-      expect(paths, ['GET /v1/models?limit=100', 'GET /v1beta/models', 'GET /v1beta/models', 'GET /v1/models']);
+      expect(paths, [
+        'GET /v1/models?limit=100',
+        'GET /v1/models?limit=100',
+        'GET /v1beta/models',
+        'GET /v1beta/models',
+        'GET /v1/models',
+      ]);
     });
 
     test('signed-in ChatGPT OAuth loads real Codex models with headers, efforts, and dynamic selection', () async {
@@ -2054,7 +2202,7 @@ void main() {
       expect(direct.describe()['modelListState'], openAiCatalogIdle);
       expect(direct.describe()['models'], [DirectProvider.openAiApi.defaultModel]);
 
-      // Non-OpenAI providers do not emit modelListState.
+      // An account with no live list to read says nothing of one.
       await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret));
       expect(direct.select(DirectProvider.openRouter.id).status, 200);
       expect(direct.describe().containsKey('modelListState'), isFalse);

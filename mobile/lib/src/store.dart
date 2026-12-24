@@ -11,6 +11,13 @@ abstract interface class Vault {
   Future<void> delete(String key);
 }
 
+/// A kept list holds [most] already. Nothing the person kept makes room for a
+/// new entry by itself.
+class ListFullError implements Exception {
+  const ListFullError(this.most);
+  final int most;
+}
+
 class SecureVault implements Vault {
   const SecureVault();
 
