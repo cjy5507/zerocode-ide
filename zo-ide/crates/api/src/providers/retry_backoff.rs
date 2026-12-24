@@ -7,10 +7,10 @@
 //! retries. A server-provided `Retry-After` is authoritative and is used
 //! verbatim by callers — it never reaches this module.
 //!
-//! The strategy (per-thread LCG, multiplicative band) and ratio were chosen by
-//! the simulation in `tests/retry_jitter_bench.rs`, where it beat wall-clock
-//! sub-second-nanos jitter and matched AWS decorrelated jitter while staying
-//! allocation- and lock-free. The randomness source is a thread-local
+//! The strategy (per-thread LCG, multiplicative band) and ratio were chosen in
+//! a simulation of parallel clients on one rate bucket, where they beat
+//! wall-clock sub-second-nanos jitter and matched AWS decorrelated jitter while
+//! staying allocation- and lock-free. The randomness source is a thread-local
 //! splitmix64 stream seeded once per thread, so it needs no `rand` dependency
 //! and no wall-clock read (both of which would break determinism in tests).
 

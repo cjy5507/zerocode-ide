@@ -18,7 +18,7 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
     pricing_at(model, model_prices::today())
 }
 
-pub(super) fn pricing_at(model: &str, day: i64) -> Option<ModelPricing> {
+fn pricing_at(model: &str, day: i64) -> Option<ModelPricing> {
     model_prices::price_at(model, day).map(|price| ModelPricing {
         input_cost_per_million: price.input,
         output_cost_per_million: price.output,

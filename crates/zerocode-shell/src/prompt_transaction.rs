@@ -26,6 +26,7 @@
 
 use super::*;
 
+use zerocode_pty::TerminalGrid;
 use zerocode_pty::ready::{Line, Refusal, Step};
 
 /// The maps a prompt's way onto a pane's line is decided in, borrowed from
@@ -667,6 +668,18 @@ pub(super) fn still_mid_turn(line: Line, last_output: Option<Instant>, now: Inst
     }
 }
 
+/// The line's `choice`, read off the screen the words would land on
+/// ([`crate::composer_empty::offers_a_choice`]) where no hook said a question
+/// is up. One a hook did tell of is `parked`, and a person's own send may
+/// answer it.
+pub(super) fn beside_a_choice(line: Line, agent: Option<&str>, grid: &TerminalGrid) -> Line {
+    Line {
+        choice: !line.parked
+            && agent.is_some_and(|agent| crate::composer_empty::offers_a_choice(agent, grid)),
+        ..line
+    }
+}
+
 pub(super) fn departed(
     term: TermId,
     deliveries: &mut HashMap<TermId, PromptDelivery>,
@@ -984,6 +997,7 @@ mod tests {
             finish_mark: false,
             before_wait: None,
             autonomy: None,
+            permission_mode: None,
         }
     }
 
@@ -1924,6 +1938,43 @@ mod tests {
             Turned::Settled(DeliveryOutcome::Refused(Refusal::Parked))
         );
         assert!(refused.wrote.is_empty());
+    }
+
+    /// A conversation brought back under another login stands on 「Exit Claude
+    /// Code」 and no hook says so: neither a mail pointer nor a person's own
+    /// send from the page is typed there. A question the hooks did tell of is
+    /// `parked` alone, and yields to a person's own send as it did.
+    #[test]
+    fn nothing_is_typed_at_a_choice_the_pane_stands_on() {
+        const TERM: TermId = 8_306;
+        let start = Instant::now();
+        let asks = crate::composer_empty::fixtures::another_account(0);
+        let line = beside_a_choice(Line::default(), Some("claude"), asks.grid());
+        for guard in [
+            Guard::for_somebody_elses_line(None),
+            Guard::for_its_own_line(None),
+        ] {
+            let mut bench = Bench::default();
+            bench
+                .deliveries
+                .insert(TERM, guarded("go on", true, start).guarded(guard));
+            bench.round(TERM, composer(0), line, start);
+            assert_eq!(
+                bench.round(TERM, composer(1), line, start + SUBMIT_GAP),
+                Turned::Settled(DeliveryOutcome::Refused(Refusal::Parked)),
+                "{guard:?}"
+            );
+            assert!(bench.wrote.is_empty(), "{guard:?}");
+        }
+        let told = Line {
+            parked: true,
+            ..Line::default()
+        };
+        assert_eq!(beside_a_choice(told, Some("claude"), asks.grid()), told);
+        assert_eq!(
+            beside_a_choice(Line::default(), None, asks.grid()),
+            Line::default()
+        );
     }
 
     /// Review item 3, the other half: the pump's own Enter is a gesture the

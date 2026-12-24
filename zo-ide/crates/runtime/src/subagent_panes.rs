@@ -600,10 +600,13 @@ impl ResolvedHarness {
         directory.join(HARNESS_FILE)
     }
 
-    /// Store this harness atomically in `directory`.
+    /// Store this harness atomically in `directory`, without the parent's MCP
+    /// route. Its one reader is a later resume, which takes the route its
+    /// parent has by then; the tool schemas were 99 % of each file.
     pub fn write(&self, directory: &Path) -> std::io::Result<PathBuf> {
         let path = Self::path_in(directory);
-        let bytes = serde_json::to_vec_pretty(self)
+        let stored = Self { mcp: None, ..self.clone() };
+        let bytes = serde_json::to_vec_pretty(&stored)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         write_atomic(&path, &bytes)?;
         Ok(path)
@@ -2562,10 +2565,15 @@ mod tests {
         let mut other_rules = a_harness();
         other_rules.permission_rules = None;
         assert_ne!(other_rules.digest(), harness.digest());
-        // And the stored copy digests the same as the one in memory.
+    }
+
+    /// The stored copy is the harness as resolved, but for the MCP route.
+    #[test]
+    fn a_stored_harness_leaves_the_parents_mcp_tools_out() {
         let directory = tempfile::tempdir().expect("tempdir");
-        harness.write(directory.path()).expect("write harness");
-        assert_eq!(ResolvedHarness::read(directory.path()).expect("read").digest(), harness.digest());
+        a_harness().write(directory.path()).expect("write harness");
+        let stored = ResolvedHarness::read(directory.path()).expect("read");
+        assert_eq!(stored, ResolvedHarness { mcp: None, ..a_harness() });
         assert!(ResolvedHarness::read(&directory.path().join("absent")).is_none());
     }
 

@@ -654,19 +654,6 @@ fn coding_premium_models_require_large_or_repeated_failure_escalation() {
                 .any(|model| model == premium),
             "rate-limit candidates must not silently reintroduce {premium}"
         );
-        let dashboard_coding = recommend_role_fallbacks(
-            &inventory,
-            &AutoAssignmentOptions::default(),
-        )
-        .into_iter()
-        .find(|assignment| {
-            assignment.target == RoutingTarget::RoleFallback(RouteRole::Coding)
-        })
-        .expect("coding recommendation");
-        assert_eq!(
-            dashboard_coding.selected_model, standard,
-            "dashboard/default recommendations must match the live ordinary Coding route"
-        );
 
         let one_failure = RouteRequest::new(RouteRole::Coding, main).with_context(
             RoutePolicyContext {
@@ -730,16 +717,6 @@ fn debugging_is_an_implementation_route_for_premium_gating() {
             .iter()
             .any(|model| model == "claude-fable-5-1")
     );
-    let dashboard = recommend_role_fallbacks(
-        &inventory,
-        &AutoAssignmentOptions::default(),
-    )
-    .into_iter()
-    .find(|assignment| {
-        assignment.target == RoutingTarget::RoleFallback(RouteRole::Debugging)
-    })
-    .expect("debugging recommendation");
-    assert_eq!(dashboard.selected_model, "claude-sonnet-5");
 
     for context in [
         RoutePolicyContext {
@@ -1006,216 +983,6 @@ fn fallback_candidates_respect_limit_main_only_and_exact_pins() {
     );
 }
 
-
-#[test]
-fn phase0_auto_assignment_snapshot_for_representative_builtin_profiles() {
-    let plan = recommend_auto_assignments(&inventory());
-    let selected_for = |profile: BuiltinSubagentProfile| {
-        plan.assignments
-            .iter()
-            .find(|assignment| {
-                assignment.target
-                    == RoutingTarget::Subagent(SubagentProfileId::builtin(profile))
-            })
-            .unwrap_or_else(|| panic!("missing assignment for {profile:?}"))
-    };
-
-    // GeneralPurpose → Coding role. Best-of-breed: the strongest Coding model wins
-    // regardless of provider. gpt-preview is excluded (Preview fails the freshness
-    // prefilter, matching the live route), so the Stable gpt-coder is recommended —
-    // the same model `route_model(Coding)` picks (the Anthropic main has no
-    // Strong-tier coder of its own, so the route crosses to the best one).
-    let general = selected_for(BuiltinSubagentProfile::GeneralPurpose);
-    assert_eq!(general.selected_model, "gpt-coder");
-    assert_eq!(general.source, AssignmentSource::Auto);
-    assert_eq!(general.confidence, AssignmentConfidence::High);
-    assert!(general.reason.contains("balanced worker"));
-
-    let plan_profile = selected_for(BuiltinSubagentProfile::Plan);
-    assert_eq!(plan_profile.selected_model, "claude-opus-analysis");
-    assert_eq!(plan_profile.confidence, AssignmentConfidence::High);
-    assert!(plan_profile.reason.contains("deep reasoning"));
-
-    let verifier = selected_for(BuiltinSubagentProfile::Verification);
-    assert_eq!(verifier.selected_model, "claude-sonnet-main");
-    assert_eq!(verifier.confidence, AssignmentConfidence::High);
-    assert!(verifier.reason.contains("verification"));
-    assert!(verifier.reason.contains("diversity"));
-
-    // StatuslineSetup → Fast role. No model has the Fast capability/tier, so the
-    // recommendation falls back to the main model — exactly what the runtime does
-    // (the live Fast route also finds no candidate and uses the main model).
-    let statusline = selected_for(BuiltinSubagentProfile::StatuslineSetup);
-    assert_eq!(statusline.selected_model, "claude-sonnet-main");
-    assert_eq!(statusline.source, AssignmentSource::MainFallback);
-    assert_eq!(statusline.confidence, AssignmentConfidence::Low);
-    assert!(statusline.reason.contains("using main model"));
-}
-
-
-#[test]
-fn auto_assignment_single_model_pool_uses_main_fallback() {
-    let inventory = ModelInventory::new(
-        "solo-main",
-        vec![ModelDescriptor::new("solo-main", "custom", "custom")],
-    );
-    let plan = recommend_auto_assignments(&inventory);
-    assert_eq!(plan.inventory_summary.usable_model_count, 1);
-    assert!(plan.assignments.iter().all(|assignment| {
-        assignment.selected_model == "solo-main"
-            && assignment.source == AssignmentSource::MainFallback
-            && !assignment.reason.is_empty()
-    }));
-}
-
-#[test]
-fn auto_assignment_prefers_verifier_diversity_when_available() {
-    // Verifier diversity (a different model for error-diversity) is a
-    // cross-provider feature, so it only applies when the user opts into diversity.
-    // With diversity off the hard anchor keeps every role on the main provider.
-    let plan = recommend_auto_assignments_with_options(
-        &inventory(),
-        &AutoAssignmentOptions { allow_cross_provider_diversity: true, provider_allowlist: Vec::new(), policy: SmartPolicy::Classic },
-    );
-    let worker = plan
-        .assignments
-        .iter()
-        .find(|assignment| {
-            assignment.target
-                == RoutingTarget::Subagent(SubagentProfileId::builtin(
-                    BuiltinSubagentProfile::GeneralPurpose,
-                ))
-        })
-        .expect("worker assignment");
-    let verifier = plan
-        .assignments
-        .iter()
-        .find(|assignment| {
-            assignment.target
-                == RoutingTarget::Subagent(SubagentProfileId::builtin(
-                    BuiltinSubagentProfile::Verification,
-                ))
-        })
-        .expect("verifier assignment");
-    assert_ne!(worker.selected_model, verifier.selected_model);
-    assert!(verifier.reason.contains("diversity"));
-}
-
-#[test]
-fn auto_assignment_never_emits_model_outside_inventory() {
-    let inventory = model_inventory_from_authorized_providers(
-        "main-custom",
-        &[],
-        &[("local".to_string(), vec!["local-coder".to_string()])],
-    );
-    let plan = recommend_auto_assignments(&inventory);
-    for assignment in &plan.assignments {
-        assert!(
-            inventory.find(&assignment.selected_model).is_some(),
-            "assignment selected model outside inventory: {assignment:?}"
-        );
-        assert!(!assignment.reason.is_empty());
-    }
-}
-
-#[test]
-fn feedback_aware_recommendation_learns_from_outcome_history() {
-    // The /smart dashboard's auto preview must reflect what actually performed,
-    // not just the static recency prior. Two Coding-capable workers share a
-    // provider+tier so only release_rank separates them: `newer-untested` has the
-    // higher rank (would win the plain recommendation), but `proven-coder` has a
-    // clean outcome history. With feedback folded in, the recommendation flips to
-    // the proven model — mirroring how the live router (`route_model`) routes.
-    let inventory = ModelInventory::new(
-        "main-x",
-        vec![
-            ModelDescriptor::new("main-x", "x", "x")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("newer-untested", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(100),
-            ModelDescriptor::new("proven-coder", "x", "x")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(1),
-        ],
-    );
-    let options = AutoAssignmentOptions::default();
-
-    // Without feedback, the higher release_rank wins the GeneralPurpose (Coding) slot.
-    let plain = recommend_auto_assignments_with_options(&inventory, &options);
-    let general = |plan: &AutoAssignmentPlan| {
-        plan.assignments
-            .iter()
-            .find(|assignment| {
-                assignment.target
-                    == RoutingTarget::Subagent(SubagentProfileId::builtin(
-                        BuiltinSubagentProfile::GeneralPurpose,
-                    ))
-            })
-            .expect("general-purpose assignment")
-            .selected_model
-            .clone()
-    };
-    assert_eq!(general(&plain), "newer-untested");
-
-    // GeneralPurpose records its outcomes under `subagent:general-purpose`; eight
-    // clean runs earn the full feedback weight, enough to override recency.
-    let records: Vec<_> = (0..8)
-        .map(|_| {
-            RouteOutcomeRecord::new("subagent", "general-purpose", "proven-coder", "completed")
-        })
-        .collect();
-    let summary = summarize_route_outcomes(&records);
-    let learned = recommend_auto_assignments_with_feedback(&inventory, &options, &summary);
-    assert_eq!(
-        general(&learned),
-        "proven-coder",
-        "auto recommendation must learn from the durable outcome history",
-    );
-
-    // Role fallbacks are NOT feedback-keyed: outcomes are only ever recorded
-    // under `subagent:*` (both the live router and the spawn recorder file role
-    // routes there too, never `role:*`), so a `subagent:general-purpose` history
-    // must NOT bleed into the Coding role fallback — it stays on the static prior.
-    let coding_role = |plan: &[TargetAssignment]| {
-        plan.iter()
-            .find(|assignment| assignment.target == RoutingTarget::RoleFallback(RouteRole::Coding))
-            .expect("coding role fallback")
-            .selected_model
-            .clone()
-    };
-    let role_plain = recommend_role_fallbacks(&inventory, &options);
-    assert_eq!(
-        coding_role(&role_plain),
-        "newer-untested",
-        "role fallback has no matching `role:*` history and must stay on the static prior",
-    );
-}
-
-#[test]
-fn code_reviewer_is_treated_as_verifier_group() {
-    let plan = recommend_auto_assignments(&inventory());
-    let reviewer = plan
-        .assignments
-        .iter()
-        .find(|assignment| {
-            assignment.target
-                == RoutingTarget::Subagent(SubagentProfileId::builtin(
-                    BuiltinSubagentProfile::CodeReviewer,
-                ))
-        })
-        .expect("reviewer assignment");
-    assert!(reviewer.reason.contains("diversity"));
-    assert_ne!(reviewer.selected_model, "gpt-coder");
-}
-
 #[test]
 fn provider_allowlist_constrains_auto_route_and_falls_back_to_main() {
     // Without an allowlist, Coding routes best-of-breed to the OpenAI coder.
@@ -1254,24 +1021,6 @@ fn provider_allowlist_constrains_auto_route_and_falls_back_to_main() {
     assert_eq!(
         route_model(&fallback, &inventory()).resolved_model,
         "claude-sonnet-main"
-    );
-}
-
-#[test]
-fn provider_allowlist_applies_to_recommendations_for_dashboard_parity() {
-    let options = AutoAssignmentOptions {
-        allow_cross_provider_diversity: true,
-        provider_allowlist: vec!["anthropic".to_string()],
-        policy: SmartPolicy::Classic,
-    };
-    let fallbacks = recommend_role_fallbacks(&inventory(), &options);
-    let coding = fallbacks
-        .iter()
-        .find(|assignment| assignment.target == RoutingTarget::RoleFallback(RouteRole::Coding))
-        .expect("coding fallback");
-    assert_ne!(
-        coding.selected_model, "gpt-coder",
-        "the dashboard preview must honor the same allowlist the live route does"
     );
 }
 
@@ -1445,13 +1194,10 @@ fn phase1_whole_repo_context_bonus_also_fires_on_large_context_window_without_de
 }
 
 #[test]
-fn deep_tier_promoted_ultra_model_wins_analysis_role_on_both_scorers() {
-    // Task 7 (scorer parity gate): a model promoted to Deep tier via its
-    // Ultra effort ceiling (Phase 1's capability-derived rule, applied
-    // upstream in `model_inventory::tiers_for_model`) must win the Analysis
-    // role identically on the live route scorer (`policy::route_model`) AND
-    // the dashboard recommendation scorer (`assignment::recommend_role_fallbacks`)
-    // — the two must never silently disagree.
+fn deep_tier_promoted_ultra_model_wins_analysis_role() {
+    // A model promoted to Deep tier via its Ultra effort ceiling (Phase 1's
+    // capability-derived rule, applied upstream in
+    // `model_inventory::tiers_for_model`) must win the Analysis role.
     let inventory = ModelInventory::new(
         "gpt-5.5",
         vec![
@@ -1473,19 +1219,6 @@ fn deep_tier_promoted_ultra_model_wins_analysis_role_on_both_scorers() {
         &inventory,
     );
     assert_eq!(live.resolved_model, "gpt-5.6-sol", "live route should reach the Deep-promoted model");
-
-    let role_preview = recommend_role_fallbacks(
-        &inventory,
-        &AutoAssignmentOptions { allow_cross_provider_diversity: false, provider_allowlist: Vec::new(), policy: SmartPolicy::Classic },
-    );
-    let analysis = role_preview
-        .iter()
-        .find(|assignment| assignment.target == RoutingTarget::RoleFallback(RouteRole::Analysis))
-        .expect("analysis fallback");
-    assert_eq!(
-        analysis.selected_model, live.resolved_model,
-        "dashboard recommendation must agree with the live route on the Deep-promoted model"
-    );
 }
 
 #[test]
@@ -1554,67 +1287,10 @@ fn phase4_write_plus_full_verification_prefers_verification_capable() {
 }
 
 #[test]
-fn phase5_cross_provider_diversity_is_default_off_and_opt_in() {
-    fn selected_verifier(plan: &AutoAssignmentPlan) -> &TargetAssignment {
-        plan.assignments
-            .iter()
-            .find(|assignment| {
-                assignment.target
-                    == RoutingTarget::Subagent(SubagentProfileId::builtin(
-                        BuiltinSubagentProfile::Verification,
-                    ))
-            })
-            .expect("verification assignment")
-    }
-
-    let inventory = ModelInventory::new(
-        "main-anthropic",
-        vec![
-            ModelDescriptor::new("main-anthropic", "anthropic", "claude")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("openai-worker", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(10),
-            ModelDescriptor::new("openai-verifier", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Verification])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("anthropic-verifier", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Verification])
-                .tiers([ModelTier::Balanced])
-                .release_rank(2),
-        ],
-    );
-
-    let default_plan = recommend_auto_assignments(&inventory);
-    let opt_in_plan = recommend_auto_assignments_with_options(
-        &inventory,
-        &AutoAssignmentOptions { allow_cross_provider_diversity: true, provider_allowlist: Vec::new(), policy: SmartPolicy::Classic },
-    );
-    let default_verifier = selected_verifier(&default_plan);
-    let opt_in_verifier = selected_verifier(&opt_in_plan);
-    // Unified with the live route scorer: provider anchoring is referenced to the
-    // MAIN model. Off (default) anchors the verifier to the main provider
-    // (anthropic); On rewards crossing to a different provider (openai).
-    assert_eq!(default_verifier.selected_model, "anthropic-verifier");
-    assert!(default_verifier.audit.iter().any(|line| line.contains("disabled by default")));
-    assert_eq!(opt_in_verifier.selected_model, "openai-verifier");
-    assert!(opt_in_verifier.audit.iter().any(|line| line.contains("allowed")));
-}
-
-#[test]
 fn phase5_live_route_diversity_toggle_flips_selected_verifier() {
-    // The recommendation path is covered above; this pins the LIVE route_model
-    // path (diversity_context_adjustment): the same Verifier request must pick a
-    // same-provider verifier when cross-provider diversity is off, and the
-    // cross-provider verifier only when it is explicitly allowed.
+    // The same Verifier request must pick a same-provider verifier when
+    // cross-provider diversity is off, and the cross-provider verifier only when
+    // it is explicitly allowed.
     let inventory = ModelInventory::new(
         "main-anthropic",
         vec![
@@ -1714,79 +1390,10 @@ fn worker_role_picks_best_of_breed_coder_across_providers() {
     }
 }
 
-#[test]
-fn recommendation_matches_best_of_breed_live_route_for_worker() {
-    // The recommendation path must agree with the live path (above): best-of-breed,
-    // so the worker (Coding) role recommends the strongest coder regardless of
-    // provider — the higher-ranked claude-coder — for both off and on.
-    let inventory = ModelInventory::new(
-        "main-gpt",
-        vec![
-            ModelDescriptor::new("main-gpt", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("gpt-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(40),
-            ModelDescriptor::new("claude-coder", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(50),
-        ],
-    );
-    let worker = |plan: &AutoAssignmentPlan| {
-        plan.assignments
-            .iter()
-            .find(|assignment| {
-                assignment.target
-                    == RoutingTarget::Subagent(SubagentProfileId::builtin(
-                        BuiltinSubagentProfile::GeneralPurpose,
-                    ))
-            })
-            .expect("worker assignment")
-            .selected_model
-            .clone()
-    };
-    let off = recommend_auto_assignments(&inventory);
-    let on = recommend_auto_assignments_with_options(
-        &inventory,
-        &AutoAssignmentOptions { allow_cross_provider_diversity: true, provider_allowlist: Vec::new(), policy: SmartPolicy::Classic },
-    );
-    assert_eq!(worker(&off), "claude-coder", "best-of-breed worker (default)");
-    assert_eq!(worker(&on), "claude-coder", "best-of-breed worker (opt-in)");
-}
-
-#[test]
-fn role_fallback_recommendations_cover_every_role_within_inventory() {
-    let fallbacks = recommend_role_fallbacks(&inventory(), &AutoAssignmentOptions::default());
-    assert_eq!(fallbacks.len(), RouteRole::all().len());
-    for assignment in &fallbacks {
-        assert!(matches!(assignment.target, RoutingTarget::RoleFallback(_)));
-        assert!(
-            inventory().find(&assignment.selected_model).is_some(),
-            "role fallback selected model outside inventory: {assignment:?}",
-        );
-    }
-    // Coding role: best-of-breed picks the Stable gpt-coder (gpt-preview is excluded
-    // by the freshness prefilter), crossing from the Anthropic main because it has
-    // no Strong-tier coder of its own — the same model the live `route_model(Coding)`
-    // resolves.
-    let coding = fallbacks
-        .iter()
-        .find(|assignment| assignment.target == RoutingTarget::RoleFallback(RouteRole::Coding))
-        .expect("coding role fallback");
-    assert_eq!(coding.selected_model, "gpt-coder");
-}
-
 /// A production-representative but otherwise neutral route context. Every task
-/// signal stays Unknown/None so no task bonus fires, isolating the same
-/// best-of-breed selection (prefilter + score) shared with the recommendation
-/// scorer while still letting tests toggle route-level policy such as diversity.
+/// signal stays Unknown/None so no task bonus fires, isolating the
+/// best-of-breed selection (prefilter + score) while still letting tests toggle
+/// route-level policy such as diversity.
 fn neutral_route_context(allow_cross_provider_diversity: bool) -> RoutePolicyContext {
     RoutePolicyContext {
         risk: RouteTaskRisk::Unknown,
@@ -1971,15 +1578,6 @@ fn analysis_role_falls_back_to_strong_then_balanced_when_no_deep_exists() {
         live.resolved_model, "qwen-strong-analyst",
         "Analysis should use a Strong analysis-capable model when no Deep model exists",
     );
-    let role_preview = recommend_role_fallbacks(
-        &strong_inventory,
-        &AutoAssignmentOptions { allow_cross_provider_diversity: true, provider_allowlist: Vec::new(), policy: SmartPolicy::Classic },
-    );
-    let analysis = role_preview
-        .iter()
-        .find(|assignment| assignment.target == RoutingTarget::RoleFallback(RouteRole::Analysis))
-        .expect("analysis fallback");
-    assert_eq!(analysis.selected_model, live.resolved_model);
 
     let balanced_inventory = ModelInventory::new(
         "main-model",
@@ -2007,98 +1605,18 @@ fn analysis_role_falls_back_to_strong_then_balanced_when_no_deep_exists() {
 }
 
 #[test]
-fn role_recommendation_equals_live_route_for_each_role() {
-    // Parity guard: the dashboard's per-role recommendation must equal the model
-    // the live (production, with-context) `route_model` resolves for that role,
-    // including the freshness/tier prefilter and the main-model fallback. This is
-    // the divergence the recommend-vs-runtime audit flagged (a high-rank Preview
-    // model recommended but never routed to).
+fn a_request_without_a_context_routes_like_one_with_a_neutral_context() {
+    // A default RouteRequest must use the same AUTO scorer as a request that
+    // carries a context. This guards against regressing to the older
+    // selector-only scorer for default-policy routes.
     let inv = inventory();
-    let fallbacks = recommend_role_fallbacks(&inv, &AutoAssignmentOptions::default());
     for role in RouteRole::all().iter().copied() {
-        let live = route_model(
+        let plain = route_model(&RouteRequest::new(role, "claude-sonnet-main"), &inv);
+        let neutral = route_model(
             &RouteRequest::new(role, "claude-sonnet-main").with_context(neutral_route_context(false)),
             &inv,
         );
-        let recommended = fallbacks
-            .iter()
-            .find(|assignment| assignment.target == RoutingTarget::RoleFallback(role))
-            .expect("role fallback");
-        assert_eq!(
-            recommended.selected_model, live.resolved_model,
-            "recommendation for {role:?} must equal the live route",
-        );
-    }
-}
-
-#[test]
-fn role_recommendation_equals_default_policy_live_route_for_each_role() {
-    // Default RouteRequest must use the same AUTO scorer as the dashboard
-    // recommendation path. This guards against regressing to the older
-    // selector-only scorer for default-policy routes.
-    let inv = inventory();
-    let fallbacks = recommend_role_fallbacks(&inv, &AutoAssignmentOptions::default());
-    for role in RouteRole::all().iter().copied() {
-        let live = route_model(&RouteRequest::new(role, "claude-sonnet-main"), &inv);
-        let recommended = fallbacks
-            .iter()
-            .find(|assignment| assignment.target == RoutingTarget::RoleFallback(role))
-            .expect("role fallback");
-        assert_eq!(
-            recommended.selected_model, live.resolved_model,
-            "default-policy recommendation for {role:?} must equal the live route",
-        );
-    }
-}
-
-#[test]
-fn role_recommendation_equals_anchored_live_route_with_multiple_candidates() {
-    // The fixture above has ≤1 candidate per role, so it can't exercise the
-    // scorer's anchoring tie-break. This inventory has two same-tier coders from
-    // different providers, so provider anchoring decides — and the recommendation
-    // must still equal the production (anchored) live route, both off and on.
-    let inventory = ModelInventory::new(
-        "main-gpt",
-        vec![
-            ModelDescriptor::new("main-gpt", "openai", "gpt")
-                .source(ModelSource::CurrentMainModel)
-                .capabilities([ModelCapability::Default])
-                .tiers([ModelTier::Balanced])
-                .release_rank(1),
-            ModelDescriptor::new("gpt-coder", "openai", "gpt")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(40),
-            ModelDescriptor::new("claude-coder", "anthropic", "claude")
-                .source(ModelSource::EnabledBuiltinProvider)
-                .capabilities([ModelCapability::Coding])
-                .tiers([ModelTier::Strong])
-                .release_rank(50),
-        ],
-    );
-    for allow_cross in [false, true] {
-        let live = route_model(
-            &RouteRequest::new(RouteRole::Coding, "main-gpt")
-                .with_context(neutral_route_context(allow_cross)),
-            &inventory,
-        );
-        let fallbacks = recommend_role_fallbacks(
-            &inventory,
-            &AutoAssignmentOptions { allow_cross_provider_diversity: allow_cross, provider_allowlist: Vec::new(), policy: SmartPolicy::Classic },
-        );
-        let coding = fallbacks
-            .iter()
-            .find(|assignment| assignment.target == RoutingTarget::RoleFallback(RouteRole::Coding))
-            .expect("coding role fallback");
-        assert_eq!(
-            coding.selected_model, live.resolved_model,
-            "recommendation must equal the anchored live route (cross={allow_cross})",
-        );
-        // Best-of-breed: the higher-ranked claude-coder wins regardless of the
-        // diversity setting (Coding is not an error-diversity role, so `on` adds no
-        // cross-provider reward).
-        assert_eq!(coding.selected_model, "claude-coder");
+        assert_eq!(plain.resolved_model, neutral.resolved_model, "{role:?}");
     }
 }
 
@@ -2820,30 +2338,6 @@ fn full_confidence_landslide_promotes_a_lower_tier_model_into_the_strong_rung() 
         "a full-confidence win-rate landslide must overturn the tier label"
     );
 
-    // Dashboard parity AT the tier boundary: the recommendation walk shares
-    // the same exemption, so the doctor preview names the model the runtime
-    // actually routes to (an exemption only the live path knew about made
-    // the two disagree exactly here).
-    let landslide = LearnedSpecialtyHint::default()
-        .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
-    let dashboard = recommend_role_fallbacks_with_learned_specialty(
-        &inventory,
-        &AutoAssignmentOptions {
-            allow_cross_provider_diversity: false,
-            provider_allowlist: Vec::new(),
-            policy: SmartPolicy::Classic,
-        },
-        &landslide,
-    );
-    let coding = dashboard
-        .iter()
-        .find(|assignment| assignment.target == RoutingTarget::RoleFallback(RouteRole::Coding))
-        .expect("coding fallback");
-    assert_eq!(
-        coding.selected_model, "balanced-coder",
-        "the dashboard must recommend the same model the live route promotes"
-    );
-
     // Just below EITHER admission gate the tier label holds: the model is
     // not admitted into the rung at all, and the lower rung sits a full
     // fallback penalty below. Boundaries are expressed off the gate
@@ -3257,14 +2751,12 @@ fn rung_admission_survives_one_sample_of_confidence_decay() {
 }
 
 #[test]
-fn dashboard_and_live_route_agree_under_tier_provenance_discounts() {
+fn a_guessed_tier_earns_less_than_learned_evidence_in_the_same_rung() {
     use super::policy::TiersProvenance;
-    // Regression: the dashboard scorer used flat 1000/300 literals while the
-    // live scorer discounted guessed tiers (`tier_match_bonus_for`), so a
-    // Fallback-provenance Strong incumbent ranked 80 points higher in the
-    // preview than in the live route — wider than a close contest's whole
-    // margin, and exactly where an admitted landslide made the two surfaces
-    // name different models.
+    // A tier that was only guessed from the model's name is discounted
+    // (`tier_match_bonus_for`). The release ranks are set so that the discount
+    // decides: at full weight the guessed Strong model would stand five points
+    // above the one its record admits into the rung.
     let inventory = ModelInventory::new(
         "main-anthropic",
         vec![
@@ -3284,35 +2776,19 @@ fn dashboard_and_live_route_agree_under_tier_provenance_discounts() {
                 .capabilities([ModelCapability::Coding])
                 .tiers([ModelTier::Balanced])
                 .tiers_provenance(TiersProvenance::ProviderDeclared)
-                .release_rank(50),
+                .release_rank(5),
         ],
     );
     let landslide = LearnedSpecialtyHint::default()
         .with_entry(RouteRole::Coding, "balanced-coder", 90, 1000);
     let live = route_model(
         &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: landslide.clone(),
+            learned_specialty: landslide,
             ..neutral_route_context(false)
         }),
         &inventory,
     );
-    let dashboard = recommend_role_fallbacks_with_learned_specialty(
-        &inventory,
-        &AutoAssignmentOptions {
-            allow_cross_provider_diversity: false,
-            provider_allowlist: Vec::new(),
-            policy: SmartPolicy::Classic,
-        },
-        &landslide,
-    );
-    let coding = dashboard
-        .iter()
-        .find(|assignment| assignment.target == RoutingTarget::RoleFallback(RouteRole::Coding))
-        .expect("coding fallback");
-    assert_eq!(
-        coding.selected_model, live.resolved_model,
-        "provenance discounts must apply identically on both surfaces"
-    );
+    assert_eq!(live.resolved_model, "balanced-coder");
 }
 
 #[test]
@@ -3439,13 +2915,9 @@ fn learned_specialty_ramp_blends_seed_and_learned_at_half_confidence() {
 }
 
 #[test]
-fn learned_specialty_blend_agrees_between_live_route_and_dashboard_scorer() {
-    // Scorer-parity gate (task 3): a shared fixture (role × candidates ×
-    // learned data) must produce the SAME ranking on the live route scorer
-    // (`policy::route_model`) and the dashboard recommendation scorer
-    // (`assignment::recommend_role_fallbacks_with_learned_specialty`) — the
-    // two must never silently disagree, since both call the SAME
-    // `effective_specialty_adjustment` fn.
+fn a_full_confidence_learned_entry_flips_the_live_route() {
+    // A learned entry at full confidence outweighs a gap in release rank
+    // between two models of one rung.
     let inventory = ModelInventory::new(
         "main-anthropic",
         vec![
@@ -3483,26 +2955,12 @@ fn learned_specialty_blend_agrees_between_live_route_and_dashboard_scorer() {
     let learned = LearnedSpecialtyHint::default().with_entry(RouteRole::Coding, "model-b", 90, 1000);
     let live = route_model(
         &RouteRequest::new(RouteRole::Coding, "main-anthropic").with_context(RoutePolicyContext {
-            learned_specialty: learned.clone(),
+            learned_specialty: learned,
             ..neutral_route_context(false)
         }),
         &inventory,
     );
     assert_eq!(live.resolved_model, "model-b", "full-confidence learned entry must flip the live route");
-
-    let dashboard = recommend_role_fallbacks_with_learned_specialty(
-        &inventory,
-        &AutoAssignmentOptions { allow_cross_provider_diversity: false, provider_allowlist: Vec::new(), policy: SmartPolicy::Classic },
-        &learned,
-    );
-    let coding = dashboard
-        .iter()
-        .find(|assignment| assignment.target == RoutingTarget::RoleFallback(RouteRole::Coding))
-        .expect("coding fallback");
-    assert_eq!(
-        coding.selected_model, live.resolved_model,
-        "dashboard recommendation must agree with the live route on the learned-flipped model"
-    );
 }
 
 #[test]
@@ -4850,9 +4308,8 @@ fn superseded_lineup(main: &str) -> ModelInventory {
 /// t-45961 (ZO, 10-11: three reviewers ran on `claude-fable-5` beside
 /// `claude-fable-5-1`, and the router had chosen it): an older release of a
 /// line is never the router's own choice — no role, policy, risk or
-/// complexity, no fallback slot and no dashboard preview stands it, even
-/// where its record is the better one — and the tier it shared goes to the
-/// newest release.
+/// complexity and no fallback slot stands it, even where its record is the
+/// better one — and the tier it shared goes to the newest release.
 #[test]
 fn the_router_never_picks_a_superseded_release_by_itself() {
     use RouteTaskComplexity as X;
@@ -4879,12 +4336,6 @@ fn the_router_never_picks_a_superseded_release_by_itself() {
                     if id == "a-5" {
                         picks.push(format!("{role:?} {policy:?} {risk:?} {complexity:?}"));
                     }
-                }
-            }
-            let options = AutoAssignmentOptions { policy, ..AutoAssignmentOptions::default() };
-            for preview in recommend_role_fallbacks_with_learned_specialty(&inventory, &options, &learned) {
-                if preview.selected_model == "a-5" {
-                    picks.push(format!("dashboard {role:?} {policy:?} {:?}", preview.target));
                 }
             }
         }

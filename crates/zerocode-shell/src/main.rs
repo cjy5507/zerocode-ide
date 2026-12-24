@@ -329,11 +329,11 @@ use cmd::{
     computer_self_answer, computer_share_hand_over, computer_share_state, computer_stop,
     computer_take_control, computer_use_capabilities, computer_use_permission_status,
     computer_use_skill_report, computer_use_tcc_row_action, conflict_card, continuation_source,
-    cookie_sources, crash_bundle, crash_open_log, create_browser_profile, create_project,
-    create_pull_request, create_untitled_markdown, create_worktree, default_project_parent,
-    default_tabs, delete_automation, delete_browser_profile, delete_diff_note,
-    delete_quick_command, delete_untitled_markdown, delete_untracked, desk_ack, desk_checkouts,
-    desk_hold_resolve, desk_question_close, desk_reply, desk_review_pass,
+    conversation_title, cookie_sources, crash_bundle, crash_open_log, create_browser_profile,
+    create_project, create_pull_request, create_untitled_markdown, create_worktree,
+    default_project_parent, default_tabs, delete_automation, delete_browser_profile,
+    delete_diff_note, delete_quick_command, delete_untitled_markdown, delete_untracked, desk_ack,
+    desk_checkouts, desk_hold_resolve, desk_question_close, desk_reply, desk_review_pass,
     developer_permission_statuses, discard_paths, dismiss_external_worktree_prompt,
     emulator_real_phone_said, enable_automation, end_all_terminal_sessions, end_terminal_session,
     file_diff, file_version, floating_workspace_seat, flow_delete, flow_list, flow_register,
@@ -387,14 +387,15 @@ use cmd::{
     preview_warp_terminal_themes, probe_remote_workspace, probe_ssh_host, process_memory,
     project_catalog, project_kind, project_scripts, pull_request_seed, quota_wall_handover,
     quota_wall_retry, read_answer_pdf, read_image_file, read_primary_selection, read_text_file,
-    recall_folder_panel, record_archive_trust, record_repo_trust, refresh_summon_lineup,
-    release_status, release_untitled_markdown, relogin_claude_account, relogin_codex_account,
-    relogin_codex_login, remember_judgment_applied, remember_model_connection_check,
-    remember_model_judgment_check, remembered_model_connection_checks, remote_workspaces,
-    remove_antigravity_account, remove_api_router, remove_claude_account, remove_codex_account,
-    remove_project, remove_remote_workspace, remove_ssh_host, remove_type_value_key,
-    remove_typesafe_key, remove_worktree, render_mermaid, reopen_onboarding, reorder_projects,
-    repo_trust_standing, report_terminal_colors, request_developer_permission, reset_agent_launch,
+    ready_folder_panel, recall_folder_panel, record_archive_trust, record_repo_trust,
+    refresh_summon_lineup, release_status, release_untitled_markdown, relogin_claude_account,
+    relogin_codex_account, relogin_codex_login, remember_judgment_applied,
+    remember_model_connection_check, remember_model_judgment_check,
+    remembered_model_connection_checks, remote_workspaces, remove_antigravity_account,
+    remove_api_router, remove_claude_account, remove_codex_account, remove_project,
+    remove_remote_workspace, remove_ssh_host, remove_type_value_key, remove_typesafe_key,
+    remove_worktree, render_mermaid, reopen_onboarding, reorder_projects, repo_trust_standing,
+    report_terminal_colors, request_developer_permission, reset_agent_launch,
     reset_computer_use_permissions, resize_lane, resolve_claude_account_identity, resolve_mr_base,
     resolve_pr_base, resource_snapshot, respond_permission, resume_line, resume_session,
     resume_vault_session, reveal_board_agent, reveal_run_evidence, reveal_vault_session,
@@ -2757,9 +2758,9 @@ fn main() -> ExitCode {
         // Versioned updates (t-3191): the feed check and the signed
         // download. Registered, not granted — `capabilities/default.json`
         // names neither plugin, so the window's only roads are the five
-        // `update_*` commands and the way out's `leave_now`, which reaches
-        // `relaunch_window` once its notice has stood (design §2.3, §3;
-        // t-67936).
+        // `update_*` commands and the way out, which reaches
+        // `relaunch_window` on a press or once a wait's notice has stood
+        // (design §2.3, §3; t-67936).
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         // Every command asks the second wall first (t-73906).
@@ -3042,6 +3043,7 @@ fn main() -> ExitCode {
             search_text,
             choose_project,
             choose_paths,
+            ready_folder_panel,
             recall_folder_panel,
             cancel_folder_panel,
             clone_target_name,
@@ -3087,6 +3089,7 @@ fn main() -> ExitCode {
             cmd::terminal::pane_interrupt,
             cmd::terminal::pane_send_now,
             subagent_log,
+            conversation_title,
             terminal_command,
             set_terminal_command,
             terminal_command_argv,
@@ -4264,6 +4267,11 @@ fn main() -> ExitCode {
                         .state::<AppState>()
                         .native_tray()
                         .clear_activity(handle);
+                } else if label == MAIN_WINDOW_LABEL {
+                    // To macOS a waiting helper is a second ZeroCode, and one
+                    // that answers nothing: behind another app there must be
+                    // one to bring back.
+                    drop(take_ready_pick_helper());
                 }
                 webview_memory::note_window_focus(handle, &label, focused);
             }

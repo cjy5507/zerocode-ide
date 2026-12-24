@@ -1087,7 +1087,7 @@ impl PromptCache {
     /// Record a request that ran beside the turn's own
     /// ([`RequestLedgerRow::beside_turn`]), by the rules of a refresh: it
     /// read, and so kept alive, the prefix the turn's next request reads.
-    pub(crate) fn record_beside_turn(&self, request: &MessageRequest, usage: &Usage) {
+    pub fn record_beside_turn(&self, request: &MessageRequest, usage: &Usage) {
         self.record_off_turn(request, usage, |row| row.beside_turn = true);
     }
 

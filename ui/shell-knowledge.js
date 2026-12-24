@@ -949,10 +949,10 @@ function openKnowledgeGraph() {
 
 /* 사이드바의 문은 볼트가 있을 때만 선다. 없는 볼트의 그래프를 여는 줄은
  * 「설정에서 폴더를 고르세요」 한 문장을 보여 주기 위한 줄이고, 그 문장은
- * 연동 카드가 이미 하고 있다. */
+ * 연동 카드가 이미 하고 있다. 볼트가 있어도 사람이 숨긴 문은 서지 않는다. */
 function paintKnowledgeEntry() {
   const row = el("nav-knowledge");
-  if (row) row.hidden = secondBrainVault === "";
+  if (row) writeHidden(row, secondBrainVault === "" || hiddenShortcuts.has("knowledge"));
 }
 
 function knowledgeDefsHtml() {

@@ -76,35 +76,6 @@ pub enum Slash {
 }
 
 
-/// The catalog as `zo commands` prints it: one row per command, in popup
-/// order, with the same words the popup shows. JSON for a machine (the
-/// window's composer palette), a two-column text for a person.
-#[must_use]
-pub fn render_catalog(json: bool) -> String {
-    if json {
-        let rows: Vec<serde_json::Value> = Slash::CATALOG
-            .iter()
-            .map(|slash| {
-                serde_json::json!({
-                    "name": slash.name(),
-                    "description": slash.description(),
-                })
-            })
-            .collect();
-        return serde_json::Value::Array(rows).to_string();
-    }
-    let width = Slash::CATALOG
-        .iter()
-        .map(|slash| slash.name().len())
-        .max()
-        .unwrap_or(0);
-    Slash::CATALOG
-        .iter()
-        .map(|slash| format!("{:<width$}  {}", slash.name(), slash.description()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// A `/name` a folder can call beyond zo's own keep-list ([`Slash::CATALOG`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Callable {
@@ -164,11 +135,11 @@ pub fn callables(cwd: &Path) -> Callables {
     collect_callables(cwd, true)
 }
 
-/// [`callables`] without the plugins' commands: what a key may wait for. The
-/// plugin registry is built by syncing the bundled plugins under a lock a
-/// peer process can hold for seconds, so the composer's popup lists command
-/// files and skills, read from disk, and a plugin's command still runs when
-/// typed ([`prompt_command`]).
+/// [`callables`] without the plugins' commands: what a key may wait for. To
+/// load the plugins is to read every file of each installed one, however
+/// large, against the digest of its install, so the composer's popup lists
+/// command files and skills, and a plugin's command still runs when typed
+/// ([`prompt_command`]).
 #[must_use]
 pub fn callables_on_disk(cwd: &Path) -> Vec<Callable> {
     collect_callables(cwd, false).rows
@@ -230,7 +201,9 @@ fn collect_callables(cwd: &Path, plugins: bool) -> Callables {
     Callables { rows, plugin_error }
 }
 
-/// Commands callable in this cwd: the keep-list, then [`callables`].
+/// What `zo commands` prints: the keep-list in popup order, then this cwd's
+/// [`callables`]. JSON for a machine (the window's composer palette), a line
+/// per command for a person.
 /// Discovery reads metadata only; no script, inline shell, plugin
 /// initialization, or model request runs here.
 pub fn render_available_catalog(cwd: &Path, json: bool) -> Result<String, String> {
@@ -572,13 +545,11 @@ fn plugin_command(cwd: &Path, name: &str, arg: &str, mode: core_types::Permissio
                 // stands behind runs in a workspace-write session, its permission rules still
                 // able to deny it (t-132606 — it ran there before only because the read-only
                 // rule passed every program it had no row for). The person stands behind a
-                // plugin zo builds in, a copy that came with an install record — the one
-                // discovery chose, in whichever install folder — or one the person's own
-                // settings turn on. Any other runs only with full access, which is asked
-                // first: no allow rule stands in for it.
-                let persons = plugin.metadata().kind == plugins::PluginKind::Builtin
-                    || plugin.metadata().install_record
-                    || config.person_enabled_plugin(&id);
+                // copy that came with an install record — the one discovery chose, in
+                // whichever install folder — or one the person's own settings turn on. Any
+                // other runs only with full access, which is asked first: no allow rule
+                // stands in for it.
+                let persons = plugin.metadata().install_record || config.person_enabled_plugin(&id);
                 let full = matches!(mode, core_types::PermissionMode::DangerFullAccess | core_types::PermissionMode::Allow);
                 if persons || full {
                     let policy = runtime::PermissionPolicy::new(mode)
@@ -642,7 +613,7 @@ fn skill_turn(name: &str, folder: &Path, body: &str, arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{render_catalog, ModeOrigin, Slash};
+    use super::{ModeOrigin, Slash};
 
     /// [`super::prompt_command`]'s turn, in a TUI run whose mode nobody named.
     fn prompt_command(
@@ -789,8 +760,12 @@ mod tests {
 
     #[test]
     fn zo_commands_prints_the_catalog_it_handles_in_popup_order() {
+        let _lock = crate::test_env_lock();
+        let _home = crate::support::IsolatedHome::new();
+        let folder = tempfile::tempdir().expect("a working folder");
+        let printed = |json| super::render_available_catalog(folder.path(), json).expect("the catalog");
         let json: Vec<serde_json::Value> =
-            serde_json::from_str(&render_catalog(true)).expect("zo commands --json is JSON");
+            serde_json::from_str(&printed(true)).expect("zo commands --json is JSON");
         let names: Vec<&str> = json.iter().map(|row| row["name"].as_str().unwrap()).collect();
         let catalog: Vec<&str> = Slash::CATALOG.iter().map(|slash| slash.name()).collect();
         assert_eq!(names, catalog, "the JSON is the popup's order");
@@ -798,7 +773,7 @@ mod tests {
             json.iter().all(|row| !row["description"].as_str().unwrap().is_empty()),
             "every row carries the popup's description"
         );
-        let text = render_catalog(false);
+        let text = printed(false);
         assert!(text.lines().count() == Slash::CATALOG.len());
         assert!(text.starts_with("/model"), "{text}");
     }

@@ -414,7 +414,9 @@ pub(crate) struct World<'a> {
     /// Milliseconds on the steady clock, and since the epoch.
     pub now_ms: u64,
     pub wall_ms: i64,
-    pub stopped: Option<String>,
+    /// Why the operator is stopped, if it is: read each time it is asked,
+    /// since a stop can come while a plan is written.
+    pub stopped: &'a dyn Fn() -> Option<String>,
     /// The cover seat, the pause before a second look and the person's card
     /// — what a run whose window is covered is uncovered with (t-12979).
     pub cover: &'a mut dyn CoverJudge,
@@ -1168,11 +1170,7 @@ impl Autopilot {
         self.check_stop()?;
         super::door_opens(&DoorFacts {
             enabled: enabled_now(&self.facts, world),
-            stopped: world
-                .stopped
-                .clone()
-                .or_else(super::super::guard::stopped_reason)
-                .or_else(|| self.facts.stopped.clone()),
+            stopped: (world.stopped)().or_else(|| self.facts.stopped.clone()),
             ..self.facts.clone()
         })?;
         self.check_stop()
@@ -1330,7 +1328,7 @@ impl Autopilot {
                 );
             } else if self.stop.load(Ordering::SeqCst) {
                 self.end(world, STOPPED, "a person stopped the autopilot");
-            } else if let Some(reason) = world.stopped.clone() {
+            } else if let Some(reason) = (world.stopped)() {
                 self.end(world, &reason, "the operator is stopped");
             } else if let Err(error) = super::super::input_policy::ensure_current() {
                 self.end(world, &error.code, &error.message);
@@ -2160,7 +2158,7 @@ impl Roads {
             keeper: &mut *self.keeper,
             now_ms: super::steady_ms(),
             wall_ms: crate::project_runtime::now_epoch_ms(),
-            stopped: super::super::guard::stopped_reason(),
+            stopped: &super::super::guard::stopped_reason,
             cover: &mut self.cover,
             pause: &mut self.pause,
             person: &mut self.person,

@@ -646,12 +646,6 @@ struct StreamingToolRenderContext<'a> {
     rollback_message_count: usize,
 }
 
-struct StreamingToolFinalizeOptions {
-    tool_start: std::time::Instant,
-    render_result: bool,
-    notify_slow: bool,
-}
-
 impl<C, T> ConversationRuntime<C, T>
 where
     C: ApiClient,
@@ -1175,7 +1169,6 @@ where
             .run_turn_streaming_with_images_inner(user_input, images, render_tx, prompter, false)
             .await;
         self.finish_turn_seats();
-        self.settle_team_inbox_turn_for_result(&result);
         result
     }
 
@@ -1557,7 +1550,6 @@ where
                     auto_compaction.get_or_insert(event);
                     Some(event)
                 } else {
-                    self.maybe_state_distill_preflight();
                     self.maybe_precompaction_warn_streaming(&render_tx, &id_gen)
                         .await;
                     None
@@ -1570,7 +1562,6 @@ where
                     auto_compaction.get_or_insert(event);
                     Some(event)
                 } else {
-                    self.maybe_state_distill();
                     self.maybe_precompaction_warn_streaming(&render_tx, &id_gen)
                         .await;
                     None
@@ -1603,11 +1594,11 @@ where
             let __req_t = std::time::Instant::now();
             let mut stream_stamps =
                 crate::request_timings::StreamStamps::in_turn(__req_t, &mut self.turn_clock, preflight);
-            // Recall runs in `spawn_blocking` (FREEZE-1): the dense ONNX embedding
-            // forward pass no longer executes on this `select!` task, so it cannot
-            // starve render_tick. The recall inputs are cloned out of `&self`
-            // here, BEFORE the await, so the spawned turn future never holds a
-            // `&self` borrow across it (the runtime is `Send` but not `Sync`).
+            // Recall runs in `spawn_blocking` (FREEZE-1), not on this `select!`
+            // task, so it cannot starve render_tick. The recall inputs are cloned
+            // out of `&self` here, BEFORE the await, so the spawned turn future
+            // never holds a `&self` borrow across it (the runtime is `Send` but
+            // not `Sync`).
             // The seat is asked once per reading of the turn, not per request
             // (`SettledOnce`). `assemble_request` itself is pure (Arc clones only).
             let recall_abort = self.hook_abort_signal.clone();
@@ -3369,11 +3360,7 @@ where
                             id_gen: &id_gen,
                             rollback_message_count: message_count_before,
                         },
-                        StreamingToolFinalizeOptions {
-                            tool_start: precomputed_result.tool_start,
-                            render_result: false,
-                            notify_slow: false,
-                        },
+                        false,
                         &mut batch_hard_stops,
                     )
                     .await?
@@ -3521,11 +3508,7 @@ where
                                     id_gen: &id_gen,
                                     rollback_message_count: message_count_before,
                                 },
-                                StreamingToolFinalizeOptions {
-                                    tool_start,
-                                    render_result: true,
-                                    notify_slow: !tool_was_cancelled,
-                                },
+                                true,
                                 &mut batch_hard_stops,
                             )
                             .await?
@@ -3743,7 +3726,6 @@ where
         if let Some(event) = self.maybe_auto_compact_streaming(&render_tx, &id_gen).await {
             auto_compaction.get_or_insert(event);
         } else {
-            self.maybe_state_distill();
             self.maybe_precompaction_warn_streaming(&render_tx, &id_gen)
                 .await;
         }
@@ -3800,8 +3782,6 @@ where
             let (output, kind, cancelled) = outcome;
             if cancelled {
                 self.mark_streaming_tool_cancelled(iterations, &prepared[idx], render_tx, id_gen, message_count_before).await?;
-            } else {
-                crate::notifications::notify_if_slow(&prepared[idx].tool_name, tool_start, std::time::Duration::from_secs(10));
             }
             self.render_precomputed_streaming_tool_result(
                 iterations, &prepared[idx], &output.text, kind,
@@ -3999,7 +3979,7 @@ where
         p: &PreparedStreamingTool,
         result: (ToolExecutionResult, ToolTextKind),
         render: StreamingToolRenderContext<'_>,
-        options: StreamingToolFinalizeOptions,
+        render_result: bool,
         batch_hard_stops: &mut ToolBatchRepetitionHardStops,
     ) -> Result<ConversationMessage, StreamingTurnError> {
         let (execution, kind) = result;
@@ -4017,13 +3997,6 @@ where
         // a web tool, the window's browser or an MCP tool handed back goes to
         // it before any hook merges text into it (t-6348).
         let mut text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, &output, is_error);
-        if options.notify_slow {
-            crate::notifications::notify_if_slow(
-                &p.tool_name,
-                options.tool_start,
-                std::time::Duration::from_secs(10),
-            );
-        }
         // Successful structured renders must use the pristine tool output,
         // not hook-merged text, or edit/read cards degrade into generic
         // strings. Preserve that pristine string only when pre-hook feedback
@@ -4076,7 +4049,7 @@ where
         // prompt material into the tool-error cell.
         output = merge_hook_context(p.pre_hook_result.additional_context_messages(), output);
         output = merge_hook_context(post_hook_result.additional_context_messages(), output);
-        if options.render_result {
+        if render_result {
             let result_block_id = render.id_gen.next();
             if render
                 .render_tx

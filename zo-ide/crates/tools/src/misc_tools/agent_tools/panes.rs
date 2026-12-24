@@ -1049,8 +1049,9 @@ mod tests {
     /// default, and a custom definition with permission rules and two MCP
     /// tools — the harness the inline executor runs from (`AgentJob::harness`,
     /// which `build_agent_runtime` reads) and the harness the pane brief
-    /// carries are ONE digest, and the manifest and the stored `harness.json`
-    /// name that same digest. The table this prints is the report's.
+    /// carries are ONE digest, the manifest names it, and the stored
+    /// `harness.json` is that harness without the parent's MCP route. The
+    /// table this prints is the report's.
     #[test]
     fn the_inline_executor_and_the_pane_brief_are_fed_one_harness_for_every_role() {
         let isolated = Isolated::new("harness").with_custom_agents(&[(
@@ -1095,7 +1096,8 @@ mod tests {
             assert_eq!(stored.lifecycle.harness_digest.as_deref(), Some(inline.digest().as_str()), "{role}");
             let on_disk = runtime::subagent_panes::ResolvedHarness::read(&isolated.store.join(&manifest.agent_id))
                 .expect("harness.json beside the brief");
-            assert_eq!(on_disk.digest(), inline.digest(), "{role}: harness.json drifted");
+            let without_mcp = runtime::subagent_panes::ResolvedHarness { mcp: None, ..inline.clone() };
+            assert_eq!(on_disk, without_mcp, "{role}: harness.json drifted");
             // The MCP schemas ride every role that may call them.
             let mcp = carried.mcp.as_ref().expect("the parent's MCP route rides the harness");
             let mut names: Vec<&str> = mcp.tools.iter().map(|tool| tool.name.as_str()).collect();

@@ -1495,14 +1495,16 @@ fn active_project_skills_are_discovered_after_review() {
     );
 }
 
+/// Skill files written for older versions carry trigger keys that nothing
+/// reads now: such a skill still loads, with the invocation it names.
 #[test]
-fn parses_skill_trigger_frontmatter_for_auto_routing() {
+fn a_skill_with_trigger_keys_still_loads_with_its_invocation() {
     use super::{discover_skills, SkillInvocationMode};
 
     let root = own_root().unwrap_or_else(temp_dir);
     let homes = no_global_homes(&root);
     with_root_exported(
-        "parses_skill_trigger_frontmatter_for_auto_routing",
+        "a_skill_with_trigger_keys_still_loads_with_its_invocation",
         &root,
         &homes,
         false,
@@ -1521,12 +1523,6 @@ fn parses_skill_trigger_frontmatter_for_auto_routing() {
                 .find(|entry| entry.name == "render-perf")
                 .expect("render-perf skill discovered");
             assert_eq!(entry.invocation_mode, SkillInvocationMode::Auto);
-            assert_eq!(entry.triggers.keywords, vec!["smooth rendering", "reveal"]);
-            assert_eq!(
-                entry.triggers.paths,
-                vec!["crates/zo-cli/src/tui/app/reveal.rs"]
-            );
-            assert_eq!(entry.triggers.excludes, vec!["react"]);
         },
     );
 }
@@ -1835,8 +1831,6 @@ fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() 
     let source_row = format!("| source | User | `{}` |", user_settings_path.display());
     let kept_scalar_rows = [
         "| setting | `deskGuard` | `false` |",
-        "| setting | `model` | `\"demo-model\"` |",
-        "| setting | `reasoningEffort` | `\"smart\"` |",
         "| setting | `theme` | `\"tokyo-night\"` |",
         "| setting | `workspaceTrust` | `\"always-full\"` |",
     ];
@@ -1852,15 +1846,15 @@ fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() 
         "| setting | `emptyObject` | 0 entries |",
         "| setting | `helperModel` | 2 entries |",
         "| setting | `mcpServers` | 2 entries |",
-        kept_scalar_rows[1],
+        "| setting | `model` | `\"demo-model\"` |",
         "| setting | `modelCatalog` | 2 entries |",
         "| setting | `modelMigrations` | 3 items |",
         "| setting | `modelRouter` | 1 entries |",
         "| setting | `providers` | 2 items |",
-        kept_scalar_rows[2],
+        "| setting | `reasoningEffort` | `\"smart\"` |",
         "| setting | `smart` | 3 entries |",
-        kept_scalar_rows[3],
-        kept_scalar_rows[4],
+        kept_scalar_rows[1],
+        kept_scalar_rows[2],
     ]
     .join("\n");
 
@@ -1888,7 +1882,7 @@ fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() 
         assert!(after.contains(&format!("`{key}`")), "missing `{key}`: {after}");
         assert!(!after.contains(&format!("| setting | `{key}` |")), "leaked `{key}`: {after}");
     }
-    for banned in ["emptyList", "emptyObject", "entries", "items", "must-not-reach-prompt"] {
+    for banned in ["emptyList", "emptyObject", "entries", "items", "must-not-reach-prompt", "`model`", "reasoningEffort"] {
         assert!(!after.contains(banned), "banned `{banned}` leaked: {after}");
     }
     assert!(after.len() < before.len(), "before={} after={}", before.len(), after.len());
@@ -3028,29 +3022,10 @@ fn retarget_prompt_model_ignores_a_prompt_without_an_environment_section() {
     assert_eq!(sections, before);
 }
 
-#[test]
-fn artifact_skills_frontmatter_routes_korean_and_english_deliverables() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../skills");
-    for (name, requests) in [
-        ("artifact-design", &["아티팩트", "artifact", "HTML 한 페이지", "대시보드"][..]),
-        ("dataviz", &["차트", "chart"][..]),
-        ("artifact-diagramming", &["그림", "diagram"][..]),
-    ] {
-        let path = root.join(name).join("SKILL.md");
-        let body = std::fs::read_to_string(&path).expect("bundled skill");
-        let entry = super::parse_skill_index_entry(name.to_string(), path, &body).unwrap();
-        for request in requests {
-            let found = crate::skills::recommend_skills(&crate::skills::SkillMatchInput { user_text: request, touched_paths: &[] }, std::slice::from_ref(&entry));
-            assert!(!found.is_empty(), "{name} must route {request}");
-        }
-    }
-}
-
 /// What a person says when a phone is on the other end: five sentences in
 /// Korean and five in English, all made up. A Korean sentence carries the bare
-/// noun a person says ("아이폰 연결해놨어"): neither word matcher sees through a
-/// particle glued to a word, and that is the model-led path's job (see
-/// `skills.rs`).
+/// noun a person says ("아이폰 연결해놨어"): the word match does not see through
+/// a particle glued to a word, and that is the model-led path's job.
 const PHONE_SENTENCES: [&str; 10] = [
     "아이폰 연결해놨어, 앱 켜서 로그인 화면 확인해줘",
     "안드로이드 폰에 앱 설치해뒀어. 첫 화면 스크린샷 찍어줘",
@@ -3084,11 +3059,10 @@ fn shipped_skills() -> Vec<SkillIndexEntry> {
         .collect()
 }
 
-/// The ten sentences put to the two matchers zo has that need no model: the
+/// The ten sentences put to the matcher zo has that needs no model: the
 /// skill search's word match (`lexical_rank`, which the turn-start suggestion
-/// and the explicit search both fall back to) and the turn matcher
-/// (`recommend_skills`). Over the skills this product ships, the mobile skill is
-/// first for every one (t-36920).
+/// and the explicit search both fall back to). Over the skills this product
+/// ships, the mobile skill is first for every one (t-36920).
 #[test]
 fn the_mobile_skill_ranks_first_for_what_a_person_says_about_a_phone() {
     let entries = shipped_skills();
@@ -3105,21 +3079,11 @@ fn the_mobile_skill_ranks_first_for_what_a_person_says_about_a_phone() {
             Some(mobile),
             "the word match for `{sentence}`: {ranked:?}"
         );
-        let found = crate::skills::recommend_skills(
-            &crate::skills::SkillMatchInput { user_text: sentence, touched_paths: &[] },
-            &entries,
-        );
-        assert_eq!(
-            found.first().map(|rec| rec.name.as_str()),
-            Some(mobile),
-            "the turn matcher for `{sentence}`: {found:?}"
-        );
     }
 }
 
-/// The ten sentences' numbers as the two matchers give them — the table of the
-/// t-36920 report: the two best skills of the word match with their share of the
-/// sentence's words, and the two best of the turn matcher with score and decision.
+/// The ten sentences' numbers as the word match gives them — the table of the
+/// t-36920 report: its two best skills with their share of the sentence's words.
 /// Run on purpose: `cargo test -p runtime --lib -- --ignored --nocapture the_ten_sentences_table`.
 #[test]
 #[ignore = "a measurement: run on purpose, with --nocapture"]
@@ -3128,23 +3092,14 @@ fn the_ten_sentences_table() {
     let candidates = crate::skill_rank::skill_candidates(&entries);
     for sentence in PHONE_SENTENCES {
         let ranked = crate::skill_rank::lexical_rank(sentence, &candidates);
-        let found = crate::skills::recommend_skills(
-            &crate::skills::SkillMatchInput { user_text: sentence, touched_paths: &[] },
-            &entries,
-        );
         let word_match: Vec<(&str, f64)> = ranked
             .iter()
             .take(2)
             .map(|reading| (reading.name.as_str(), (reading.normalised * 100.0).round() / 100.0))
             .collect();
-        let turn_matcher: Vec<(&str, f32, String)> = found
-            .iter()
-            .take(2)
-            .map(|rec| (rec.name.as_str(), rec.score, format!("{:?}", rec.decision)))
-            .collect();
         println!(
             "TEN_SENTENCES {}",
-            serde_json::json!({ "sentence": sentence, "word_match": word_match, "turn_matcher": turn_matcher })
+            serde_json::json!({ "sentence": sentence, "word_match": word_match })
         );
     }
 }
@@ -3448,8 +3403,7 @@ fn both_roads_have_a_matching_skill_loaded_before_any_other_step() {
 /// changes, a recommended one first, questions that stand on their own with
 /// the findings in the message before the call, asking again when an answer
 /// opens a new decision, and not asking what code or a default settles. The
-/// old words read as "ask one question only" and stay out — here and in the
-/// goal-ambiguity reminder.
+/// old words read as "ask one question only" and stay out.
 #[test]
 fn the_clarification_section_asks_one_specific_question_per_decision() {
     let section = super::get_clarification_section();
@@ -3462,9 +3416,6 @@ fn the_clarification_section_asks_one_specific_question_per_decision() {
         assert!(section.contains(sentence), "missing {sentence:?} in:\n{section}");
     }
     assert!(!section.contains("smallest decisive question"), "{section}");
-    let reminders = include_str!("../conversation/reminders.rs");
-    assert!(!reminders.contains("ONE short clarifying question"));
-    assert!(reminders.contains("ask the user, in one AskUserQuestion call, a specific question about which reading is meant"));
 }
 
 #[test]
@@ -3482,4 +3433,41 @@ fn verification_rule_keeps_default_task_work_bytes() {
         let digest = format!("{:x}", Sha256::digest(section.as_bytes()));
         assert_eq!(digest, expected, "# Task work bytes with finish rule {finish_rule:?}");
     }
+}
+
+/// A misspelt feature in `ZO_ABLATE` holds nothing out, so zo says it on
+/// stderr where it builds the prompt, as it does for `ZO_ABLATE_PROMPT`. A
+/// process reads the variable once, so the build runs in a fresh run of this
+/// test binary that starts with it set.
+#[test]
+fn a_misspelt_feature_in_zo_ablate_is_said_on_stderr() {
+    const TEST: &str = "a_misspelt_feature_in_zo_ablate_is_said_on_stderr";
+    const ALONE_ENV: &str = "ZO_PROMPT_TEST_MISSPELT_ABLATION";
+    if std::env::var_os(ALONE_ENV).is_some() {
+        let _ = SystemPromptBuilder::new().build();
+        return;
+    }
+    let module = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_crate, path)| path);
+    let output = {
+        let _guard = env_lock();
+        std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .arg(format!("{module}::{TEST}"))
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .env(ALONE_ENV, "1")
+            .env(telemetry::ABLATION_ENV, "routing_prob")
+            .output()
+            .expect("run the test alone")
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains(" 1 passed;"),
+        "{TEST}, run alone:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("zo: ZO_ABLATE: 'routing_prob' is not a harness feature"),
+        "the misspelt name was not said:\n{stderr}"
+    );
 }

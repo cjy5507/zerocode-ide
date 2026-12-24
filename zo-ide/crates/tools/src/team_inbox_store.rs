@@ -1,10 +1,9 @@
-//! Local-first `TeamInbox` store shared by manual tools and runtime digests.
+//! Local-first `TeamInbox` store for the manual tools.
 //!
 //! This module implements the storage substrate used by `team_tools.rs` for
-//! manual `TeamInbox` operations and by `crates/runtime/src/team_inbox_digest.rs`
-//! for turn-start low-trust digest reads. `SQLite` is the authoritative state
-//! store, JSONL is an event-sourced audit/recovery log, and large bodies are
-//! stored by content address in a TeamInbox-owned artifact namespace.
+//! manual `TeamInbox` operations. `SQLite` is the authoritative state store,
+//! JSONL is an event-sourced audit/recovery log, and large bodies are stored
+//! by content address in a TeamInbox-owned artifact namespace.
 #![allow(dead_code)] // Runtime-facing store APIs are compiled before every caller is wired in tools.
 
 use std::collections::HashMap;
@@ -367,12 +366,7 @@ impl TeamInboxStore {
     }
 
     /// Delete the `(consumer_id, channel)` cursor row, keeping delivery
-    /// history. Tool-layer callers are guarded against `session:` consumers
-    /// (`reject_reserved_team_inbox_consumer` in `team_tools.rs`); this store
-    /// method itself does not enforce that invariant, and the runtime's
-    /// turn-settle path upserts cursors unconditionally — so a store-level
-    /// leave of a live `session:` consumer would be resurrected by the next
-    /// settled turn. Keep non-tool callers away from reserved consumers.
+    /// history.
     pub(crate) fn leave_channel(
         &mut self,
         consumer_id: &str,

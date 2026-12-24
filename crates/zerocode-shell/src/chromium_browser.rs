@@ -89,6 +89,15 @@ const CEF_SWITCH_USE_MOCK_KEYCHAIN: &str = "use-mock-keychain";
 /// (`code_sign_clone::sweep_after_first_paint`).
 const CEF_SWITCH_DISABLE_FEATURES: &str = "disable-features";
 const CEF_DISABLED_FEATURES: &str = "HttpsUpgrades,HttpsFirstBalancedMode,WebBluetooth";
+/// Chromium's own popup blocker is off, and the window keeps its rule in
+/// [`crate::cmd::browser::admit_popup`]: one window for one press. The blocker
+/// stops a window that no person's press asked for before `on_before_popup`
+/// hears of it, and an agent's press is sent by script: every link that opens a
+/// tab did nothing under an agent's hand, and the press said it was sent
+/// (measured 2026-12-24, five kinds of link, none opened). Telling Chromium that
+/// the press is a person's (`userGesture`) would let the page at more than a
+/// window: the person's clipboard, a file panel, the whole screen.
+const CEF_SWITCH_DISABLE_POPUP_BLOCKING: &str = "disable-popup-blocking";
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static EXIT_PENDING: AtomicBool = AtomicBool::new(false);
 static LOADED: AtomicBool = AtomicBool::new(false);
@@ -144,6 +153,7 @@ pub(crate) fn install_application() -> Result<(), String> {
     }
     LOADED.store(true, Ordering::Release);
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    crate::boot_timeline::mark(crate::boot_timeline::Phase::EngineLoaded);
     Ok(())
 }
 
@@ -369,6 +379,8 @@ wrap_app! {
         ) {
             if let Some(command_line) = command_line {
                 command_line.append_switch(Some(&CefString::from(CEF_SWITCH_USE_MOCK_KEYCHAIN)));
+                command_line
+                    .append_switch(Some(&CefString::from(CEF_SWITCH_DISABLE_POPUP_BLOCKING)));
                 command_line.append_switch_with_value(
                     Some(&CefString::from(CEF_SWITCH_DISABLE_FEATURES)),
                     Some(&CefString::from(CEF_DISABLED_FEATURES)),
@@ -437,13 +449,26 @@ fn initialize(app: &AppHandle, root_cache: &Path) -> Result<(), String> {
         remote_debugging_port: 0,
         ..Default::default()
     };
-    if cef::initialize(
+    // The engine puts in a SIGCHLD handler that does nothing (measured
+    // 2026-12-24; `disable_signal_handlers` does not stop it). tokio puts its
+    // own in once, with its first child: after a folder panel and then this,
+    // some panels closed unheard, and the window took them for still standing
+    // for up to a quarter of an hour. So tokio's is given back — unless it was
+    // not in yet: it may go in while the engine starts, and that one stays.
+    // SAFETY: zeros are a valid `sigaction`, and the call only reads into it.
+    let mut on_child_end: libc::sigaction = unsafe { std::mem::zeroed() };
+    unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut on_child_end) };
+    let started = cef::initialize(
         Some(args.as_main_args()),
         Some(&settings),
         Some(&mut cef_app),
         std::ptr::null_mut(),
-    ) != 1
-    {
+    );
+    if on_child_end.sa_sigaction != libc::SIG_DFL {
+        // SAFETY: the handler read above, written back.
+        unsafe { libc::sigaction(libc::SIGCHLD, &on_child_end, std::ptr::null_mut()) };
+    }
+    if started != 1 {
         let _ = unload_library();
         scheduler.stop();
         return Err("CEF browser process initialization failed".to_string());
@@ -1540,10 +1565,10 @@ fn sysctl<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
     (answered == 0 && size == std::mem::size_of::<T>()).then(|| unsafe { value.assume_init() })
 }
 
-/// The machine as a birth ends (t-169218): the one-minute load average, the
-/// kernel's memory pressure level (1 normal, 2 warn, 4 critical) and the swap
-/// in use. A value the machine does not give reads `-`.
-fn machine() -> String {
+/// The machine as a birth ends (t-169218), or as a hang is seen: the one-minute
+/// load average, the kernel's memory pressure level (1 normal, 2 warn, 4
+/// critical) and the swap in use. A value the machine does not give reads `-`.
+pub(crate) fn machine() -> String {
     let load =
         crate::orchestration::desk::load_average().map(|load| format!("{:.1}", load.one_minute));
     let pressure = sysctl::<libc::c_int>(c"kern.memorystatus_vm_pressure_level")
@@ -2647,7 +2672,7 @@ wrap_life_span_handler! {
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
-            _user_gesture: i32,
+            user_gesture: i32,
             _popup_features: Option<&PopupFeatures>,
             window_info: Option<&mut WindowInfo>,
             client: Option<&mut Option<Client>>,
@@ -2670,9 +2695,12 @@ wrap_life_span_handler! {
                 return 1;
             };
             let url = target_url.map(CefString::to_string).unwrap_or_default();
-            let Some(admitted) =
-                crate::cmd::browser::admit_popup(&self.inner.app, &self.inner.label, &url)
-            else {
+            let Some(admitted) = crate::cmd::browser::admit_popup(
+                &self.inner.app,
+                &self.inner.label,
+                &url,
+                user_gesture != 0,
+            ) else {
                 return 1;
             };
             let mut seat = WindowInfo::default().set_as_child(parent_view, &POPUP_BIRTH_SEAT);

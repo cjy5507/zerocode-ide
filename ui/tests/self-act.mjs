@@ -591,6 +591,7 @@ export async function testSelfAct(browser, origin, ok) {
         el("scm-discard-go").click();
       });
       document.getElementById("road-cleanup").addEventListener("click", () => void removeCleanupRows([row]));
+      return refreshScm();
     });
     const press = (name) => page.evaluate(async (name) => {
       const T = window.__SELF_T__;

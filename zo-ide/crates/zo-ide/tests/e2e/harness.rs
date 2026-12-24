@@ -852,8 +852,7 @@ fn configure_command(
     for (name, _) in std::env::vars_os() {
         let key = name.to_string_lossy();
         if key.starts_with("ZEROCODE_") || key.starts_with("ZO_EVENTS_")
-            || key.starts_with("ZO_SERVE_") || key.starts_with("ZO_MODEL_")
-            || key.starts_with("ZO_LAUNCH_") {
+            || key.starts_with("ZO_SERVE_") || key.starts_with("ZO_MODEL_") {
             command.env_remove(name);
         }
     }

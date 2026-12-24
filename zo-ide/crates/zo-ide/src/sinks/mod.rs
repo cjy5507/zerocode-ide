@@ -2,25 +2,18 @@
 //! the JSON frame the IDE event channel (`ide::events`) streams for each
 //! `runtime::RenderBlock`.
 
-use runtime::message_stream::RenderBlock;
-
 mod text;
 
 /// Decode a wire permission-decision tag (`allow_once` / … / `deny_always`)
-/// into a render-block [`runtime::message_stream::PermissionDecision`]. Shared
-/// by the wire serializer and the `zo serve` `permission.respond` handler.
+/// into a render-block [`runtime::message_stream::PermissionDecision`], for the
+/// event channel's `permission.respond` handler.
 pub use serializable::permission_decision_from_tag;
-/// Encode a render-block [`runtime::message_stream::PermissionDecision`] into
-/// its wire tag. Shared by the wire serializer and the `zo attach` client's
-/// `permission.respond` sender — one decision vocabulary across the socket.
-pub use serializable::permission_decision_tag;
-/// The wire projection of a render frame — the exact JSON `zo serve` streams
-/// over the socket. Re-exported so the `zo serve` `session.run_turn_detached`
-/// job buffer can hold projected frames (`from_block`) and replay them through
-/// `session.job_result`, byte-identical to the live stream.
+/// The wire projection of a render frame — the exact JSON the event channel
+/// streams over the socket.
 pub use serializable::SerializableRenderBlock;
 
-/// Serializable projection of a [`RenderBlock`] for the wire.
+/// Serializable projection of a [`runtime::message_stream::RenderBlock`] for
+/// the wire.
 ///
 /// Kept in the sinks module (not in `runtime::message_stream::types`)
 /// so runtime does not gain a serde contract it does not own. The shape
@@ -28,21 +21,16 @@ pub use serializable::SerializableRenderBlock;
 /// with a `type` tag and variant-specific fields.
 pub(crate) mod serializable {
     use runtime::message_stream::{
-        AgentResultStatus, BlockId, NotificationRoad, PermissionChoice, PermissionDecision,
-        PermissionPrompt, ProjectedRenderBlock, RenderBlock, SystemLevel, ToolCallId,
-        ToolCallStatus, ToolPreview, ToolResultBody, project_render_block,
+        AgentResultStatus, PermissionDecision, ProjectedRenderBlock, RenderBlock, SystemLevel,
+        ToolCallStatus, project_render_block,
     };
-    use runtime::usage::{RateLimitSnapshot, RateLimitWindow, TokenUsage};
-    use serde::{Deserialize, Serialize};
+    use serde::Serialize;
 
-    /// Owned, (de)serializable snapshot of a [`RenderBlock`].
+    /// Owned, serializable snapshot of a [`RenderBlock`].
     ///
-    /// `Deserialize` makes this the symmetric wire vocabulary for `zo serve`
-    /// / `zo attach`: the server serializes blocks with [`Self::from_block`],
-    /// the client reconstructs renderable blocks with `to_render_block`. The
-    /// projection is intentionally lossy (a *presentation* form, not a clone),
-    /// so reconstruction rebuilds the minimal variant that renders correctly.
-    #[derive(Debug, Serialize, Deserialize)]
+    /// The projection is intentionally lossy (a *presentation* form for the
+    /// window, not a clone).
+    #[derive(Debug, Serialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum SerializableRenderBlock {
         /// Assistant text delta.
@@ -113,9 +101,9 @@ pub(crate) mod serializable {
             /// The road word: `window` or `terminal` (a skip is never sent).
             road: String,
         },
-        /// Finished background sub-agent result — a first-class wire frame so an
-        /// attached `zo attach` client renders the same collapsible
-        /// agent-result card as the local TUI, instead of a raw system wall.
+        /// Finished background sub-agent result — a first-class wire frame so a
+        /// window can draw the same collapsible agent-result card as the local
+        /// TUI, instead of a raw system wall.
         AgentResult {
             /// Stable block id.
             id: u64,
@@ -124,9 +112,8 @@ pub(crate) mod serializable {
             /// Completion status tag (`completed` | `failed`).
             status: String,
             /// What the run cost (`12 tool uses · 45.3k tokens · 1m 20s`).
-            /// Absent on a frame from a peer that predates the field, and on a
-            /// run nothing was measured for.
-            #[serde(default, skip_serializing_if = "Option::is_none")]
+            /// Absent on a run nothing was measured for.
+            #[serde(skip_serializing_if = "Option::is_none")]
             summary: Option<String>,
             /// The agent's raw result markdown (shown when expanded).
             body: String,
@@ -142,37 +129,30 @@ pub(crate) mod serializable {
         },
         /// Permission prompt marker.
         ///
-        /// Carries enough to drive a **live** modal on an attached `zo
-        /// attach` client (F2): `prompt_id` routes the client's
-        /// `permission.respond` back to the server-side responder, and
+        /// Carries enough to drive a **live** modal in a window: `prompt_id`
+        /// routes the window's `permission.respond` back to the responder, and
         /// `choices` lets the modal render the same options a local prompt
         /// would. The live oneshot responder itself never crosses the wire.
         PermissionPrompt {
             /// Stable block id (the modal's display id).
             id: u64,
-            /// Server-global id the client echoes in `permission.respond` so
-            /// the server resolves the right in-flight prompt. Defaults to
-            /// `u64::MAX` for frames from a pre-F2 server (decoded as
-            /// unroutable → the client falls back to a passive notice).
-            #[serde(default = "default_prompt_id")]
+            /// The id the window echoes in `permission.respond` so the channel
+            /// resolves the right in-flight prompt.
             prompt_id: u64,
             /// Canonical tool name the prompt gates.
             tool_name: String,
-            /// Display-safe file path. Older servers omit this detail.
-            #[serde(default, skip_serializing_if = "Option::is_none")]
+            /// Display-safe file path. Absent when the prompt names none.
+            #[serde(skip_serializing_if = "Option::is_none")]
             file_target: Option<String>,
             /// Human-readable justification.
             reasoning: String,
             /// Short audit line explaining risk and explicit unblock action.
-            #[serde(default)]
             audit_hint: Option<String>,
             /// The call's risk level — `low`, `medium` or `high` — which the
-            /// card states in words. Only with a tool prompt; a frame older
-            /// than the field states no risk.
-            #[serde(default, skip_serializing_if = "Option::is_none")]
+            /// card states in words. Only with a tool prompt.
+            #[serde(skip_serializing_if = "Option::is_none")]
             risk_level: Option<String>,
-            /// Selectable options in display order. Empty for a pre-F2 frame.
-            #[serde(default)]
+            /// Selectable options in display order.
             choices: Vec<SerializablePermissionChoice>,
             /// `true` when only a person may answer the prompt, and only for
             /// this call — a kill a person should allow, a schedule a person
@@ -180,7 +160,7 @@ pub(crate) mod serializable {
             /// from the choices: a lasting allow can be missing for another
             /// reason. Written only when true, so every other prompt — and
             /// every frame older than the key — reads as false.
-            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
             person_only: bool,
             /// What kind of prompt this is: `question` for a
             /// choice zo puts to the person itself (the refusal ladder's
@@ -188,17 +168,17 @@ pub(crate) mod serializable {
             /// which is what every frame older than the field is. A question
             /// has an empty `tool_name` and no `audit_hint`, and is answered
             /// the same way, by `permission.respond` (t-17474).
-            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[serde(skip_serializing_if = "Option::is_none")]
             kind: Option<String>,
             /// What a question is about, as a stable word (`model_switch`,
             /// `declined_images`) — the key a window picks its own words by.
             /// Only with a question.
-            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[serde(skip_serializing_if = "Option::is_none")]
             topic: Option<String>,
             /// A question's short English title — the pane shows it, and a
             /// window shows it for a topic it has no words for. Only with a
             /// question.
-            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[serde(skip_serializing_if = "Option::is_none")]
             title: Option<String>,
         },
         /// Blocking user question prompt.
@@ -209,9 +189,7 @@ pub(crate) mod serializable {
             question: String,
             /// Fixed choice labels, empty for free-form prompts.
             options: Vec<String>,
-            /// Whether several options may be checked at once. Defaults to
-            /// single-select for records written before multi-select existed.
-            #[serde(default)]
+            /// Whether several options may be checked at once.
             multi_select: bool,
         },
         /// Real mid-turn usage snapshot — accurate token/cost telemetry for
@@ -230,9 +208,8 @@ pub(crate) mod serializable {
             /// The size of the model's context window, in tokens: the number
             /// the channel's `session_status` names, so the IDE channel fills
             /// it in from its status card (`EventsChannel::publish`). A block
-            /// alone knows no model, so the headless sinks leave the key out,
-            /// and lines written before it existed read as `None`.
-            #[serde(default, skip_serializing_if = "Option::is_none")]
+            /// alone knows no model and leaves the key out.
+            #[serde(skip_serializing_if = "Option::is_none")]
             context_window: Option<u64>,
         },
         /// Unified 5h/7d rate-limit utilization (subscription / OAuth only).
@@ -265,7 +242,7 @@ pub(crate) mod serializable {
     /// One selectable option on a [`SerializableRenderBlock::PermissionPrompt`].
     /// The mirror of [`runtime::message_stream::PermissionChoice`] with the
     /// decision lowered to a wire tag.
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Serialize)]
     pub struct SerializablePermissionChoice {
         /// Single keyboard key (as a one-char string for JSON friendliness).
         pub key: String,
@@ -279,19 +256,8 @@ pub(crate) mod serializable {
     /// person itself and not a tool call awaiting approval (t-17474).
     pub const PROMPT_KIND_QUESTION: &str = "question";
 
-    /// Default `prompt_id` for a frame decoded without one (pre-F2 server):
-    /// `u64::MAX` marks it unroutable so the client shows a passive notice
-    /// rather than a modal wired to a server that cannot answer.
-    const fn default_prompt_id() -> u64 {
-        u64::MAX
-    }
-
     /// Lower a render-block [`PermissionDecision`] to its wire tag.
-    ///
-    /// Re-exported at [`crate::sinks`] so the `zo attach` client encodes its
-    /// modal decision through the same table the server decodes with.
-    #[must_use]
-    pub fn permission_decision_tag(decision: PermissionDecision) -> &'static str {
+    fn permission_decision_tag(decision: PermissionDecision) -> &'static str {
         match decision {
             PermissionDecision::AllowOnce => "allow_once",
             PermissionDecision::AllowAlways => "allow_always",
@@ -300,12 +266,11 @@ pub(crate) mod serializable {
         }
     }
 
-    /// Inverse of [`permission_decision_tag`]. Unknown tags fall back to the
+    /// Inverse of `permission_decision_tag`. Unknown tags fall back to the
     /// safe `Deny`, so a malformed wire decision never silently allows.
     ///
-    /// Re-exported at [`crate::sinks`] so the `zo serve` dispatcher decodes a
-    /// client's `permission.respond` tag through the *same* table the wire
-    /// frame is built from — one source of truth for the decision vocabulary.
+    /// Re-exported at [`crate::sinks`] so the event channel decodes a window's
+    /// `permission.respond` tag with the words the wire frame is built from.
     #[must_use]
     pub fn permission_decision_from_tag(tag: &str) -> PermissionDecision {
         match tag {
@@ -314,15 +279,6 @@ pub(crate) mod serializable {
             "deny_always" => PermissionDecision::DenyAlways,
             _ => PermissionDecision::Deny,
         }
-    }
-
-    /// Inverse of [`runtime::permission::RiskLevel::as_str`]. An unknown tag
-    /// states no risk rather than a wrong one.
-    fn risk_level_from_tag(tag: &str) -> Option<runtime::permission::RiskLevel> {
-        use runtime::permission::RiskLevel;
-        [RiskLevel::Low, RiskLevel::Medium, RiskLevel::High]
-            .into_iter()
-            .find(|level| level.as_str() == tag)
     }
 
     impl SerializableRenderBlock {
@@ -409,7 +365,7 @@ pub(crate) mod serializable {
                 },
                 // A `send_to_user` push has no live payload, so — like `Card`
                 // and folded user messages — it projects to a `System` notice on
-                // the wire; a `zo attach` client sees the verbatim text.
+                // the wire; a window sees the verbatim text.
                 RenderBlock::UserNotice { id, message } => Self::System {
                     id: id.0,
                     level: "info".to_string(),
@@ -484,9 +440,9 @@ pub(crate) mod serializable {
                     level: "info".to_string(),
                     text: card.plain_text(),
                 },
-                // Live-spinner-only heartbeat: attach/headless sinks have no
-                // spinner, so surface it as a plain info row (id 0 = ledger
-                // block, same convention the layout uses for Usage).
+                // Live-spinner-only heartbeat: the wire has no spinner, so
+                // surface it as a plain info row (id 0 = ledger block, same
+                // convention the layout uses for Usage).
                 RenderBlock::CompactionProgress { streamed_chars } => Self::System {
                     id: 0,
                     level: "info".to_string(),
@@ -589,340 +545,18 @@ pub(crate) mod serializable {
             AgentResultStatus::Running => "running",
         }
     }
-
-    /// Reconstruct a renderable [`RenderBlock`] from a wire frame — the inverse
-    /// of [`SerializableRenderBlock::from_block`].
-    ///
-    /// Lossy by contract: the wire form is a presentation projection, not a
-    /// clone. Variants whose live payload cannot cross a socket — `Image` bytes
-    /// and the oneshot responders behind `PermissionPrompt` /
-    /// `UserQuestionPrompt` — are surfaced as `System` notices rather than
-    /// half-built variants that would render broken (an empty image, a modal
-    /// wired to a dead channel). Structured tool previews/results collapse to
-    /// their `Generic`/`Text` forms, which render correctly in the transcript.
-    /// Every reversible variant carries its own `id`, so no id generator is
-    /// needed.
-    // A flat 1:1 inverse of `from_block`'s exhaustive match — splitting it would
-    // scatter the round-trip across helpers and hurt readability.
-    #[allow(clippy::too_many_lines)] // flat serializable to RenderBlock mapping, one arm per block
-    #[must_use]
-    pub fn to_render_block(frame: &SerializableRenderBlock) -> RenderBlock {
-        match frame {
-            SerializableRenderBlock::TextDelta { id, text, done } => RenderBlock::TextDelta {
-                id: BlockId(*id),
-                text: text.clone(),
-                done: *done,
-            },
-            SerializableRenderBlock::Reasoning {
-                id,
-                text,
-                signature,
-                done,
-            } => RenderBlock::Reasoning {
-                id: BlockId(*id),
-                text: text.clone(),
-                signature: signature.clone(),
-                done: *done,
-            },
-            SerializableRenderBlock::ToolCall {
-                id,
-                tool_call_id,
-                name,
-                summary,
-                status,
-            } => RenderBlock::ToolCall {
-                id: BlockId(*id),
-                tool_call_id: ToolCallId(tool_call_id.clone()),
-                name: name.clone(),
-                summary: summary.clone(),
-                preview: ToolPreview::Generic {
-                    name: name.clone(),
-                    input_summary: summary.clone(),
-                },
-                input_print: None,
-                status: status_from_tag(status),
-            },
-            SerializableRenderBlock::ToolResult {
-                id,
-                tool_call_id,
-                is_error,
-                content,
-            } => RenderBlock::ToolResult {
-                id: BlockId(*id),
-                tool_call_id: ToolCallId(tool_call_id.clone()),
-                is_error: *is_error,
-                body: ToolResultBody::Text {
-                    content: content.clone(),
-                    truncated: false,
-                },
-            },
-            SerializableRenderBlock::System { id, level, text } => {
-                if level == "user" {
-                    RenderBlock::UserMessage {
-                        id: BlockId(*id),
-                        text: text.clone(),
-                    }
-                } else {
-                    RenderBlock::System {
-                        id: BlockId(*id),
-                        level: level_from_tag(level),
-                        text: text.clone(),
-                    }
-                }
-            }
-            SerializableRenderBlock::Notify {
-                id,
-                title,
-                body,
-                level,
-                road,
-            } => RenderBlock::Notification {
-                id: BlockId(*id),
-                title: title.clone(),
-                body: body.clone(),
-                level: level_from_tag(level),
-                // A road word this build does not know is read as the
-                // honest "nothing went out": a client must never ring for a
-                // frame it cannot place.
-                road: NotificationRoad::parse(road).unwrap_or(NotificationRoad::SkippedNowhere),
-            },
-            SerializableRenderBlock::AgentResult {
-                id,
-                label,
-                status,
-                summary,
-                body,
-            } => RenderBlock::AgentResult {
-                id: BlockId(*id),
-                label: label.clone(),
-                status: agent_status_from_tag(status),
-                summary: summary.clone(),
-                body: body.clone(),
-            },
-            SerializableRenderBlock::Image {
-                id,
-                media_type,
-                byte_len,
-            } => RenderBlock::System {
-                id: BlockId(*id),
-                level: SystemLevel::Info,
-                text: format!("[image: {media_type}, {byte_len} bytes]"),
-            },
-            SerializableRenderBlock::PermissionPrompt {
-                id,
-                prompt_id,
-                tool_name,
-                file_target,
-                reasoning,
-                audit_hint,
-                risk_level,
-                choices,
-                person_only,
-                kind,
-                topic,
-                title,
-            } => {
-                if *prompt_id == default_prompt_id() {
-                    // Pre-F2 server: no route home, so render a passive notice
-                    // instead of a modal wired to a channel nobody answers.
-                    RenderBlock::System {
-                        id: BlockId(*id),
-                        level: SystemLevel::Warn,
-                        text: audit_hint.as_ref().map_or_else(
-                            || format!("permission: {tool_name} — {reasoning} (auto-handled by server)"),
-                            |hint| format!("permission: {tool_name} — {reasoning}. {hint} (auto-handled by server)"),
-                        ),
-                    }
-                } else {
-                    // F2: a live, answerable prompt. The block id carries the
-                    // server's routing id (`prompt_id`); the embedded responder
-                    // is vestigial on the client, which answers over the socket
-                    // via `permission.respond`, not this oneshot.
-                    let (responder, _unused) = tokio::sync::oneshot::channel();
-                    RenderBlock::PermissionPrompt(PermissionPrompt {
-                        id: BlockId(*prompt_id),
-                        tool_call_id: ToolCallId(String::new()),
-                        file_target: file_target.clone(),
-                        tool_name: tool_name.clone(),
-                        reasoning: reasoning.clone(),
-                        audit_hint: audit_hint.clone(),
-                        risk_level: risk_level.as_deref().and_then(risk_level_from_tag),
-                        choices: choices
-                            .iter()
-                            .map(|c| PermissionChoice {
-                                key: c.key.chars().next().unwrap_or('?'),
-                                label: c.label.clone(),
-                                decision: permission_decision_from_tag(&c.decision),
-                            })
-                            .collect(),
-                        person_only: *person_only,
-                        question: (kind.as_deref() == Some(PROMPT_KIND_QUESTION)).then(|| {
-                            runtime::permission::PromptQuestion {
-                                topic: topic.clone().unwrap_or_default(),
-                                title: title.clone().unwrap_or_default(),
-                            }
-                        }),
-                        responder,
-                    })
-                }
-            }
-            SerializableRenderBlock::UserQuestionPrompt {
-                id,
-                question,
-                options,
-                multi_select,
-            } => RenderBlock::System {
-                id: BlockId(*id),
-                level: SystemLevel::Info,
-                text: if options.is_empty() {
-                    format!("question: {question}")
-                } else if *multi_select {
-                    format!(
-                        "question: {question} [{}] (multi-select)",
-                        options.join(", ")
-                    )
-                } else {
-                    format!("question: {question} [{}]", options.join(", "))
-                },
-            },
-            SerializableRenderBlock::Usage {
-                ctx_tokens,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_creation_tokens,
-                // A render block has no room for it: the screen takes its
-                // window from the model it runs.
-                context_window: _,
-            } => RenderBlock::Usage {
-                ctx_tokens: *ctx_tokens,
-                cumulative: TokenUsage {
-                    input_tokens: *input_tokens,
-                    output_tokens: *output_tokens,
-                    cache_read_input_tokens: *cache_read_tokens,
-                    cache_creation_input_tokens: *cache_creation_tokens,
-                    output_tokens_details: None,
-                },
-                // The per-turn `new`/`cached` split is a TUI-only field the wire
-                // drops; default keeps the headline ctx/cost figures correct.
-                current: TokenUsage::default(),
-            },
-            SerializableRenderBlock::StreamPhase {
-                phase,
-                attempt,
-                delay_secs,
-            } => RenderBlock::StreamPhase(match (phase.as_str(), delay_secs) {
-                ("retrying", Some(delay_secs)) => {
-                    runtime::message_stream::types::StreamPhase::Retrying {
-                        attempt: *attempt,
-                        delay_secs: *delay_secs,
-                    }
-                }
-                ("quiet_reasoning", Some(since_secs)) => {
-                    runtime::message_stream::types::StreamPhase::QuietReasoning {
-                        since_secs: *since_secs,
-                    }
-                }
-                ("quiet_waiting", Some(since_secs)) => {
-                    runtime::message_stream::types::StreamPhase::QuietWaiting {
-                        since_secs: *since_secs,
-                    }
-                }
-                ("compacting", _) => runtime::message_stream::types::StreamPhase::Compacting,
-                ("compaction_ended", _) => {
-                    runtime::message_stream::types::StreamPhase::CompactionEnded
-                }
-                _ => runtime::message_stream::types::StreamPhase::RequestSent { attempt: *attempt },
-            }),
-            SerializableRenderBlock::WireModel { model, source } => {
-                RenderBlock::WireModel(runtime::message_stream::WireModel {
-                    model: model.clone(),
-                    // An unknown tag from a newer writer reads as the session
-                    // model: the footer then shows the model without a reason
-                    // rather than inventing one.
-                    source: runtime::message_stream::WireModelSource::from_tag(source)
-                        .unwrap_or(runtime::message_stream::WireModelSource::Session),
-                })
-            }
-            SerializableRenderBlock::RateLimit {
-                five_hour_utilization,
-                seven_day_utilization,
-            } => RenderBlock::RateLimit(RateLimitSnapshot {
-                five_hour: five_hour_utilization.map(|utilization| RateLimitWindow {
-                    utilization,
-                    resets_at_unix: None,
-                }),
-                seven_day: seven_day_utilization.map(|utilization| RateLimitWindow {
-                    utilization,
-                    resets_at_unix: None,
-                }),
-                // The "which window binds" hint is not on the wire; the sidebar
-                // simply shows both gauges.
-                representative: None,
-            }),
-        }
-    }
-
-    fn status_from_tag(tag: &str) -> ToolCallStatus {
-        match tag {
-            "pending" => ToolCallStatus::Pending,
-            "running" => ToolCallStatus::Running,
-            "errored" => ToolCallStatus::Errored,
-            "cancelled" => ToolCallStatus::Cancelled,
-            // "ok" and any unknown tag both render as a completed call.
-            _ => ToolCallStatus::Ok,
-        }
-    }
-
-    fn level_from_tag(tag: &str) -> SystemLevel {
-        match tag {
-            "success" => SystemLevel::Success,
-            "warn" => SystemLevel::Warn,
-            "error" => SystemLevel::Error,
-            "housekeeping" => SystemLevel::Housekeeping,
-            // Unknown tags — including a level minted by a newer peer — read as
-            // a plain notice instead of dropping the line.
-            _ => SystemLevel::Info,
-        }
-    }
-
-    /// Parse an [`AgentResultStatus`] wire tag; unknown tags default to
-    /// `Completed` (a re-injected result that reached the client is, by
-    /// definition, a result).
-    fn agent_status_from_tag(tag: &str) -> AgentResultStatus {
-        match tag {
-            "failed" => AgentResultStatus::Failed,
-            "running" => AgentResultStatus::Running,
-            _ => AgentResultStatus::Completed,
-        }
-    }
-}
-
-/// Reconstruct a [`RenderBlock`] from one wire render frame — the canonical
-/// `SerializableRenderBlock` JSON that `zo serve` streams. Used by
-/// `zo attach` to feed the ratatui `App` from a socket. Encapsulates the
-/// crate-private projection type so callers only deal in [`RenderBlock`].
-///
-/// # Errors
-/// Returns [`serde_json::Error`] if `value` is not a valid render frame.
-pub fn render_block_from_value(
-    value: &serde_json::Value,
-) -> Result<RenderBlock, serde_json::Error> {
-    let frame: serializable::SerializableRenderBlock = serde_json::from_value(value.clone())?;
-    Ok(serializable::to_render_block(&frame))
 }
 
 #[cfg(test)]
 mod agent_result_wire_tests {
-    use super::render_block_from_value;
     use super::serializable::SerializableRenderBlock;
     use runtime::message_stream::{
         AgentResultStatus, BlockId, NotificationRoad, RenderBlock, SystemLevel,
     };
 
-    /// A housekeeping notice keeps its level over the wire, so a remote
-    /// client can keep it off its transcript the way the local one does;
-    /// the older tags are untouched.
+    /// A housekeeping notice keeps its level over the wire, so a window can
+    /// keep it off its transcript the way zo's own screen does; the older tags
+    /// are untouched.
     #[test]
     fn a_housekeeping_notice_keeps_its_level_over_the_wire() {
         let block = RenderBlock::System {
@@ -932,7 +566,9 @@ mod agent_result_wire_tests {
         };
         let json = serde_json::to_value(SerializableRenderBlock::from_block(&block))
             .expect("serialize");
+        assert_eq!(json["type"], "system");
         assert_eq!(json["level"], "housekeeping");
+        assert_eq!(json["text"], "Context trim · cleared 3 old tool result(s) (~12k tokens freed)");
         for (level, tag) in [
             (SystemLevel::Info, "info"),
             (SystemLevel::Success, "success"),
@@ -948,21 +584,14 @@ mod agent_result_wire_tests {
                 .expect("serialize");
             assert_eq!(older["level"], tag, "an older tag moved");
         }
-        match render_block_from_value(&json).expect("deserialize") {
-            RenderBlock::System { level, text, .. } => {
-                assert_eq!(level, SystemLevel::Housekeeping);
-                assert!(text.starts_with("Context trim"));
-            }
-            other => panic!("not a System block: {other:?}"),
-        }
     }
 
-    /// An agent-result card must survive the `zo attach` wire as a first-class
-    /// `AgentResult` frame — NOT be downcast to a raw System wall — so a remote
-    /// client renders the same collapsible card. This is the regression the
-    /// cross-model review caught.
+    /// An agent-result card must reach the window as a first-class
+    /// `AgentResult` frame — NOT be downcast to a raw System wall — so it can
+    /// draw the same collapsible card. This is the regression the cross-model
+    /// review caught.
     #[test]
-    fn agent_result_round_trips_over_the_wire() {
+    fn an_agent_result_is_a_frame_of_its_own_on_the_wire() {
         let block = RenderBlock::AgentResult {
             id: BlockId(42),
             label: "runtime-scout".to_string(),
@@ -970,62 +599,49 @@ mod agent_result_wire_tests {
             summary: Some("2 tool uses · 1.2k tokens · 8s".to_string()),
             body: "line one\nline two".to_string(),
         };
-        let frame = SerializableRenderBlock::from_block(&block);
-        // It serializes as its own variant, not a System fallback.
-        assert!(
-            matches!(frame, SerializableRenderBlock::AgentResult { .. }),
-            "must serialize as a first-class AgentResult frame"
+        let json = serde_json::to_value(SerializableRenderBlock::from_block(&block))
+            .expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "agent_result",
+                "id": 42,
+                "label": "runtime-scout",
+                "status": "failed",
+                "summary": "2 tool uses · 1.2k tokens · 8s",
+                "body": "line one\nline two",
+            })
         );
-        let json = serde_json::to_value(&frame).expect("serialize");
-        let restored = render_block_from_value(&json).expect("deserialize");
-        match restored {
-            RenderBlock::AgentResult {
-                id,
-                label,
-                status,
-                summary,
-                body,
-            } => {
-                assert_eq!(id, BlockId(42));
-                assert_eq!(summary.as_deref(), Some("2 tool uses · 1.2k tokens · 8s"));
-                assert_eq!(label, "runtime-scout");
-                assert_eq!(status, AgentResultStatus::Failed);
-                assert_eq!(body, "line one\nline two");
-            }
-            other => panic!("round-trip lost the card: {other:?}"),
-        }
     }
 
     /// A `send_to_user` push has no live payload, so — like a `Card` — it folds
     /// to a `System` notice on the wire rather than a first-class frame. Mirrors
-    /// the `Card`/user-message fold precedent; a `zo attach` client still sees
-    /// the verbatim text.
+    /// the `Card`/user-message fold precedent; the window still sees the
+    /// verbatim text.
     #[test]
     fn user_notice_folds_to_a_system_frame_over_the_wire() {
         let block = RenderBlock::UserNotice {
             id: BlockId(7),
             message: "verbatim finding".to_string(),
         };
-        let frame = SerializableRenderBlock::from_block(&block);
-        match &frame {
-            SerializableRenderBlock::System { id, level, text } => {
-                assert_eq!(*id, 7);
-                assert_eq!(level, "info");
-                assert_eq!(text, "verbatim finding");
-            }
-            other => panic!("UserNotice must fold to a System frame, got {other:?}"),
-        }
-        // And the folded frame still round-trips as a System block.
-        let json = serde_json::to_value(&frame).expect("serialize");
-        let restored = render_block_from_value(&json).expect("deserialize");
-        assert!(matches!(restored, RenderBlock::System { .. }));
+        let json = serde_json::to_value(SerializableRenderBlock::from_block(&block))
+            .expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "system",
+                "id": 7,
+                "level": "info",
+                "text": "verbatim finding",
+            })
+        );
     }
 
-    /// A delivered `PushNotification` crosses the wire as a `notify` frame and
-    /// comes back as the same block — title, body, level and road — so a
-    /// window (or a `zo attach` client) reads exactly what the surface judged.
+    /// A delivered `PushNotification` crosses the wire as a `notify` frame —
+    /// title, body, level and road — so a window reads exactly what the
+    /// surface judged.
     #[test]
-    fn a_notification_round_trips_over_the_wire_as_a_notify_frame() {
+    fn a_notification_crosses_the_wire_as_a_notify_frame() {
         let block = RenderBlock::Notification {
             id: BlockId(9),
             title: "zo · api".to_string(),
@@ -1033,74 +649,46 @@ mod agent_result_wire_tests {
             level: SystemLevel::Info,
             road: NotificationRoad::Window,
         };
-        let frame = SerializableRenderBlock::from_block(&block);
-        let json = serde_json::to_value(&frame).expect("serialize");
-        assert_eq!(json["type"], "notify");
-        assert_eq!(json["road"], "window");
-        assert_eq!(json["level"], "info");
-        match render_block_from_value(&json).expect("deserialize") {
-            RenderBlock::Notification {
-                id,
-                title,
-                body,
-                level,
-                road,
-            } => {
-                assert_eq!(id, BlockId(9));
-                assert_eq!(title, "zo · api");
-                assert_eq!(body, "Build is green");
-                assert_eq!(level, SystemLevel::Info);
-                assert_eq!(road, NotificationRoad::Window);
-            }
-            other => panic!("a notify frame must come back as a Notification, got {other:?}"),
-        }
-        // A road this build cannot place reads as nothing sent.
-        let mut unknown = json.clone();
-        unknown["road"] = serde_json::Value::from("phone");
-        assert!(matches!(
-            render_block_from_value(&unknown).expect("deserialize"),
-            RenderBlock::Notification {
-                road: NotificationRoad::SkippedNowhere,
-                ..
-            }
-        ));
+        let json = serde_json::to_value(SerializableRenderBlock::from_block(&block))
+            .expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "notify",
+                "id": 9,
+                "title": "zo · api",
+                "body": "Build is green",
+                "level": "info",
+                "road": "window",
+            })
+        );
     }
 
-    /// A success notice must keep its level across the wire. The producer
-    /// (`level_tag`) and the consumer (`level_from_tag`) have to stay in step:
-    /// when only one of them knew about `success`, a `zo attach` client silently
-    /// re-rendered the green check as a plain info notice.
+    /// A success notice must keep its level across the wire, or the window
+    /// draws the green check as a plain info notice.
     #[test]
-    fn success_level_round_trips_over_the_wire() {
+    fn a_success_notice_keeps_its_level_over_the_wire() {
         let block = RenderBlock::System {
             id: BlockId(11),
             level: SystemLevel::Success,
             text: "claude OAuth login successful!".to_string(),
         };
-        let frame = SerializableRenderBlock::from_block(&block);
-        match &frame {
-            SerializableRenderBlock::System { level, .. } => assert_eq!(level, "success"),
-            other => panic!("a System block must serialize as a System frame, got {other:?}"),
-        }
-        let json = serde_json::to_value(&frame).expect("serialize");
-        match render_block_from_value(&json).expect("deserialize") {
-            RenderBlock::System { id, level, text } => {
-                assert_eq!(id, BlockId(11));
-                assert_eq!(
-                    level,
-                    SystemLevel::Success,
-                    "the wire must not downgrade Success to Info"
-                );
-                assert_eq!(text, "claude OAuth login successful!");
-            }
-            other => panic!("round-trip lost the notice: {other:?}"),
-        }
+        let json = serde_json::to_value(SerializableRenderBlock::from_block(&block))
+            .expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "system",
+                "id": 11,
+                "level": "success",
+                "text": "claude OAuth login successful!",
+            })
+        );
     }
 }
 
 #[cfg(test)]
 mod prompt_wire_tests {
-    use super::render_block_from_value;
     use super::serializable::SerializableRenderBlock;
     use runtime::message_stream::{
         BlockId, PermissionChoice, PermissionDecision, PermissionPrompt, RenderBlock, ToolCallId,
@@ -1129,58 +717,36 @@ mod prompt_wire_tests {
     }
 
     /// A question zo puts to the person itself keeps its kind, its topic and its
-    /// title across the `zo attach` wire, and comes back a question (t-17474).
+    /// title across the wire (t-17474).
     #[test]
     fn a_question_keeps_its_kind_topic_and_title_over_the_wire() {
         let asked = PromptQuestion {
             topic: "model_switch".to_string(),
             title: "Switch models?".to_string(),
         };
-        let json = serde_json::to_value(SerializableRenderBlock::from_block(&prompt(Some(asked.clone()))))
+        let json = serde_json::to_value(SerializableRenderBlock::from_block(&prompt(Some(asked))))
             .expect("serialize");
         assert_eq!(json["kind"], "question");
         assert_eq!(json["topic"], "model_switch");
         assert_eq!(json["title"], "Switch models?");
         assert_eq!(json["tool_name"], "");
-        match render_block_from_value(&json).expect("deserialize") {
-            RenderBlock::PermissionPrompt(back) => {
-                assert_eq!(back.question, Some(asked));
-                assert_eq!(back.tool_name, "");
-                assert_eq!(back.audit_hint, None);
-            }
-            other => panic!("not a permission prompt: {other:?}"),
-        }
+        assert!(json["audit_hint"].is_null(), "a question has no audit hint: {json}");
     }
 
-    /// A tool prompt's frame gains no key, and a frame from before the fields
-    /// existed decodes as the tool prompt it was.
+    /// A tool prompt's frame has no key of a question, and no file when it
+    /// names none.
     #[test]
-    fn a_tool_prompt_gains_no_key_and_an_older_frame_is_a_tool_prompt() {
+    fn a_tool_prompt_gains_no_key_of_a_question() {
         let json = serde_json::to_value(SerializableRenderBlock::from_block(&prompt(None)))
             .expect("serialize");
         for absent in ["kind", "topic", "title", "file_target"] {
             assert!(json.get(absent).is_none(), "`{absent}` on a tool prompt: {json}");
         }
-        let older = serde_json::json!({
-            "type": "permission_prompt",
-            "id": 3,
-            "prompt_id": 3,
-            "tool_name": "Bash",
-            "reasoning": "run ls",
-            "audit_hint": "risk: high; explicitly unblock",
-            "choices": [{"key": "o", "label": "Once", "decision": "allow_once"}],
-        });
-        match render_block_from_value(&older).expect("deserialize") {
-            RenderBlock::PermissionPrompt(back) => {
-                assert_eq!(back.question, None);
-                assert_eq!(back.tool_name, "Bash");
-            }
-            other => panic!("not a permission prompt: {other:?}"),
-        }
+        assert_eq!(json["tool_name"], "Bash");
     }
 
     #[test]
-    fn a_permission_file_target_survives_attach() {
+    fn a_permission_prompt_names_its_file_over_the_wire() {
         let RenderBlock::PermissionPrompt(mut asked) = prompt(None) else {
             panic!("the fixture is a permission prompt");
         };
@@ -1190,17 +756,11 @@ mod prompt_wire_tests {
             &RenderBlock::PermissionPrompt(asked),
         ))
         .expect("serialize");
-        match render_block_from_value(&json).expect("deserialize") {
-            RenderBlock::PermissionPrompt(back) => {
-                assert_eq!(back.file_target.as_deref(), Some("check-note.txt"));
-            }
-            other => panic!("not a permission prompt: {other:?}"),
-        }
+        assert_eq!(json["file_target"], "check-note.txt", "{json}");
     }
 
-    /// A prompt only a person may answer says so on its frame and comes back
-    /// saying it. No other prompt's frame has the key, and a frame without it
-    /// — every frame older than the key — is no person-only prompt.
+    /// A prompt only a person may answer says so on its frame. No other
+    /// prompt's frame has the key.
     #[test]
     fn a_person_only_prompt_says_so_over_the_wire_and_no_other_frame_does() {
         let RenderBlock::PermissionPrompt(mut asked) = prompt(None) else {
@@ -1212,31 +772,19 @@ mod prompt_wire_tests {
         ))
         .expect("serialize");
         assert_eq!(json["person_only"], true, "{json}");
-        match render_block_from_value(&json).expect("deserialize") {
-            RenderBlock::PermissionPrompt(back) => assert!(back.person_only),
-            other => panic!("not a permission prompt: {other:?}"),
-        }
 
         let ordinary = serde_json::to_value(SerializableRenderBlock::from_block(&prompt(None)))
             .expect("serialize");
         assert!(ordinary.get("person_only").is_none(), "an ordinary prompt gains no key: {ordinary}");
-        match render_block_from_value(&ordinary).expect("deserialize") {
-            RenderBlock::PermissionPrompt(back) => assert!(!back.person_only),
-            other => panic!("not a permission prompt: {other:?}"),
-        }
     }
 
-    /// A tool prompt's risk level crosses the `zo attach` wire, so the attached
-    /// client's card states it as the local one does; a question carries none.
+    /// A tool prompt's risk level crosses the wire, so the window's card states
+    /// it as the local one does; a question carries none.
     #[test]
     fn a_tool_prompt_carries_its_risk_level_over_the_wire() {
         let json = serde_json::to_value(SerializableRenderBlock::from_block(&prompt(None)))
             .expect("serialize");
         assert_eq!(json["risk_level"], "high", "{json}");
-        match render_block_from_value(&json).expect("deserialize") {
-            RenderBlock::PermissionPrompt(back) => assert_eq!(back.risk_level, Some(RiskLevel::High)),
-            other => panic!("not a permission prompt: {other:?}"),
-        }
         let asked = PromptQuestion {
             topic: "model_switch".to_string(),
             title: "Switch models?".to_string(),
@@ -1249,35 +797,9 @@ mod prompt_wire_tests {
 
 #[cfg(test)]
 mod usage_wire_tests {
-    use super::render_block_from_value;
     use super::serializable::SerializableRenderBlock;
     use runtime::message_stream::RenderBlock;
     use runtime::usage::TokenUsage;
-
-    /// A line written before the usage frame named a window still reads, and
-    /// writing it back does not make a window up.
-    #[test]
-    fn a_usage_line_without_a_window_still_reads() {
-        let old = serde_json::json!({
-            "type": "usage",
-            "ctx_tokens": 13,
-            "input_tokens": 10,
-            "output_tokens": 5,
-            "cache_read_tokens": 2,
-            "cache_creation_tokens": 1,
-        });
-
-        match render_block_from_value(&old).expect("an old usage line reads") {
-            RenderBlock::Usage { ctx_tokens, cumulative, .. } => {
-                assert_eq!(ctx_tokens, 13);
-                assert_eq!(cumulative.input_tokens, 10);
-                assert_eq!(cumulative.cache_creation_input_tokens, 1);
-            }
-            other => panic!("not a Usage block: {other:?}"),
-        }
-        let frame: SerializableRenderBlock = serde_json::from_value(old.clone()).expect("reads");
-        assert_eq!(serde_json::to_value(&frame).expect("writes"), old);
-    }
 
     /// The window is the channel's to name, from its status card. A surface
     /// with no card writes the usage line it always wrote.

@@ -115,6 +115,10 @@ pub enum StashAction {
 
 const HISTORY_FILE_NAME: &str = "history.jsonl";
 
+/// 기록 파일에서 걸어갈 수 있는 끝부분의 크기. 파일은 모든 세션이 보낸 글을 담고 줄지
+/// 않는데(열 달 쓴 기계에서 26 MB, 2만 행), 패인마다 첫 화면 전에 읽는다.
+const HISTORY_TAIL_BYTES: usize = 2 * 1024 * 1024;
+
 /// Codex-compatible global history row. Keeping the same three fields makes
 /// `~/.zo/history.jsonl` inspectable with the same tools as Codex's file.
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -134,7 +138,6 @@ struct HistoryFile {
 #[derive(Debug)]
 enum HistoryRow {
     /// 전역 기록 파일의 한 행 — 자리만 들고, 본문은 그 행으로 걸어갈 때 읽는다.
-    /// 파일은 zo 를 쓸수록 자라고 패인마다 읽힌다.
     Stored { offset: u64, len: usize },
     /// 이 세션이 쥐는 본문 — 재개한 대화의 사람 턴과 여기서 제출한 것.
     Held(String),
@@ -500,11 +503,6 @@ impl Composer {
         self.browsing = None;
         self.scroll.store(0, Ordering::Relaxed);
         StashAction::Stashed
-    }
-
-    #[must_use]
-    pub const fn has_stash(&self) -> bool {
-        self.stash.is_some()
     }
 
     /// Replace the current draft with a previously queued submission.
@@ -1001,22 +999,22 @@ pub const fn is_line_break(ch: char) -> bool {
     )
 }
 
+/// The rows in the last [`HISTORY_TAIL_BYTES`] of the file. The row that edge
+/// cuts is the rest of a JSON line, which parses as no entry.
 fn index_history(path: &Path) -> Vec<HistoryRow> {
-    let Ok(contents) = core_types::paths::read_private_file(path) else {
+    let size = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+    let len = usize::try_from(size).unwrap_or(usize::MAX).min(HISTORY_TAIL_BYTES);
+    let mut offset = size - len as u64;
+    let Ok(contents) = core_types::paths::read_private_file_range(path, offset, len) else {
         return Vec::new();
     };
     let mut rows = Vec::new();
-    let mut offset = 0;
     for line in contents.split_inclusive(|byte| *byte == b'\n') {
-        let start = offset;
-        offset += line.len();
         let row = line.strip_suffix(b"\n").unwrap_or(line);
         if parse_history_row(row).is_some_and(|entry| !entry.text.trim().is_empty()) {
-            rows.push(HistoryRow::Stored {
-                offset: start as u64,
-                len: row.len(),
-            });
+            rows.push(HistoryRow::Stored { offset, len: row.len() });
         }
+        offset += line.len() as u64;
     }
     rows
 }
@@ -1147,7 +1145,7 @@ mod tests {
         let cursor = composer.cursor();
 
         assert_eq!(composer.stash_or_restore(), StashAction::Stashed);
-        assert!(composer.is_empty() && !composer.has_images() && composer.has_stash());
+        assert!(composer.is_empty() && !composer.has_images() && composer.stash.is_some());
         assert_eq!(composer.cursor(), 0);
         composer.insert_str("temporary words");
         composer.clear();
@@ -1155,7 +1153,7 @@ mod tests {
         assert_eq!(composer.text(), text);
         assert_eq!(composer.cursor(), cursor);
         assert_eq!(composer.submit().image_paths, [path]);
-        assert!(!composer.has_stash());
+        assert!(composer.stash.is_none());
     }
 
     /// codex `test_current_at_token_*` — the whitespace word under the cursor,
@@ -1229,7 +1227,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        append_history, Composer, EffortTier, HistoryFile, HISTORY_FILE_NAME, PASTE_TAB_SPACES,
+        append_history, Composer, EffortTier, HistoryFile, HISTORY_FILE_NAME, HISTORY_TAIL_BYTES, PASTE_TAB_SPACES,
     };
     use crate::tui::ansi::{write_spans_for_palette, Color, Line};
     use crate::tui::palette::{ColorLevel, TerminalPalette};
@@ -1657,6 +1655,27 @@ mod tests {
         assert_eq!(composer.submit().text, "draft sent");
         composer.history_prev();
         assert_eq!(composer.text(), "draft sent");
+    }
+
+    /// 긴 기록은 끝에서부터 걷고, 읽은 자리가 자른 행은 행이 아니다.
+    #[test]
+    fn a_long_history_is_walked_from_its_end() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join(HISTORY_FILE_NAME);
+        let writer = HistoryFile {
+            path: path.clone(),
+            session_id: "session-a".to_string(),
+        };
+        let prompt = |row: usize| format!("{row} {}", "x".repeat(HISTORY_TAIL_BYTES / 4));
+        for row in 0..6 {
+            append_history(&writer, &prompt(row)).expect("append history row");
+        }
+
+        let mut composer = Composer::with_history_file(path, "session-b", Vec::new());
+        for row in [5, 4, 3, 3] {
+            composer.history_prev();
+            assert!(composer.text() == prompt(row), "row {row}");
+        }
     }
 
     #[test]

@@ -21,7 +21,8 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *   ③ an empty worktree shows a summary card: task, state, last commit and
  *      the next step, and only facts the ledger or git hold;
  *   ④ a tab is named by the task, the first words or the folder — never by
- *      a tag or XML fragment a program printed as its title;
+ *      a tag or XML fragment a program printed as its title, nor with the
+ *      working mark the program turns before it;
  *   ⑤ every new sentence reads in all five catalogues (ko, en, ja, zh, es).
  *
  * `ok` details carry the numbers the report quotes (rows that say what they
@@ -64,6 +65,9 @@ const TABS = [
     want: "로그인 버그 고치기" },
   { term: 9303, path: "/r/tab-folder", title: "<send_user_message>", agent: "codex", want: "tab-folder" },
   { term: 9304, path: "/r/tab-word", title: "cargo build", want: "cargo build" },
+  // The mark a program turns before its title while it works: the dot beside the name says that already.
+  { term: 9305, path: "/r/tab-turning", title: "◐ 주문 내역 화면 정리", agent: "zo", want: "주문 내역 화면 정리" },
+  { term: 9306, path: "/r/tab-star", title: "✳ 배송지 입력 고치기", agent: "claude", want: "배송지 입력 고치기" },
 ];
 
 /* The worktree that finished its work and waits to land (②, ③). */
@@ -183,6 +187,30 @@ export async function testSidebarActivity({ browser, origin, ok, faults }) {
       "a live agent row says what it does now or what it waits for — a tool step, an answer it asked for, a review it waits on, a quota wall — beside its title and clock",
       saying === PANES.length,
       JSON.stringify({ saying, of: PANES.length, rows: rows.map((one) => ({ term: one.term, want: one.want, aria: one.got?.aria ?? null })) }),
+    );
+
+    // A choice on the screen of a pane at rest, one the ledger holds nothing of and one it does.
+    const choice = await page.evaluate(async (terms) => {
+      const told = async (standing) => {
+        for (const handler of window.__LISTENERS__["pane:choices"] ?? []) handler({ payload: standing });
+        await window.__PAINTED__();
+        const waiting = chatListGroups().get("waiting").map((row) => row.term);
+        return terms.map((term) => ({
+          row: document.querySelector(`.wt-agent[data-term="${term}"]`)?.classList.contains("is-waiting") ?? null,
+          list: waiting.includes(term),
+          tab: hookStateOfTab(tabOfTerm(term)),
+          hook: hookStates.get(term) ?? null,
+        }));
+      };
+      return { before: await told([]), stands: await told(terms), left: await told([]) };
+    }, [9306, 9203]);
+    ok(
+      "a pane that stands on its agent's own choice waits for the person in its row, its tab and the list of conversations, until the choice is gone",
+      choice.stands.every((one, at) =>
+        one.row && one.list && one.tab === "needs-attention" && one.hook === choice.before[at].hook) &&
+        choice.before.every((one) => !one.row && !one.list && one.tab === one.hook) &&
+        JSON.stringify(choice.left) === JSON.stringify(choice.before),
+      JSON.stringify(choice),
     );
 
     /* ② — the worktree rows. */

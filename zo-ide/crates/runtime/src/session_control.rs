@@ -57,14 +57,6 @@ pub struct LoadedManagedSession {
     pub session: Session,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForkedManagedSession {
-    pub parent_session_id: String,
-    pub handle: SessionHandle,
-    pub session: Session,
-    pub branch_name: Option<String>,
-}
-
 #[derive(Debug)]
 pub enum SessionControlError {
     Io(std::io::Error),
@@ -94,23 +86,6 @@ impl From<SessionError> for SessionControlError {
     fn from(value: SessionError) -> Self {
         Self::Session(value)
     }
-}
-
-pub fn sessions_dir() -> Result<PathBuf, SessionControlError> {
-    managed_sessions_dir_for(env::current_dir()?)
-}
-
-pub fn managed_sessions_dir_for(
-    base_dir: impl AsRef<Path>,
-) -> Result<PathBuf, SessionControlError> {
-    let path = managed_sessions_dir_path_for(base_dir);
-    fs::create_dir_all(&path)?;
-    // Sessions hold prompts and file contents; keep the directory owner-only so
-    // other local users cannot read another user's transcripts. Best-effort: the
-    // directory may live under a root the process does not own (e.g. a shared
-    // `ZO_SESSION_ROOT`), and that must not break session creation.
-    let _ = core_types::paths::restrict_permissions_owner_only(&path);
-    Ok(path)
 }
 
 #[must_use]
@@ -210,30 +185,6 @@ impl SessionCleanupReport {
     }
 }
 
-/// Delete session transcripts older than `retention_days` (by mtime — resume
-/// touches a session, so an actively revisited transcript keeps renewing its
-/// lease) across every project slug under the global Zo home, along with
-/// each removed session's preferences file. Emptied `sessions/`,
-/// `session-prefs/`, and slug directories are pruned afterwards, so orphan
-/// slugs (e.g. from a tempdir cwd) age out of `~/.zo/projects/` on their
-/// own instead of accumulating forever.
-///
-/// `session_recall` and `/resume` read these transcripts, so an expired
-/// session is no longer recallable — the same trade Claude Code's
-/// `cleanupPeriodDays` makes. An active session's file was appended moments
-/// ago and can never be older than the cutoff.
-#[must_use]
-pub fn cleanup_expired_sessions(retention_days: u32) -> SessionCleanupReport {
-    // checked_sub: an absurd retention (u32::MAX days from a clamped config
-    // value) must degrade to "nothing expires", not panic on pre-epoch time.
-    let Some(cutoff) = SystemTime::now().checked_sub(std::time::Duration::from_secs(
-        u64::from(retention_days) * 24 * 60 * 60,
-    )) else {
-        return SessionCleanupReport::default();
-    };
-    cleanup_expired_sessions_under(&managed_projects_root(), cutoff)
-}
-
 /// Where every project's session store lives under the global Zo home
 /// (`<home>/projects/<slug>/sessions`) — the root the retention sweep walks,
 /// slug by slug.
@@ -242,9 +193,18 @@ pub fn managed_projects_root() -> PathBuf {
     crate::config::projects_root_in(&crate::default_config_home())
 }
 
-/// Env-free core of [`cleanup_expired_sessions`]: sweep `projects_root`
-/// removing session files last modified before `cutoff`. Split out so tests
-/// drive the cutoff directly instead of manipulating file mtimes.
+/// Delete session transcripts last modified before `cutoff` (resume touches a
+/// session, so an actively revisited transcript keeps renewing its lease)
+/// across every project slug under `projects_root`, along with each removed
+/// session's preferences file. Emptied `sessions/`, `session-prefs/`, and slug
+/// directories are pruned afterwards, so orphan slugs (e.g. from a tempdir
+/// cwd) age out of `~/.zo/projects/` on their own instead of accumulating
+/// forever.
+///
+/// `session_recall` and `/resume` read these transcripts, so an expired
+/// session is no longer recallable — the same trade Claude Code's
+/// `cleanupPeriodDays` makes. An active session's file was appended moments
+/// ago and can never be older than the cutoff.
 #[must_use]
 pub fn cleanup_expired_sessions_under(
     projects_root: &Path,
@@ -454,26 +414,6 @@ fn memory_store_is_contentless(memory_dir: &Path) -> bool {
     true
 }
 
-pub fn create_managed_session_handle(
-    session_id: &str,
-) -> Result<SessionHandle, SessionControlError> {
-    create_managed_session_handle_for(env::current_dir()?, session_id)
-}
-
-pub fn create_managed_session_handle_for(
-    base_dir: impl AsRef<Path>,
-    session_id: &str,
-) -> Result<SessionHandle, SessionControlError> {
-    let id = session_id.to_string();
-    let path =
-        managed_sessions_dir_for(base_dir)?.join(format!("{id}.{PRIMARY_SESSION_EXTENSION}"));
-    Ok(SessionHandle { id, path })
-}
-
-pub fn resolve_session_reference(reference: &str) -> Result<SessionHandle, SessionControlError> {
-    resolve_session_reference_for(env::current_dir()?, reference)
-}
-
 pub fn resolve_session_reference_for(
     base_dir: impl AsRef<Path>,
     reference: &str,
@@ -508,10 +448,6 @@ pub fn resolve_session_reference_for(
         id: session_id_from_path(&path).unwrap_or_else(|| reference.to_string()),
         path,
     })
-}
-
-pub fn resolve_managed_session_path(session_id: &str) -> Result<PathBuf, SessionControlError> {
-    resolve_managed_session_path_for(env::current_dir()?, session_id)
 }
 
 pub fn resolve_managed_session_path_for(
@@ -561,10 +497,6 @@ pub fn is_managed_session_file(path: &Path) -> bool {
         && !name.ends_with(".prefs.json")
         && !name.ends_with(ATIF_DOCUMENT_SUFFIX)
         && !name.ends_with(".system-prompt.json")
-}
-
-pub fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, SessionControlError> {
-    list_managed_sessions_for(env::current_dir()?)
 }
 
 pub fn list_managed_sessions_for(
@@ -628,10 +560,6 @@ pub fn list_managed_sessions_for(
     Ok(sessions)
 }
 
-pub fn latest_managed_session() -> Result<ManagedSessionSummary, SessionControlError> {
-    latest_managed_session_for(env::current_dir()?)
-}
-
 pub fn latest_managed_session_for(
     base_dir: impl AsRef<Path>,
 ) -> Result<ManagedSessionSummary, SessionControlError> {
@@ -646,13 +574,6 @@ pub fn latest_managed_session_for_excluding(
         .into_iter()
         .find(|summary| exclude_id.is_none_or(|id| summary.id != id))
         .ok_or_else(|| SessionControlError::Format(format_no_managed_sessions()))
-}
-
-pub fn load_managed_session_for(
-    base_dir: impl AsRef<Path>,
-    reference: &str,
-) -> Result<LoadedManagedSession, SessionControlError> {
-    load_managed_session_for_excluding(base_dir, reference, None)
 }
 
 pub fn load_managed_session_for_excluding(
@@ -677,28 +598,6 @@ pub fn load_managed_session_for_excluding(
             path: handle.path,
         },
         session,
-    })
-}
-
-pub fn fork_managed_session_for(
-    base_dir: impl AsRef<Path>,
-    session: &Session,
-    branch_name: Option<String>,
-) -> Result<ForkedManagedSession, SessionControlError> {
-    let parent_session_id = session.session_id.clone();
-    let forked = session.fork(branch_name);
-    let handle = create_managed_session_handle_for(base_dir, &forked.session_id)?;
-    let branch_name = forked
-        .fork
-        .as_ref()
-        .and_then(|fork| fork.branch_name.clone());
-    let forked = forked.with_persistence_path(handle.path.clone());
-    forked.save_to_path(&handle.path)?;
-    Ok(ForkedManagedSession {
-        parent_session_id,
-        handle,
-        session: forked,
-        branch_name,
     })
 }
 
@@ -744,8 +643,7 @@ pub fn format_no_managed_sessions() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_managed_session_handle_for, fork_managed_session_for, is_managed_session_file,
-        is_session_reference_alias, list_managed_sessions_for, load_managed_session_for,
+        is_managed_session_file, is_session_reference_alias, list_managed_sessions_for,
         load_managed_session_for_excluding, managed_session_search_dirs_for,
         managed_sessions_dir_path_for, resolve_session_reference_for, ManagedSessionSummary,
         LATEST_SESSION_REFERENCE,
@@ -1196,11 +1094,10 @@ mod tests {
         session
             .push_user_text(text)
             .expect("session message should save");
-        let handle = create_managed_session_handle_for(root, &session.session_id)
-            .expect("managed session handle should build");
-        let session = session.with_persistence_path(handle.path.clone());
+        let path = managed_sessions_dir_path_for(root).join(format!("{}.jsonl", session.session_id));
+        let session = session.with_persistence_path(path.clone());
         session
-            .save_to_path(&handle.path)
+            .save_to_path(&path)
             .expect("session should persist");
         session
     }
@@ -1302,7 +1199,7 @@ mod tests {
             assert_eq!(latest.id, real.session_id);
             assert_eq!(latest.path, real_path);
 
-            let loaded = load_managed_session_for(&root, LATEST_SESSION_REFERENCE)
+            let loaded = load_managed_session_for_excluding(&root, LATEST_SESSION_REFERENCE, None)
                 .expect("latest managed session should load");
             assert_eq!(loaded.handle.id, real.session_id);
             assert_eq!(loaded.handle.path, real_path);
@@ -1365,7 +1262,7 @@ mod tests {
             // when
             let handle = resolve_session_reference_for(&root, LATEST_SESSION_REFERENCE)
                 .expect("latest alias should resolve");
-            let loaded = load_managed_session_for(&root, "recent")
+            let loaded = load_managed_session_for_excluding(&root, "recent", None)
                 .expect("recent alias should load the latest session");
 
             // then
@@ -1406,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn forks_session_into_managed_storage_with_lineage() {
+    fn a_saved_fork_lists_with_its_parent_and_branch() {
         // given
         let root = temp_dir();
         fs::create_dir_all(&root).expect("root dir should exist");
@@ -1415,24 +1312,21 @@ mod tests {
             let source = persist_session(&root, "parent session");
 
             // when
-            let forked =
-                fork_managed_session_for(&root, &source, Some("incident-review".to_string()))
-                    .expect("session should fork");
+            let forked = source.fork(Some("incident-review".to_string()));
+            forked
+                .save_to_path(
+                    managed_sessions_dir_path_for(&root).join(format!("{}.jsonl", forked.session_id)),
+                )
+                .expect("fork should persist");
             let sessions = list_managed_sessions_for(&root).expect("managed sessions should list");
-            let summary = summary_by_id(&sessions, &forked.handle.id);
+            let summary = summary_by_id(&sessions, &forked.session_id);
 
             // then
-            assert_eq!(forked.parent_session_id, source.session_id);
-            assert_eq!(forked.branch_name.as_deref(), Some("incident-review"));
             assert_eq!(
                 summary.parent_session_id.as_deref(),
                 Some(source.session_id.as_str())
             );
             assert_eq!(summary.branch_name.as_deref(), Some("incident-review"));
-            assert_eq!(
-                forked.session.persistence_path(),
-                Some(forked.handle.path.as_path())
-            );
         });
         fs::remove_dir_all(root).expect("temp dir should clean up");
     }

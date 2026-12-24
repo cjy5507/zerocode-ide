@@ -251,7 +251,6 @@ fn inherit_known_family_descriptor(main_model: &str, known: &[ModelDescriptor]) 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsableModelInventory {
-    main_model: String,
     models: Vec<ModelDescriptor>,
 }
 
@@ -270,18 +269,15 @@ impl UsableModelInventory {
         }
         if !seen.contains(&main_model) {
             let fallback = inherit_known_family_descriptor(&main_model, &deduped).unwrap_or_else(|| {
-                ModelDescriptor::new(main_model.clone(), "unknown", "custom")
+                ModelDescriptor::new(main_model, "unknown", "custom")
             });
             deduped.push(fallback.source(ModelSource::CurrentMainModel));
         }
         // One classification per inventory: every selector and gate reads the
         // same bands and rungs.
         super::tiering::stamp_bands_and_rungs(&mut deduped);
-        Self { main_model, models: deduped }
+        Self { models: deduped }
     }
-
-    #[must_use]
-    pub fn main_model(&self) -> &str { &self.main_model }
 
     #[must_use]
     pub fn models(&self) -> &[ModelDescriptor] { &self.models }

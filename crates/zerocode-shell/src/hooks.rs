@@ -6224,6 +6224,7 @@ pub(crate) mod tests {
             ask_from_hook: report.ask_prompt.is_some(),
             approval: None,
             autonomy: None,
+            choice: false,
         };
         let hook =
             serde_json::to_value(&report).expect("the hook as written")["ask_prompt"].clone();

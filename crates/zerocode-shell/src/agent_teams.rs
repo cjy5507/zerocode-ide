@@ -1165,6 +1165,12 @@ pub trait Host {
         None
     }
 
+    /// The permission mode the agent in this pane last said it runs in, by
+    /// its hooks. Hosts that hear no hooks know none.
+    fn permission_mode(&self, _term: u32) -> Option<String> {
+        None
+    }
+
     /// The live pane already holding this conversation, if one does
     /// (t-7812) — the judgment every resume door asks
     /// (`conversation_wake::claim_among`), put to the ledger's reseat

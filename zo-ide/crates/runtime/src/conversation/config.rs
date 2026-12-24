@@ -14,10 +14,10 @@ use crate::hooks::HookProgressEvent;
 
 use super::{
     auto_compaction_threshold_from_env_or_policy, estimate_session_tokens,
-    is_long_running, lifecycle_hook_outcome, precompaction_threshold_from_policy, trace_attrs,
+    lifecycle_hook_outcome, precompaction_threshold_from_policy, trace_attrs,
     AgentNotification,
     AgentNotificationInbox, ApiClient, AsyncApiClient, CompactionConfig, CompactionResult, ConcurrentDispatchFn, ContextPolicy, ConversationRuntime,
-    HookAbortSignal, HookEvent, HookProgressReporter, HookRunResult, LongRunningPredicate,
+    HookAbortSignal, HookEvent, HookProgressReporter, HookRunResult,
     MemoryRetriever, PermissionMode, PermissionPolicy, RuntimeError, Session, SteeringQueue,
     TemporaryAllowGrant, ToolExecutor, UsageTracker,
 };
@@ -400,9 +400,6 @@ where
 
     pub fn set_auto_compaction_enabled(&mut self, enabled: bool) {
         self.auto_compaction_enabled = enabled;
-        if !enabled {
-            self.state_distill_deferred_precompaction = false;
-        }
     }
 
     /// Builder-style variant of [`Self::set_async_api_client`].
@@ -707,37 +704,6 @@ where
         self.concurrent_result_dispatch = Some(dispatch);
     }
 
-    /// Register tool names the host considers long-running. Live streaming now
-    /// routes every ordinary tool through the blocking-worker dispatch seam, so
-    /// this remains as compatibility metadata for hosts/tests that classify
-    /// plugin-backed tools separately. Replaces any prior set.
-    pub fn set_long_running_tools(&mut self, names: impl IntoIterator<Item = String>) {
-        self.long_running_tool_names = names.into_iter().collect();
-    }
-
-    /// Install a predicate marking further tools as long-running. Kept for host
-    /// compatibility with dynamic MCP/plugin registrations; the live streaming
-    /// path no longer depends on this predicate as its only spawn-blocking guard.
-    pub fn set_long_running_predicate(&mut self, predicate: LongRunningPredicate) {
-        self.long_running_predicate = Some(predicate);
-    }
-
-    /// Whether `tool_name` is classified as long-running by legacy metadata.
-    // Test seam: live streaming routes every permitted tool through
-    // `spawn_blocking` once `ConcurrentDispatchFn` is installed (see
-    // `tool::is_long_running` docs), so production no longer consults this
-    // projection — the conversation tests assert the retained host-predicate
-    // policy through it.
-    #[allow(dead_code)]
-    pub(super) fn tool_is_long_running(&self, tool_name: &str) -> bool {
-        is_long_running(tool_name)
-            || self.long_running_tool_names.contains(tool_name)
-            || self
-                .long_running_predicate
-                .as_ref()
-                .is_some_and(|predicate| predicate(tool_name))
-    }
-
     /// The pre-tool hooks of a call, told of the call a wrapper carries when
     /// the model called through it ([`ToldCall`]) — and so are the hooks after
     /// the call, below.
@@ -1010,12 +976,6 @@ where
             self.context_window,
             self.context_model.as_deref(),
         )
-    }
-
-    #[must_use]
-    pub fn state_distill_input_tokens_threshold(&self) -> u64 {
-        self.context_policy
-            .state_distill_threshold(self.auto_compaction_window())
     }
 
     #[must_use]
@@ -1539,14 +1499,9 @@ where
             None,
         );
         self.replace_transient_system_reminder_by_prefix(
-            super::STATE_DISTILL_REMINDER_PREFIX,
-            None,
-        );
-        self.replace_transient_system_reminder_by_prefix(
             super::reminders::TODO_PROGRESS_REMINDER_PREFIX,
             None,
         );
-        self.state_distill_deferred_precompaction = false;
         self.hook_runner.bind_session(&session);
         self.session = session;
     }

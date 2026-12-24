@@ -9,8 +9,6 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::PluginKind;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PluginInstallSource {
@@ -28,10 +26,10 @@ pub enum PluginInstallSource {
     },
 }
 
+/// One plugin's row. An older zo also wrote a `kind` there, which is passed
+/// over: it told a person's plugins from the samples that zo installed itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledPluginRecord {
-    #[serde(default = "default_plugin_kind")]
-    pub kind: PluginKind,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -56,8 +54,4 @@ pub struct InstalledPluginRecord {
 pub struct InstalledPluginRegistry {
     #[serde(default)]
     pub plugins: BTreeMap<String, InstalledPluginRecord>,
-}
-
-pub(crate) fn default_plugin_kind() -> PluginKind {
-    PluginKind::External
 }

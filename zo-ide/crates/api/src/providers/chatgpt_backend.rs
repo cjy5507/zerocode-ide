@@ -459,9 +459,14 @@ fn luna_effort_floor(effort: &'static str) -> &'static str {
     }
 }
 
-/// Appended to the system instructions for every model served through this
-/// backend (see [`ChatGptBackendClient::instructions`]).
-const TOOL_BATCHING_CONTRACT: &str = "\n\n## Tool-call batching contract\n\
+/// The `instructions` of every request that carries a system text (see
+/// [`ChatGptBackendClient::body`]). The base prompt's parallel-tools prose
+/// alone leaves GPT models averaging ~2.6 tool calls per tool-using message
+/// (live sessions 07-19/20) versus ~3.5 for Claude on the same harness — each
+/// skipped batch is a whole extra round trip that re-bills the transcript, so
+/// the backend restates the contract in the imperative register GPT models
+/// follow best, on its own behind the conversation.
+const TOOL_BATCHING_CONTRACT: &str = "## Tool-call batching contract\n\
 Every tool-using response MUST carry every independent tool call you can \
 already justify — batch reads, searches, greps, and independent shell checks \
 together in one response; three to eight calls at once is normal and \
@@ -1970,9 +1975,7 @@ impl ChatGptBackendClient {
         request: &MessageRequest,
         continue_held: bool,
     ) -> Result<websocket::ResponsesWebsocket, ApiError> {
-        let instructions = Self::instructions(request);
-        let mut body =
-            build_responses_request_for_session(request, &instructions, true, self.cache_scope());
+        let mut body = self.body(request);
         debug_dump_chatgpt("request", || body.to_string());
         if continue_held {
             if let Some(held) = self.take_held() {
@@ -2048,9 +2051,7 @@ impl ChatGptBackendClient {
         &self,
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
-        let instructions = Self::instructions(request);
-        let body =
-            build_responses_request_for_session(request, &instructions, true, self.cache_scope());
+        let body = self.body(request);
         debug_dump_chatgpt("request", || body.to_string());
         let response = self
             .apply_headers(self.http.post(&self.base_url))
@@ -2061,10 +2062,33 @@ impl ChatGptBackendClient {
         expect_success(response).await
     }
 
-    /// zo's system blocks become the Responses `instructions` field — the
-    /// Responses API takes the system role at the top level, not as an `input`
-    /// item.
-    fn instructions(request: &MessageRequest) -> String {
+    /// What either transport sends for `request`.
+    ///
+    /// The system text goes first in the input, as a developer message. From
+    /// GPT-6.2 on the API puts `instructions` behind the whole input, where no
+    /// cache reaches them, and bills them again on every request
+    /// (<https://developers.openai.com/api/docs/guides/prompt-caching>); at
+    /// the head of the input the same text is read from the cache with the
+    /// conversation behind it.
+    fn body(&self, request: &MessageRequest) -> Value {
+        let system = Self::system_text(request);
+        let instructions = if system.is_empty() { "" } else { TOOL_BATCHING_CONTRACT };
+        let mut body =
+            build_responses_request_for_session(request, instructions, true, self.cache_scope());
+        if let Some(input) = body["input"].as_array_mut().filter(|_| !system.is_empty()) {
+            let head = json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": system }],
+            });
+            input.insert(0, head);
+        }
+        body
+    }
+
+    /// zo's system blocks as one text that opens on the served model's
+    /// identity; empty when there are none.
+    fn system_text(request: &MessageRequest) -> String {
         let system = request.system.as_ref().map_or_else(String::new, |blocks| {
             blocks
                 .iter()
@@ -2085,19 +2109,11 @@ impl ChatGptBackendClient {
         // shared `apply_non_anthropic_identity` so every non-Anthropic backend
         // corrects the identity identically (Gemini / OpenAI-compatible too).
         let (model, _) = chatgpt_model_and_speed(&request.model);
-        let identity = super::apply_non_anthropic_identity(
+        super::apply_non_anthropic_identity(
             &system,
             &model,
             super::maker_for_provider(super::ProviderKind::OpenAi),
-        );
-        // The base prompt's parallel-tools prose alone leaves GPT models
-        // averaging ~2.6 tool calls per tool-using message (live sessions
-        // 07-19/20) versus ~3.5 for Claude on the same harness — each skipped
-        // batch is a whole extra round trip that re-bills the transcript, so
-        // the backend restates the contract in the imperative register GPT
-        // models follow best, as a trailing section (both prompt ends carry
-        // instruction weight; the head must stay identity-first).
-        format!("{identity}{TOOL_BATCHING_CONTRACT}")
+        )
     }
 
     fn apply_headers(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -2194,9 +2210,7 @@ impl ChatGptBackendClient {
         &self,
         request: &MessageRequest,
     ) -> Result<MessageResponse, ApiError> {
-        let instructions = Self::instructions(request);
-        let body =
-            build_responses_request_for_session(request, &instructions, true, self.cache_scope());
+        let body = self.body(request);
         let response = self
             .apply_headers(self.http.post(&self.base_url))
             .json(&body)
@@ -3181,17 +3195,16 @@ impl ChatGptStream {
     /// Returning `Ok` means the caller should resume its event loop; an unsafe
     /// or exhausted failure is returned unchanged.
     async fn recover_or_restart_precommit(&mut self, error: ApiError) -> Result<(), ApiError> {
-        if self.recover_precommit_failure(&error).await? {
-            return Ok(());
-        }
         if self.can_restart(&error) && !self.stops_on_no_progress(&error) {
             self.restart(error).await?;
             return Ok(());
         }
         // The ladder is spent and every attempt re-sent the same bytes. Changing
-        // the request is the only lever left, so try shedding the image bulk
-        // once before giving the turn up.
-        if is_terminal_stream_failure(&error) && self.recover_by_shedding_images().await? {
+        // the request is the only lever left: shed the image bulk, then ask at a
+        // lower effort, once each, before giving the turn up.
+        if is_terminal_stream_failure(&error)
+            && (self.recover_by_shedding_images().await? || self.ask_at_a_lower_effort().await)
+        {
             return Ok(());
         }
         Err(self.wrap_restart_exhaustion(error))
@@ -3379,29 +3392,6 @@ impl ChatGptStream {
         }
     }
 
-    /// Last-resort recovery for a pre-commit terminal Responses stream failure.
-    ///
-    /// Once visible text or tool-call bytes have crossed the commit boundary we
-    /// must not replay the request here: duplicate output or partial tool JSON is
-    /// worse than a surfaced error. Before that boundary, however, the failed
-    /// stream has produced no user-visible assistant content, so a single
-    /// non-streaming retry with a lower reasoning tier can turn the common
-    /// `xhigh` terminal stream failure into a normal completed response.
-    async fn recover_precommit_failure(&mut self, error: &ApiError) -> Result<bool, ApiError> {
-        if self.committed || !is_terminal_stream_failure(error) {
-            return Ok(false);
-        }
-        let request = deescalated_recovery_request(&self.request);
-        match self.client.send_message(&request).await {
-            Ok(response) => {
-                self.pending.extend(complete_response_events(response));
-                self.done = true;
-                Ok(true)
-            }
-            Err(_) => Ok(false),
-        }
-    }
-
     fn can_restart(&self, error: &ApiError) -> bool {
         should_restart_within_budget(
             self.committed,
@@ -3445,11 +3435,10 @@ impl ChatGptStream {
     /// Last resort before a dead turn: re-open the stream once with the image
     /// bulk stripped out of the request.
     ///
-    /// Every attempt the ladder just spent re-sent the *identical* bytes — both
-    /// `restart` and [`deescalated_recovery_request`] change only the reasoning
-    /// tier — so exhaustion proves replay cannot help. This is the one move that
-    /// changes what is actually sent. It fires only when the images dominate the
-    /// payload ([`shed_image_payload`]) and stays pre-commit (a committed turn
+    /// Every attempt the ladder just spent re-sent the *identical* bytes, so
+    /// exhaustion proves replay cannot help. This move changes what is actually
+    /// sent. It fires only when the images dominate the payload
+    /// ([`shed_image_payload`]) and stays pre-commit (a committed turn
     /// must never replay), so a failure that had nothing to do with size costs
     /// one extra request and then surfaces the original error unchanged.
     ///
@@ -3480,6 +3469,56 @@ impl ChatGptStream {
             self.restart_attempts.saturating_add(1),
             image_payload_bytes(&self.request),
         );
+        self.resume_with(request, transport);
+        Ok(true)
+    }
+
+    /// The last way out of a turn whose stream keeps failing without a reason:
+    /// the same question once more at a lower effort
+    /// ([`deescalated_recovery_request`]), streamed like every attempt before it
+    /// and said in one notice that names the effort. The restarts end with it, so
+    /// nothing is sent after it, and it waits a whole stall window of its own.
+    ///
+    /// Returns `true` when the caller should resume its event loop on the
+    /// re-opened stream.
+    async fn ask_at_a_lower_effort(&mut self) -> bool {
+        if self.committed {
+            return false;
+        }
+        let Some(request) = deescalated_recovery_request(&self.request) else {
+            return false;
+        };
+        let label = last_try_label(&request);
+        self.restart_attempts += 1;
+        self.client.max_retries = self.restart_attempts;
+        self.restart_window_start = None;
+        eprintln!(
+            "[zo] gpt stream failed {} times, {label} (request {}, session {}, at {}ms)",
+            self.restart_attempts,
+            self.request_seq,
+            self.client.cache_scope(),
+            unix_millis(),
+        );
+        if let Some(notice) = &self.retry_notice {
+            notice(StreamRetryNotice {
+                kind: core_types::StreamNoticeKind::Reconnect,
+                label,
+                attempt: self.restart_attempts,
+                max_attempts: self.client.max_retries,
+                delay: std::time::Duration::ZERO,
+                no_progress: None,
+            });
+        }
+        let Ok(transport) = self.client.open_transport(&request, false).await else {
+            return false;
+        };
+        self.resume_with(request, transport);
+        true
+    }
+
+    /// Read on from `transport`, on which `request` went out in place of the
+    /// request before it.
+    fn resume_with(&mut self, request: MessageRequest, transport: ChatGptTransport) {
         self.request = request;
         self.transport = transport;
         self.state = ResponsesStreamState::new(self.request.model.clone())
@@ -3488,7 +3527,6 @@ impl ChatGptStream {
         self.done = false;
         self.no_progress_cuts.clear();
         self.arm_startup_watchdog();
-        Ok(true)
     }
 
     /// Re-open the stream after a pre-commit fault: back off (jittered), then
@@ -3768,13 +3806,27 @@ fn is_terminal_stream_failure(error: &ApiError) -> bool {
     })
 }
 
-fn deescalated_recovery_request(request: &MessageRequest) -> MessageRequest {
+/// `request` at the effort of the last try before a dead turn: `high`, or the
+/// `xhigh` that [`luna_effort_floor`] holds `gpt-5.6-luna` at. `None` when it asks
+/// for no more than that already, or leaves the effort to the model.
+fn deescalated_recovery_request(request: &MessageRequest) -> Option<MessageRequest> {
+    let asked = match request.reasoning_request() {
+        ReasoningRequest::Effort(level) => request.effort_band_ceiling.unwrap_or(level),
+        ReasoningRequest::BudgetTokens(budget) => super::effort_level_for_budget(budget),
+        ReasoningRequest::Auto => return None,
+    };
+    let asked =
+        super::highest_accepted_effort_on(super::ProviderKind::OpenAi, &request.model, asked);
+    let lower = if crate::types::model_id_matches_family(&request.model, "gpt-5.6-luna") {
+        EffortLevel::Xhigh
+    } else {
+        EffortLevel::High
+    };
+    if super::effort_rank(asked) <= super::effort_rank(lower) {
+        return None;
+    }
     let mut next = request.clone();
-    next.stream = false;
-    next.effort = request.effort.map(|effort| match effort {
-        EffortLevel::Xhigh | EffortLevel::Max | EffortLevel::Ultra => EffortLevel::High,
-        EffortLevel::Low | EffortLevel::Medium | EffortLevel::High => effort,
-    });
+    next.effort = Some(lower);
     // A banded request's floor (Xhigh) just got forced down to a static High
     // above — clear the ceiling too, or the leftover band would let the wire
     // seam's `resolve_effort_band` re-escalate this deliberately-deescalated
@@ -3783,28 +3835,18 @@ fn deescalated_recovery_request(request: &MessageRequest) -> MessageRequest {
     next.effort_band_ceiling = None;
     next.thinking = None;
     next.output_config = None;
-    next
+    Some(next)
 }
 
-fn complete_response_events(response: MessageResponse) -> VecDeque<StreamEvent> {
-    let usage = response.usage;
-    let stop_reason = response.stop_reason.clone();
-    let stop_sequence = response.stop_sequence.clone();
-    VecDeque::from(vec![
-        StreamEvent::MessageStart(MessageStartEvent { message: response }),
-        StreamEvent::MessageDelta(MessageDeltaEvent {
-            delta: MessageDelta {
-                stop_reason,
-                stop_sequence,
-                stop_details: None,
-                thought_signature: None,
-                reasoning_replay: None,
-            },
-            usage,
-            context_management: None,
-        }),
-        StreamEvent::MessageStop(MessageStopEvent {}),
-    ])
+/// What the notice of the last try says. It names the effort that goes out for
+/// `request`, which [`deescalated_recovery_request`] lowered: the retry of an
+/// empty turn goes out one step below `high` ([`empty_retry_effort`]).
+fn last_try_label(request: &MessageRequest) -> &'static str {
+    match request.effort {
+        Some(EffortLevel::Xhigh) => "no reason given; last try at xhigh effort",
+        _ if empty_response_pressure(request) => "no reason given; last try at medium effort",
+        _ => "no reason given; last try at high effort",
+    }
 }
 
 /// Assemble the aggregate reasoning-replay JSON value from a Responses

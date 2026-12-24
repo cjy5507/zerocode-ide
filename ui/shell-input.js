@@ -537,7 +537,8 @@ const OPEN_COMPOSITION_GAP_MS = 3 * TYPING_RUN_GAP_MS;
 /* The run in progress: `{ target, at, closed, moved }` — where it began, its
  * last key's moment, whether a move of the person's has ended it (only its
  * unfinished composition may still finish there), and whether the backend
- * moved the screen's answer away from it. `null` between runs. */
+ * moved the screen's answer away from it; a field's run names its `field`
+ * too. `null` between runs. */
 let typingRun = null;
 
 /* What typing into a field holds in place of a pane: a target no terminal key
@@ -554,6 +555,9 @@ let handMoved = { said: "", at: -Infinity };
  * field, a chord (t-67936): a restart's notice holds while they type. */
 let handKeyedAt = -Infinity;
 
+/* Whether that key was the Enter that sends what they typed: before it, they are in the middle of a sentence. */
+let handSentLast = false;
+
 function typedTextPending() {
   return composing || halfLetter !== "" || wordJamos.length > 0 || rescueJamos.length > 0;
 }
@@ -562,6 +566,12 @@ function typingRunHolds(run, now = performance.now()) {
   if (run === null) return false;
   if (typedTextPending()) return true;
   return !run.closed && now - run.at < TYPING_RUN_GAP_MS;
+}
+
+/* Whether the person is in the middle of a sentence: their last key sent nothing, and they paused no longer than
+ * a hand does to pick its next word (`OPEN_COMPOSITION_GAP_MS`). */
+function midSentence() {
+  return typingRun !== null && !handSentLast && performance.now() - typingRun.at < OPEN_COMPOSITION_GAP_MS;
 }
 
 /* Whether a run's own place still exists: its terminal's screen, or the field
@@ -578,10 +588,10 @@ function noteTypingAtPane() {
   const now = performance.now();
   const run = typingRun;
   const pending = typedTextPending();
-  if (
-    run !== null && !run.closed && now - run.at < TYPING_RUN_GAP_MS &&
-    (pending || typedPaneAlive(run.target))
-  ) {
+  // A field's run goes on here only when the backend took the keyboard out of the field. A person who left it
+  // themselves, with Escape or Enter, types at this pane now: renewed as the field's, the run sent none of their Hangul.
+  const goesOn = run !== null && (run.target.kind === "field" ? run.moved : typedPaneAlive(run.target));
+  if (run !== null && !run.closed && now - run.at < TYPING_RUN_GAP_MS && (pending || goesOn)) {
     run.at = now;
     return;
   }
@@ -648,6 +658,20 @@ function handWord(event) {
   return NAMED_KEY.test(event.key) ? `keydown ${event.key}` : "keydown";
 }
 
+/* Whether an Enter sends what was typed or only breaks the line. With Shift, and at a pane with Option, it breaks it;
+ * a field of one line has none to break, and an editor breaks it with every Enter. One that ends a composition in a
+ * field sends nothing yet; at a pane's sink it does go down (`commitEnter`). */
+const LINES_BROKEN_BY_ENTER =
+  "textarea:not(.worker-composer-box, .newchat-box, .note-composer-field), [contenteditable]";
+
+function sendsTyped(event) {
+  if (event.key !== "Enter") return false;
+  const at = event.target;
+  if (at === keySink) return !event.shiftKey && !event.altKey;
+  if (event.isComposing || event.keyCode === 229) return false;
+  return at instanceof HTMLInputElement || (!event.shiftKey && !at?.closest?.(LINES_BROKEN_BY_ENTER));
+}
+
 /* Every key, before anything else in this window hears it — ahead of the
  * Ctrl+Tab switcher, which consumes its chord. A key typed into a field
  * starts a field's run; a key that reaches a pane is the run's beat; any
@@ -657,13 +681,14 @@ function noteKeyHand(event) {
   if (event.key === "Shift" || event.key === "Control" || event.key === "Alt" || event.key === "Meta") return;
   if (event.isTrusted) handKeyedAt = performance.now();
   const at = event.target;
+  handSentLast = sendsTyped(event);
   const chord = hasPrimaryModifier(event) || isCtrlTabSwitcherChord(event);
   // A keyboard owner can be a button that moves focus to a terminal. Its
   // activation ends the previous run just like a click, so the first IME
   // commit in the terminal cannot belong to a field (t-180720).
   const press = (event.key === "Enter" || event.key === " ") && at?.matches?.(PRESSED_BY_KEY);
   if (!chord && !press && at !== keySink && at?.closest?.(TYPING_FIELDS)) {
-    typingRun = { target: TYPED_INTO_A_FIELD, at: performance.now(), closed: false, moved: false };
+    typingRun = { target: TYPED_INTO_A_FIELD, field: at, at: performance.now(), closed: false, moved: false };
     return;
   }
   if (!chord && (at === keySink || at === document.body) && frontInputTarget() !== null) {
@@ -2980,6 +3005,8 @@ async function loadWorkspaceTree() {
     worktreeWrite.deferredTree = worktree;
     return;
   }
+  // The folders open in the workspace that was here are not this one's.
+  fileTree.replaceChildren();
   await loadTree(fileTree, "", listing.value);
 }
 
@@ -3154,7 +3181,7 @@ function treeMenuAt(x, y, seat) {
     items.push({
       label: t("tree.menu.openInBrowser", "ZeroCode 브라우저에서 열기"),
       run: () => {
-        void openBrowserTab(pathAsFileUrl(treeAbsolute(relative)));
+        void openBrowserTab(pathAsFileUrl(treeAbsolute(relative)), { beside: true });
       },
     });
   }
@@ -3299,6 +3326,10 @@ function treeMenuAt(x, y, seat) {
   openSidebarMenu(x, y, items, row);
 }
 
+/* A folder read again keeps the rows it has: one leaves when its entry is
+ * gone, one is built when an entry is new, and the folders standing open under
+ * it are read again where they stand — so a save, a commit or a file an agent
+ * made moves that file's row and nothing else. */
 async function loadTree(container, path, rootEntries = null) {
   const worktree = activeWorktreePath;
   // The whole tree is the folder the person pinned, if they pinned one
@@ -3318,15 +3349,42 @@ async function loadTree(container, path, rootEntries = null) {
     return;
   }
   if (worktree !== activeWorktreePath) return;
-  container.replaceChildren();
+  const held = new Map();
+  for (const row of container.querySelectorAll(":scope > .tree-row[data-tree-path]")) held.set(row.dataset.treePath, row);
+  // The name being typed for a new entry (`startTreeCreate`) stands above the rows.
+  let last = container.querySelector(":scope > .tree-row.is-editing:not([data-tree-path])");
+  const place = (node) => {
+    let next = last ? last.nextElementSibling : container.firstElementChild;
+    // What stands between two rows kept in order is a row that is gone.
+    while (node.parentNode === container && next !== node) {
+      const gone = next;
+      next = next.nextElementSibling;
+      gone.remove();
+    }
+    if (next !== node) container.insertBefore(node, next);
+    last = node;
+  };
+  const open = [];
   for (const entry of entries) {
     // `.git` is the repository's own machinery, not project content — the one
     // entry a file panel omits rather than dims.
     if (entry.name === ".git") continue;
     const relative = path ? `${path}/${entry.name}` : entry.name;
-    const code = badgeFor(relative);
-    const ignored = code === "!!";
+    const standing = held.get(relative);
+    const kept = standing?.parentNode === container && standing.classList.contains("is-dir") === entry.is_dir;
+    // A row already here wears git's last answer (`paintTreeGit`).
+    const code = kept ? "" : badgeFor(relative);
+    const ignored = kept ? standing.classList.contains("is-ignored") : code === "!!";
     if (ignored && !showGitIgnoredFiles) continue;
+    if (kept) {
+      place(standing);
+      if (entry.is_dir) {
+        const children = standing.nextElementSibling;
+        place(children);
+        if (!children.hidden) open.push(loadTree(children, relative));
+      }
+      continue;
+    }
     const row = document.createElement("div");
     // Nothing is hidden: an ignored entry is shown and *marked*, the way a
     // file panel tells you `target/` is build output instead of pretending
@@ -3350,7 +3408,7 @@ async function loadTree(container, path, rootEntries = null) {
     );
     row.querySelector(".tree-name").textContent = entry.name;
     paintTreeBadge(row, relative, entry.is_dir, code);
-    container.appendChild(row);
+    place(row);
     bindExplorerRow(row, relative, entry);
     if (!entry.is_dir) {
       row.classList.add("is-file");
@@ -3360,7 +3418,7 @@ async function loadTree(container, path, rootEntries = null) {
       const children = document.createElement("div");
       children.className = "tree-children";
       children.hidden = true;
-      container.appendChild(children);
+      place(children);
       row.setAttribute("aria-expanded", "false");
       // One door for folding, whoever knocks: the row's own click and the
       // context menu's New File both open the same folder the same way, and
@@ -3374,9 +3432,8 @@ async function loadTree(container, path, rootEntries = null) {
         row.setAttribute("aria-expanded", fold ? "false" : "true");
         row.querySelector(".icon--twist").classList.toggle("is-open", !fold);
         row.querySelector(".tree-glyph").innerHTML = icon(fold ? "folder" : "folder-open");
-        if (!fold && children.childElementCount === 0) {
-          await loadTree(children, relative);
-        }
+        // Read each time it opens: nothing kept it fresh while it was shut.
+        if (!fold) await loadTree(children, relative);
       };
       row._treeUnfold = unfold;
       actsAsButton(row, () => {
@@ -3389,10 +3446,12 @@ async function loadTree(container, path, rootEntries = null) {
       treeMenuAt(event.clientX, event.clientY, { row, container, path, relative, entry });
     });
   }
+  while (last ? last.nextElementSibling : container.firstElementChild) container.lastElementChild.remove();
   // Rows built just now wear what the tree already knows about them — the
   // agents' marks, the branch (t-24298) — rather than waiting for the next
   // event.
   dressTreeRows(container);
+  await Promise.all(open);
 }
 
 /* ---- searching the checkout: by name, or by what is inside ----
@@ -3438,14 +3497,18 @@ async function runFileSearch() {
     fileHits.hidden = true;
     fileTextHits.hidden = true;
     fileTree.hidden = false;
+    payTree();
     return;
   }
 
   let hits;
+  let cut = false;
   try {
-    const command = mode === "name" ? "search_files" : "search_text";
-    const options = mode === "text" ? explorerSearchOptions() : null;
-    hits = await invoke(command, options ? { query, options } : { query });
+    if (mode === "name") hits = await invoke("search_files", { query });
+    else {
+      const options = explorerSearchOptions();
+      ({ hits, cut } = await invoke("search_text", options ? { query, options } : { query }));
+    }
   } catch (error) {
     if (request === fileSearchRequest && root === activeWorktreePath) {
       fileTextHits.replaceChildren();
@@ -3461,7 +3524,7 @@ async function runFileSearch() {
     paintNameHits(hits);
   } else {
     fileHits.hidden = true;
-    paintTextHits(hits, query);
+    paintTextHits(hits, query, cut);
   }
 }
 
@@ -3521,8 +3584,14 @@ function paintNeedle(host, line, needle) {
 /* A content hit is three facts — which file, which line, what the line says.
  * The number is the one the viewer's own gutter shows, so the eye carries
  * from this list into the file without recounting. */
-function paintTextHits(hits, query) {
+function paintTextHits(hits, query, cut) {
   const rows = document.createDocumentFragment();
+  if (cut) {
+    const some = document.createElement("p");
+    some.className = "hit-empty";
+    some.textContent = t("file.searchCut", "찾은 줄의 일부만 보입니다. 나머지를 보려면 포함할 경로를 좁혀 주세요.");
+    rows.appendChild(some);
+  }
   for (const hit of hits) {
     const row = document.createElement("div");
     row.className = "text-hit";
@@ -3533,7 +3602,7 @@ function paintTextHits(hits, query) {
     row.querySelector(".hit-line").textContent = hit.line;
     paintNeedle(row.querySelector(".hit-text"), hit.text, query);
     row.dataset.tip = `${hit.path}:${hit.line}`;
-    actsAsButton(row, () => openPath(hit.path, { preview: true }));
+    actsAsButton(row, () => openPath(hit.path, { preview: true, line: hit.line }));
     rows.appendChild(row);
   }
   if (hits.length === 0) {
@@ -3642,26 +3711,38 @@ async function reopenRecentPlace(place) {
   } else if (place.kind === "pane") {
     const tab = tabs.find((held) => held.id === place.id);
     if (!tab) return;
-    await activateWorktree(tab.worktree);
+    if (tab.worktree && !(await activateWorktree(tab.worktree, { navigation: beginNavigation(null, tab.id) }))) return;
     setActiveTab(tab.id);
   } else if (!(await openArtifactPageAt(place.path))) {
     openPath(place.path);
   }
 }
 
-/* The doors ⌘J lists under 「이동」: the ones the sidebar already has. A door
+/* The doors ⌘J lists under 「이동」. Before a word is typed it names the ones the
+ * sidebar shows, short of the six it never listed (`typed`); a word finds every
+ * door, the marks put away from the sidebar too (`mark`, its row there). A door
  * with no screen yet (`open: null`) is not drawn; the table needs one line
  * when its screen lands. */
+const navDoor = (mark, open, more = {}) => {
+  const row = el(`nav-${mark}`);
+  return { id: mark, mark, typed: true, icon: row.querySelector("use").getAttribute("href"), label: () => navName(row), open, ...more };
+};
 const GO_PLACES = Object.freeze([
   // The 「새 대화」 start screen (2026-11-08, the T3 Code chat view, stage 3): the sidebar list's own first door,
   // listed while the list stands — this group names only the doors the sidebar has.
   { id: "newchat", icon: "#i-plus", label: () => t("chatList.new", "새 대화"), shown: () => chatListShown(), open: () => startNewConversation() },
-  { id: "board", icon: "#i-tasks", label: () => t("board.tasks.heading", "작업 상황판"), open: () => showAgentBoard() },
-  { id: "inbox", icon: "#i-bell", label: () => t("palette.goInbox", "받은 편지함"), open: () => openInboxView() },
-  { id: "artifacts", icon: "#i-ft-file-box", label: () => t("sidebar.artifacts", "아티팩트"), open: () => el("nav-artifacts").click() },
-  { id: "automations", icon: "#i-calendar-clock", label: () => t("sidebar.automations", "자동화"), shown: () => !el("nav-automations").hidden, open: () => el("nav-automations").click() },
-  { id: "vault", icon: "#i-archive", label: () => t("sidebar.vault", "보관함"), open: () => el("nav-vault").click() },
-  { id: "skills", icon: "#i-sparkles", label: () => t("skills.title", "스킬"), open: () => el("nav-skills").click() },
+  { id: "board", mark: "agents", icon: "#i-tasks", label: () => t("board.tasks.heading", "작업 상황판"), open: () => showAgentBoard() },
+  { id: "inbox", mark: "inbox", icon: "#i-bell", label: () => t("palette.goInbox", "받은 편지함"), open: () => openInboxView() },
+  { id: "artifacts", mark: "artifacts", icon: "#i-ft-file-box", label: () => t("sidebar.artifacts", "아티팩트"), open: () => el("nav-artifacts").click() },
+  { id: "automations", mark: "automations", icon: "#i-calendar-clock", label: () => t("sidebar.automations", "자동화"), open: () => el("nav-automations").click() },
+  { id: "vault", mark: "vault", icon: "#i-archive", label: () => t("sidebar.vault", "보관함"), open: () => el("nav-vault").click() },
+  { id: "skills", mark: "skills", icon: "#i-sparkles", label: () => t("skills.title", "스킬"), open: () => el("nav-skills").click() },
+  navDoor("tasks", () => setTaskOpen(true), { shown: () => !el("nav-tasks").disabled }),
+  navDoor("bots", () => el("nav-bots").click()),
+  navDoor("knowledge", () => openWorkbenchView("knowledge"), { shown: () => secondBrainVault !== "" }),
+  navDoor("jev", () => openJevView()),
+  navDoor("board", () => { workbenchScopes.workspaces = null; setWorkspaceBoardOpen(true); }),
+  navDoor("mobile", () => el("nav-mobile").click()),
   { id: "settings", icon: "#i-gear", label: () => t("app.settings", "설정"), open: () => setSettingsOpen(true) },
 ]);
 
@@ -3764,7 +3845,8 @@ const FINDERS = {
         .map((place, at) => ({ group: "recent", place, number: at + 1 }))
         .filter((item) => named(item.place.label));
       const go = GO_PLACES
-        .filter((place) => place.open && (place.shown?.() ?? true) && named(place.label()))
+        .filter((place) => place.open && (place.shown?.() ?? true) && named(place.label())
+          && (needle !== "" || !(place.typed || hiddenShortcuts.has(place.mark))))
         .map((place) => ({ group: "go", place }));
       const trees = worktrees
         .filter(

@@ -116,9 +116,10 @@ impl ToolListings {
     }
 
     /// Stop standing on the listing under `key`: the next session asks the
-    /// server. For a server that could not be started when its first call
-    /// came — a session opening on its old listing would offer tools that
-    /// cannot be called, and say nothing of the failure.
+    /// server. For a server that said its tools changed, and for one that could
+    /// not be started when its first call came — a session opening on its old
+    /// listing would offer tools that cannot be called, and say nothing of the
+    /// failure.
     pub fn forget(&self, key: &str) {
         let _ = fs::remove_file(self.file(key));
     }

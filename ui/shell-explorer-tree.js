@@ -660,8 +660,8 @@ function sweepTreeTouches() {
 }
 
 /* Unfold the tree down to `relative` and bring its row into view, opening
- * each folder through the row's own door (`_treeUnfold`, which lists a
- * folder once). Shared by every road that points the tree at a path — the
+ * each shut folder through the row's own door (`_treeUnfold`, which lists
+ * it). Shared by every road that points the tree at a path — the
  * agent being followed, an `@path` the person wrote, a menu's "show in the
  * tree". The row it reaches, or null when the path is not in this tree. */
 async function revealInTree(relative, { scroll = true } = {}) {
@@ -893,6 +893,30 @@ function paintTreeGitOf(paths) {
       if (row) paintTreeBadge(row, path, row.classList.contains("is-dir"));
     }
   }
+  void showMadeFiles(paths, rows);
+}
+
+/* A file written where no row stands was just made: the nearest folder the
+ * tree has is read again if it stands open — a shut one is read when it opens —
+ * and the tree follows to the file if the agent is still at it. */
+async function showMadeFiles(paths, rows) {
+  const pinned = treePinnedRoot();
+  const folders = new Set();
+  for (const relative of paths) {
+    if (rows.has(relative) || (pinned && !relative.startsWith(`${pinned}/`))) continue;
+    let folder = relative;
+    do folder = folder.slice(0, Math.max(0, folder.lastIndexOf("/")));
+    while (folder && !rows.has(folder));
+    folders.add(folder);
+  }
+  if (folders.size === 0) return;
+  await Promise.all([...folders].map((folder) => {
+    const row = rows.get(folder);
+    if (!row) return loadTree(fileTree, "");
+    return row.getAttribute("aria-expanded") === "true" ? loadTree(row.nextElementSibling, folder) : null;
+  }));
+  const newest = [...treeTouches.keys()].at(-1);
+  if (treeFollowsAgent && paths.includes(newest)) followTreeTo(newest);
 }
 
 /* ---- git on the tree's rows (t-24298) ----

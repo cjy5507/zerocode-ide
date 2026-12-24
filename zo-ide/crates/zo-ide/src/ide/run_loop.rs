@@ -2917,7 +2917,7 @@ mod tests {
         };
         invocation.observe_turn_outcome(Err(&TurnAborted::UserCancelled));
         assert_eq!((invocation.failure.as_deref(), invocation.blocked.as_deref()), (None, None));
-        invocation.observe_turn(&Err("loop provider boom".into()));
+        invocation.observe_turn_outcome(Err(&TurnAborted::Failed("loop provider boom".into())));
         assert_eq!(invocation.failure.as_deref(), Some("loop provider boom"));
         assert_eq!(invocation.blocked.as_deref(), Some("loop provider boom"));
     }

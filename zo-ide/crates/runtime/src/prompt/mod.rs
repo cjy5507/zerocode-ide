@@ -157,7 +157,7 @@ impl SkillsIndexRoad {
 }
 
 /// Prompt-only cap for one skill's trigger summary. The full frontmatter value
-/// remains on [`SkillIndexEntry`] for deterministic routing; only the cached
+/// remains on [`SkillIndexEntry`] for the skill search; only the cached
 /// catalog shown on every request is compacted.
 const MAX_SKILL_DESCRIPTION_CHARS: usize = 240;
 /// Cap on the `git status` snapshot embedded in the system prompt. A large
@@ -209,20 +209,17 @@ impl ContextFile {
     }
 }
 
-/// How a skill may be invoked when its triggers match a turn. Mirrors the
-/// Claude Code "control who invokes a skill" idea: `Manual` is recommended only
-/// on an explicit mention, `Suggest` (default) is nudged whenever triggers
-/// match, and `Auto` is the strongest nudge. The recommendation is always
-/// advisory — it never force-loads a skill body — so even `Auto` only asks the
-/// model to call the `Skill` tool.
+/// Who may call for a skill. Mirrors the Claude Code "control who invokes a
+/// skill" idea: the prompt's index marks a `Manual` skill as one to load only
+/// when the person names it, and leaves the others to the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SkillInvocationMode {
-    /// Recommend only when the user names the skill explicitly.
+    /// Only when the person names the skill.
     Manual,
-    /// Recommend whenever triggers match (default).
+    /// When the model judges that it fits (default).
     #[default]
     Suggest,
-    /// Strongest recommendation when triggers match.
+    /// The same as [`Self::Suggest`].
     Auto,
 }
 
@@ -237,39 +234,19 @@ impl SkillInvocationMode {
     }
 }
 
-/// Optional Codex-style implicit-invocation metadata parsed from a skill's
-/// frontmatter. All fields default to empty, so a skill without trigger
-/// metadata is simply never auto-recommended (it stays listed in the prompt's
-/// `# Available skills` index exactly as before).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SkillTriggers {
-    pub keywords: Vec<String>,
-    pub paths: Vec<String>,
-    pub excludes: Vec<String>,
-}
-
-impl SkillTriggers {
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.keywords.is_empty() && self.paths.is_empty() && self.excludes.is_empty()
-    }
-}
-
 /// Compact metadata for a project-local skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillIndexEntry {
     pub name: String,
     pub description: Option<String>,
     pub path: PathBuf,
-    /// Implicit-invocation mode (default [`SkillInvocationMode::Suggest`]).
+    /// Who may call for it (default [`SkillInvocationMode::Suggest`]).
     pub invocation_mode: SkillInvocationMode,
-    /// Trigger metadata for keyword/path matching. Empty for legacy skills.
-    pub triggers: SkillTriggers,
 }
 
 impl SkillIndexEntry {
     /// Convenience constructor for callers (and tests) that only care about the
-    /// prompt-index fields; trigger/invocation metadata default to empty.
+    /// prompt-index fields; the invocation mode is the default one.
     #[must_use]
     pub fn new(name: String, description: Option<String>, path: PathBuf) -> Self {
         Self {
@@ -277,7 +254,6 @@ impl SkillIndexEntry {
             description,
             path,
             invocation_mode: SkillInvocationMode::default(),
-            triggers: SkillTriggers::default(),
         }
     }
 }
@@ -890,8 +866,12 @@ fn sandbox_limits(status: &SandboxStatus) -> Vec<&'static str> {
 /// A malformed spec is loud rather than ignored — see
 /// [`ablation::PromptAblation`] — but the builder is a `#[must_use] -> Vec`,
 /// so the loudness lands on stderr and the run continues on the production
-/// arm rather than silently reporting a holdout it did not apply.
+/// arm rather than silently reporting a holdout it did not apply. A malformed
+/// `ZO_ABLATE`, the features' own switch, is said here for the same reason.
 fn prompt_arm(prompt_set: api::PromptSet) -> ablation::PromptAblation {
+    if let Some(error) = telemetry::ablation_spec_error() {
+        eprintln!("zo: {error}; continuing with nothing held out");
+    }
     let experiment = match ablation::PromptAblation::from_env() {
         Ok(set) => set,
         Err(error) => {
@@ -1143,7 +1123,7 @@ fn discover_skills_index(cwd: &Path) -> Vec<SkillIndexEntry> {
 
 /// Discover the active project + global skills for `cwd` — the same set the
 /// system prompt's `# Available skills` index lists (proposed skills excluded).
-/// Public so the per-turn skill router can re-scan for implicit invocation
+/// Public so the turn-start suggestion and the skill tools can re-scan
 /// without rebuilding the whole prompt; re-scanning each turn matches Claude
 /// Code/Codex live change detection.
 #[must_use]
@@ -1176,7 +1156,7 @@ fn discover_skills_up_to(cwd: &Path, cap: usize) -> Vec<SkillIndexEntry> {
     let mut entries = Vec::new();
     // The catalog is the single source of trusted skill candidates in precedence
     // order (project Zo → global Zo → enabled Claude → enabled Codex), so
-    // provider skills flow into the prompt index and the implicit router
+    // provider skills flow into the prompt index and the skill search
     // identically to Zo skills. Per-candidate parsing (and the proposed-draft
     // filter) still happens here, and `push_unique_skill_entry` keeps the
     // highest-precedence entry on a name collision.
@@ -1198,7 +1178,7 @@ fn discover_skills_up_to(cwd: &Path, cap: usize) -> Vec<SkillIndexEntry> {
 /// Every directory skills are discovered from for `cwd`, in precedence order:
 /// walk-up `.zo/skills` → the Zo global homes. Only Zo roots are read; skills
 /// from another tool must be placed (or symlinked) under a Zo root. The single source of
-/// truth shared by the prompt index, the per-turn skill router, and the
+/// truth shared by the prompt index, the skill search, and the
 /// `Skill` tool's loader — the loader once kept its own copy of this walk,
 /// drifted, and answered "unknown skill" for a skill the index had just
 /// advertised.
@@ -1261,7 +1241,6 @@ fn parse_skill_index_entry(name: String, path: PathBuf, content: &str) -> Option
     let mut description = None;
     let mut state = None;
     let mut invocation_mode = SkillInvocationMode::default();
-    let mut triggers = SkillTriggers::default();
 
     let fields = parse_frontmatter_fields(content);
     for (key, value) in &fields {
@@ -1272,15 +1251,6 @@ fn parse_skill_index_entry(name: String, path: PathBuf, content: &str) -> Option
                 if let Some(mode) = SkillInvocationMode::parse(value) {
                     invocation_mode = mode;
                 }
-            }
-            "keyword" | "keywords" | "triggers.keywords" | "trigger_keywords" => {
-                push_trigger_values(&mut triggers.keywords, value);
-            }
-            "trigger_path" | "trigger_paths" | "triggers.paths" | "paths" => {
-                push_trigger_values(&mut triggers.paths, value);
-            }
-            "exclude" | "excludes" | "triggers.excludes" | "trigger_excludes" => {
-                push_trigger_values(&mut triggers.excludes, value);
             }
             _ => {}
         }
@@ -1298,21 +1268,7 @@ fn parse_skill_index_entry(name: String, path: PathBuf, content: &str) -> Option
         description,
         path,
         invocation_mode,
-        triggers,
     })
-}
-
-/// Append the frontmatter value(s) for a trigger key, skipping blanks. Reuses
-/// [`split_frontmatter_list_value`] so inline `[a, b]` arrays and repeated
-/// `- item` list lines (already flattened to repeated key/value pairs by
-/// [`parse_frontmatter`]) are handled identically.
-fn push_trigger_values(target: &mut Vec<String>, value: &str) {
-    for item in split_frontmatter_list_value(value) {
-        let trimmed = item.trim();
-        if !trimmed.is_empty() && !target.iter().any(|existing| existing == trimmed) {
-            target.push(trimmed.to_string());
-        }
-    }
 }
 
 fn parse_frontmatter_fields(content: &str) -> Vec<(String, String)> {
@@ -1999,7 +1955,7 @@ fn skills_index_fold_line(left_out: usize) -> String {
 }
 
 /// Collapse frontmatter formatting and bound only the always-present prompt
-/// copy. Skill discovery and the implicit router retain the complete original
+/// copy. Skill discovery and the skill search retain the complete original
 /// description, and the `Skill` tool still loads the selected body + asset
 /// directory by name, so compacting this catalog does not weaken resolution.
 fn compact_skill_description(description: &str, max_chars: usize) -> String {

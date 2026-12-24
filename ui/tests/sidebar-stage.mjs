@@ -345,6 +345,110 @@ export async function testSidebarStage(browser, origin, ok) {
     );
   }
 
+  // b2. Two conversations and a chat page in B. The one pressed is the only one the stage shows on the way, from the
+  //     sidebar's row, the conversation list's, a notification, ⌘J's recent places, an automation run by hand and a
+  //     followed pane; the list's row also chooses the pressed pane beside another; coming back to B shows the one
+  //     that stood there; a row's right click opens no terminal menu — it named a pane of B and closed the one in front
+  //     (2026-12-24).
+  {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    await addCheckoutB(page);
+    const scene = await page.evaluate(async ({ CHECKOUT_B, WORKER }) => {
+      const settle = (ms) => new Promise((done) => setTimeout(done, ms));
+      const A = activeWorktreePath;
+      const OTHER = WORKER + 1;
+      const shell = await openTermTab({ placement: "tab" });
+      for (const term of [WORKER, OTHER]) {
+        for (const handler of window.__LISTENERS__["term:worker"] ?? []) {
+          handler({ payload: { parent: shell, term, worktree: CHECKOUT_B, agent: "codex" } });
+        }
+      }
+      await settle(250);
+      await activateWorktree(CHECKOUT_B);
+      await settle(300);
+      const fronts = [];
+      const own = window.setActiveTab;
+      const nameOf = (id) => tabs.find((held) => held.id === id)?.term ?? id;
+      window.setActiveTab = (id) => { fronts.push(nameOf(id)); return own(id); };
+      const inB = async (go) => {
+        await activateWorktree(A);
+        await settle(200);
+        fronts.length = 0;
+        await go();
+        await settle(400);
+        return { shown: [...new Set(fronts)], front: nameOf(activeTabId) };
+      };
+      const fromRow = await inB(() => document.querySelector(`.wt-agent[data-term="${OTHER}"]`)?.click());
+      const back = await inB(() => activateWorktree(CHECKOUT_B));
+      const fromList = await inB(() => openPaneFromBoard(WORKER));
+      const fromBell = await inB(() => Promise.all((window.__LISTENERS__["notify:activate"] ?? [])
+        .map((hear) => hear({ payload: { worktree: CHECKOUT_B, term: OTHER } }))));
+      const fromRecent = await inB(() => reopenRecentPlace({ kind: "pane", id: tabOfTerm(WORKER).id }));
+      const fromRun = await inB(() => adoptAutomationRun({ term: OTHER }, { focus: true }));
+      const fromFollow = await inB(() => goWithFollowedPane(WORKER, CHECKOUT_B));
+      const pair = tabOfTerm(WORKER);
+      const BESIDE = WORKER + 5;
+      tileTermPane(pair, BESIDE, { agent: "codex" }, "right", true, WORKER);
+      setActivePane(pair, WORKER);
+      await openPaneFromBoard(BESIDE);
+      const beside = activePaneOf(pair) === BESIDE;
+      // Each road to the pane an enlarged neighbour hides, with the pane it leaves active and what still fills the tab.
+      const covered = [];
+      for (const go of [() => openPaneFromBoard(BESIDE), () => focusAgentPane(CHECKOUT_B, pair.id, BESIDE),
+        () => adoptAutomationRun({ term: BESIDE }, { focus: true })]) {
+        togglePaneExpanded(pair, WORKER);
+        await go();
+        covered.push([activePaneOf(pair), expandedPaneOf(pair)]);
+      }
+      const ASIDE = WORKER + 9;
+      detachedAgents.set(ASIDE, CHECKOUT_B);
+      await activateWorktree(A);
+      pressTeamSeat({ term: ASIDE });
+      await settle(400);
+      const seat = activeWorktreePath === CHECKOUT_B && tabOfTerm(ASIDE)?.worktree === CHECKOUT_B;
+      window.__ANSWER__.wire_log = () => ({
+        found: true, skipped: false, next: 0, turns: [], asks: [], live: [], status: "idle", agent: "codex",
+        protocol: "app-server", models: [], modes: [], commands: [], tasks: [], steer: true, session: "wire-b",
+      });
+      const WIRE = await openWirePage("codex", CHECKOUT_B, { attached: { id: 9103, session: "wire-b", protocol: "app-server" } });
+      const fromWire = await inB(() => openChatRow({ kind: "wire", key: "wire:wire-b", tabId: WIRE, tabWorktree: CHECKOUT_B }));
+      window.setActiveTab = own;
+      await activateWorktree(A);
+      setActiveTab(tabOfTerm(shell).id);
+      await settle(200);
+      const row = document.createElement("div");
+      row.dataset.term = String(OTHER);
+      el("chat-list").append(row);
+      row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
+      await settle(50);
+      const menu = { shown: !el("term-menu").hidden, active: tabOfTerm(shell).activePane === shell };
+      row.remove();
+      closeTermMenu();
+      return { WORKER, OTHER, WIRE, fromRow, back, fromList, fromBell, fromRecent, fromRun, fromFollow, beside, covered, BESIDE, seat, fromWire, menu };
+    }, { CHECKOUT_B, WORKER });
+    ok(
+      "a pressed conversation is the only one its workspace puts on the stage, and a return shows the one that stood there",
+      receipt(scene.fromRow) === receipt({ shown: [scene.OTHER], front: scene.OTHER }) &&
+        scene.back.front === scene.OTHER &&
+        receipt(scene.fromList) === receipt({ shown: [scene.WORKER], front: scene.WORKER }) &&
+        receipt(scene.fromBell) === receipt({ shown: [scene.OTHER], front: scene.OTHER }) &&
+        receipt(scene.fromRecent) === receipt({ shown: [scene.WORKER], front: scene.WORKER }) &&
+        receipt(scene.fromRun) === receipt({ shown: [scene.OTHER], front: scene.OTHER }) &&
+        receipt(scene.fromFollow) === receipt({ shown: [scene.WORKER], front: scene.WORKER }) &&
+        receipt(scene.fromWire) === receipt({ shown: [scene.WIRE], front: scene.WIRE }) && faults.length === 0,
+      receipt({ ...scene, faults: faults.length }),
+    );
+    ok("a conversation picked from the list is the pane the keyboard goes to, also beside another in one tab", scene.beside, receipt(scene));
+    ok("an enlarged pane gives its room back to the one the person picks behind it",
+      scene.covered.length === 3 && scene.covered.every(([active, enlarged]) => active === scene.BESIDE && enlarged === null), receipt(scene));
+    ok("a leader's agent put aside comes back in its own workspace, not in the one the person stood in", scene.seat, receipt(scene));
+    ok(
+      "a right click on a conversation's row opens no terminal menu and leaves the pane in front its own",
+      !scene.menu.shown && scene.menu.active,
+      receipt(scene.menu),
+    );
+  }
+
   // c. The checkout is in front, the stage lost its terminal, and the ledger names the living worker.
   {
     const { page, faults } = await openWindowTestPage(browser, origin);
@@ -503,6 +607,43 @@ export async function testSidebarStage(browser, origin, ok) {
       quiet && scene.main !== null && scene.home === null && scene.active === scene.main &&
         scene.front?.worktree === scene.main && faults.length === 0,
       receipt({ ...scene, quiet, faults: faults.length }),
+    );
+  }
+
+  // g. A file with unsaved typing is in front, and the person goes to B by its row, then by ⌘J's recent places.
+  //    「버리고 닫기」 answers that move: the tab that takes the file's place is no new pick, and read as one it
+  //    superseded the move — the file closed and the person stayed where they were (2026-12-24).
+  {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    await addCheckoutB(page);
+    const A = await page.evaluate(async (CHECKOUT_B) => {
+      const A = activeWorktreePath;
+      window.__ANSWER__.read_text_file = () => ({ text: "saved", version: "1" });
+      // A window opens with its projects folded, and a folded project draws no rows to press.
+      closedProjects.delete(activeProjectPath);
+      await activateWorktree(CHECKOUT_B);
+      return A;
+    }, CHECKOUT_B);
+    await settle(page, 300);
+    const inB = await page.evaluate((CHECKOUT_B) =>
+      tabs.find((tab) => tab.worktree === CHECKOUT_B && tab.kind === "term")?.id ?? null, CHECKOUT_B);
+    const leaves = async (go) => {
+      await page.evaluate(async (A) => {
+        await activateWorktree(A);
+        await openFile("notes.txt");
+        currentTab().draft = "typed and not saved";
+      }, A);
+      await go();
+      await page.click("#save-drop");
+      await settle(page, 400);
+      return page.evaluate(() => ({ at: activeWorktreePath, file: tabs.some((tab) => tab.path === "notes.txt") }));
+    };
+    const byRow = await leaves(() => page.click(`#worktrees .wt-row[data-worktree-path="${CHECKOUT_B}"]`));
+    const byRecent = await leaves(() => page.evaluate((id) => { void reopenRecentPlace({ kind: "pane", id }); }, inB));
+    ok(
+      "a file whose unsaved typing is dropped on the way to another workspace closes, and the person arrives there",
+      inB !== null && [byRow, byRecent].every((one) => one.at === CHECKOUT_B && !one.file) && faults.length === 0,
+      receipt({ inB, byRow, byRecent, faults: faults.length }),
     );
   }
 }

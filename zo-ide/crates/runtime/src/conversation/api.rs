@@ -419,40 +419,63 @@ pub fn flush_pending_tool_events(
     }
 }
 
-/// Record cache-token usage for non-Anthropic providers that expose provider-side
-/// cache reads (for example OpenAI-compatible `cached_tokens`). Anthropic keeps
-/// its own prompt-cache tracker inside the API client because it also owns
-/// `cache_control` placement; this helper fills the stats/event gap for other
-/// providers without duplicating wire-format logic.
+/// Record what an answer of a non-Anthropic provider cost, the tokens it read
+/// from the provider's cache (for example OpenAI-compatible `cached_tokens`)
+/// among them. Anthropic keeps its own prompt-cache tracker inside the API
+/// client because it also owns `cache_control` placement; this helper fills the
+/// stats/event gap for other providers without duplicating wire-format logic.
 pub fn record_non_anthropic_prompt_cache_usage(
     session_id: &str,
     provider: api::ProviderKind,
     request: &api::MessageRequest,
     events: &mut Vec<AssistantEvent>,
 ) {
-    if provider == api::ProviderKind::Anthropic || !provider.supports_cache_tokens() {
-        return;
-    }
-    let Some(usage) = events.iter().rev().find_map(|event| match event {
-        AssistantEvent::Usage(usage) => Some(*usage),
-        _ => None,
-    }) else {
+    let Some(usage) = billed_usage(provider, events) else {
         return;
     };
-    let record = api::PromptCache::new(session_id).record_usage(
-        request,
-        &api::Usage {
-            input_tokens: usage.input_tokens,
-            cache_creation_input_tokens: usage.cache_creation_input_tokens,
-            cache_read_input_tokens: usage.cache_read_input_tokens,
-            output_tokens: usage.output_tokens,
-            output_tokens_details: None,
-            cache_creation: None,
-        },
-    );
+    let record = api::PromptCache::new(session_id).record_usage(request, &usage);
+    // A server that read nothing back all session keeps no cache, or does not
+    // say so: there is none to call degraded.
+    if record.stats.total_cache_read_input_tokens == 0 {
+        return;
+    }
     if let Some(event) = prompt_cache_record_to_event(record) {
         events.push(AssistantEvent::PromptCache(event));
     }
+}
+
+/// [`record_non_anthropic_prompt_cache_usage`] for a request that ran beside
+/// the turn's own: its row says so, and the turn's next request is still
+/// compared with the turn's last one.
+pub fn record_non_anthropic_usage_beside_turn(
+    session_id: &str,
+    provider: api::ProviderKind,
+    request: &api::MessageRequest,
+    events: &[AssistantEvent],
+) {
+    if let Some(usage) = billed_usage(provider, events) {
+        api::PromptCache::new(session_id).record_beside_turn(request, &usage);
+    }
+}
+
+/// What the closing usage of an answer says it cost. `None` for an answer
+/// without one, and for Anthropic's, whose client keeps its own ledger.
+fn billed_usage(provider: api::ProviderKind, events: &[AssistantEvent]) -> Option<api::Usage> {
+    if provider == api::ProviderKind::Anthropic {
+        return None;
+    }
+    let usage = events.iter().rev().find_map(|event| match event {
+        AssistantEvent::Usage(usage) => Some(*usage),
+        _ => None,
+    })?;
+    Some(api::Usage {
+        input_tokens: usage.input_tokens,
+        cache_creation_input_tokens: usage.cache_creation_input_tokens,
+        cache_read_input_tokens: usage.cache_read_input_tokens,
+        output_tokens: usage.output_tokens,
+        output_tokens_details: None,
+        cache_creation: None,
+    })
 }
 
 /// Minimal streaming API contract required by [`super::ConversationRuntime`].
@@ -862,7 +885,8 @@ mod helper_tests {
     /// requests on the same session must surface exactly one warning, on the
     /// third — proving `record_non_anthropic_prompt_cache_usage` carries the
     /// low-cache-hit streak (computed inside `api::PromptCache`) through to
-    /// `AssistantEvent::PromptCache(..).warning`.
+    /// `AssistantEvent::PromptCache(..).warning`. A session whose server never
+    /// said it read anything has no cache to degrade, and hears nothing.
     #[test]
     fn non_anthropic_low_cache_hit_streak_surfaces_a_warning_event() {
         let _guard = crate::test_env_lock();
@@ -876,7 +900,6 @@ mod helper_tests {
         ));
         std::env::set_var("ZO_CONFIG_HOME", &temp_root);
 
-        let session_id = "runtime-non-anthropic-low-hit";
         let request = ::api::MessageRequest {
             model: "gpt-5.5".to_string(),
             max_tokens: 128,
@@ -890,43 +913,29 @@ mod helper_tests {
             effort: None,
             effort_band_ceiling: None,
         };
-        let low_hit_usage = || TokenUsage {
-            input_tokens: 60_000,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 100,
-            output_tokens: 5,
-            output_tokens_details: None,
+        let warnings = |session_id: &str, cache_read_input_tokens: u32| {
+            [(); 3].map(|()| {
+                let mut events = vec![AssistantEvent::Usage(TokenUsage {
+                    input_tokens: 60_000,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens,
+                    output_tokens: 5,
+                    output_tokens_details: None,
+                })];
+                record_non_anthropic_prompt_cache_usage(
+                    session_id,
+                    ::api::ProviderKind::OpenAi,
+                    &request,
+                    &mut events,
+                );
+                events.iter().any(|event| matches!(
+                    event,
+                    AssistantEvent::PromptCache(cache_event) if cache_event.warning.is_some()
+                ))
+            })
         };
-
-        for _ in 0..2 {
-            let mut events = vec![AssistantEvent::Usage(low_hit_usage())];
-            record_non_anthropic_prompt_cache_usage(
-                session_id,
-                ::api::ProviderKind::OpenAi,
-                &request,
-                &mut events,
-            );
-            assert!(!events.iter().any(|event| matches!(
-                event,
-                AssistantEvent::PromptCache(cache_event) if cache_event.warning.is_some()
-            )));
-        }
-
-        let mut third = vec![AssistantEvent::Usage(low_hit_usage())];
-        record_non_anthropic_prompt_cache_usage(
-            session_id,
-            ::api::ProviderKind::OpenAi,
-            &request,
-            &mut third,
-        );
-        let warning = third.iter().find_map(|event| match event {
-            AssistantEvent::PromptCache(cache_event) => cache_event.warning.clone(),
-            _ => None,
-        });
-        assert!(
-            warning.is_some(),
-            "3rd consecutive low-cache-hit request should surface a warning"
-        );
+        assert_eq!(warnings("runtime-non-anthropic-low-hit", 100), [false, false, true]);
+        assert_eq!(warnings("runtime-non-anthropic-no-cache", 0), [false, false, false]);
 
         std::fs::remove_dir_all(&temp_root).ok();
         std::env::remove_var("ZO_CONFIG_HOME");

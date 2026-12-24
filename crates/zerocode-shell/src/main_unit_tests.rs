@@ -1640,6 +1640,31 @@ fn the_project_catalog_stays_bounded_and_keeps_existing_positions() {
     );
 }
 
+/// A stored repository answers as git's and a stored folder as a folder,
+/// whichever of the two is asked first; a path neither knows is nobody's.
+#[test]
+fn a_stored_project_is_known_for_the_kind_it_is() {
+    let (repo, ..) = base_refresh_fixture();
+    let folder = tempfile::tempdir().expect("a folder project");
+    let stranger = tempfile::tempdir().expect("a folder nobody stored");
+    let home = tempfile::tempdir().expect("a config root");
+    std::fs::write(
+        recent_projects_file(home.path()),
+        serde_json::to_string(&[repo.path(), folder.path()]).expect("json"),
+    )
+    .expect("seed the catalog");
+    let known = |path: &Path| known_workspace_context(home.path(), &path.to_string_lossy());
+
+    // The window asks with the path git gave it, and git gives the real one.
+    let checkout = catalog_spelling(repo.path()).expect("the repository stands");
+    assert!(matches!(known(&checkout), Ok(KnownWorkspace::Git(..))));
+    assert!(matches!(
+        known(folder.path()),
+        Ok(KnownWorkspace::Folder(path)) if Some(&path) == catalog_spelling(folder.path()).as_ref()
+    ));
+    assert!(known(stranger.path()).is_err());
+}
+
 /// A stored non-git project is one real folder workspace, not an empty
 /// header. Exact canonical catalog membership remains the cwd boundary.
 #[test]
@@ -3140,7 +3165,9 @@ fn the_panel_wears_orcas_skeleton_and_the_commit_surface_stands_down() {
     );
     assert!(
         block_after(window, "async function commitStaged() {")
-            .contains("commitDrafts.delete(commitDraftOwner);"),
+            .contains("forgetCommitDraft(owner);")
+            && block_after(window, "function forgetCommitDraft(owner) {")
+                .contains("commitDrafts.delete(owner);"),
         "a landed commit leaves its draft behind, to be restored on the \
          next visit"
     );
@@ -3427,16 +3454,16 @@ fn the_review_door_asks_a_ladder_before_it_opens() {
         "the ladder is not reachable from the window"
     );
 
-    // The face: the ladder decides it, and two reasons take the door away
+    // The face: the ladder decides it, and three reasons take the door away
     // rather than disabling it.
     let face = block_after(window, "function scmPrDoorFace() {");
     assert!(
         face.contains(
             "if (scmReviewNow() || reason === \"existing_review\" || reason === \
-             \"unsupported_provider\") {"
+             \"unsupported_provider\" || reason === \"default_branch\") {"
         ) && face.contains("return { hidden: true, disabled: true, tip: \"\" };"),
-        "the door stopped standing down for a review it cannot add to, or \
-         a remote it cannot reach:\n{face}"
+        "the door stopped standing down for a review it cannot add to, \
+         a remote it cannot reach, or a default branch that makes none:\n{face}"
     );
     assert!(
         face.contains("disabled: !PR_CLICKABLE_BLOCKS.includes(reason),"),
@@ -3451,7 +3478,6 @@ fn the_review_door_asks_a_ladder_before_it_opens() {
         .expect("`PR_CLICKABLE_BLOCKS` is gone from ui/shell.js");
     for actionable in [
         "dirty",
-        "default_branch",
         "no_upstream",
         "needs_push",
         "needs_sync",
@@ -3463,7 +3489,12 @@ fn the_review_door_asks_a_ladder_before_it_opens() {
              pressable:\n{clickable}"
         );
     }
-    for hard in ["detached_head", "existing_review", "unsupported_provider"] {
+    for hard in [
+        "detached_head",
+        "existing_review",
+        "unsupported_provider",
+        "default_branch",
+    ] {
         assert!(
             !clickable.contains(hard),
             "`{hard}` has no inline next step, so its door must not invite \
@@ -8831,21 +8862,26 @@ fn putting_a_task_source_away_leaves_a_way_back() {
     }
 }
 
-/// Putting a shortcut row away leaves a way back.
+/// Putting a sidebar mark away leaves a way back.
 ///
-/// Orca keeps these two behind `showTasksButton`/`showAutomationsButton`
-/// and offers `Hide from sidebar` on the row itself (1-k). Only half of
-/// that pair is a feature: a hide with no way back does not put a
-/// destination away, it removes one — and this window has no other route
-/// to either row, so the gesture and the switch have to exist together.
+/// A hide with no way back does not put a destination away, it removes one.
+/// So one menu holds every mark with a tick, and two doors raise it: a right
+/// click on the strip, and a button in settings that stands when the strip
+/// has nothing left to click.
 #[test]
 fn putting_a_shortcut_row_away_leaves_a_way_back() {
     let window = window_source();
     let markup = include_str!("../../../ui/index.html");
 
+    let menu = block_after(window, "function openShortcutMenu(x, y, opener = null) {");
     assert!(
-        window.contains("t(\"sidebar.hideFromSidebar\", "),
-        "no row offers to put itself away"
+        menu.contains("SHORTCUT_ROWS.") && menu.contains("setShortcutHidden(name, "),
+        "the menu does not put away and bring back every mark:\n{menu}"
+    );
+    assert_eq!(
+        window.matches("openShortcutMenu(").count(),
+        3,
+        "the menu has a door besides the strip's right click and the setting's button"
     );
     assert_canonical_setting_round_trip(
         shipped_backend(),
@@ -8857,9 +8893,7 @@ fn putting_a_shortcut_row_away_leaves_a_way_back() {
         "hidden_shortcuts",
         "snapshot.hidden_shortcuts ?? []",
     );
-    // Every row the backend will store is a row this dialog can switch
-    // back on. Read from `SHORTCUTS` rather than repeated, so adding a
-    // third row to that list fails here until it has a switch.
+    // The way back that does not need the strip.
     let appearance_start = markup
         .find("<section class=\"settings-pane\" data-pane=\"appearance\"")
         .expect("Appearance settings pane is absent");
@@ -8867,23 +8901,22 @@ fn putting_a_shortcut_row_away_leaves_a_way_back() {
     let appearance_end = appearance_tail[1..]
         .find("<section class=\"settings-pane\" data-pane=")
         .map_or(appearance_tail.len(), |offset| offset + 1);
-    let appearance = &appearance_tail[..appearance_end];
-    for name in SHORTCUTS {
-        let control = format!("id=\"show-{name}\"");
-        assert!(
-            appearance.contains(&control),
-            "`{name}` can be hidden and nothing in settings brings it back"
-        );
-        assert_eq!(
-            markup.matches(&control).count(),
-            1,
-            "`{name}` visibility has more than one settings owner"
-        );
-    }
-    // The markup starts both rows hidden. `boot()` cannot know which ones
-    // were put away until `boot_report` answers, and a row painted first
+    assert!(
+        appearance_tail[..appearance_end].contains("id=\"sidebar-icons\""),
+        "with every mark put away, nothing in settings brings one back"
+    );
+    // The strip's marks and the names the backend keeps are one list, so a
+    // mark added to the strip can be put away as well.
+    let strip: Vec<&str> = markup
+        .split("<button class=\"nav-row\" id=\"nav-")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert_eq!(strip, SHORTCUTS, "the strip and `SHORTCUTS` disagree");
+    // The markup starts every mark hidden. `boot()` cannot know which ones
+    // were put away until `boot_report` answers, and a mark painted first
     // and hidden a tick later is the exact flash `hidden` in the markup
-    // is for — `paintShortcuts` only ever turns it back off.
+    // is for — `paintShortcuts` turns it off for the ones that stand.
     for row in SHORTCUTS {
         let id = format!("nav-{row}");
         let opening = markup
@@ -9486,6 +9519,13 @@ fn a_port_belongs_to_the_checkout_its_process_stands_in() {
         "a neighbouring path matched by bare prefix"
     );
     assert_eq!(owning_workspace("/elsewhere", &roots), None);
+
+    // An agent's own socket is not the project's server, wherever it stands:
+    // no number on the bar, and no button that ends the agent.
+    assert!(served_workspace("node", "/repo/src", &roots).is_some());
+    for agent in ["claude", "codex", "zo"] {
+        assert_eq!(served_workspace(agent, "/repo/src", &roots), None, "{agent}");
+    }
 }
 
 /// A diff over the ceiling is withheld before it is parsed, one file at
@@ -10743,7 +10783,8 @@ fn an_agent_that_left_its_shell_behind_stops_being_drawn_as_running() {
     assert!(
         pumping.contains(
             "if looked.is_none_or(|last| now.duration_since(last) >= FOREGROUND_LOOK_EVERY) {"
-        ) && pumping.contains("sweep_departed_agents(app);"),
+        ) && pumping.contains("sweep_departed_agents(app);")
+            && pumping.contains("sweep_choices(app);"),
         "the foreground look lost its gate, or left the pump:\n{pumping}"
     );
 
@@ -16904,6 +16945,21 @@ fn a_resume_is_judged_before_anything_of_the_wake_happens() {
             "{effect} is reached some other way than the window's launch:\n{waking}"
         );
     }
+    // A pane being put back may stand beside the copy of its conversation; a
+    // conversation a person opens is wherever it goes on.
+    let standing = block_after(
+        board,
+        "fn standing(&self, wanted: &zerocode_core::ConversationKey) -> Option<TermId> {",
+    );
+    let (put_back, opened) = standing
+        .split_once("} else {")
+        .expect("both roads ask the same of a pane that carries the conversation on");
+    assert!(
+        put_back.contains("self.road.puts_a_pane_back()")
+            && put_back.contains("conversation_wake::pane_put_back(self.state, wanted)")
+            && opened.contains("conversation_wake::holding_pane(self.state, wanted)"),
+        "a road asks the other's question:\n{standing}"
+    );
     let window = window_source();
     for second_rule in [
         "wakesInFlight",
@@ -21613,11 +21669,28 @@ fn the_system_language_always_lands_somewhere_real() {
     );
 }
 
-/// The status bar reports what this process is holding.
+/// The status bar reports what this app is holding, what it started counted
+/// in: a window whose agents hold nine gigabytes said one and a half.
 ///
 /// Orca's does, and for an IDE running eight ptys it is a number worth
 /// glancing at. Resident size, because that is what a person means by
 /// "how much is it using" and what Activity Monitor shows.
+#[cfg(unix)]
+#[test]
+fn the_status_bar_counts_what_this_app_started() {
+    let mut child = crate::proc::quiet_command("sleep")
+        .arg("30")
+        .spawn()
+        .expect("a child");
+    let own = resource_usage::tree_memory(child.id());
+    let held = resource_usage::tree_memory(std::process::id());
+    child.kill().expect("the child ends");
+    child.wait().expect("the child is reaped");
+    let own = own.expect("the child holds something");
+    assert!(own > 0 && held.is_some_and(|held| held > own), "{own} of {held:?}");
+}
+
+/// And a plausible number of bytes, wherever it is asked.
 #[test]
 fn the_status_bar_reports_what_this_process_holds() {
     let held = process_memory();
@@ -23128,9 +23201,11 @@ fn a_typed_tilde_expands_to_the_home_folder_and_nothing_else_does() {
  * 답인가, 빈 답은 취소인가, 시간을 넘긴 헬퍼와 취소된 헬퍼가 죽는가, 헬퍼는
  * 창 옆에서 먼저 찾고 PATH에서 다음에 찾는가. */
 
-/// A helper the tests can fake: a shell script beside a file it writes
-/// its argv into, standing for as long as it is told and answering what
-/// it is told to. The real helper is a Rust binary; this is the same
+/// A helper the tests can fake: a shell script beside a file it adds
+/// its argv to, standing for as long as it is told and answering what
+/// it is told to; started with `--ready` it first says it is ready — once
+/// there is a file `warm` — and keeps what its stdin says, or leaves when
+/// that is nothing. The real helper is a Rust binary; this is the same
 /// contract with the panel taken out.
 #[cfg(unix)]
 struct FakeHelper {
@@ -23145,17 +23220,26 @@ impl FakeHelper {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let program = dir.path().join(zerocode_core::pick::HELPER_NAME);
-        let argv_file = dir.path().join("argv");
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n/bin/sleep {seconds}\nprintf '{answer}'\n",
-                argv_file.display()
+                "#!/bin/sh\ncd '{}'\necho $$ > pid\nprintf '%s\\n' \"$@\" >> argv\n\
+                 if [ \"$1\" = --ready ]; then\n\
+                 until [ -e warm ]; do /bin/sleep 0.01; done; echo\n\
+                 /bin/cat > stdin; [ -s stdin ] || exit 0\nfi\n\
+                 /bin/sleep {seconds}\nprintf '{answer}'\n",
+                dir.path().display()
             ),
         )
         .expect("script");
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::write(dir.path().join("warm"), "").expect("warm");
         Self { dir, program }
+    }
+
+    fn pid(&self) -> u32 {
+        let said = std::fs::read_to_string(self.dir.path().join("pid")).expect("pid");
+        said.trim().parse().expect("a pid")
     }
 
     fn argv_seen(&self) -> Vec<String> {
@@ -23191,6 +23275,7 @@ fn the_helper_hears_the_request_on_argv_and_its_stdout_is_the_answer() {
     let mut spawned = None;
     let outcome = runtime().block_on(run_pick_helper(
         fake.program.clone(),
+        None,
         request.clone(),
         Duration::from_secs(5),
         heard,
@@ -23216,11 +23301,107 @@ fn the_helper_hears_the_request_on_argv_and_its_stdout_is_the_answer() {
 
 #[cfg(unix)]
 #[test]
+fn a_waiting_helper_hears_the_request_on_stdin_and_no_second_one_starts() {
+    let fake = FakeHelper::standing_for("0", "/tmp/a\\n");
+    let request = zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Files)
+        .starting_at("/Users/me")
+        .filtered("Warp YAML theme", &["yaml", "yml"]);
+    let (_cancel, heard) = tokio::sync::oneshot::channel();
+    let (mut waiting, mut asked) = (None, None);
+    let outcome = runtime().block_on(async {
+        let ready = ready_pick_helper(&fake.program, Duration::from_secs(5)).await;
+        waiting = ready.as_ref().and_then(tokio::process::Child::id);
+        run_pick_helper(
+            fake.program.clone(),
+            ready,
+            request.clone(),
+            Duration::from_secs(5),
+            heard,
+            |pid| asked = Some(pid),
+        )
+        .await
+    });
+    assert_eq!(outcome, PickOutcome::Chosen(vec![PathBuf::from("/tmp/a")]));
+    assert!(asked.is_some());
+    assert_eq!(asked, waiting, "another helper was asked");
+    assert_eq!(fake.argv_seen(), [zerocode_core::pick::READY_FLAG]);
+    let said = std::fs::read(fake.dir.path().join("stdin")).expect("stdin");
+    assert_eq!(
+        zerocode_core::pick::PickRequest::from_stdin(said.as_slice()),
+        Some(Ok(request))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_waiting_helper_that_died_costs_the_ask_nothing_but_its_head_start() {
+    let fake = FakeHelper::standing_for("0", "/tmp/a\\n");
+    let request = zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder);
+    let (_cancel, heard) = tokio::sync::oneshot::channel();
+    let outcome = runtime().block_on(async {
+        let mut dead = ready_pick_helper(&fake.program, Duration::from_secs(5))
+            .await
+            .expect("a waiting helper");
+        dead.start_kill().expect("kill");
+        while dead.try_wait().expect("wait").is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        std::fs::remove_file(fake.dir.path().join("argv")).expect("argv");
+        run_pick_helper(
+            fake.program.clone(),
+            Some(dead),
+            request.clone(),
+            Duration::from_secs(5),
+            heard,
+            |_| {},
+        )
+        .await
+    });
+    assert_eq!(outcome, PickOutcome::Chosen(vec![PathBuf::from("/tmp/a")]));
+    assert_eq!(fake.argv_seen(), ["--kind", "folder"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_helper_is_handed_out_once_it_is_ready_and_leaves_when_nobody_asks() {
+    let fake = FakeHelper::standing_for("0", "");
+    let warm = fake.dir.path().join("warm");
+    std::fs::remove_file(&warm).expect("cold");
+    let keep = Duration::from_secs(5);
+    runtime().block_on(async {
+        let wait_until = async |what: &str, done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        get_pick_helper_ready(fake.program.clone(), keep);
+        wait_until("it never started", &|| !fake.argv_seen().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(take_ready_pick_helper().is_none(), "asked while it warms");
+        std::fs::write(&warm, "").expect("warm");
+        let first = fake.pid();
+        // The dialog opened again: a new one takes the place of the old.
+        wait_until("it never got ready", &|| fake.dir.path().join("stdin").exists()).await;
+        get_pick_helper_ready(fake.program.clone(), keep);
+        wait_until("the old one stayed", &|| !alive(first)).await;
+        let second = fake.pid();
+        assert_ne!(first, second);
+        assert!(alive(second), "nobody waits");
+        wait_until("it outlived its time", &|| !alive(second)).await;
+        assert!(take_ready_pick_helper().is_none());
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn an_empty_answer_is_a_dismissal_and_a_missing_helper_a_plain_failure() {
     let fake = FakeHelper::standing_for("0", "");
     let (_cancel, heard) = tokio::sync::oneshot::channel();
     let outcome = runtime().block_on(run_pick_helper(
         fake.program.clone(),
+        None,
         zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder),
         Duration::from_secs(5),
         heard,
@@ -23231,6 +23412,7 @@ fn an_empty_answer_is_a_dismissal_and_a_missing_helper_a_plain_failure() {
     let (_cancel, heard) = tokio::sync::oneshot::channel();
     let outcome = runtime().block_on(run_pick_helper(
         fake.dir.path().join("no-such-helper"),
+        None,
         zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder),
         Duration::from_secs(5),
         heard,
@@ -23248,6 +23430,7 @@ fn a_helper_past_its_wait_is_killed() {
     let started = Instant::now();
     let outcome = runtime().block_on(run_pick_helper(
         fake.program.clone(),
+        None,
         zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder),
         Duration::from_millis(200),
         heard,
@@ -23275,6 +23458,7 @@ fn a_cancel_kills_the_helper() {
     let outcome = runtime.block_on(async {
         let road = run_pick_helper(
             fake.program.clone(),
+            None,
             zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder),
             Duration::from_secs(30),
             heard,
@@ -23321,6 +23505,7 @@ fn bench_the_pick_road_returns_to_the_runtime_within_its_budget_while_the_helper
         let (_cancel, heard) = tokio::sync::oneshot::channel();
         let road = run_pick_helper(
             fake.program.clone(),
+            None,
             zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Folder),
             Duration::from_secs(30),
             heard,
@@ -34804,6 +34989,10 @@ mod browser_look_settle_pin {
         // stands, and an answer that is one JSON object stays one.
         let door = block_after(shipped_backend(), "async fn answer_browser_command(");
         let steps = [
+            // The page may open it for this press, before the press is sent.
+            "cmd::browser::note_press(",
+            "dispatch_browser_command(",
+            "cmd::browser::spend_press(",
             "cmd::browser::note_act(",
             "cmd::browser::await_new_tab(",
             "operation.settle(dispatched)",
@@ -49551,10 +49740,11 @@ mod bots_providers {
 
 mod live_account_switch_tests {
     use super::*;
+    use crate::account_switch::{PaneAccount, Stance};
     use crate::live_account_switch::{
         MAX_PENDING_SWITCHES, PendingSwitch, codex_home_matches_target, enter_relaunch_or_queue,
-        on_pane_closed, pending_count, pending_switch_for, queue_pending_switch,
-        queue_pending_switch_in,
+        note_left_behind, on_pane_closed, pending_switch_for, queue_pending_switch,
+        queue_pending_switch_in, stand_persons_panes,
     };
     use zerocode_core::live_account_switch::LiveProvider;
     use zerocode_core::{AgentKind, ProviderSession, SessionKey};
@@ -49586,8 +49776,6 @@ mod live_account_switch_tests {
     fn reswitch_replaces_pending_target_for_same_pane_and_close_clears_it() {
         let term: TermId = 9_800_001;
         on_pane_closed(term);
-        let before = pending_count();
-
         queue_pending_switch(
             term,
             LiveProvider::OpenAi,
@@ -49600,7 +49788,6 @@ mod live_account_switch_tests {
         );
 
         queue_pending_switch(term, LiveProvider::OpenAi, AgentKind::Codex, None);
-        assert_eq!(pending_count(), before + 1);
         assert_eq!(
             pending_switch_for(term).and_then(|entry| entry.target_account),
             None,
@@ -49609,7 +49796,34 @@ mod live_account_switch_tests {
 
         on_pane_closed(term);
         assert!(pending_switch_for(term).is_none());
-        assert_eq!(pending_count(), before);
+    }
+
+    /// The window says why a person's pane still runs as the old account; a
+    /// worker's place is the ledger's to say, and a closed pane's is forgotten.
+    #[test]
+    fn a_persons_pane_stands_where_the_last_switch_left_it() {
+        let (owed, left, workers): (TermId, TermId, TermId) = (9_800_101, 9_800_102, 9_800_103);
+        let stood = || {
+            let mut panes = [(owed, None), (left, None), (workers, Some("w-1".to_string()))].map(
+                |(term, worker)| PaneAccount {
+                    term,
+                    worker,
+                    account: Some("a-old".to_string()),
+                    stance: Stance::Person,
+                },
+            );
+            stand_persons_panes(&mut panes);
+            panes.map(|pane| pane.stance)
+        };
+        queue_pending_switch(owed, LiveProvider::Anthropic, AgentKind::Claude, Some("a-new"));
+        note_left_behind(left, Stance::Unread);
+        note_left_behind(workers, Stance::Unread);
+        assert_eq!(stood(), [Stance::TurnEnd, Stance::Unread, Stance::Person]);
+
+        for term in [owed, left, workers] {
+            on_pane_closed(term);
+        }
+        assert_eq!(stood(), [Stance::Person; 3]);
     }
 
     #[test]

@@ -40,7 +40,7 @@ use crate::error::ApiError;
 use crate::providers::chatgpt_backend::{
     REPLAY_ROAD_KEY, ResponsesSseParser, ResponsesStreamState, build_responses_body,
 };
-use crate::types::{EffortLevel, MessageRequest, MessageResponse, StreamEvent, SystemBlock, Usage};
+use crate::types::{EffortLevel, MessageRequest, MessageResponse, StreamEvent, SystemBlock};
 
 /// The road an API key's `/responses` answers come back on: this road and the
 /// endpoint they came from. It marks the reasoning this road puts on the
@@ -400,22 +400,10 @@ pub(super) fn api_responses_body(
     body
 }
 
-/// Usage as this endpoint's Chat path counts it: where the endpoint is not
-/// taken to report cache reads, they stay inside `input_tokens`, as on Chat.
-fn count_as_chat(usage: &mut Usage, config: OpenAiCompatConfig) {
-    if !config.supports_cache_tokens {
-        usage.input_tokens = usage
-            .input_tokens
-            .saturating_add(usage.cache_read_input_tokens);
-        usage.cache_read_input_tokens = 0;
-    }
-}
-
 /// A non-streaming `/responses` answer as zo's response.
 pub(super) fn api_response(
     value: &Value,
     model: &str,
-    config: OpenAiCompatConfig,
     base_url: &str,
 ) -> MessageResponse {
     note_the_answer(value);
@@ -423,7 +411,6 @@ pub(super) fn api_response(
     let mut response =
         crate::providers::chatgpt_backend::parse_responses_response(value, model, &road);
     mark_road(&mut response.reasoning_replay, &road);
-    count_as_chat(&mut response.usage, config);
     response
 }
 
@@ -447,17 +434,15 @@ fn note_the_answer(response: &Value) {
 pub(super) struct ResponsesDecoder {
     parser: ResponsesSseParser,
     state: ResponsesStreamState,
-    config: OpenAiCompatConfig,
     road: String,
 }
 
 impl ResponsesDecoder {
-    pub(super) fn new(model: String, config: OpenAiCompatConfig, base_url: &str) -> Self {
+    pub(super) fn new(model: String, base_url: &str) -> Self {
         let road = api_road(base_url);
         Self {
             parser: ResponsesSseParser::new(),
             state: ResponsesStreamState::new(model).with_session_id(road.clone()),
-            config,
             road,
         }
     }
@@ -478,7 +463,6 @@ impl ResponsesDecoder {
         }
         for event in &mut events {
             if let StreamEvent::MessageDelta(delta) = event {
-                count_as_chat(&mut delta.usage, self.config);
                 mark_road(&mut delta.delta.reasoning_replay, &self.road);
             }
         }
@@ -513,7 +497,6 @@ mod tests {
     fn responses_decoder_finish_flushes_trailing_sse_frame_without_blank_line() {
         let mut decoder = ResponsesDecoder::new(
             "gpt-5.4".to_string(),
-            OpenAiCompatConfig::openai(),
             "https://api.openai.com/v1",
         );
         let chunk =

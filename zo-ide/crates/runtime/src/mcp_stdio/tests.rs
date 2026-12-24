@@ -37,9 +37,7 @@ use super::{
     McpInitializeClientInfo, McpInitializeParams, McpInitializeResult, McpInitializeServerInfo,
     McpListToolsResult, McpReadResourceParams, McpReadResourceResult, McpServerManager,
     McpServerManagerError, McpStdioProcess, McpTool, McpToolCallParams, spawn_mcp_stdio_process,
-    unsupported_server_failed_server,
 };
-use crate::McpLifecyclePhase;
 
 fn temp_dir() -> PathBuf {
     // The scripts written here outlive the function that writes them, so the folder ends in the pid and the
@@ -242,54 +240,6 @@ fn write_mcp_server_script() -> PathBuf {
             "                ]",
             "            }",
             "        })",
-            "    elif method == 'prompts/list':",
-            "        cursor = (request.get('params') or {}).get('cursor')",
-            "        if cursor == 'page2':",
-            "            send_message({",
-            "                'jsonrpc': '2.0',",
-            "                'id': request['id'],",
-            "                'result': {",
-            "                    'prompts': [",
-            "                        {'name': 'plain', 'description': 'No-arg prompt'}",
-            "                    ]",
-            "                }",
-            "            })",
-            "        else:",
-            "            send_message({",
-            "                'jsonrpc': '2.0',",
-            "                'id': request['id'],",
-            "                'result': {",
-            "                    'prompts': [",
-            "                        {",
-            "                            'name': 'review',",
-            "                            'title': 'Code review',",
-            "                            'description': 'Review the given file',",
-            "                            'arguments': [",
-            "                                {'name': 'path', 'required': True},",
-            "                                {'name': 'focus'}",
-            "                            ]",
-            "                        }",
-            "                    ],",
-            "                    'nextCursor': 'page2'",
-            "                }",
-            "            })",
-            "    elif method == 'prompts/get':",
-            "        args = request['params'].get('arguments') or {}",
-            "        name = request['params']['name']",
-            "        path = args.get('path', '?')",
-            "        send_message({",
-            "            'jsonrpc': '2.0',",
-            "            'id': request['id'],",
-            "            'result': {",
-            "                'description': f'resolved {name}',",
-            "                'messages': [",
-            "                    {",
-            "                        'role': 'user',",
-            "                        'content': {'type': 'text', 'text': f'Review {path}'}",
-            "                    }",
-            "                ]",
-            "            }",
-            "        })",
             "    elif method == 'resources/read':",
             "        uri = request['params']['uri']",
             "        send_message({",
@@ -338,6 +288,8 @@ fn write_manager_mcp_server_script() -> PathBuf {
             "EMIT_TOOLS_CHANGED = os.environ.get('MCP_EMIT_TOOLS_CHANGED') == '1'",
             "STUCK_CURSOR = os.environ.get('MCP_STUCK_CURSOR') == '1'",
             "LIST_TOOLS_DELAY_MS = int(os.environ.get('MCP_LIST_TOOLS_DELAY_MS', '0'))",
+            "LIST_TOOLS_DELAY_FROM = int(os.environ.get('MCP_LIST_TOOLS_DELAY_FROM', '1'))",
+            "TOOLS_ON_TWO_PAGES = os.environ.get('MCP_TOOLS_ON_TWO_PAGES') == '1'",
             "INITIALIZE_HANG_ALWAYS = os.environ.get('MCP_INITIALIZE_HANG_ALWAYS') == '1'",
             "SPAWN_LOG = os.environ.get('MCP_SPAWN_LOG')",
             "TOOLS_FILE = os.environ.get('MCP_TOOLS_FILE')",
@@ -444,7 +396,7 @@ fn write_manager_mcp_server_script() -> PathBuf {
             "                    'result': {'tools': [], 'nextCursor': f'barrier-{barrier_pages}'}",
             "                })",
             "                continue",
-            "        if LIST_TOOLS_DELAY_MS:",
+            "        if LIST_TOOLS_DELAY_MS and tools_list_count >= LIST_TOOLS_DELAY_FROM:",
             "            time.sleep(LIST_TOOLS_DELAY_MS / 1000)",
             "        tools = [",
             "            {",
@@ -474,6 +426,11 @@ fn write_manager_mcp_server_script() -> PathBuf {
             "        result = {'tools': tools}",
             "        if STUCK_CURSOR:",
             "            result['nextCursor'] = 'stuck'",
+            "        # The second page comes for the cursor the first one gave, and",
+            "        # any other cursor ends the server.",
+            "        if TOOLS_ON_TWO_PAGES:",
+            "            cursor = (request.get('params') or {}).get('cursor')",
+            "            result = {None: {'tools': tools, 'nextCursor': 'page2'}, 'page2': {'tools': [dict(tools[0], name='echo2')]}}[cursor]",
             "        send_message({",
             "            'jsonrpc': '2.0',",
             "            'id': request['id'],",
@@ -1008,13 +965,13 @@ fn refresh_server_tools_grows_one_server_and_preserves_others() {
         );
         let mut manager = McpServerManager::from_servers(&servers);
 
-        let report = manager.discover_tools_best_effort().await;
-        assert!(
-            report.failed_servers.is_empty(),
-            "{:?}",
-            report.failed_servers
-        );
-        assert_eq!(report.tools.len(), 2); // alpha:echo + beta:echo
+        for server in ["alpha", "beta"] {
+            let listed = manager
+                .refresh_server_tools(server)
+                .await
+                .expect("list the server's tools");
+            assert_eq!(listed.len(), 1); // echo
+        }
 
         // `tools/list_changed` on alpha → re-discover; grow flag adds echo2.
         let fresh = manager
@@ -1036,428 +993,6 @@ fn refresh_server_tools_grows_one_server_and_preserves_others() {
             .call_tool(&beta_echo, Some(json!({ "text": "hi" })))
             .await
             .expect("beta still routes");
-
-        manager.shutdown().await.expect("shutdown");
-        cleanup_script(&script_path);
-    });
-}
-
-#[test]
-fn refresh_server_tools_relists_when_discover_tools_cache_is_warm() {
-    // Regression for the bridge's `UnknownTool` retry (McpToolRegistry::
-    // spawn_tool_call): on a missing route it re-discovers, then calls again.
-    // It MUST use `refresh_server_tools` (a forced per-server re-list), NOT
-    // `discover_tools`, which short-circuits on the warm `discovered_tools_cache`
-    // and returns the same stale list — leaving the retry to fail forever with
-    // `UnknownTool`. This proves the two methods diverge on a warm cache.
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        let script_path = write_manager_mcp_server_script();
-        let parent = script_path.parent().expect("script parent");
-        let log_path = parent.join("grow.log");
-
-        let servers = BTreeMap::from([(
-            "alpha".to_string(),
-            manager_server_config_with_env(
-                &script_path,
-                "alpha",
-                &log_path,
-                // GROW_TOOLS: the 1st `tools/list` returns only `echo`; `echo2`
-                // appears from the 2nd `tools/list` onward.
-                BTreeMap::from([("MCP_GROW_TOOLS".to_string(), "1".to_string())]),
-            ),
-        )]);
-        let mut manager = McpServerManager::from_servers(&servers);
-
-        // 1. Initial discovery warms the cache with a list that lacks `echo2`.
-        let discovered = manager.discover_tools().await.expect("initial discover");
-        assert_eq!(discovered.len(), 1);
-        let echo2 = mcp_tool_name("alpha", "echo2");
-        assert!(
-            matches!(
-                manager.call_tool(&echo2, Some(json!({}))).await,
-                Err(McpServerManagerError::UnknownTool { .. })
-            ),
-            "echo2 must be unroutable before any re-list"
-        );
-
-        // 2. A plain `discover_tools` cannot recover: the warm cache short-circuits
-        //    it (no fresh `tools/list`), so `echo2` stays unknown. This is exactly
-        //    why the old bridge retry was a silent no-op.
-        let cached = manager.discover_tools().await.expect("cached discover");
-        assert_eq!(
-            cached.len(),
-            1,
-            "discover_tools must short-circuit on the warm cache"
-        );
-        assert!(
-            matches!(
-                manager.call_tool(&echo2, Some(json!({}))).await,
-                Err(McpServerManagerError::UnknownTool { .. })
-            ),
-            "discover_tools cannot pick up echo2 on a warm cache"
-        );
-
-        // 3. `refresh_server_tools` forces a fresh `tools/list` (2nd call → echo2),
-        //    so the retry can finally route. This is what the bridge uses post-fix.
-        let fresh = manager
-            .refresh_server_tools("alpha")
-            .await
-            .expect("forced re-list");
-        assert!(fresh.iter().any(|tool| tool.raw_name == "echo2"));
-        manager
-            .call_tool(&echo2, Some(json!({})))
-            .await
-            .expect("echo2 routes after a forced re-list");
-
-        manager.shutdown().await.expect("shutdown");
-        cleanup_script(&script_path);
-    });
-}
-
-#[test]
-fn discover_tools_best_effort_isolates_a_slow_server_and_keeps_fast_tools() {
-    // Regression: one server stalling in `tools/list` must not starve
-    // discovery for the others. The prior global timeout discarded *every*
-    // server's tools when any one ran long, leaving healthy MCP tools
-    // unroutable as "unknown MCP tool".
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        let script_path = write_manager_mcp_server_script();
-        let parent = script_path.parent().expect("script parent");
-        let log_fast = parent.join("fast.log");
-        let log_slow = parent.join("slow.log");
-
-        let mut servers = BTreeMap::new();
-        servers.insert(
-            "fast".to_string(),
-            manager_server_config(&script_path, "fast", &log_fast),
-        );
-        servers.insert(
-            "slow".to_string(),
-            manager_server_config_with_env(
-                &script_path,
-                "slow",
-                &log_slow,
-                BTreeMap::from([("MCP_LIST_TOOLS_DELAY_MS".to_string(), "5000".to_string())]),
-            ),
-        );
-        let mut manager = McpServerManager::from_servers(&servers);
-        manager.set_discover_server_timeout_ms(300);
-
-        let report = manager.discover_tools_best_effort().await;
-
-        // Fast server's tool survived and is routable...
-        let fast_echo = mcp_tool_name("fast", "echo");
-        assert!(
-            report
-                .tools
-                .iter()
-                .any(|tool| tool.qualified_name == fast_echo),
-            "fast server tool missing from report: {:?}",
-            report.tools
-        );
-        manager
-            .call_tool(&fast_echo, Some(json!({ "text": "hi" })))
-            .await
-            .expect("fast tool routes after a slow neighbor timed out");
-
-        // ...while the slow server is surfaced as degraded, not dropped.
-        assert!(
-            report
-                .failed_servers
-                .iter()
-                .any(|failure| failure.server_name == "slow"),
-            "slow server should be a discovery failure: {:?}",
-            report.failed_servers
-        );
-
-        manager.shutdown().await.expect("shutdown");
-        cleanup_script(&script_path);
-    });
-}
-
-#[test]
-fn discover_tools_best_effort_stops_at_total_budget_and_skips_remaining() {
-    // Hardening: once the overall discovery budget is spent, remaining
-    // servers are surfaced as degraded WITHOUT being probed (so startup
-    // stays bounded) while tools discovered so far are retained.
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        let script_path = write_manager_mcp_server_script();
-        let parent = script_path.parent().expect("script parent");
-        let log_a = parent.join("a-slow.log");
-        let log_b = parent.join("b-never.log");
-
-        // BTreeMap iterates sorted: "a-slow" first exhausts the budget,
-        // so "b-never" must be skipped (never contacted).
-        let mut servers = BTreeMap::new();
-        servers.insert(
-            "a-slow".to_string(),
-            manager_server_config_with_env(
-                &script_path,
-                "a-slow",
-                &log_a,
-                BTreeMap::from([("MCP_LIST_TOOLS_DELAY_MS".to_string(), "5000".to_string())]),
-            ),
-        );
-        servers.insert(
-            "b-never".to_string(),
-            manager_server_config(&script_path, "b-never", &log_b),
-        );
-        let mut manager = McpServerManager::from_servers(&servers);
-        // Large per-server budget so the *total* budget governs. a-slow is
-        // allowed to start because the remaining total can cover initialize,
-        // but the in-flight probe is still capped by the remaining total rather
-        // than the 5s server timeout.
-        manager.set_discover_server_timeout_ms(5_000);
-        manager.set_discover_total_timeout_ms(400);
-
-        let report = manager.discover_tools_best_effort().await;
-
-        // Both degraded: a-slow timed out, b-never skipped past the budget.
-        assert!(
-            report
-                .failed_servers
-                .iter()
-                .any(|f| f.server_name == "a-slow"),
-            "a-slow should be a discovery failure: {:?}",
-            report.failed_servers
-        );
-        assert!(
-            report
-                .failed_servers
-                .iter()
-                .any(|f| f.server_name == "b-never"),
-            "b-never should be degraded once the budget is spent: {:?}",
-            report.failed_servers
-        );
-        // b-never was never probed — its mock never logged a method.
-        let b_log = std::fs::read_to_string(&log_b).unwrap_or_default();
-        assert!(
-            b_log.is_empty(),
-            "b-never must not be contacted after the budget is spent, got: {b_log:?}"
-        );
-
-        manager.shutdown().await.expect("shutdown");
-        cleanup_script(&script_path);
-    });
-}
-
-#[test]
-fn discover_tools_best_effort_skips_remote_when_total_cannot_cover_initialize_and_continues() {
-    // Regression: a remote/OAuth bridge can need a longer initialize timeout
-    // than the eager total budget. Such a server must not consume the whole
-    // budget and starve a later healthy local server.
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        let script_path = write_manager_mcp_server_script();
-        let parent = script_path.parent().expect("script parent");
-        let log_remote = parent.join("a-remote.log");
-        let log_local = parent.join("b-local.log");
-
-        let mut servers = BTreeMap::new();
-        servers.insert(
-            "a-remote".to_string(),
-            ScopedMcpServerConfig {
-                scope: ConfigSource::User,
-                keychain_grant: None,
-                config: McpServerConfig::Stdio(McpStdioServerConfig {
-                    command: "python3".to_string(),
-                    args: vec![
-                        script_path.to_string_lossy().to_string(),
-                        "mcp-remote".to_string(),
-                    ],
-                    env: BTreeMap::from([
-                        ("MCP_SERVER_LABEL".to_string(), "a-remote".to_string()),
-                        (
-                            "MCP_LOG_PATH".to_string(),
-                            log_remote.to_string_lossy().to_string(),
-                        ),
-                    ]),
-                    tool_call_timeout_ms: None,
-                }),
-            },
-        );
-        servers.insert(
-            "b-local".to_string(),
-            manager_server_config(&script_path, "b-local", &log_local),
-        );
-        let mut manager = McpServerManager::from_servers(&servers);
-        manager.set_discover_server_timeout_ms(950);
-        manager.set_discover_total_timeout_ms(950);
-
-        let report = manager.discover_tools_best_effort().await;
-
-        assert!(
-            report
-                .failed_servers
-                .iter()
-                .any(|failure| failure.server_name == "a-remote"),
-            "remote server should be degraded when total budget cannot cover initialize: {:?}",
-            report.failed_servers
-        );
-        let local_echo = mcp_tool_name("b-local", "echo");
-        assert!(
-            report
-                .tools
-                .iter()
-                .any(|tool| tool.qualified_name == local_echo),
-            "healthy local server should still be discovered: {:?}",
-            report.tools
-        );
-        assert!(
-            std::fs::read_to_string(&log_remote)
-                .unwrap_or_default()
-                .is_empty(),
-            "remote server should not be started when its initialize budget cannot fit"
-        );
-        assert!(
-            std::fs::read_to_string(&log_local)
-                .unwrap_or_default()
-                .contains("tools/list"),
-            "local server should be probed"
-        );
-
-        manager.shutdown().await.expect("shutdown");
-        cleanup_script(&script_path);
-    });
-}
-
-#[test]
-fn discover_tools_best_effort_attempts_local_with_partial_remaining_budget() {
-    // A local stdio server should be attempted even when the remaining total
-    // budget is below the conservative initialize timeout; fast local servers
-    // often complete well inside that remainder, and skipping them would hide
-    // healthy tools unnecessarily.
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        let script_path = write_manager_mcp_server_script();
-        let parent = script_path.parent().expect("script parent");
-        let log_b = parent.join("b-fast.log");
-
-        let mut servers = BTreeMap::new();
-        servers.insert(
-            "b-fast".to_string(),
-            manager_server_config(&script_path, "b-fast", &log_b),
-        );
-        let mut manager = McpServerManager::from_servers(&servers);
-        manager
-            .ensure_server_ready("b-fast")
-            .await
-            .expect("pre-initialize fast server");
-        // Keep the live process so this integration test measures the scheduler
-        // decision rather than process startup. The injected total is already
-        // below the server's conservative initialize allowance, so a scheduler
-        // that pre-skips local stdio under a partial budget still fails here.
-        let partial_budget_ms = super::MCP_INITIALIZE_TIMEOUT_MS - 10;
-        assert!(partial_budget_ms < manager.initialize_timeout_ms_for("b-fast"));
-        manager.set_discover_total_timeout_ms(partial_budget_ms);
-
-        let report = manager.discover_tools_best_effort().await;
-        let fast_echo = mcp_tool_name("b-fast", "echo");
-        assert!(
-            report
-                .tools
-                .iter()
-                .any(|tool| tool.qualified_name == fast_echo),
-            "fast local server should be discovered with partial remaining budget: tools={:?} failures={:?}",
-            report.tools,
-            report.failed_servers
-        );
-        assert!(
-            std::fs::read_to_string(&log_b)
-                .unwrap_or_default()
-                .contains("tools/list"),
-            "b-fast should be attempted rather than pre-skipped"
-        );
-
-        manager.shutdown().await.expect("shutdown");
-        cleanup_script(&script_path);
-    });
-}
-
-#[test]
-fn discover_tools_best_effort_attempts_remote_when_budget_covers_initialize() {
-    // Regression for production eager discovery: the default total budget must
-    // be large enough for a remote/OAuth bridge to get an initialize attempt,
-    // while shorter local servers are still discovered first.
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        let script_path = write_manager_mcp_server_script();
-        let parent = script_path.parent().expect("script parent");
-        let log_remote = parent.join("z-remote.log");
-        let log_local = parent.join("a-local.log");
-
-        let mut servers = BTreeMap::new();
-        servers.insert(
-            "z-remote".to_string(),
-            ScopedMcpServerConfig {
-                scope: ConfigSource::User,
-                keychain_grant: None,
-                config: McpServerConfig::Stdio(McpStdioServerConfig {
-                    command: "python3".to_string(),
-                    args: vec![
-                        script_path.to_string_lossy().to_string(),
-                        "mcp-remote".to_string(),
-                    ],
-                    env: BTreeMap::from([
-                        ("MCP_SERVER_LABEL".to_string(), "z-remote".to_string()),
-                        (
-                            "MCP_LOG_PATH".to_string(),
-                            log_remote.to_string_lossy().to_string(),
-                        ),
-                    ]),
-                    tool_call_timeout_ms: None,
-                }),
-            },
-        );
-        servers.insert(
-            "a-local".to_string(),
-            manager_server_config(&script_path, "a-local", &log_local),
-        );
-        let mut manager = McpServerManager::from_servers(&servers);
-
-        let report = manager.discover_tools_best_effort().await;
-        for server in ["a-local", "z-remote"] {
-            let echo = mcp_tool_name(server, "echo");
-            assert!(
-                report.tools.iter().any(|tool| tool.qualified_name == echo),
-                "{server} should be discovered: tools={:?} failures={:?}",
-                report.tools,
-                report.failed_servers
-            );
-        }
-        assert!(
-            std::fs::read_to_string(&log_remote)
-                .unwrap_or_default()
-                .contains("initialize"),
-            "remote bridge should receive an initialize attempt"
-        );
-        assert!(
-            std::fs::read_to_string(&log_local)
-                .unwrap_or_default()
-                .contains("tools/list"),
-            "local server should still be discovered"
-        );
 
         manager.shutdown().await.expect("shutdown");
         cleanup_script(&script_path);
@@ -1493,14 +1028,12 @@ fn list_changed_notification_then_refresh_exposes_the_new_tool() {
         );
         let mut manager = McpServerManager::from_servers(&servers);
 
-        // First discovery sees only `echo` and buffers the notification.
-        let report = manager.discover_tools_best_effort().await;
-        assert!(
-            report.failed_servers.is_empty(),
-            "{:?}",
-            report.failed_servers
-        );
-        assert_eq!(report.tools.len(), 1);
+        // The first listing sees only `echo` and buffers the notification.
+        let listed = manager
+            .refresh_server_tools("grower")
+            .await
+            .expect("list grower");
+        assert_eq!(listed.len(), 1);
 
         // The turn-boundary consumer drains the notification...
         let changed = manager.poll_all_inbound();
@@ -1553,12 +1086,10 @@ fn poll_all_inbound_tags_events_with_their_server() {
 
         // Discovery's tools/list read loop captures the notification the
         // server emitted right after initialize.
-        let report = manager.discover_tools_best_effort().await;
-        assert!(
-            report.failed_servers.is_empty(),
-            "{:?}",
-            report.failed_servers
-        );
+        manager
+            .refresh_server_tools("emitter")
+            .await
+            .expect("list emitter");
 
         assert_eq!(
             manager.poll_all_inbound(),
@@ -1875,7 +1406,10 @@ fn manager_discovers_tools_from_stdio_config() {
         )]);
         let mut manager = McpServerManager::from_servers(&servers);
 
-        let tools = manager.discover_tools().await.expect("discover tools");
+        let tools = manager
+            .refresh_server_tools("alpha")
+            .await
+            .expect("list alpha");
 
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].server_name, "alpha");
@@ -1883,40 +1417,6 @@ fn manager_discovers_tools_from_stdio_config() {
         assert_eq!(tools[0].qualified_name, mcp_tool_name("alpha", "echo"));
         assert_eq!(tools[0].tool.name, "echo");
         assert!(manager.unsupported_servers().is_empty());
-
-        manager.shutdown().await.expect("shutdown");
-        cleanup_script(&script_path);
-    });
-}
-
-#[test]
-fn manager_reuses_discovered_tool_cache_on_second_discovery() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        let script_path = write_manager_mcp_server_script();
-        let root = script_path.parent().expect("script parent");
-        let log_path = root.join("alpha.log");
-        let servers = BTreeMap::from([(
-            "alpha".to_string(),
-            manager_server_config(&script_path, "alpha", &log_path),
-        )]);
-        let mut manager = McpServerManager::from_servers(&servers);
-
-        let first = manager.discover_tools().await.expect("first discover");
-        let second = manager.discover_tools().await.expect("second discover");
-
-        assert_eq!(first.len(), 1);
-        assert_eq!(second.len(), 1);
-        assert_eq!(first[0].qualified_name, second[0].qualified_name);
-
-        let log = fs::read_to_string(&log_path).expect("read log");
-        assert_eq!(
-            log.lines().collect::<Vec<_>>(),
-            vec!["initialize", "tools/list"]
-        );
 
         manager.shutdown().await.expect("shutdown");
         cleanup_script(&script_path);
@@ -1946,8 +1446,13 @@ fn manager_routes_tool_calls_to_correct_server() {
         ]);
         let mut manager = McpServerManager::from_servers(&servers);
 
-        let tools = manager.discover_tools().await.expect("discover tools");
-        assert_eq!(tools.len(), 2);
+        for server in ["alpha", "beta"] {
+            let tools = manager
+                .refresh_server_tools(server)
+                .await
+                .expect("list the server's tools");
+            assert_eq!(tools.len(), 1);
+        }
 
         let alpha = manager
             .call_tool(
@@ -2013,7 +1518,7 @@ fn manager_times_out_slow_tool_calls() {
         )]);
         let mut manager = McpServerManager::from_servers(&servers);
 
-        manager.discover_tools().await.expect("discover tools");
+        manager.refresh_server_tools("slow").await.expect("list slow");
         let error = manager
             .call_tool(
                 &mcp_tool_name("slow", "echo"),
@@ -2074,7 +1579,7 @@ fn manager_surfaces_parse_errors_from_tool_calls() {
         )]);
         let mut manager = McpServerManager::from_servers(&servers);
 
-        manager.discover_tools().await.expect("discover tools");
+        manager.refresh_server_tools("broken").await.expect("list broken");
         let error = manager
             .call_tool(
                 &mcp_tool_name("broken", "echo"),
@@ -2151,7 +1656,7 @@ fn given_child_exits_after_discovery_when_calling_twice_then_second_call_succeed
         )]);
         let mut manager = McpServerManager::from_servers(&servers);
 
-        manager.discover_tools().await.expect("discover tools");
+        manager.refresh_server_tools("alpha").await.expect("list alpha");
         for _ in 0..20 {
             if exit_marker.exists() {
                 break;
@@ -2238,7 +1743,7 @@ fn given_child_exits_after_discovery_when_calling_twice_then_second_call_succeed
 }
 
 #[test]
-fn given_initialize_hangs_once_when_discover_tools_then_manager_retries_and_succeeds() {
+fn given_initialize_hangs_once_when_listing_tools_then_manager_retries_and_succeeds() {
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2269,9 +1774,9 @@ fn given_initialize_hangs_once_when_discover_tools_then_manager_retries_and_succ
         let mut manager = McpServerManager::from_servers(&servers);
 
         let tools = manager
-            .discover_tools()
+            .refresh_server_tools("alpha")
             .await
-            .expect("discover tools after retry");
+            .expect("list alpha after retry");
 
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].qualified_name, mcp_tool_name("alpha", "echo"));
@@ -2326,7 +1831,7 @@ fn given_initialize_always_times_out_when_rediscovered_then_respawns_are_bounded
         // handshake never completes), but the respawns must not grow without
         // bound.
         for _ in 0..6 {
-            let _ = manager.discover_tools().await;
+            let _ = manager.refresh_server_tools("atlassian").await;
         }
 
         let spawn_count = fs::read_to_string(&spawn_log)
@@ -2400,7 +1905,7 @@ fn given_oauth_bridge_initialize_times_out_then_child_is_never_respawned() {
         // Startup discovery (with its internal timeout retry), then the
         // on-demand refresh a model tool call would drive — the exact
         // sequence that used to stack three browser windows.
-        let _ = manager.discover_tools().await;
+        let _ = manager.refresh_server_tools("atlassian").await;
         let _ = manager.refresh_server_tools("atlassian").await;
 
         let spawn_count = fs::read_to_string(&spawn_log)
@@ -2461,7 +1966,7 @@ fn assert_failed_tool_call_is_not_sent_again(
             McpServerManager::from_servers(&BTreeMap::from([("alpha".to_string(), config)]));
         let tool = mcp_tool_name("alpha", "echo");
 
-        manager.discover_tools().await.expect("discover tools");
+        manager.refresh_server_tools("alpha").await.expect("list alpha");
         let outcome = manager.call_tool(&tool, Some(json!({"text": "once"}))).await;
 
         let log = fs::read_to_string(&log_path).expect("read log");
@@ -2578,8 +2083,9 @@ fn manager_rejects_duplicate_qualified_tool_routes() {
         ]);
         let mut manager = McpServerManager::from_servers(&servers);
 
+        manager.refresh_server_tools("a.b").await.expect("list a.b");
         let error = manager
-            .discover_tools()
+            .refresh_server_tools("a_b")
             .await
             .expect_err("normalized duplicate route should fail discovery");
         match error {
@@ -2643,183 +2149,6 @@ fn manager_lists_and_reads_resources_from_stdio_servers() {
 }
 
 #[test]
-fn manager_lists_and_gets_prompts_from_stdio_servers() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        let script_path = write_mcp_server_script();
-        let root = script_path.parent().expect("script parent");
-        let log_path = root.join("prompts.log");
-        let servers = BTreeMap::from([(
-            "alpha".to_string(),
-            manager_server_config(&script_path, "alpha", &log_path),
-        )]);
-        let mut manager = McpServerManager::from_servers(&servers);
-
-        // Pagination: page 1 carries `review` + nextCursor, page 2 `plain`.
-        let prompts = manager.list_prompts("alpha").await.expect("list prompts");
-        assert_eq!(
-            prompts
-                .iter()
-                .map(|prompt| prompt.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["review", "plain"],
-            "paginated prompts/list pages are concatenated in order"
-        );
-        assert_eq!(prompts[0].arguments.len(), 2);
-        assert_eq!(prompts[0].arguments[0].name, "path");
-        assert_eq!(prompts[0].arguments[0].required, Some(true));
-        assert_eq!(prompts[1].arguments.len(), 0, "missing arguments → empty");
-
-        let resolved = manager
-            .get_prompt(
-                "alpha",
-                "review",
-                Some(serde_json::json!({ "path": "src/main.rs" })),
-            )
-            .await
-            .expect("get prompt");
-        assert_eq!(resolved.description.as_deref(), Some("resolved review"));
-        assert_eq!(resolved.messages.len(), 1);
-        assert_eq!(resolved.messages[0].role, "user");
-        assert_eq!(
-            resolved.messages[0]
-                .content
-                .get("text")
-                .and_then(serde_json::Value::as_str),
-            Some("Review src/main.rs"),
-            "server-side argument substitution flows back"
-        );
-
-        manager.shutdown().await.expect("shutdown");
-        cleanup_script(&script_path);
-    });
-}
-
-#[test]
-fn manager_maps_prompts_method_not_found_to_empty_list() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        // The manager-focused script answers any unknown method (including
-        // `prompts/list`) with JSON-RPC -32601 — exactly the shape a server
-        // without the prompts capability produces.
-        let script_path = write_manager_mcp_server_script();
-        let root = script_path.parent().expect("script parent");
-        let log_path = root.join("no-prompts.log");
-        let servers = BTreeMap::from([(
-            "alpha".to_string(),
-            manager_server_config(&script_path, "alpha", &log_path),
-        )]);
-        let mut manager = McpServerManager::from_servers(&servers);
-
-        let prompts = manager
-            .list_prompts("alpha")
-            .await
-            .expect("method-not-found must not surface as an error");
-        assert!(
-            prompts.is_empty(),
-            "-32601 maps to an empty prompt list, got {prompts:?}"
-        );
-
-        manager.shutdown().await.expect("shutdown");
-        cleanup_script(&script_path);
-    });
-}
-
-#[test]
-fn manager_discovery_report_keeps_healthy_servers_when_one_server_fails() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        let script_path = write_manager_mcp_server_script();
-        let root = script_path.parent().expect("script parent");
-        let alpha_log = root.join("alpha.log");
-        let servers = BTreeMap::from([
-            (
-                "alpha".to_string(),
-                manager_server_config(&script_path, "alpha", &alpha_log),
-            ),
-            (
-                "broken".to_string(),
-                ScopedMcpServerConfig {
-                    scope: ConfigSource::Local,
-                    keychain_grant: None,
-                    config: McpServerConfig::Stdio(McpStdioServerConfig {
-                        command: "python3".to_string(),
-                        args: vec!["-c".to_string(), "import sys; sys.exit(0)".to_string()],
-                        env: BTreeMap::new(),
-                        tool_call_timeout_ms: None,
-                    }),
-                },
-            ),
-        ]);
-        let mut manager = McpServerManager::from_servers(&servers);
-
-        let report = manager.discover_tools_best_effort().await;
-
-        assert_eq!(report.tools.len(), 1);
-        assert_eq!(
-            report.tools[0].qualified_name,
-            mcp_tool_name("alpha", "echo")
-        );
-        assert_eq!(report.failed_servers.len(), 1);
-        assert_eq!(report.failed_servers[0].server_name, "broken");
-        assert_eq!(
-            report.failed_servers[0].phase,
-            McpLifecyclePhase::InitializeHandshake
-        );
-        assert!(!report.failed_servers[0].recoverable);
-        assert_eq!(
-            report.failed_servers[0]
-                .context
-                .get("method")
-                .map(String::as_str),
-            Some("initialize")
-        );
-        assert!(report.failed_servers[0].error.contains("initialize"));
-        let degraded = report
-            .degraded_startup
-            .as_ref()
-            .expect("partial startup should surface degraded report");
-        assert_eq!(degraded.working_servers, vec!["alpha".to_string()]);
-        assert_eq!(degraded.failed_servers.len(), 1);
-        assert_eq!(degraded.failed_servers[0].server_name, "broken");
-        assert_eq!(
-            degraded.failed_servers[0].phase,
-            McpLifecyclePhase::InitializeHandshake
-        );
-        assert_eq!(
-            degraded.available_tools,
-            vec![mcp_tool_name("alpha", "echo")]
-        );
-        assert!(degraded.missing_tools.is_empty());
-
-        let response = manager
-            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "ok"})))
-            .await
-            .expect("healthy server should remain callable");
-        assert_eq!(
-            response
-                .result
-                .as_ref()
-                .and_then(|result| result.structured_content.as_ref())
-                .and_then(|value| value.get("echoed")),
-            Some(&json!("ok"))
-        );
-
-        manager.shutdown().await.expect("shutdown");
-        cleanup_script(&script_path);
-    });
-}
-
-#[test]
 fn manager_records_only_truly_unsupported_servers_without_panicking() {
     let servers = BTreeMap::from([
         (
@@ -2864,10 +2193,6 @@ fn manager_records_only_truly_unsupported_servers_without_panicking() {
 
     assert_eq!(unsupported.len(), 1);
     assert_eq!(unsupported[0].server_name, "sdk");
-    assert_eq!(
-        unsupported_server_failed_server(&unsupported[0]).phase,
-        McpLifecyclePhase::ServerRegistration
-    );
 }
 
 #[test]
@@ -2886,7 +2211,7 @@ fn manager_shutdown_terminates_spawned_children_and_is_idempotent() {
         )]);
         let mut manager = McpServerManager::from_servers(&servers);
 
-        manager.discover_tools().await.expect("discover tools");
+        manager.refresh_server_tools("alpha").await.expect("list alpha");
         manager.shutdown().await.expect("first shutdown");
         manager.shutdown().await.expect("second shutdown");
 
@@ -2910,7 +2235,7 @@ fn manager_reuses_spawned_server_between_discovery_and_call() {
         )]);
         let mut manager = McpServerManager::from_servers(&servers);
 
-        manager.discover_tools().await.expect("discover tools");
+        manager.refresh_server_tools("alpha").await.expect("list alpha");
         let response = manager
             .call_tool(
                 &mcp_tool_name("alpha", "echo"),
@@ -3168,12 +2493,16 @@ fn detach_then_absorb_round_trips_discovery_routing() {
             manager_server_config(&script_path, "alpha", &parent.join("alpha.log")),
         )]);
         let mut manager = McpServerManager::from_servers(&servers);
+        let _ = manager.take_request_id();
 
         let mut detached = manager
             .detach_for_discovery("alpha")
             .expect("detach alpha");
         // The parent no longer routes alpha while it is detached.
         assert!(manager.server_names().is_empty());
+        // One count of request ids goes with the server and comes back, so
+        // the server never sees an id twice.
+        assert_eq!(detached.next_request_id, manager.next_request_id);
 
         let fresh = detached
             .refresh_server_tools("alpha")
@@ -3181,10 +2510,12 @@ fn detach_then_absorb_round_trips_discovery_routing() {
             .expect("discover on detached unit");
         assert_eq!(fresh.len(), 1);
 
+        let counted = detached.next_request_id;
         manager
             .absorb_discovered("alpha", detached, &fresh)
             .expect("absorb alpha");
         assert_eq!(manager.server_names(), vec!["alpha".to_string()]);
+        assert_eq!(manager.next_request_id, counted);
 
         // The absorbed route is live: the tool call reaches the connection.
         let echo = mcp_tool_name("alpha", "echo");
@@ -3193,6 +2524,111 @@ fn detach_then_absorb_round_trips_discovery_routing() {
             .await
             .expect("absorbed tool routes");
 
+        manager.shutdown().await.expect("shutdown");
+        cleanup_script(&script_path);
+    });
+}
+
+/// A server that is slow to list its tools fails on its own: at the limit for
+/// one page, or at the limit for the whole listing when that is lower. The
+/// server beside it lists.
+#[test]
+fn a_server_slow_to_list_its_tools_times_out_alone() {
+    let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
+    runtime.block_on(async {
+        let script_path = write_manager_mcp_server_script();
+        let root = script_path.parent().expect("script parent");
+        let servers = BTreeMap::from([
+            ("quick".to_string(), manager_server_config(&script_path, "quick", &root.join("quick.log"))),
+            (
+                "slow".to_string(),
+                manager_server_config_with_env(
+                    &script_path,
+                    "slow",
+                    &root.join("slow.log"),
+                    BTreeMap::from([("MCP_LIST_TOOLS_DELAY_MS".to_string(), "5000".to_string())]),
+                ),
+            ),
+        ]);
+        let mut manager = McpServerManager::from_servers(&servers);
+
+        manager.set_discover_server_timeout_ms(60_000);
+        let error = manager.refresh_server_tools("slow").await.expect_err("no page came");
+        assert!(matches!(error, McpServerManagerError::Timeout { method: "tools/list", .. }), "{error}");
+        let quick = manager.refresh_server_tools("quick").await.expect("the server beside it");
+        assert_eq!(raw_names(&quick), ["echo"]);
+
+        manager.set_discover_server_timeout_ms(150);
+        let error = manager.refresh_server_tools("slow").await.expect_err("the listing took too long");
+        assert!(matches!(error, McpServerManagerError::Timeout { timeout_ms: 150, .. }), "{error}");
+
+        manager.shutdown().await.expect("shutdown");
+        cleanup_script(&script_path);
+    });
+}
+
+/// A list spread over two pages arrives whole and in order.
+#[test]
+fn a_tool_list_on_two_pages_arrives_whole() {
+    let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
+    runtime.block_on(async {
+        let script_path = write_manager_mcp_server_script();
+        let root = script_path.parent().expect("script parent");
+        let servers = BTreeMap::from([(
+            "alpha".to_string(),
+            manager_server_config_with_env(
+                &script_path,
+                "alpha",
+                &root.join("alpha.log"),
+                BTreeMap::from([("MCP_TOOLS_ON_TWO_PAGES".to_string(), "1".to_string())]),
+            ),
+        )]);
+        let mut manager = McpServerManager::from_servers(&servers);
+
+        let tools = manager.refresh_server_tools("alpha").await.expect("both pages");
+        assert_eq!(raw_names(&tools), ["echo", "echo2"]);
+
+        manager.shutdown().await.expect("shutdown");
+        cleanup_script(&script_path);
+    });
+}
+
+/// A server the session has used is not restarted because it is slow to list
+/// its tools again: it may hold a page, a file or a login. The next call
+/// reaches the same process.
+#[test]
+fn a_server_in_use_outlives_a_second_listing_that_fails() {
+    let runtime = Builder::new_current_thread().enable_all().build().expect("runtime");
+    runtime.block_on(async {
+        let script_path = write_manager_mcp_server_script();
+        let root = script_path.parent().expect("script parent");
+        let log = root.join("alpha.log");
+        let servers = BTreeMap::from([(
+            "alpha".to_string(),
+            manager_server_config_with_env(
+                &script_path,
+                "alpha",
+                &log,
+                BTreeMap::from([
+                    // Past the 300 ms a page may take in the test build.
+                    ("MCP_LIST_TOOLS_DELAY_MS".to_string(), "900".to_string()),
+                    ("MCP_LIST_TOOLS_DELAY_FROM".to_string(), "2".to_string()),
+                ]),
+            ),
+        )]);
+        let mut manager = McpServerManager::from_servers(&servers);
+        let echo = mcp_tool_name("alpha", "echo");
+
+        manager.refresh_server_tools("alpha").await.expect("the first listing");
+        manager.call_tool(&echo, None).await.expect("a call");
+        manager.refresh_server_tools("alpha").await.expect_err("the second listing is slow");
+        manager.call_tool(&echo, None).await.expect("a call to the same server");
+
+        assert_eq!(
+            asked(&log),
+            ["initialize", "tools/list", "tools/call", "tools/list", "tools/call"],
+            "the server was started once"
+        );
         manager.shutdown().await.expect("shutdown");
         cleanup_script(&script_path);
     });
@@ -3361,7 +2797,7 @@ fn given_oauth_bridge_never_initializes_then_respawn_blocked() {
         // First discovery spawns the OAuth bridge but initialize never
         // completes (auth still pending). The process hangs; discovery
         // eventually times out but the live process is preserved.
-        let _ = manager.discover_tools().await;
+        let _ = manager.refresh_server_tools("atlassian").await;
 
         // Simulate the process dying (OS kill, crash, etc.) while auth is
         // still pending. Shutdown kills the child.
@@ -3435,9 +2871,9 @@ fn given_oauth_bridge_stays_alive_then_refresh_succeeds() {
         let mut manager = McpServerManager::from_servers(&servers);
 
         let first = manager
-            .discover_tools()
+            .refresh_server_tools("atlassian")
             .await
-            .expect("first discover_tools");
+            .expect("first listing");
         assert!(
             first.iter().any(|t| t.raw_name == "echo"),
             "bridge should serve echo tool: {first:?}"
@@ -3517,9 +2953,9 @@ fn given_oauth_bridge_crashes_after_auth_then_recovery_respawns() {
         // listed, then the process exits. The flag is cleared on initialize
         // success, so a post-auth crash can recover.
         let first = manager
-            .discover_tools()
+            .refresh_server_tools("atlassian")
             .await
-            .expect("first discover_tools");
+            .expect("first listing");
         assert!(
             first.iter().any(|t| t.raw_name == "echo"),
             "bridge should serve echo: {first:?}"
@@ -3606,27 +3042,22 @@ fn a_reference_resolves_at_launch_and_an_unresolved_one_keeps_its_server_from_st
         servers.insert("unresolved".to_string(), unresolved);
         let mut manager = McpServerManager::from_servers(&servers);
 
-        let report = manager.discover_tools_best_effort().await;
-        assert!(
-            report.tools.iter().any(|tool| tool.server_name == "resolved"),
-            "the defaulted reference launched its server: {:?}",
-            report.failed_servers
-        );
+        manager
+            .refresh_server_tools("resolved")
+            .await
+            .expect("the defaulted reference launched its server");
         assert_eq!(
             fs::read_to_string(&resolved_spawns).expect("the resolved server ran").lines().count(),
             1
         );
-        let failure = report
-            .failed_servers
-            .iter()
-            .find(|failure| failure.server_name == "unresolved")
-            .expect("the unresolved server failed");
+        let failure = manager
+            .refresh_server_tools("unresolved")
+            .await
+            .expect_err("the unresolved server failed")
+            .to_string();
         assert!(
-            failure
-                .error
-                .contains(&format!("unresolved reference ${{{ABSENT}}}")),
-            "{}",
-            failure.error
+            failure.contains(&format!("unresolved reference ${{{ABSENT}}}")),
+            "{failure}"
         );
         assert!(
             !unresolved_spawns.exists(),
@@ -3665,7 +3096,12 @@ fn a_server_nothing_has_used_is_stopped_and_starts_again_on_its_first_call() {
             ),
         ]);
         let mut manager = McpServerManager::from_servers(&servers);
-        manager.discover_tools().await.expect("discover tools");
+        for server in ["alpha", "beta"] {
+            manager
+                .refresh_server_tools(server)
+                .await
+                .expect("list the server's tools");
+        }
         manager
             .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "used"})))
             .await
@@ -4058,72 +3494,6 @@ fn a_changed_launch_and_a_listing_too_old_ask_the_server() {
         plain.open_server_tools("alpha").await.expect("a session without listings lists");
         assert_eq!(asked(&log).len(), 8);
         plain.shutdown().await.expect("shutdown");
-
-        cleanup_script(&script_path);
-    });
-}
-
-/// The eager pass — a headless session lists before its first request — opens
-/// on remembered listings as well: a server listed before costs it no start,
-/// one that was not is started, asked and remembered.
-#[test]
-fn the_eager_pass_opens_on_remembered_listings_and_remembers_what_it_asks() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-    runtime.block_on(async {
-        let script_path = write_manager_mcp_server_script();
-        let root = script_path.parent().expect("script parent").to_path_buf();
-        let alpha_log = root.join("alpha.log");
-        let beta_log = root.join("beta.log");
-        let alpha = ("alpha".to_string(), manager_server_config(&script_path, "alpha", &alpha_log));
-        let beta = ("beta".to_string(), manager_server_config(&script_path, "beta", &beta_log));
-
-        // Only alpha is listed by the first session.
-        let mut first = session(&BTreeMap::from([alpha.clone()]), &root);
-        let report = first.discover_tools_best_effort().await;
-        assert_eq!(report.tools.len(), 1);
-        assert!(report.failed_servers.is_empty(), "{:?}", report.failed_servers);
-        first.shutdown().await.expect("shutdown");
-
-        let mut second = session(&BTreeMap::from([alpha, beta]), &root);
-        let report = second.discover_tools_best_effort().await;
-        assert!(report.failed_servers.is_empty(), "{:?}", report.failed_servers);
-        let mut names: Vec<&str> = report.tools.iter().map(|tool| tool.qualified_name.as_str()).collect();
-        names.sort_unstable();
-        assert_eq!(names, [mcp_tool_name("alpha", "echo"), mcp_tool_name("beta", "echo")]);
-        assert_eq!(asked(&alpha_log), ["initialize", "tools/list"], "alpha was not started again");
-        assert_eq!(asked(&beta_log), ["initialize", "tools/list"], "beta was started and asked");
-
-        // Both are routed: the remembered one starts on its call.
-        second
-            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "a"})))
-            .await
-            .expect("call the remembered server");
-        second
-            .call_tool(&mcp_tool_name("beta", "echo"), Some(json!({"text": "b"})))
-            .await
-            .expect("call the server that was asked");
-        assert_eq!(
-            asked(&alpha_log),
-            ["initialize", "tools/list", "initialize", "tools/list", "tools/call"]
-        );
-        assert_eq!(asked(&beta_log), ["initialize", "tools/list", "tools/call"]);
-        second.shutdown().await.expect("shutdown");
-
-        // The third session starts neither.
-        let mut third = session(
-            &BTreeMap::from([
-                ("alpha".to_string(), manager_server_config(&script_path, "alpha", &alpha_log)),
-                ("beta".to_string(), manager_server_config(&script_path, "beta", &beta_log)),
-            ]),
-            &root,
-        );
-        let report = third.discover_tools_best_effort().await;
-        assert_eq!(report.tools.len(), 2);
-        assert_eq!(asked(&alpha_log).len(), 5);
-        assert_eq!(asked(&beta_log).len(), 3);
 
         cleanup_script(&script_path);
     });

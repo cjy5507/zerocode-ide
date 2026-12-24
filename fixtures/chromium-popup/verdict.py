@@ -38,6 +38,7 @@ def main() -> int:
     guest = lambda case: any(row.get("guest") == "true" for row in of(case, "target-late"))
     header = lambda case: any(row.get("header") == "worn" for row in target(case))
     no_opener = lambda case: bool(target(case)) and all(row.get("opener") == "false" for row in target(case))
+    asked = lambda case: [row.get("gesture") for row in of_case(events, case) if row.get("ev") == "before_popup"]
     refused = any(row.get("ev") == "before_browse" and row.get("url", "").startswith("zc-probe-refused:") and not row.get("allowed") for row in events)
     checks = [
         ("window.open('') then location: page shows, opener answers", bool(target("open-empty-location")) and back("open-empty-location")),
@@ -48,18 +49,21 @@ def main() -> int:
         ("window.close() from a popup reaches the close callback", any(row.get("ev") == "before_close" and row.get("role") == "popup" for row in events)),
         ("<a target=_blank>: page shows, no opener", no_opener("link-blank")),
         ("window.open(url, _blank, noopener): page shows, no opener", no_opener("open-noopener")),
+        ("window.open a moment after the press: page shows", bool(target("open-later"))),
         ("form rel=noopener POST: body arrives, no opener", posted("form-noopener") and no_opener("form-noopener")),
         ("a window that turns out to be a file saves it, then closes", any(row.get("ev") == "download_done" and row.get("state") == "complete" for row in events) and any(row.get("ev") == "download_popup_closed" for row in events)),
         ("data: popup never runs", not target("refused-data")),
         ("a later move to a refused scheme is stopped by on_before_browse", refused),
         ("guest script stands in a direct popup's first document", guest("link-blank") and guest("form-post-blank")),
         ("user agent is worn by a direct popup's first request", header("opener-callback") and header("link-blank") and header("form-post-blank")),
-        ("window.open with no gesture opens nothing: Chromium stops it before on_before_popup",
+        ("window.open that nobody pressed for opens nothing: the window is asked, and refuses",
          any(row.get("case") == "no-gesture" and row.get("via") == "handle" and row.get("value") == "false" for row in pages)
-         and not any(row.get("ev") == "before_popup" for row in of_case(events, "no-gesture"))
-         and not target("no-gesture")),
+         and asked("no-gesture") == [0] and not target("no-gesture")),
+        ("one press opens one window: a second is refused",
+         [row.get("value") for via in ("handle", "second") for row in of("second-window", via)] == ["true", "false"]
+         and len(target("second-window")) == 1),
     ]
-    if mode in ("real", "settled"):
+    if mode in ("real", "settled", "pressed"):
         slow = of_case(events, "slow-download-closed")
         checks += [
             ("closing a window mid-download cuts the file and CEF says nothing: the window must say it failed",
@@ -70,7 +74,10 @@ def main() -> int:
              any(row.get("ev") == "download_started" and row.get("role") == "popup" and row.get("frame") in ("", "about:blank") for row in slow)
              and not any(row.get("ev") == "load_end" and row.get("role") == "popup" for row in slow)),
         ]
-    if mode == "settled":
+    if mode == "pressed":
+        checks.append(("every press here was no person's to Chromium, and opened its window",
+                       all(not any(asked(row["case"])) for row in events if row.get("ev") == "case") and bool(target("link-blank"))))
+    if mode in ("settled", "pressed"):
         refused = of_case(events, "refused-settle")
         checks += [
             ("a refused popup's POST never leaves", not of("refused-settle", "post-arrived") and not target("refused-settle")),

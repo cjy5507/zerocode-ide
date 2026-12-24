@@ -199,26 +199,24 @@ fn a_named_ceiling_lowers_the_effort_on_either_wire() {
     }
 }
 
-/// Cache reads are counted the way this endpoint's Chat path counts them.
+/// What the endpoint read from its cache is counted apart from the rest of the
+/// input, as on Chat, whoever's endpoint it is.
 #[test]
 fn the_stream_counts_cache_reads_as_chat_does() {
     let completed = sse(&[json!({"type": "response.completed", "response": {"id": "resp_4", "status": "completed", "output": [], "usage": usage()}})]);
-    let usage_after = |config| {
-        let mut decoder = ResponsesDecoder::new(MODEL.to_string(), config, OFFICIAL);
+    for base_url in [OFFICIAL, "https://served.example.com/v1"] {
+        let mut decoder = ResponsesDecoder::new(MODEL.to_string(), base_url);
         let (events, failure) = decoder.push(completed.as_bytes()).expect("read");
         assert!(failure.is_none());
-        events
+        let counted = events
             .into_iter()
             .find_map(|event| match event {
                 StreamEvent::MessageDelta(delta) => Some(delta.usage),
                 _ => None,
             })
-            .expect("the closing usage")
-    };
-    let openai = usage_after(OpenAiCompatConfig::openai());
-    assert_eq!((openai.input_tokens, openai.cache_read_input_tokens), (20, 100));
-    let row = usage_after(OpenAiCompatConfig::from_user("OpenAI", "https://api.openai.com/v1", None, true));
-    assert_eq!((row.input_tokens, row.cache_read_input_tokens), (120, 0));
+            .expect("the closing usage");
+        assert_eq!((counted.input_tokens, counted.cache_read_input_tokens), (20, 100), "{base_url}");
+    }
 }
 
 /// What one endpoint said is kept for that endpoint and model only.
@@ -250,7 +248,7 @@ fn parallel_calls_on_responses_stay_apart() {
     events.extend(call(0, "call_parallel_a"));
     events.extend(call(1, "call_parallel_b"));
     events.push(json!({"type": "response.completed", "response": {"id": "resp_5", "status": "completed", "output": [], "usage": usage()}}));
-    let mut decoder = ResponsesDecoder::new(MODEL.to_string(), OpenAiCompatConfig::openai(), OFFICIAL);
+    let mut decoder = ResponsesDecoder::new(MODEL.to_string(), OFFICIAL);
     let (out, failure) = decoder.push(sse(&events).as_bytes()).expect("read");
     assert!(failure.is_none());
     let ids: Vec<String> = out
@@ -373,7 +371,7 @@ fn the_api_key_s_reasoning_never_reaches_a_subscription_request() {
     let call_id = "call_from_the_api_key";
     let reasoning = json!({"id": "rs_api", "type": "reasoning", "summary": [], "encrypted_content": "API-KEY-ITEM"});
     let call = json!({"id": "fc_api", "type": "function_call", "status": "completed", "call_id": call_id, "name": "bash", "arguments": "{\"command\":\"pwd\"}"});
-    let mut decoder = ResponsesDecoder::new(MODEL.to_string(), OpenAiCompatConfig::openai(), OFFICIAL);
+    let mut decoder = ResponsesDecoder::new(MODEL.to_string(), OFFICIAL);
     let (events, failure) = decoder
         .push(
             sse(&[
@@ -539,7 +537,6 @@ fn a_one_shot_answer_s_reasoning_rides_on_the_session_with_its_road() {
     let response = api_response(
         &json!({"id": "resp_once", "status": "completed", "output": [reasoning.clone(), call], "usage": usage()}),
         MODEL,
-        OpenAiCompatConfig::openai(),
         OFFICIAL,
     );
     assert_eq!(

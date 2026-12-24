@@ -1,9 +1,9 @@
 //! The exact launch guard (design t-2516 §3, slice C).
 //!
-//! Opt-in. Under the contract the requested agent, model and effort are
-//! validated against the catalog facts this process actually published —
-//! BEFORE the trust gate, before the session opens, before any task input can
-//! run — and the launch either happens exactly as requested or fails by name.
+//! Opt-in. Under the contract the requested model and effort are validated
+//! against the catalog facts this process actually published — BEFORE the
+//! trust gate, before the session opens, before any task input can run — and
+//! the launch either happens exactly as requested or fails by name.
 //! Nothing here clamps an effort, snaps a model to its nearest neighbour, or
 //! switches a provider on the caller's behalf; the legacy policy that does
 //! those things keeps doing them for a launch that never opened this door.
@@ -12,7 +12,6 @@
 //! [`CatalogFacts`] so the validation table can be pinned against a fixture
 //! without reading a machine's `~/.zo`. No model name is spelled here.
 
-use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -20,14 +19,9 @@ use serde_json::{json, Value};
 use crate::effort::{effort_level_label, Effort};
 use crate::ide::channel::capabilities::{public_token, Contract, Requested};
 
-/* ---- the one table: doors, numbers, reasons -------------------------------
+/* ---- the one table: door, numbers, reasons --------------------------------
  *
- * | door                       | spelling                                   |
- * |----------------------------|--------------------------------------------|
- * | command line               | `--launch-contract <version>`              |
- * | environment                | `ZO_LAUNCH_CONTRACT=<version>`             |
- * | settings.json              | `"launchContract": <version>`              |
- * | request envelope (env)     | `ZO_LAUNCH_REQUEST={json}` ≤ 4096 bytes    |
+ * The door is the command line: `--launch-contract <version>`.
  *
  * | number         | value | meaning                                          |
  * |----------------|-------|--------------------------------------------------|
@@ -39,22 +33,15 @@ use crate::ide::channel::capabilities::{public_token, Contract, Requested};
 
 pub const VERSION: u32 = 1;
 pub const FLAG: &str = "--launch-contract";
-pub const ENV: &str = "ZO_LAUNCH_CONTRACT";
-pub const SETTINGS_KEY: &str = "launchContract";
-pub const REQUEST_ENV: &str = "ZO_LAUNCH_REQUEST";
-pub const REQUEST_MAX_BYTES: usize = 4096;
 pub const EXIT_CODE: u8 = 4;
 pub const CHANNEL_HOLD: Duration = Duration::from_secs(5);
 
 pub const AGENT: &str = "zo";
 
 pub const REASONS: &[(&str, &str)] = &[
-    ("agent-mismatch", "the launch request names another agent; this binary is zo"),
-    ("conflicting-selection", "the launch request and the command line disagree about the selection"),
     ("unsupported-model", "the catalog has no row for the requested model; nothing is snapped to a neighbour"),
     ("unsupported-effort", "the requested effort is not a level the model's catalog row declares; nothing is clamped"),
     ("catalog-facts-unavailable", "the model's catalog row declares no effort facts, so the requested effort cannot be validated"),
-    ("catalog-revision-changed", "the catalog revision the request pinned is not the one this process published"),
     ("effective-mismatch", "the opened session does not carry the accepted selection"),
     ("exact-launch-unavailable", "this binary does not implement the requested launch contract version"),
 ];
@@ -67,35 +54,13 @@ pub fn sentence(reason: &str) -> &'static str {
 
 /* ---- the door ---------------------------------------------------------- */
 
-/// Which contract version was asked for: the flag, else the environment,
-/// else the settings file. `Ok(None)` is nobody asking — the legacy policy.
-/// `0`/`off` closes a door explicitly, so a flag can override a settings
-/// default. A value that is not a version is a usage error, not a refusal.
-pub fn requested_version(
-    flag: Option<&str>,
-    env: Option<&str>,
-    settings: &Path,
-) -> Result<Option<u32>, String> {
-    if let Some(raw) = flag {
-        return parse_version(raw, FLAG);
-    }
-    if let Some(raw) = env.filter(|raw| !raw.trim().is_empty()) {
-        return parse_version(raw, ENV);
-    }
-    let stored = std::fs::read_to_string(settings)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.get(SETTINGS_KEY).cloned());
-    match stored {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => Ok(number.as_u64().filter(|n| *n > 0).map(|n| u32::try_from(n).unwrap_or(u32::MAX))),
-        Some(Value::Bool(on)) => Ok(on.then_some(VERSION)),
-        Some(Value::String(raw)) => parse_version(&raw, SETTINGS_KEY),
-        Some(_) => Err(format!("settings `{SETTINGS_KEY}` must be a version number")),
-    }
-}
-
-fn parse_version(raw: &str, door: &str) -> Result<Option<u32>, String> {
+/// Which contract version the flag asks for. `Ok(None)` is nobody asking —
+/// the legacy policy, which `0`/`off` names too. A value that is not a version
+/// is a usage error, not a refusal.
+pub fn requested_version(flag: Option<&str>) -> Result<Option<u32>, String> {
+    let Some(raw) = flag else {
+        return Ok(None);
+    };
     let trimmed = raw.trim();
     if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "none") {
         return Ok(None);
@@ -105,52 +70,7 @@ fn parse_version(raw: &str, door: &str) -> Result<Option<u32>, String> {
         .ok()
         .filter(|version| *version > 0)
         .map(Some)
-        .ok_or_else(|| format!("{door} needs a version number ({VERSION}); got '{trimmed}'"))
-}
-
-/* ---- the request envelope ---------------------------------------------- */
-
-/// What the host said it was launching, as public selection context only —
-/// no prompt, token, auth path or account label rides here. Every field is
-/// optional; an absent envelope constrains nothing beyond the command line.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Request {
-    pub request_id: Option<String>,
-    pub agent: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub provider: Option<String>,
-    pub catalog_revision: Option<String>,
-}
-
-impl Request {
-    /// Parse the envelope. Unknown fields are ignored; a field that is not a
-    /// bounded public token is dropped rather than copied into diagnostics.
-    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
-        let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
-            return Ok(Self::default());
-        };
-        if raw.len() > REQUEST_MAX_BYTES {
-            return Err(format!("{REQUEST_ENV} is larger than {REQUEST_MAX_BYTES} bytes"));
-        }
-        let value: Value = serde_json::from_str(raw)
-            .ok()
-            .filter(Value::is_object)
-            .ok_or_else(|| format!("{REQUEST_ENV} is not a JSON object"))?;
-        let field = |name: &str| value.get(name).and_then(Value::as_str).and_then(public_token);
-        Ok(Self {
-            request_id: field("request_id"),
-            agent: field("agent"),
-            model: field("model"),
-            effort: field("effort"),
-            provider: field("provider"),
-            catalog_revision: field("catalog_revision"),
-        })
-    }
-
-    pub fn from_env() -> Result<Self, String> {
-        Self::parse(std::env::var(REQUEST_ENV).ok().as_deref())
-    }
+        .ok_or_else(|| format!("{FLAG} needs a version number ({VERSION}); got '{trimmed}'"))
 }
 
 /* ---- the selection and the facts --------------------------------------- */
@@ -161,18 +81,15 @@ pub struct Selection<'a> {
     pub requested_model: Option<&'a str>,
     /// After alias resolution against the published catalog.
     pub model: &'a str,
-    pub requested_effort: Option<&'a str>,
     pub effort: Option<Effort>,
 }
 
 /// The catalog facts validation reads. One implementation reads what this
 /// process published; the tests read a fixture.
 pub trait CatalogFacts {
-    fn resolve(&self, model: &str) -> String;
     fn known(&self, model: &str) -> bool;
     fn provider(&self, model: &str) -> &'static str;
     fn effort_levels(&self, model: &str) -> Option<Vec<api::EffortLevel>>;
-    fn revision(&self, model: &str) -> Option<String>;
 }
 
 /// The catalog this process published (`cli_args::resolve_model_alias`
@@ -180,9 +97,6 @@ pub trait CatalogFacts {
 pub struct PublishedCatalog;
 
 impl CatalogFacts for PublishedCatalog {
-    fn resolve(&self, model: &str) -> String {
-        crate::cli_args::resolve_model_alias(model)
-    }
     fn known(&self, model: &str) -> bool {
         // Publishing is idempotent; a launch without `--model` reaches here
         // before anything else asked the catalog to publish.
@@ -194,9 +108,6 @@ impl CatalogFacts for PublishedCatalog {
     }
     fn effort_levels(&self, model: &str) -> Option<Vec<api::EffortLevel>> {
         api::declared_effort_levels(model)
-    }
-    fn revision(&self, model: &str) -> Option<String> {
-        crate::ide::channel::capabilities::catalog_revision(model)
     }
 }
 
@@ -231,46 +142,7 @@ pub struct Accepted {
 
 /// Validate one launch. Every refusal names its reason; nothing is retried
 /// with a weaker selection.
-pub fn validate(
-    request: &Request,
-    selection: &Selection<'_>,
-    facts: &dyn CatalogFacts,
-) -> Result<Accepted, Refusal> {
-    if let Some(agent) = request.agent.as_deref().filter(|agent| !agent.eq_ignore_ascii_case(AGENT)) {
-        return Err(Refusal::new("agent-mismatch", format!("the request names '{agent}'")));
-    }
-    match (request.model.as_deref(), selection.requested_model) {
-        (Some(asked), Some(given))
-            if !asked.eq_ignore_ascii_case(given) && facts.resolve(asked) != selection.model =>
-        {
-            return Err(Refusal::new(
-                "conflicting-selection",
-                format!("the request names model '{asked}', the command line '{given}'"),
-            ));
-        }
-        (Some(asked), None) => {
-            return Err(Refusal::new(
-                "conflicting-selection",
-                format!("the request names model '{asked}' and the command line gives none"),
-            ));
-        }
-        _ => {}
-    }
-    match (request.effort.as_deref(), selection.requested_effort) {
-        (Some(asked), Some(given)) if !asked.eq_ignore_ascii_case(given) => {
-            return Err(Refusal::new(
-                "conflicting-selection",
-                format!("the request names effort '{asked}', the command line '{given}'"),
-            ));
-        }
-        (Some(asked), None) => {
-            return Err(Refusal::new(
-                "conflicting-selection",
-                format!("the request names effort '{asked}' and the command line gives none"),
-            ));
-        }
-        _ => {}
-    }
+pub fn validate(selection: &Selection<'_>, facts: &dyn CatalogFacts) -> Result<Accepted, Refusal> {
     let model = selection.model;
     if !facts.known(model) {
         let spelled = selection
@@ -281,12 +153,6 @@ pub fn validate(
         return Err(Refusal::new("unsupported-model", format!("'{model}' has no catalog row{spelled}")));
     }
     let provider = facts.provider(model);
-    if let Some(expected) = request.provider.as_deref().filter(|expected| !expected.eq_ignore_ascii_case(provider)) {
-        return Err(Refusal::new(
-            "effective-mismatch",
-            format!("the request expects provider '{expected}'; '{model}' is served by '{provider}'"),
-        ));
-    }
     let effort = match selection.effort {
         None => None,
         Some(policy @ (Effort::Smart | Effort::Off)) => {
@@ -313,15 +179,6 @@ pub fn validate(
             Some(level.canonical())
         }
     };
-    if let Some(pinned) = request.catalog_revision.as_deref() {
-        let published = facts.revision(model);
-        if published.as_deref() != Some(pinned) {
-            return Err(Refusal::new(
-                "catalog-revision-changed",
-                format!("the request pinned catalog revision '{pinned}'; this process published '{}'", published.unwrap_or_else(|| "unknown".into())),
-            ));
-        }
-    }
     Ok(Accepted { model: model.to_string(), effort, provider })
 }
 
@@ -346,7 +203,7 @@ pub fn confirm_effective(accepted: &Accepted, model: &str, effort: Option<&str>)
 
 /// The receipt the capability snapshot carries, for either verdict.
 #[must_use]
-pub fn contract(request: &Request, requested: &Requested, outcome: &Result<Accepted, Refusal>) -> Contract {
+pub fn contract(requested: &Requested, outcome: &Result<Accepted, Refusal>) -> Contract {
     let requested = json!({
         "agent": AGENT,
         "model": requested.model.as_deref().and_then(public_token),
@@ -355,7 +212,6 @@ pub fn contract(request: &Request, requested: &Requested, outcome: &Result<Accep
     match outcome {
         Ok(accepted) => Contract {
             version: VERSION,
-            request_id: request.request_id.clone(),
             requested,
             effective: json!({"agent": AGENT, "provider": accepted.provider,
                 "model": public_token(&accepted.model), "effort": accepted.effort}),
@@ -364,7 +220,6 @@ pub fn contract(request: &Request, requested: &Requested, outcome: &Result<Accep
         },
         Err(refusal) => Contract {
             version: VERSION,
-            request_id: request.request_id.clone(),
             requested,
             effective: Value::Null,
             verdict: "refused",
@@ -378,17 +233,15 @@ pub fn contract(request: &Request, requested: &Requested, outcome: &Result<Accep
 /// A launch the contract accepted, with everything the snapshot needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Guarded {
-    pub request: Request,
     pub accepted: Accepted,
     pub contract: Contract,
 }
 
-/// A launch the contract refused: the request it answered, the receipt a
-/// host reads, and the refusal itself. Boxed inside [`Failure`] so the
-/// usage-error variant does not carry its weight.
+/// A launch the contract refused: the receipt a host reads and the refusal
+/// itself. Boxed inside [`Failure`] so the usage-error variant does not carry
+/// its weight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
-    pub request: Request,
     pub contract: Contract,
     pub refusal: Refusal,
 }
@@ -396,8 +249,8 @@ pub struct Refused {
 /// Why a guarded launch did not proceed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
-    /// The door was misused (a bad version, an unreadable envelope): a usage
-    /// error, exit 1, nothing validated.
+    /// The door was misused (a bad version): a usage error, exit 1, nothing
+    /// validated.
     Usage(String),
     /// The contract refused the selection by name: exit [`EXIT_CODE`], the
     /// verdict published where a host can read it.
@@ -406,13 +259,7 @@ pub enum Failure {
 
 /// Decide the launch. `Ok(None)` is the legacy policy — no door was opened.
 pub fn guard(flag: Option<&str>, requested: &Requested, selection: &Selection<'_>, facts: &dyn CatalogFacts) -> Result<Option<Guarded>, Failure> {
-    let version = requested_version(
-        flag,
-        std::env::var(ENV).ok().as_deref(),
-        &runtime::default_config_home().join("settings.json"),
-    )
-    .map_err(Failure::Usage)?;
-    let Some(version) = version else {
+    let Some(version) = requested_version(flag).map_err(Failure::Usage)? else {
         return Ok(None);
     };
     if version != VERSION {
@@ -421,12 +268,11 @@ pub fn guard(flag: Option<&str>, requested: &Requested, selection: &Selection<'_
             sentence("exact-launch-unavailable")
         )));
     }
-    let request = Request::from_env().map_err(Failure::Usage)?;
-    let outcome = validate(&request, selection, facts);
-    let contract = contract(&request, requested, &outcome);
+    let outcome = validate(selection, facts);
+    let contract = contract(requested, &outcome);
     match outcome {
-        Ok(accepted) => Ok(Some(Guarded { request, accepted, contract })),
-        Err(refusal) => Err(Failure::Refused(Box::new(Refused { request, contract, refusal }))),
+        Ok(accepted) => Ok(Some(Guarded { accepted, contract })),
+        Err(refusal) => Err(Failure::Refused(Box::new(Refused { contract, refusal }))),
     }
 }
 
@@ -436,13 +282,10 @@ mod tests {
     use api::EffortLevel as L;
 
     /// Fixture facts: one Anthropic-shaped row with a ceiling below `ultra`,
-    /// one OpenAI-shaped row with every rung, one row declaring nothing, and
-    /// an alias onto the first. Placeholder ids, not a shipped ranking.
+    /// one OpenAI-shaped row with every rung, one row declaring nothing.
+    /// Placeholder ids, not a shipped ranking.
     struct Fixture;
     impl CatalogFacts for Fixture {
-        fn resolve(&self, model: &str) -> String {
-            if model == "fixture-alias" { "fixture-model-v2".into() } else { model.into() }
-        }
         fn known(&self, model: &str) -> bool {
             ["fixture-model-v2", "fixture-openai", "fixture-bare"].contains(&model)
         }
@@ -456,42 +299,30 @@ mod tests {
                 _ => None,
             }
         }
-        fn revision(&self, _model: &str) -> Option<String> {
-            Some("rev-1".into())
-        }
     }
 
-    fn selection<'a>(raw_model: Option<&'a str>, model: &'a str, raw_effort: Option<&'a str>) -> Selection<'a> {
-        Selection { requested_model: raw_model, model, requested_effort: raw_effort, effort: raw_effort.and_then(Effort::from_token) }
+    fn selection<'a>(raw_model: Option<&'a str>, model: &'a str, raw_effort: Option<&str>) -> Selection<'a> {
+        Selection { requested_model: raw_model, model, effort: raw_effort.and_then(Effort::from_token) }
     }
 
-    /// One row: its name, the request envelope, the command line's selection,
-    /// and the expected verdict — `Ok((model, effort))` or `Err(reason)`.
-    type Row<'a> = (&'a str, Request, Selection<'a>, Result<(&'a str, Option<&'a str>), &'a str>);
+    /// One row: its name, the command line's selection, and the expected
+    /// verdict — `Ok((model, effort))` or `Err(reason)`.
+    type Row<'a> = (&'a str, Selection<'a>, Result<(&'a str, Option<&'a str>), &'a str>);
 
     #[test]
     fn the_validation_table() {
-        let plain = Request::default();
         let rows: Vec<Row<'_>> = vec![
-            ("known alias resolves and is kept", plain.clone(), selection(Some("fixture-alias"), "fixture-model-v2", Some("high")), Ok(("fixture-model-v2", Some("high")))),
-            ("literal id with no effort", plain.clone(), selection(Some("fixture-model-v2"), "fixture-model-v2", None), Ok(("fixture-model-v2", None))),
-            ("unknown model is never snapped", plain.clone(), selection(Some("fixture-modle-v2"), "fixture-modle-v2", Some("high")), Err("unsupported-model")),
-            ("effort the row does not declare", plain.clone(), selection(Some("fixture-alias"), "fixture-model-v2", Some("ultra")), Err("unsupported-effort")),
-            ("row with every rung takes the top one", plain.clone(), selection(Some("fixture-openai"), "fixture-openai", Some("ultra")), Ok(("fixture-openai", Some("ultra")))),
-            ("row without effort facts", plain.clone(), selection(Some("fixture-bare"), "fixture-bare", Some("high")), Err("catalog-facts-unavailable")),
-            ("smart is a policy, not a level", plain.clone(), selection(Some("fixture-alias"), "fixture-model-v2", Some("smart")), Err("unsupported-effort")),
-            ("off is a policy, not a level", plain.clone(), selection(Some("fixture-alias"), "fixture-model-v2", Some("off")), Err("unsupported-effort")),
-            ("provider mismatch", Request { provider: Some("openai".into()), ..plain.clone() }, selection(Some("fixture-alias"), "fixture-model-v2", Some("high")), Err("effective-mismatch")),
-            ("provider agreement", Request { provider: Some("openai".into()), ..plain.clone() }, selection(Some("fixture-openai"), "fixture-openai", Some("high")), Ok(("fixture-openai", Some("high")))),
-            ("agent mismatch", Request { agent: Some("codex".into()), ..plain.clone() }, selection(Some("fixture-alias"), "fixture-model-v2", None), Err("agent-mismatch")),
-            ("request model agrees by resolution", Request { model: Some("fixture-alias".into()), ..plain.clone() }, selection(Some("fixture-model-v2"), "fixture-model-v2", None), Ok(("fixture-model-v2", None))),
-            ("request model conflicts with argv", Request { model: Some("fixture-openai".into()), ..plain.clone() }, selection(Some("fixture-alias"), "fixture-model-v2", None), Err("conflicting-selection")),
-            ("request effort with none on argv", Request { effort: Some("high".into()), ..plain.clone() }, selection(Some("fixture-alias"), "fixture-model-v2", None), Err("conflicting-selection")),
-            ("pinned revision moved", Request { catalog_revision: Some("rev-0".into()), ..plain.clone() }, selection(Some("fixture-alias"), "fixture-model-v2", Some("high")), Err("catalog-revision-changed")),
-            ("pinned revision holds", Request { catalog_revision: Some("rev-1".into()), ..plain.clone() }, selection(Some("fixture-alias"), "fixture-model-v2", Some("high")), Ok(("fixture-model-v2", Some("high")))),
+            ("known alias resolves and is kept", selection(Some("fixture-alias"), "fixture-model-v2", Some("high")), Ok(("fixture-model-v2", Some("high")))),
+            ("literal id with no effort", selection(Some("fixture-model-v2"), "fixture-model-v2", None), Ok(("fixture-model-v2", None))),
+            ("unknown model is never snapped", selection(Some("fixture-modle-v2"), "fixture-modle-v2", Some("high")), Err("unsupported-model")),
+            ("effort the row does not declare", selection(Some("fixture-alias"), "fixture-model-v2", Some("ultra")), Err("unsupported-effort")),
+            ("row with every rung takes the top one", selection(Some("fixture-openai"), "fixture-openai", Some("ultra")), Ok(("fixture-openai", Some("ultra")))),
+            ("row without effort facts", selection(Some("fixture-bare"), "fixture-bare", Some("high")), Err("catalog-facts-unavailable")),
+            ("smart is a policy, not a level", selection(Some("fixture-alias"), "fixture-model-v2", Some("smart")), Err("unsupported-effort")),
+            ("off is a policy, not a level", selection(Some("fixture-alias"), "fixture-model-v2", Some("off")), Err("unsupported-effort")),
         ];
-        for (name, request, selection, expected) in rows {
-            let actual = validate(&request, &selection, &Fixture)
+        for (name, selection, expected) in rows {
+            let actual = validate(&selection, &Fixture)
                 .map(|accepted| (accepted.model, accepted.effort))
                 .map_err(|refusal| refusal.reason);
             let expected = expected.map(|(model, effort)| (model.to_string(), effort));
@@ -505,7 +336,7 @@ mod tests {
             assert!(!words.is_empty(), "{code}");
             assert_eq!(sentence(code), *words);
         }
-        let refusal = validate(&Request::default(), &selection(Some("fixture-alias"), "fixture-model-v2", Some("ultra")), &Fixture).unwrap_err();
+        let refusal = validate(&selection(Some("fixture-alias"), "fixture-model-v2", Some("ultra")), &Fixture).unwrap_err();
         assert!(REASONS.iter().any(|(code, _)| *code == refusal.reason));
         let line = refusal.line();
         assert!(line.contains("unsupported-effort") && line.contains("ultra") && line.contains("fixture-model-v2"), "{line}");
@@ -514,17 +345,15 @@ mod tests {
 
     #[test]
     fn the_receipt_names_both_verdicts_and_never_the_provider_wire() {
-        let request = Request { request_id: Some("req-1".into()), ..Request::default() };
         let requested = Requested { model: Some("fixture-alias".into()), effort: Some("high".into()) };
-        let accepted = contract(&request, &requested, &validate(&request, &selection(Some("fixture-alias"), "fixture-model-v2", Some("high")), &Fixture));
+        let accepted = contract(&requested, &validate(&selection(Some("fixture-alias"), "fixture-model-v2", Some("high")), &Fixture));
         assert_eq!(accepted.verdict, "accepted");
         assert_eq!(accepted.reason, None);
         assert_eq!(accepted.requested, json!({"agent":"zo","model":"fixture-alias","effort":"high"}));
         assert_eq!(accepted.effective, json!({"agent":"zo","provider":"anthropic","model":"fixture-model-v2","effort":"high"}));
-        let refused = contract(&request, &requested, &validate(&request, &selection(Some("fixture-alias"), "fixture-model-v2", Some("ultra")), &Fixture));
+        let refused = contract(&requested, &validate(&selection(Some("fixture-alias"), "fixture-model-v2", Some("ultra")), &Fixture));
         assert_eq!((refused.verdict, refused.reason), ("refused", Some("unsupported-effort")));
         assert!(refused.effective.is_null());
-        assert_eq!(refused.request_id.as_deref(), Some("req-1"));
         assert_eq!(refused.version, VERSION);
     }
 
@@ -539,36 +368,12 @@ mod tests {
     }
 
     #[test]
-    fn the_doors_are_one_table_flag_over_env_over_settings_and_zero_closes() {
-        let home = tempfile::tempdir().unwrap();
-        let settings = home.path().join("settings.json");
-        assert_eq!(requested_version(None, None, &settings), Ok(None));
-        assert_eq!(requested_version(Some("1"), None, &settings), Ok(Some(1)));
-        assert_eq!(requested_version(None, Some("1"), &settings), Ok(Some(1)));
-        std::fs::write(&settings, br#"{"launchContract": 1}"#).unwrap();
-        assert_eq!(requested_version(None, None, &settings), Ok(Some(1)));
-        assert_eq!(requested_version(Some("0"), Some("1"), &settings), Ok(None), "the flag closes what settings opened");
-        assert_eq!(requested_version(None, Some("off"), &settings), Ok(None));
-        assert_eq!(requested_version(Some("2"), None, &settings), Ok(Some(2)));
-        assert!(requested_version(Some("soon"), None, &settings).is_err());
-        std::fs::write(&settings, br#"{"launchContract": true}"#).unwrap();
-        assert_eq!(requested_version(None, None, &settings), Ok(Some(VERSION)));
-        std::fs::write(&settings, br#"{"launchContract": {"no":"object"}}"#).unwrap();
-        assert!(requested_version(None, None, &settings).is_err());
-    }
-
-    #[test]
-    fn the_request_envelope_is_bounded_and_drops_what_is_not_a_public_token() {
-        assert_eq!(Request::parse(None), Ok(Request::default()));
-        assert_eq!(Request::parse(Some("   ")), Ok(Request::default()));
-        let parsed = Request::parse(Some(r#"{"request_id":"req-9","agent":"zo","model":"fixture-alias","effort":"high","provider":"https://canary.example/x","secret":"CANARY","catalog_revision":"rev-1"}"#)).unwrap();
-        assert_eq!(parsed.request_id.as_deref(), Some("req-9"));
-        assert_eq!(parsed.model.as_deref(), Some("fixture-alias"));
-        assert_eq!(parsed.provider, None, "a URL is not a provider token");
-        assert_eq!(parsed.catalog_revision.as_deref(), Some("rev-1"));
-        assert!(Request::parse(Some("[1,2]")).is_err());
-        assert!(Request::parse(Some("not json")).is_err());
-        let huge = format!("{{\"model\":\"{}\"}}", "m".repeat(REQUEST_MAX_BYTES));
-        assert!(Request::parse(Some(&huge)).is_err());
+    fn the_flag_names_a_version_and_zero_is_an_ordinary_launch() {
+        assert_eq!(requested_version(None), Ok(None));
+        assert_eq!(requested_version(Some("1")), Ok(Some(1)));
+        assert_eq!(requested_version(Some("2")), Ok(Some(2)));
+        assert_eq!(requested_version(Some("0")), Ok(None));
+        assert_eq!(requested_version(Some("off")), Ok(None));
+        assert!(requested_version(Some("soon")).is_err());
     }
 }

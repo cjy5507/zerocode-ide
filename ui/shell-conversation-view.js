@@ -562,11 +562,24 @@ function chatFollowState(list) {
     // from the start page (`takeFirstAsk`) — the room kept under the words, and whether the person has moved
     // the list since.
     pin: null, pinNext: first && chatFollowMode === "question", room: 0, pinMoved: false,
+    // What the reader of a list they moved has under its top (`noteChatReading`), the width its words wrapped at,
+    // and whether the list went without a box since it was last read (`chatFollowState`).
+    reading: null, wide: 0, unseen: false,
     // The page's own glide to a pinned question (`standChatPinRoom`): where it goes, and when it began.
     pinGlide: null,
   };
+  standChatAgain(list, list.__follow);
   noteChatScroll(list, list.__follow);
   return list.__follow;
+}
+
+/* A list that was out of sight, its box back: put where it stood before anything reads it. A browser forgets the offset
+ * of a box moved in the document meanwhile — the stage divided, another workspace came and went — and the top it then
+ * tells was read as its reader's own way up: a conversation at its foot stood at its first words and followed no more. */
+function standChatAgain(list, state) {
+  if (!state.unseen || list.clientHeight === 0) return;
+  state.unseen = false;
+  list.scrollTop = state.top;
 }
 
 /* One move of the list, read as the extension reads its `scroll`: up is
@@ -1022,7 +1035,8 @@ function standChatPlace(list) {
   const state = chatFollowState(list);
   state.placed = true;
   const place = list.__run?.chatPlace ?? null;
-  const row = place === null ? null : list.querySelector(`:scope > [data-turn="${place.turn}"]`);
+  const row = place === null ? null
+    : place.turn === undefined ? list.__report : list.querySelector(`:scope > [data-turn="${place.turn}"]`);
   if (row) {
     state.away = true;
     list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top - place.offset;
@@ -1043,16 +1057,53 @@ function standChatPlace(list) {
 
 /* The row a reader who left the foot is reading — the first under the list's
  * top, a person's long words too now that they no longer stick there
- * (t-81786 r1 P3-6) — and how far under the top it stands; null while the list
- * follows its foot. */
+ * (t-81786 r1 P3-6), or a finished helper's report, which is no turn of its own
+ * — and how far under the top it stands; null while the list follows its foot. */
 function chatReading(list) {
   if (!chatAway(list)) return null;
   const top = list.getBoundingClientRect().top;
-  for (const row of list.querySelectorAll(":scope > [data-turn]")) {
+  for (const row of list.querySelectorAll(":scope > :is([data-turn], .helper-report)")) {
     const box = row.getBoundingClientRect();
     if (box.bottom > top) return { row, offset: box.top - top };
   }
   return null;
+}
+
+/* Whether the list stands where its reader took it: off its foot, or off the question it was pinned under. */
+function chatMoved(state) {
+  return state.away || (state.pin !== null && state.pinMoved);
+}
+
+/* What that reader has under the list's top, and how far from it: the row — a turn, a finished helper's report, an answer
+ * still being written — or the block of a long one that began above. Null while the list goes by itself. */
+function noteChatReading(list, state) {
+  state.reading = null;
+  if (!chatMoved(state)) return;
+  const top = list.getBoundingClientRect().top;
+  const inSight = (nodes) => [...nodes].find((node) => node.getBoundingClientRect().bottom > top);
+  let node = null;
+  let next = inSight(list.children);
+  while (next) {
+    node = next;
+    next = node.getBoundingClientRect().top < top ? inSight(node.children) : null;
+  }
+  if (node) state.reading = { node, offset: node.getBoundingClientRect().top - top };
+}
+
+/* The page took its reader to changes they asked for: what stands under the list's top now is what they read, and a list
+ * taken off its foot follows it no more. */
+function readFromHere(list) {
+  const state = chatFollowState(list);
+  if (chatFootGap(list) >= CHAT_FOLLOW.slack) state.away = true;
+  noteChatReading(list, state);
+}
+
+/* And the list stood there again: its words wrap anew at another width, and the same offset is other words (a column
+ * folds, a divider moves, the stage divides). VS Code's list keeps its place the same way, by the first row in sight. */
+function keepChatReading(list) {
+  const state = list.__follow;
+  if (!state?.reading || !chatMoved(state) || state.reading.node.getClientRects().length === 0) return;
+  list.scrollTop += state.reading.node.getBoundingClientRect().top - list.getBoundingClientRect().top - state.reading.offset;
 }
 
 /* The reader's place, kept on the run as its page leaves the host: nothing
@@ -1313,7 +1364,13 @@ function dropParkedPage(host, id) {
   takeOutOfDocument(kept);
 }
 
-/* The kept pages whose time ran out, whose tab is gone, or whose tab now
+/* The page kept for `id`, from whichever leaf kept it. */
+function dropParkedPages(id) {
+  for (const group of groups.values()) dropParkedPage(group.workerView, id);
+}
+
+/* The kept pages whose time ran out, whose tab is gone — but not one that gave
+ * its seat to the next helper looked at (`helperRuns`) — or whose tab now
  * stands in another leaf, and past the leaf's last `CHAT_PARK.pages`; then
  * every page behind the front in the window as `sweepBehind` keeps them.
  * `tight`, when the window must give memory back, keeps none standing behind:
@@ -1324,7 +1381,8 @@ function sweepParkedPages(host, now = Date.now(), { tight = false } = {}) {
   if (parked) {
     for (const [id, kept] of parked) {
       const tab = tabs.find((one) => one.id === id);
-      if (!tab || tab.pane !== kept.pane || now - kept.at >= CHAT_PARK.ttlMs) dropParkedPage(host, id);
+      const gone = tab ? tab.pane !== kept.pane : !helperRuns.has(id);
+      if (gone || now - kept.at >= CHAT_PARK.ttlMs) dropParkedPage(host, id);
     }
     const last = [...parked.values()].sort((a, b) => b.at - a.at);
     for (const kept of last.slice(CHAT_PARK.pages)) dropParkedPage(host, kept.page.id);
@@ -1468,6 +1526,9 @@ function keepToFoot(list) {
       standChatPinRoom(list);
       releaseChatPinAtFoot(list, state);
     }
+    // A move told of once the width has changed under it names other words: the list's watch, next in this same
+    // frame, stands the reader back on the ones before.
+    if (list.offsetWidth === state.wide) noteChatReading(list, state);
     paintFootDoor(list);
   }, { passive: true });
   // A diagram that lands after its row was drawn (t-58437) changes the row's
@@ -1482,16 +1543,23 @@ function keepToFoot(list) {
   });
   // The list's own box: the first one places it (`standChatPlace`), and a
   // list that follows its foot keeps to it when the box changes size — a
-  // shorter window, a notice standing over it. Its border box: the room kept
+  // shorter window, a notice standing over it — and one its reader moved keeps
+  // to what they read (`keepChatReading`). Its border box: the room kept
   // under the words for the dock is padding the dock's own watch writes and
   // answers for (`chatDockNode`), and a content box would be asked again in
   // the same frame — WebKit's "ResizeObserver loop" error.
   if (typeof ResizeObserver === "function") {
     list.__footWatch = new ResizeObserver(() => {
-      if (list.clientHeight === 0) return;
+      if (list.clientHeight === 0) {
+        state.unseen = true;
+        return;
+      }
+      standChatAgain(list, state);
+      state.wide = list.offsetWidth;
       if (!state.placed) standChatPlace(list);
       else if (state.pin) standChatPinRoom(list);
       else if (!state.away) carryToFoot(list);
+      keepChatReading(list);
       paintFootDoor(list);
       // The rail beside it changed its height with it (t-22100).
       askTurnRail(list);
@@ -2698,6 +2766,7 @@ function judgeShelf(list, entries) {
   const run = list.__run;
   if (!run || !list.isConnected) return;
   const back = [];
+  const far = new Map();
   for (const entry of entries) {
     const row = entry.target;
     if (!row.isConnected) continue;
@@ -2709,18 +2778,21 @@ function judgeShelf(list, entries) {
       continue;
     }
     if (entry.isIntersecting) {
+      far.delete(row);
       // The watcher's bounds are the view grown by its margin on each side;
       // the view itself starts a margin below their top.
       const view = entry.rootBounds.top + CHAT_SHELF.screens * (entry.rootBounds.height / (1 + 2 * CHAT_SHELF.screens));
-      // What it stands at now — its kept height, or a born row's own.
-      if (row.__shelved) back.push({ row, kept: entry.boundingClientRect.height, above: entry.boundingClientRect.bottom <= view });
+      if (row.__shelved) back.push({ row, above: entry.boundingClientRect.bottom <= view });
     } else if (!row.__shelved && mayShelve(row)) {
-      shelveRow(list, row, entry.boundingClientRect.height);
+      // The height it stands at now, never the answer's: a busy page hears an answer late, and a row dressed since it
+      // was measured kept the height it had without its words — the list jumped by the difference (2026-12-24).
+      far.set(row, row.getBoundingClientRect().height);
     } else {
       // Left reach while still waiting for its body: nothing to dress now.
       list.__shelfWaiting?.delete(row);
     }
   }
+  for (const [row, height] of far) shelveRow(list, row, height);
   if (back.length === 0) return;
   const waiting = (list.__shelfWaiting ??= new Map());
   for (const one of back) waiting.set(one.row, one);
@@ -2743,6 +2815,8 @@ function dressWaiting(list) {
       continue;
     }
     const box = row.getBoundingClientRect();
+    // What it stands at now — its kept height, or a born row's own.
+    one.kept = box.height;
     one.above = box.bottom <= frame.top;
     one.inView = box.bottom > frame.top && box.top < frame.bottom;
     one.away = one.inView ? 0 : Math.min(Math.abs(box.bottom - frame.top), Math.abs(box.top - frame.bottom));
@@ -3738,7 +3812,8 @@ function nowSaidOf(list, run) {
  * left as it stands. */
 function helperReportOf(run) {
   const id = run.helper?.id;
-  if (run.status !== "done" || id === WIRE_LOG_ID || id === PANE_LOG_ID) return null;
+  // While its file is still being read to the end, what stands last is not its last word.
+  if (run.status !== "done" || run.helper.readingOn || id === WIRE_LOG_ID || id === PANE_LOG_ID) return null;
   // The report is the last thing the helper SAID. What it did after saying it — a
   // hand-in call, a closing thought — leaves it standing, so long as every call
   // came back and no person cut the helper short: a call with no answer, or the
@@ -3831,8 +3906,10 @@ function dropHelperReport(list, card) {
 }
 
 /* Keeps the list's report as the run has it. Returns true when the report has
- * just been put up — the list then starts at its top, where the report is. */
-function syncHelperReport(list, run) {
+ * just been put up — the list then starts at its top, where the report is.
+ * `follow` is whether the list stood at its foot before this paint put its rows
+ * in: a last answer taller than the page has already left the foot behind. */
+function syncHelperReport(list, run, follow = chatFollows(list)) {
   const turn = helperReportOf(run);
   const held = list.__report ?? null;
   if (turn === null) {
@@ -3843,7 +3920,7 @@ function syncHelperReport(list, run) {
     paintReportDoor(list, held);
     return false;
   }
-  if (!held && !chatFollows(list)) return false;
+  if (!held && !follow) return false;
   if (held) dropHelperReport(list, held);
   const card = reportNode(list, run, turn);
   const anchor = [...list.children].find((child) => child.dataset.turn !== undefined && !child.classList.contains("is-user")) ?? null;
@@ -5121,6 +5198,7 @@ function showOpenedResult(list, node, follow) {
   }
   const under = rows.bottom - foot;
   if (under > 0) list.scrollTop += Math.min(under, Math.max(0, room));
+  readFromHere(list);
 }
 
 /* The card under `row`'s answer: stood when its turn changed a file or ran a
@@ -5188,6 +5266,8 @@ function showAnswerResult(list, answer) {
   // card's head comes a step under its top, by the list's own scroll.
   const step = parseFloat(getComputedStyle(card).marginTop) || 0;
   list.scrollTop += card.getBoundingClientRect().top - list.getBoundingClientRect().top - step;
+  // The card is what is read from here on, at the width the panel leaves the list and at the one it gives back.
+  readFromHere(list);
   (beside ?? card).querySelector(".chat-result-file")?.focus({ preventScroll: true });
   return card;
 }

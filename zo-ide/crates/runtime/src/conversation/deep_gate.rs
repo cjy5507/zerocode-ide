@@ -2905,7 +2905,6 @@ where
             }
         };
         self.finish_turn_seats();
-        self.settle_team_inbox_turn_for_result(&result);
         result
     }
 
@@ -2919,8 +2918,8 @@ where
     /// This is the Reactive phase driver behind
     /// [`Self::run_turn_streaming_maybe_deep`]: it drives internal sub-turns
     /// only and deliberately skips the per-turn host lifecycle — the
-    /// `UserPromptSubmit` hook and the `TeamInbox` digest injection/settle run
-    /// in that outer loop. Calling this directly bypasses those policies.
+    /// `UserPromptSubmit` hook runs in that outer loop. Calling this directly
+    /// bypasses that policy.
     ///
     /// # Errors
     /// Propagates any [`StreamingTurnError`] from a sub-turn.
@@ -3732,8 +3731,8 @@ where
     /// This is the plan-first phase driver behind
     /// [`Self::run_turn_streaming_maybe_deep`]: it drives internal sub-turns
     /// only and deliberately skips the per-turn host lifecycle — the
-    /// `UserPromptSubmit` hook and the `TeamInbox` digest injection/settle run
-    /// in that outer loop. Calling this directly bypasses those policies.
+    /// `UserPromptSubmit` hook runs in that outer loop. Calling this directly
+    /// bypasses that policy.
     ///
     /// # Errors
     /// Propagates any [`StreamingTurnError`] from a phase sub-turn.

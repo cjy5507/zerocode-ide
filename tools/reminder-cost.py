@@ -165,8 +165,8 @@ KIND_TABLE: list[tuple[str, str, str]] = [
 # so, which is itself a finding (the corpus spans versions).
 KIND_SITES: dict[str, str] = {
     "recalled-memory": "crates/runtime/src/memory/recall.rs:RECALL_SECTION_HEADER + render_recalled_memory_section",
-    "state-distill": "crates/runtime/src/conversation/reminders.rs:STATE_DISTILL_REMINDER_PREFIX",
-    "verified-state": "crates/runtime/src/verified_state.rs:VERIFIED_STATE_REMINDER_PREFIX",
+    "state-distill": "(no live site -- corpus fossil)",
+    "verified-state": "(no live site -- corpus fossil)",
     "todo-progress": "crates/runtime/src/conversation/reminders.rs:todo_progress_reminder_for",
     "edited-files": "crates/runtime/src/turn_trace.rs:EDITED_FILES_REMINDER_PREFIX",
     "session-commits": "crates/runtime/src/turn_trace.rs:HISTORY_ATTRIBUTION_REMINDER_PREFIX (\"[system: Commits\")",
@@ -176,7 +176,7 @@ KIND_SITES: dict[str, str] = {
     "design-guidance": "(no live site -- corpus fossil)",
     "turn-confidence-contract": "(no live site -- corpus fossil)",
     "confidence-cascade": "(no live site -- corpus fossil)",
-    "goal-clarify": "crates/runtime/src/conversation/reminders.rs:GOAL_CLARIFY_REMINDER_PREFIX",
+    "goal-clarify": "(no live site -- corpus fossil)",
     "recall-hint": "crates/runtime/src/conversation/reminders.rs:RECALL_HINT_REMINDER",
     "turn-budget-continuation": "crates/runtime/src/conversation/reminders.rs:install_turn_budget_continuation_reminder",
     "grind-escalation": "(no live site -- corpus fossil)",
@@ -186,7 +186,7 @@ KIND_SITES: dict[str, str] = {
     "empty-response-continuation": "crates/runtime/src/conversation/mod.rs:EMPTY_STREAM_CONTINUATION_REMINDER",
     "truncation-continuation": "crates/runtime/src/conversation/mod.rs:TRUNCATION_CONTINUATION_REMINDER",
     "hook-context": "crates/runtime/src/conversation/reminders.rs:build_user_prompt_hook_context_reminder",
-    "team-inbox": "crates/runtime/src/team_inbox_digest.rs:TEAM_INBOX_REMINDER_PREFIX",
+    "team-inbox": "(no live site -- corpus fossil)",
     "compaction-post": "crates/runtime/src/conversation/mod.rs:POST_COMPACTION_SYSTEM_REMINDER",
     "compaction-resume": "crates/runtime/src/conversation/mod.rs:COMPACTION_RESUME_REMINDER",
     "compaction-continue": "crates/runtime/src/compact/mod.rs (continuation preamble)",

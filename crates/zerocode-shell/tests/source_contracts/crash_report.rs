@@ -423,6 +423,10 @@ fn hang_evidence_names_the_disk_work_the_main_thread_stands_in() {
     let watchdog = std::fs::read_to_string(src.join("hang_watchdog.rs")).unwrap();
     assert!(watchdog.contains("crate::crumbs::main_io()"));
     assert!(watchdog.contains("\"hang io: {io}\""));
+    // And how loaded the Mac was: a stack alone cannot say whether the window
+    // or the machine stood.
+    assert!(watchdog.contains("crate::chromium_browser::machine()"));
+    assert!(watchdog.contains("\"hang machine: {machine}\""));
     let runtime = std::fs::read_to_string(src.join("settings_runtime.rs")).unwrap();
     for door in [
         "pub(super) fn load_settings_asking(",
@@ -442,14 +446,29 @@ fn hang_evidence_names_the_observed_main_scope_and_samples_that_thread() {
     let watchdog = std::fs::read_to_string(src.join("hang_watchdog.rs")).unwrap();
     assert!(watchdog.contains("crate::crumbs::main_scope()"));
     assert!(watchdog.contains("if answered.is_none()"));
-    assert!(watchdog.contains("sample_main_thread()"));
+    assert!(watchdog.contains("sample_main_thread("));
     // The sample's frames are crumbs of one kind, which the watchdog names by the
     // sampler's own constant: the crash task leaves that kind out of its `crumbs:`
     // because the frames are its `frames:` already (t-20972).
     assert!(watchdog.contains("crate::hang_sample::SAMPLE_CRUMB"));
     let sampler = std::fs::read_to_string(src.join("hang_sample.rs")).unwrap();
     assert!(sampler.contains("const SAMPLE_CRUMB: &str = \"main_sample_after_detection\";"));
-    assert!(sampler.contains("Limits::SAMPLE_TIMEOUT_MS"));
+    // While the main thread is stopped nothing may take a lock it could be
+    // holding, or the watch waits for a thread that waits to be resumed.
+    let stopped = sampler
+        .split_once("thread_suspend(thread.port)")
+        .and_then(|(_, after)| after.split_once("thread_resume(thread.port)"))
+        .expect("the stop and the release of the looked-at thread")
+        .0;
+    for locks in [
+        "format!", "Vec", "vec!", "String", ".push(", "dladdr", "record(", "lock(", "unwrap(",
+        "expect(",
+    ] {
+        assert!(
+            !stopped.contains(locks),
+            "`{locks}` can wait on the thread that is stopped"
+        );
+    }
     assert!(!sampler.contains("thread::spawn"));
     assert!(!watchdog.contains("Backtrace::"));
     assert!(!watchdog.contains("thread::spawn"));

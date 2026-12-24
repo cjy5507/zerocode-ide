@@ -56,7 +56,6 @@ pub enum ToolFamily {
     File,
     Web,
     Task,
-    Worker,
     Team,
     Cron,
     Mcp,
@@ -371,10 +370,6 @@ impl ToolFamily {
             "TodoWrite" | "TaskGet" | "TaskList" | "TaskStop" | "TaskOutput" | "TaskUpdate" => {
                 Self::Task
             }
-            "WorkerCreate" | "WorkerGet" | "WorkerObserve" | "WorkerResolveTrust"
-            | "WorkerAwaitReady" | "WorkerSendPrompt" | "WorkerRestart" | "WorkerTerminate" => {
-                Self::Worker
-            }
             "TeamCreate" | "TeamDelete" | "TeamInboxPost" | "TeamInboxJoin"
             | "TeamInboxChannels" | "TeamInboxUnread" | "TeamInboxAck" | "TeamInboxLeave" => {
                 Self::Team
@@ -386,9 +381,9 @@ impl ToolFamily {
             "Workflow" | "WorkflowValidate" | "WorkflowLibrary" | "WorkflowRuns"
             | "WorkflowSkillProject" => Self::Workflow,
             "Skill" | "SkillDistill" | "SkillReview" | "ToolSearch" | "NotebookEdit" | "Sleep"
-            | "send_to_user" | "SendUserMessage" | "Brief" | "SyntheticOutput" | "SpawnMultiAgent" | "Council"
+            | "send_to_user" | "SendUserMessage" | "Brief" | "SpawnMultiAgent" | "Council"
             | "Config" | "StructuredOutput" | "AskUserQuestion" | "MemoryWrite"
-            | "RemoteTrigger" | "Monitor" | "SendMessage" | "ListAgents" | "PushNotification"
+            | "RemoteTrigger" | "SendMessage" | "ListAgents" | "PushNotification"
             | "ScheduleWakeup" | "session_recall" | "Audit" | "StopAgent" | "Advisor" => Self::Misc,
             _ if tool_name.starts_with("mcp__") => Self::Mcp,
             _ => Self::Unknown,

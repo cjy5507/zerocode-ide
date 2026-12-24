@@ -1125,7 +1125,10 @@ impl ChannelState {
 
     /// Atomically checks an optional `turn_id` against the active turn and
     /// queues a window notice (`bound_turn: None`, so it survives turn end to
-    /// open the next turn if not consumed during the running turn).
+    /// open the next turn if not consumed during the running turn) in place of
+    /// any not yet taken, and says how many it replaced (t-75726): notices
+    /// that arrive before a turn takes one are one turn, carrying the latest
+    /// words.
     pub fn queue_notice_for_turn(
         &self,
         asked: Option<u64>,
@@ -1208,22 +1211,9 @@ impl ChannelState {
         self.conversation_replies.lock().unwrap_or_else(PoisonError::into_inner).get(&ticket).cloned()
     }
 
-    /// Queue a window notice in place of any not yet taken, and say how many
-    /// it replaced (t-75726): notices that arrive before a turn takes one are
-    /// one turn, carrying the latest words.
-    pub fn queue_notice(&self, text: String) -> usize {
-        let replaced = self
-            .commands
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace_notice(text);
-        self.commands_arrived.notify_waiters();
-        replaced
-    }
-
     /// Put back a notice a frontend took and could not use (t-75726), unless
     /// a later one is already waiting: the later words win, as in
-    /// [`Self::queue_notice`].
+    /// [`Self::queue_notice_for_turn`].
     pub fn restore_notice(&self, text: String) {
         let inserted = self
             .commands
@@ -1728,8 +1718,8 @@ mod tests {
         state.push_command(Command::Close {
             reason: "delivered".to_string(),
         });
-        assert_eq!(state.queue_notice("notice-1".to_string()), 0);
-        assert_eq!(state.queue_notice("notice-2".to_string()), 1);
+        assert_eq!(state.queue_notice_for_turn(None, "notice-1".to_string()), Ok((None, 0)));
+        assert_eq!(state.queue_notice_for_turn(None, "notice-2".to_string()), Ok((None, 1)));
         state.restore_notice("older-notice".to_string());
 
         let wakes = WakeCounter::new();
@@ -1843,7 +1833,7 @@ mod tests {
         state.restore_notice("held".to_string());
         assert_eq!(state.take_commands(), vec![Command::Notice { text: "held".to_string() }]);
 
-        assert_eq!(state.queue_notice("later".to_string()), 0);
+        assert_eq!(state.queue_notice_for_turn(None, "later".to_string()), Ok((None, 0)));
         state.restore_notice("held".to_string());
         assert_eq!(state.take_commands(), vec![Command::Notice { text: "later".to_string() }]);
     }

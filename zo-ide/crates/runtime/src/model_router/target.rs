@@ -15,8 +15,8 @@ pub enum RouteRole {
 }
 
 impl RouteRole {
-    /// Every routable role, in display order. Used to build per-role fallback
-    /// recommendations for the `/smart` dashboard.
+    /// Every routable role, for the tests that hold a rule for all of them.
+    #[cfg(test)]
     #[must_use]
     pub fn all() -> &'static [Self] {
         &[

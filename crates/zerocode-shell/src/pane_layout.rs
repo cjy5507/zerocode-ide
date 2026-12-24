@@ -349,9 +349,21 @@ impl TabLayout {
     /// when there is none — the card then says the workspace, which is better
     /// than a word that says go on. Asked where the window restores a tab, not
     /// in [`TabLayout::normalized`]: this one reads a file.
+    ///
+    /// And a conversation its CLI titled comes back under that title
+    /// ([`zerocode_core::transcript::conversation_title`]): it is the name the
+    /// strip wore, and the last thing typed is not — a restart brought five
+    /// panes back called 「다된거야?>」 and 「Branched session (Branch 4)」, and
+    /// nobody could tell which was which (2026-12-24). A person's own title
+    /// stands over it as it did.
     #[must_use]
     pub fn named_by_their_turns(mut self) -> TabLayout {
         let agents = &self.agents;
+        self.names.extend(agents.iter().filter_map(|(at, held)| {
+            let path = held.transcript_path.as_deref()?;
+            let title = zerocode_core::transcript::conversation_title(Path::new(path))?;
+            Some((*at, title))
+        }));
         let rename = |words: &mut HashMap<usize, String>| {
             words.retain(|at, said| {
                 if zerocode_core::transcript::names_the_turn(said) {
@@ -1480,6 +1492,52 @@ mod tests {
         assert_eq!(
             layout.names,
             HashMap::from([(0, "land the board fix".to_string()), (1, "ZO".to_string())])
+        );
+    }
+
+    /// A conversation its CLI titled comes back under that title, whatever was
+    /// typed into it last and whatever its CLI calls the copy it made of it
+    /// when the login changed; what a person named stands.
+    #[test]
+    fn a_titled_conversation_comes_back_under_its_title() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |id: &str, lines: &[serde_json::Value]| {
+            let path = dir.path().join(format!("{id}.jsonl"));
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(&path, text).expect("write");
+            WakeAgent {
+                agent: "claude".to_string(),
+                key: "session_id".to_string(),
+                id: id.to_string(),
+                transcript_path: Some(path.to_string_lossy().into_owned()),
+                interrupted: false,
+            }
+        };
+        let titled = write(
+            "first",
+            &[serde_json::json!({ "type": "ai-title", "aiTitle": "Slow folder picker" })],
+        );
+        let copy = write(
+            "copy",
+            &[
+                serde_json::json!({ "type": "user", "forkedFrom": { "sessionId": "first" } }),
+                serde_json::json!({ "type": "custom-title", "customTitle": "Branched session (Branch 4)" }),
+            ],
+        );
+        let layout = TabLayout {
+            titles: HashMap::from([(1, "빌드 감시".to_string())]),
+            names: HashMap::from([(0, "다된거야?>".to_string())]),
+            agents: HashMap::from([(0, titled), (1, copy)]),
+            ..bare(split(None))
+        }
+        .named_by_their_turns();
+        assert_eq!(layout.titles, HashMap::from([(1, "빌드 감시".to_string())]));
+        assert_eq!(
+            layout.names,
+            HashMap::from([
+                (0, "Slow folder picker".to_string()),
+                (1, "Slow folder picker".to_string())
+            ])
         );
     }
 

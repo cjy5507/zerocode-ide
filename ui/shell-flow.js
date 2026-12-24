@@ -219,7 +219,7 @@ el("flow-console-open").addEventListener("click", openFlowConsole);
 el("flow-console-close").addEventListener("click", closeFlowConsole);
 el("flow-console-report").addEventListener("click", () => {
   const report = flowRuns.get(flowRunDir)?.report;
-  if (report) void openBrowserTab(pathAsFileUrl(report));
+  if (report) void openBrowserTab(pathAsFileUrl(report), { beside: true });
 });
 el("flow-goal-form").addEventListener("submit", (event) => {
   event.preventDefault();

@@ -10,48 +10,14 @@
 //!   what the manager works with after `build_plugin_manifest` validates
 //!   permissions, tools, and command paths.
 //!
-//! All types preserve the field names the spec uses (`defaultEnabled`,
-//! `inputSchema`, `requiredPermission`); the `#[serde(rename …)]`
-//! attributes do the camelCase ↔ `snake_case` translation.
+//! All types preserve the field names the spec uses (`inputSchema`,
+//! `requiredPermission`); the `#[serde(rename …)]` attributes do the
+//! camelCase ↔ `snake_case` translation.
 
-use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-pub(crate) const EXTERNAL_MARKETPLACE: &str = "external";
-pub(crate) const BUILTIN_MARKETPLACE: &str = "builtin";
-pub(crate) const BUNDLED_MARKETPLACE: &str = "bundled";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PluginKind {
-    Builtin,
-    Bundled,
-    External,
-}
-
-impl Display for PluginKind {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Builtin => write!(f, "builtin"),
-            Self::Bundled => write!(f, "bundled"),
-            Self::External => write!(f, "external"),
-        }
-    }
-}
-
-impl PluginKind {
-    #[must_use]
-    pub(crate) fn marketplace(self) -> &'static str {
-        match self {
-            Self::Builtin => BUILTIN_MARKETPLACE,
-            Self::Bundled => BUNDLED_MARKETPLACE,
-            Self::External => EXTERNAL_MARKETPLACE,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginMetadata {
@@ -59,15 +25,12 @@ pub struct PluginMetadata {
     pub name: String,
     pub version: String,
     pub description: String,
-    pub kind: PluginKind,
     pub source: String,
-    pub default_enabled: bool,
     pub root: Option<PathBuf>,
     /// The copy discovery chose came with an install record (t-132606): the
-    /// person's `zo plugin install`, or zo placing it as a bundled plugin, in
-    /// the install folder it was found in — the main one or another. A copy a
-    /// folder holds with no record has none, whatever another copy of the
-    /// same id has.
+    /// person's `zo plugin install`, in the install folder it was found in —
+    /// the main one or another. A copy a folder holds with no record has none,
+    /// whatever another copy of the same id has.
     pub install_record: bool,
 }
 
@@ -126,8 +89,6 @@ pub struct PluginManifest {
     pub version: String,
     pub description: String,
     pub permissions: Vec<PluginPermission>,
-    #[serde(rename = "defaultEnabled", default)]
-    pub default_enabled: bool,
     #[serde(default)]
     pub hooks: PluginHooks,
     #[serde(default)]
@@ -235,8 +196,6 @@ pub(crate) struct RawPluginManifest {
     pub description: String,
     #[serde(default)]
     pub permissions: Vec<String>,
-    #[serde(rename = "defaultEnabled", default)]
-    pub default_enabled: bool,
     #[serde(default)]
     pub hooks: PluginHooks,
     #[serde(default)]

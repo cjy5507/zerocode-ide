@@ -1399,47 +1399,37 @@ fn prompt_input_skips_allow_always_narrow_migration_while_normal_and_resumed_run
     );
 }
 
-fn write_probe_plugins(root: &Path, permission_mode: &str) -> (PathBuf, PathBuf) {
-    let bundled_root = root.join("bundled");
-    let bundled_plugin = bundled_root.join("bundled-probe");
-    let external_root = root.join("external");
-    let external_plugin = external_root.join("ext-probe");
-    for (dir, name, tool_name) in [
-        (&bundled_plugin, "bundled-probe", "bundled_probe_tool"),
-        (&external_plugin, "ext-probe", "ext_probe_tool"),
-    ] {
-        std::fs::create_dir_all(dir.join(".claude-plugin")).expect("plugin manifest dir");
-        std::fs::create_dir_all(dir.join("tools")).expect("plugin tools dir");
-        let script_name = if cfg!(windows) { "tool.cmd" } else { "tool.sh" };
-        let script_path = dir.join("tools").join(script_name);
-        std::fs::write(&script_path, "#!/bin/sh\ncat\n").expect("tool script");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mut perms = std::fs::metadata(&script_path).expect("meta").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script_path, perms).expect("chmod");
-        }
-        std::fs::write(
-            dir.join(".claude-plugin").join("plugin.json"),
-            json!({
-                "name": name,
-                "version": "1.0.0",
-                "description": "Probe plugin",
-                "defaultEnabled": true,
-                "tools": [{
-                    "name": tool_name,
-                    "description": format!("Tool from {name}"),
-                    "inputSchema": { "type": "object" },
-                    "command": format!("./tools/{script_name}"),
-                    "requiredPermission": permission_mode
-                }]
-            })
-            .to_string(),
-        )
-        .expect("plugin.json");
+fn write_probe_plugin(root: &Path, permission_mode: &str) {
+    let dir = root.join("ext-probe");
+    std::fs::create_dir_all(dir.join(".claude-plugin")).expect("plugin manifest dir");
+    std::fs::create_dir_all(dir.join("tools")).expect("plugin tools dir");
+    let script_name = if cfg!(windows) { "tool.cmd" } else { "tool.sh" };
+    let script_path = dir.join("tools").join(script_name);
+    std::fs::write(&script_path, "#!/bin/sh\ncat\n").expect("tool script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&script_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).expect("chmod");
     }
-    (bundled_root, external_root)
+    std::fs::write(
+        dir.join(".claude-plugin").join("plugin.json"),
+        json!({
+            "name": "ext-probe",
+            "version": "1.0.0",
+            "description": "Probe plugin",
+            "tools": [{
+                "name": "ext_probe_tool",
+                "description": "Tool from ext-probe",
+                "inputSchema": { "type": "object" },
+                "command": format!("./tools/{script_name}"),
+                "requiredPermission": permission_mode
+            }]
+        })
+        .to_string(),
+    )
+    .expect("plugin.json");
 }
 
 fn assert_tool_search_discovers(
@@ -1496,7 +1486,7 @@ fn prompt_input_discovers_enabled_plugins_without_writing_home_and_matches_norma
         vec![(
             "ToolSearch".to_string(),
             json!({
-                "query": "select:bundled_probe_tool,ext_probe_tool",
+                "query": "select:ext_probe_tool",
                 "max_results": 5
             })
             .to_string(),
@@ -1517,18 +1507,14 @@ fn prompt_input_discovers_enabled_plugins_without_writing_home_and_matches_norma
     assert_eq!(wire_schemas(&baseline_stdout), Some(4), "without enabled plugins, headless_core must use the 4-tool surface:\n{baseline_stdout}");
 
     let plugin_src = tempfile::tempdir().expect("plugin sources");
-    let (bundled_root, external_root) = write_probe_plugins(plugin_src.path(), permission_mode);
+    write_probe_plugin(plugin_src.path(), permission_mode);
     std::fs::write(
         &settings_path,
         json!({
             "smart": {"autoClassifier": "off", "orchestration": "model"},
             "plugins": {
-                "bundledRoot": bundled_root,
-                "externalDirectories": [external_root],
-                "enabled": {
-                    "bundled-probe@bundled": true,
-                    "ext-probe@external": true
-                }
+                "externalDirectories": [plugin_src.path()],
+                "enabled": { "ext-probe@external": true }
             }
         })
         .to_string(),
@@ -1549,15 +1535,13 @@ fn prompt_input_discovers_enabled_plugins_without_writing_home_and_matches_norma
     for door in ["ToolSearch", "CapabilityInvoke"] {
         assert!(opened_names.iter().any(|name| name == door), "normal execution must advertise deferred door {door}: {opened_names:?}");
     }
-    let probe_tools = ["bundled_probe_tool", "ext_probe_tool"];
-    for plugin_tool in probe_tools {
-        assert!(!opened_names.iter().any(|name| name == plugin_tool), "deferred plugin tool {plugin_tool} must stay off the initial wire tool list: {opened_names:?}");
-    }
+    let probe_tool = "ext_probe_tool";
+    assert!(!opened_names.iter().any(|name| name == probe_tool), "deferred plugin tool {probe_tool} must stay off the initial wire tool list: {opened_names:?}");
     let opened_system = system_text(&opened.0);
     assert!(
         opened_system.contains("# Deferred tools") && opened_system.contains("ToolSearch finds MCP/plugin tools."),
         "normal execution must advertise deferred plugin discovery in the system prompt:\n{opened_system}"
     );
     assert_eq!(wire_schemas(&stdout), Some(opened_names.len()), "--prompt-input wire schema count must match normal execution:\n{stdout}");
-    assert_tool_search_discovers(&bodies, &told, &opened_names, &probe_tools);
+    assert_tool_search_discovers(&bodies, &told, &opened_names, &[probe_tool]);
 }

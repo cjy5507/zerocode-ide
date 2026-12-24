@@ -48,13 +48,7 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
         .clone()
         .with_hooks(runtime_config.hooks().merged(&plugin_hook_config));
     crate::runtime_support::log_boot_stage("plugin-state/memory-hooks", stage);
-    let force_mcp = super::mcp_runtime::eager_mcp_enabled();
-    let has_mcp_config = !runtime_config.mcp().servers().is_empty();
-    let (mcp_state, runtime_tools) = if force_mcp || has_mcp_config {
-        build_runtime_mcp_state(runtime_config)
-    } else {
-        (None, Vec::new())
-    };
+    let (mcp_state, runtime_tools) = build_runtime_mcp_state(runtime_config);
     crate::runtime_support::log_boot_stage("plugin-state/mcp", stage);
     let disabled_tools = load_disabled_tool_names(cwd)?;
     crate::runtime_support::log_boot_stage("plugin-state/tool-toggles", stage);
@@ -226,7 +220,7 @@ pub(crate) fn build_smart_live_client(
 ) -> Option<Arc<dyn runtime::AsyncApiClient>> {
     let main = runtime.api_client();
     let (provider, auth_route) = turn_client(main, model)?;
-    Some(Arc::new(super::runtime_bridge::LiveAsyncApiClient::new(
+    let client = super::runtime_bridge::LiveAsyncApiClient::new(
         provider.with_cache_scope(session_id),
         model.to_string(),
         auth_route,
@@ -236,7 +230,8 @@ pub(crate) fn build_smart_live_client(
         None,
         named_effort,
         effort_band_ceiling,
-    )))
+    );
+    Some(Arc::new(client.with_cost_session(session_id)))
 }
 
 /// The client a turn's leg on `model` goes through, and the login it is on,
@@ -714,7 +709,7 @@ mod attached_tools_tests {
     use super::{build_runtime_plugin_state_with_loader, person_attached_tools};
     use crate::runtime_support::RuntimeConfigLoad;
 
-    fn write_bundled_tool_with_lifecycle(dir: &Path, marker: &Path) {
+    fn write_tool_plugin_with_lifecycle(dir: &Path, marker: &Path) {
         fs::create_dir_all(dir.join(".claude-plugin")).expect("manifest dir");
         fs::create_dir_all(dir.join("tools")).expect("tools dir");
         fs::create_dir_all(dir.join("hooks")).expect("hooks dir");
@@ -752,15 +747,14 @@ mod attached_tools_tests {
         fs::write(
             dir.join(".claude-plugin").join("plugin.json"),
             serde_json::json!({
-                "name": "bundled-demo",
+                "name": "demo",
                 "version": "1.0.0",
-                "description": "Bundled tool and hook fixture",
-                "defaultEnabled": true,
+                "description": "Tool and hook fixture",
                 "hooks": { "PreToolUse": ["./hooks/pre.sh"] },
                 "lifecycle": { "Init": [format!("./lifecycle/{init_name}")] },
                 "tools": [{
-                    "name": "bundled_demo_tool",
-                    "description": "Demo bundled tool",
+                    "name": "demo_tool",
+                    "description": "Demo tool",
                     "inputSchema": { "type": "object" },
                     "command": format!("./tools/{tool_name}"),
                     "requiredPermission": "workspace-write"
@@ -799,20 +793,19 @@ mod attached_tools_tests {
     }
 
     #[test]
-    fn read_only_plugin_state_matches_bundled_tool_schemas_without_writes() {
+    fn read_only_plugin_state_matches_the_sessions_tool_schemas_without_writes() {
         let _lock = crate::test_env_lock();
         let home = crate::support::IsolatedHome::new();
         let workspace = tempfile::tempdir().expect("workspace");
-        let bundled_root = tempfile::tempdir().expect("bundled root");
+        let plugins = tempfile::tempdir().expect("plugins folder");
         let marker = workspace.path().join("lifecycle-init.marker");
-        write_bundled_tool_with_lifecycle(&bundled_root.path().join("bundled-demo"), &marker);
+        write_tool_plugin_with_lifecycle(&plugins.path().join("demo"), &marker);
 
         fs::write(
             home.zo_home.join("settings.json"),
             serde_json::json!({
-                "plugins": {
-                    "bundledRoot": bundled_root.path()
-                }
+                "enabledPlugins": { "demo@external": true },
+                "plugins": { "externalDirectories": [plugins.path()] }
             })
             .to_string(),
         )
@@ -820,7 +813,7 @@ mod attached_tools_tests {
 
         assert!(
             person_attached_tools(workspace.path(), None),
-            "bundled plugin tool must count as attached in read-only query"
+            "an enabled plugin's tool must count as attached in read-only query"
         );
         assert!(
             !home.zo_home.join("plugins").exists(),
@@ -852,7 +845,7 @@ mod attached_tools_tests {
                 .hooks()
                 .pre_tool_use()
                 .is_empty(),
-            "ReadOnly state must include bundled plugin hooks"
+            "ReadOnly state must include the plugin's hooks"
         );
 
         let session_state = build_runtime_plugin_state_with_loader(
@@ -902,39 +895,29 @@ mod attached_tools_tests {
     }
 
     #[test]
-    fn person_attached_tools_detects_secondary_home_bundled_plugin_without_writes() {
+    fn person_attached_tools_detects_a_secondary_homes_plugin_without_writes() {
         let _lock = crate::test_env_lock();
         let home = crate::support::IsolatedHome::new();
         let secondary_home = tempfile::tempdir().expect("secondary home");
         let _zo_home = crate::support::EnvVarGuard::set("ZO_HOME", secondary_home.path().to_str());
         let workspace = tempfile::tempdir().expect("workspace");
-        let secondary_bundled_root = tempfile::tempdir().expect("secondary bundled root");
-        let primary_bundled_root = tempfile::tempdir().expect("primary bundled root");
+        let source = tempfile::tempdir().expect("plugin source");
         let marker = workspace.path().join("secondary-lifecycle-init.marker");
-        write_bundled_tool_with_lifecycle(
-            &secondary_bundled_root.path().join("bundled-demo"),
-            &marker,
-        );
-
-        let mut secondary_config = plugins::PluginManagerConfig::new(secondary_home.path());
-        secondary_config.bundled_root = Some(secondary_bundled_root.path().to_path_buf());
-        plugins::PluginManager::new(secondary_config)
-            .plugin_registry()
-            .expect("sync secondary bundled plugin");
+        write_tool_plugin_with_lifecycle(source.path(), &marker);
+        plugins::PluginManager::new(plugins::PluginManagerConfig::new(secondary_home.path()))
+            .install(source.path().to_str().expect("utf8 path"))
+            .expect("install into the secondary home");
 
         fs::write(
             home.zo_home.join("settings.json"),
-            serde_json::json!({
-                "plugins": { "bundledRoot": primary_bundled_root.path() }
-            })
-            .to_string(),
+            serde_json::json!({ "enabledPlugins": { "demo@external": true } }).to_string(),
         )
         .expect("settings");
 
         let secondary_files_before = sorted_files(secondary_home.path());
         assert!(
             person_attached_tools(workspace.path(), None),
-            "bundled plugin tool installed only in secondary config home must count as attached"
+            "a plugin tool installed only in the secondary config home must count as attached"
         );
         assert!(!home.zo_home.join("plugins").exists());
         assert_eq!(sorted_files(secondary_home.path()), secondary_files_before);
@@ -953,9 +936,7 @@ mod attached_tools_tests {
         assert!(!home.zo_home.join("plugins").exists());
         assert_eq!(sorted_files(secondary_home.path()), secondary_files_before);
         assert!(!marker.exists());
-        assert!(read_only_state
-            .plugin_registry
-            .contains("bundled-demo@bundled"));
+        assert!(read_only_state.plugin_registry.contains("demo@external"));
 
         let session_state = build_runtime_plugin_state_with_loader(
             workspace.path(),
@@ -975,6 +956,6 @@ mod attached_tools_tests {
         assert_eq!(read_only_plugin_tools, plugin_tool_defs(&session_state));
         assert!(read_only_plugin_tools
             .iter()
-            .any(|tool| tool.name == "bundled_demo_tool"));
+            .any(|tool| tool.name == "demo_tool"));
     }
 }

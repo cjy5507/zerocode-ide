@@ -482,12 +482,11 @@ where
     }
 
     /// Async sibling of [`Self::request_wire_reminders`]' recall half: runs the
-    /// memory recall in `spawn_blocking` so a dense (ONNX) embedding forward
-    /// pass — which holds a mutex and can take tens of ms — never runs on the
-    /// streaming drive-loop `select!` task and starve render/reveal/input
-    /// (FREEZE-1). The streaming turn path awaits this; the synchronous
-    /// `build_request`/headless paths keep the sync recall (no render loop
-    /// there to starve).
+    /// memory recall in `spawn_blocking` so its file reads and its ranking never
+    /// run on the streaming drive-loop `select!` task and starve
+    /// render/reveal/input (FREEZE-1). The streaming turn path awaits this; the
+    /// synchronous `build_request`/headless paths keep the sync recall (no
+    /// render loop there to starve).
     /// Takes OWNED inputs — the caller clones them out of `&self` first — so
     /// the enclosing spawned turn future never holds a `&self` borrow across
     /// this await. That matters because the runtime is `Send` but not `Sync`
@@ -533,13 +532,12 @@ where
         .await
         {
             Ok(section) => section,
-            // A panic inside recall (e.g. a poisoned embedding mutex) must not
-            // abort the turn — degrade to no recalled context — but is surfaced so
-            // a silently-degraded dense retriever is visible. eprintln reaches the
-            // TUI's redirected stderr (zo.log) and headless stderr; the trace
-            // event reaches OTLP operators who watch the telemetry stream rather
-            // than the log (the owned `tracer` keeps this fn self-less, so the
-            // spawned turn future stays `Send`).
+            // A panic inside recall must not abort the turn — degrade to no
+            // recalled context — but is surfaced so a failing recall is visible.
+            // eprintln reaches the TUI's redirected stderr (zo.log) and headless
+            // stderr; the trace event reaches OTLP operators who watch the
+            // telemetry stream rather than the log (the owned `tracer` keeps this
+            // fn self-less, so the spawned turn future stays `Send`).
             Err(error) => {
                 eprintln!(
                     "zo: memory recall task failed ({error}); continuing this turn without recalled context"

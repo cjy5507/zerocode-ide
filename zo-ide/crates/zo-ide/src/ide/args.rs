@@ -23,6 +23,7 @@ zo [<prompt>…] [--prompt-file <file|->] [--model <alias>] [--permission-mode <
        [--output-schema <file> --last-message <file>] [--max-turns <iterations>] [--max-output-tokens <tokens>]
        [--add-dir <dir>]… [--worktree <path>]
        [--status] [--prompt-input] [--orchestration-accuracy] [--version] [--help]
+zo --doctor (checks sign-ins, the model, MCP settings, hooks and the prompt cache; opens no session)
 zo models [--refresh] [--json]
 zo commands [--json]
 zo session list|fork|rename|export (zo session --help for arguments)
@@ -31,14 +32,20 @@ zo plugin list|get|install|validate|enable|disable|uninstall|update [<id|source>
 zo hooks list|show|test <event> [--tool <name>] [--input <json>] [--json] [--cwd <dir>]
 zo mcp diagnose|list|get|add|remove|login|logout [<name>] [--url <url>|-- <command>…] [--env K=V] [--header K=V]
        [--transport stdio|http|sse|ws] [--scopes <a,b>] [--project [--trust]] [--cwd <dir>] [--json]
+zo settings secrets [check|move …] | zo settings trust-local [--forget] [--cwd <dir>] (zo settings --help for arguments)
 zo build [--build <id> …] [--step <step>] [--label <text>] | zo build stop|approve [--build <id> …]
 zo build report begin|step|stalled|end --build <id> [...] [--cwd <dir>]
+zo line run|add|wait|list|log|retry|withdraw|front|stop|pause|resume|forget|restore (`zo line` alone prints the arguments)
 zo cron ensure|show|remove --description <name> [--schedule <expr>] [--prompt <text>|--prompt-file <path|->] [--cwd <dir>]
 zo vault search <words…> [--limit <n>] [--layer <name>] [--json] [--vault <dir>] [--cwd <dir>]
 zo vault source add <folder> [--layer <name>] | list | remove <folder|layer>
 zo vault path <from> <to> [--k <n>] [--json] [--vault <dir>] [--cwd <dir>]
 zo decision-shadow eval --labels <file.jsonl> [--cwd <dir>] [--json]
 zo decision-shadow check [--json]
+zo jev summary|ask|choose|score|decide|definition|review|outcome|export|archive|rules|decisions
+       (zo jev --help for arguments)
+zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [--file-tasks] [--defer <file>]
+       [--home <dir>] [--lane-logs <dir>] [--flakes <file>] [--calm-load <n>]
 
   --permission-mode  read-only | workspace-write | danger-full-access
                      (Claude Code aliases plan/default/acceptEdits/bypassPermissions accepted)
@@ -69,8 +76,7 @@ zo decision-shadow check [--json]
                      against the published catalog before the session opens
                      and either launch exactly as asked or exit 4 with a named
                      reason (unsupported-effort, unsupported-model, …); never
-                     clamp, demote or switch provider. Also ZO_LAUNCH_CONTRACT=1
-                     or the settings key launchContract = 1; 0 closes the door
+                     clamp, demote or switch provider
   --teammate         run the brief in <dir> as somebody's teammate: the first
                      turn from the brief, the answer written back beside it
                      (result.json), then WAIT for the parent's next words over
@@ -226,8 +232,8 @@ pub struct Launch {
     /// frontend. It deliberately carries only scheduling; the prompt itself
     /// still comes through the ordinary stdin pump.
     pub headless_loop: Option<HeadlessLoop>,
-    /// `--launch-contract <version>`, raw. The one flag door of
-    /// [`crate::launch_contract`]; the env and settings doors are read there.
+    /// `--launch-contract <version>`, raw: the door of
+    /// [`crate::launch_contract`].
     pub launch_contract: Option<String>,
     /// `--classifier-fallback <off|ask|auto>` (t-6747): the refusal ladder's
     /// switching mode for this process, over `smart.classifierFallback`. A

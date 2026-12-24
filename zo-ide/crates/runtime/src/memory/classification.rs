@@ -143,30 +143,6 @@ impl MemoryClassification {
         }
     }
 
-    /// A Dreamer promotion: decayable, and stamped with the model whose pass
-    /// promoted it (the lessons themselves are mined from turn logs that carry
-    /// no model of their own).
-    #[must_use]
-    pub fn dreamer(
-        kind: MemoryKind,
-        resolved_task_log: bool,
-        written_at: Option<u64>,
-        model: Option<MemoryModelTag>,
-    ) -> Self {
-        Self {
-            source: MemorySource::Dreamer,
-            kind,
-            protected: false,
-            resolved_task_log,
-            written_at,
-            model,
-            // Constructors remain backward-compatible for callers that render
-            // a legacy durable Dreamer entry. Automatic curation explicitly
-            // selects Local at its write boundary below.
-            scope: MemoryScope::Global,
-        }
-    }
-
     /// Change only the destination scope while retaining provenance and all
     /// existing metadata fields. The tool layer supplies author and write time;
     /// the filesystem layer is the single authority for which store receives it.
@@ -386,6 +362,20 @@ mod tests {
         MemoryModelTag::new(id).expect("test model id should be taggable")
     }
 
+    /// An entry as the dreamer wrote it. The dreamer is gone, its entries are
+    /// still on disk.
+    fn dreamt(resolved_task_log: bool, written_at: u64) -> MemoryClassification {
+        MemoryClassification {
+            source: MemorySource::Dreamer,
+            kind: MemoryKind::Gotcha,
+            protected: false,
+            resolved_task_log,
+            written_at: Some(written_at),
+            model: None,
+            scope: MemoryScope::Global,
+        }
+    }
+
     #[test]
     fn missing_or_malformed_metadata_is_protected_unknown() {
         assert_eq!(classify_memory_body("plain note"), MemoryClassification::default());
@@ -401,7 +391,7 @@ mod tests {
     fn parses_dreamer_metadata_line() {
         let body = format!(
             "body\n\n---\n{}\n",
-            MemoryClassification::dreamer(MemoryKind::Gotcha, true, Some(42), None).metadata_line()
+            dreamt(true, 42).metadata_line()
         );
         let classification = classify_memory_body(&body);
         assert_eq!(classification.source, MemorySource::Dreamer);
@@ -466,7 +456,7 @@ mod tests {
         let line = "- memory_metadata: v=1;source=dreamer;kind=gotcha;protected=false;resolved_task_log=false;written_at=9;model=   ;future_field=whatever";
         assert_eq!(
             classify_memory_body(&format!("body\n\n---\n{line}\n")),
-            MemoryClassification::dreamer(MemoryKind::Gotcha, false, Some(9), None)
+            dreamt(false, 9)
         );
     }
 

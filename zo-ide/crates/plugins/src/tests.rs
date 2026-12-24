@@ -207,17 +207,6 @@ fn write_tool_plugin_with_name(root: &Path, name: &str, version: &str, tool_name
     );
 }
 
-fn write_bundled_plugin(root: &Path, name: &str, version: &str, default_enabled: bool) {
-    write_file(
-        root.join(MANIFEST_RELATIVE_PATH).as_path(),
-        format!(
-            "{{\n  \"name\": \"{name}\",\n  \"version\": \"{version}\",\n  \"description\": \"bundled plugin\",\n  \"defaultEnabled\": {}\n}}",
-            if default_enabled { "true" } else { "false" }
-        )
-        .as_str(),
-    );
-}
-
 fn load_enabled_plugins(path: &Path) -> BTreeMap<String, bool> {
     let contents = fs::read_to_string(path).expect("settings should exist");
     let root: Value = serde_json::from_str(&contents).expect("settings json");
@@ -614,18 +603,14 @@ fn load_plugin_from_directory_accumulates_multiple_validation_errors() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// zo brings no plugins of its own: a home without any lists none, and the
+/// look leaves nothing there.
 #[test]
-fn discovers_builtin_and_bundled_plugins() {
-    let mut config = PluginManagerConfig::new(temp_dir("discover"));
-    config.bundled_root = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bundled"));
-    let manager = PluginManager::new(config);
-    let plugins = manager.list_plugins().expect("plugins should list");
-    assert!(plugins
-        .iter()
-        .any(|plugin| plugin.metadata.kind == PluginKind::Builtin));
-    assert!(plugins
-        .iter()
-        .any(|plugin| plugin.metadata.kind == PluginKind::Bundled));
+fn a_new_home_has_no_plugins() {
+    let config_home = temp_dir("new-home");
+    let manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+    assert!(manager.list_plugins().expect("plugins should list").is_empty());
+    assert!(!config_home.exists());
 }
 
 #[test]
@@ -760,13 +745,7 @@ fn plugin_registry_runs_contributed_slash_commands() {
 }"#,
     );
 
-    let definition = super::builtin::load_plugin_definition(
-        &root,
-        PluginKind::External,
-        "test".to_string(),
-        "external",
-    )
-    .expect("plugin loads");
+    let definition = PluginDefinition::load(&root, "test".to_string()).expect("plugin loads");
     let registry = PluginRegistry::new(vec![RegisteredPlugin::new(definition, true)]);
 
     // The command is discoverable (leading `/` optional) and listed in specs.
@@ -810,13 +789,7 @@ fn disabled_plugins_do_not_contribute_slash_commands() {
 }"#,
     );
 
-    let definition = super::builtin::load_plugin_definition(
-        &root,
-        PluginKind::External,
-        "test".to_string(),
-        "external",
-    )
-    .expect("plugin loads");
+    let definition = PluginDefinition::load(&root, "test".to_string()).expect("plugin loads");
     // Registered but disabled.
     let registry = PluginRegistry::new(vec![RegisteredPlugin::new(definition, false)]);
 
@@ -824,44 +797,6 @@ fn disabled_plugins_do_not_contribute_slash_commands() {
     assert!(registry.slash_command_specs().is_empty());
 
     let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn auto_installs_bundled_plugins_into_the_registry() {
-    let config_home = temp_dir("bundled-home");
-    let bundled_root = temp_dir("bundled-root");
-    write_bundled_plugin(&bundled_root.join("starter"), "starter", "0.1.0", false);
-
-    let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
-    let manager = PluginManager::new(config);
-
-    let installed = manager
-        .list_installed_plugins()
-        .expect("bundled plugins should auto-install");
-    assert!(installed.iter().any(|plugin| {
-        plugin.metadata.id == "starter@bundled"
-            && plugin.metadata.kind == PluginKind::Bundled
-            && !plugin.enabled
-    }));
-
-    let registry = manager.load_registry().expect("registry should exist");
-    let record = registry
-        .plugins
-        .get("starter@bundled")
-        .expect("bundled plugin should be recorded");
-    assert_eq!(record.kind, PluginKind::Bundled);
-    // The record keeps the logical path; the tree is the version folder its
-    // pointer names (t-76269).
-    let tree = crate::published::installed_tree(&record.install_path);
-    assert!(
-        tree.join(MANIFEST_RELATIVE_PATH).exists(),
-        "the recorded install must have a complete tree behind it: {}",
-        tree.display(),
-    );
-
-    let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
 }
 
 #[test]
@@ -922,109 +857,37 @@ fn install_invalidates_cache_primed_by_registry_report() {
     let _ = fs::remove_dir_all(source_root);
 }
 
+/// An older zo installed two samples of its own and told them apart by a
+/// `kind` in each record. Its file still loads: the person's plugin stays, and
+/// the samples, whose recorded folder holds no plugin, are forgotten.
 #[test]
-fn a_home_that_names_no_bundled_root_has_no_plugins() {
-    let config_home = temp_dir("no-bundled-root-home");
+fn the_records_of_an_older_zo_load_without_its_samples() {
+    let config_home = temp_dir("older-home");
+    let source = temp_dir("older-source");
+    install_local_tool_plugin(&config_home, &source, "mine", "mine_echo");
     let manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+    let read = || fs::read_to_string(manager.registry_path()).expect("records");
+    let mut records: Value = serde_json::from_str(&read()).expect("records json");
+    let mut sample = records["plugins"]["mine@external"].clone();
+    sample["kind"] = "bundled".into();
+    sample["id"] = "sample-hooks@bundled".into();
+    sample["install_path"] = serde_json::json!(manager.install_root().join("sample-hooks-bundled"));
+    records["plugins"]["sample-hooks@bundled"] = sample;
+    records["plugins"]["mine@external"]["kind"] = "external".into();
+    write_file(&manager.registry_path(), &records.to_string());
 
-    let installed = manager.list_installed_plugins().expect("an empty list");
-    assert!(
-        installed.is_empty(),
-        "the folder zo was built from is not a source of plugins"
-    );
-
-    let _ = fs::remove_dir_all(config_home);
-}
-
-#[test]
-fn the_repo_bundles_load_as_installed_plugins_when_named() {
-    let config_home = temp_dir("default-bundled-home");
-    let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bundled"));
-    let manager = PluginManager::new(config);
-
-    let installed = manager
-        .list_installed_plugins()
-        .expect("named bundled plugins should auto-install");
-    assert!(installed
-        .iter()
-        .any(|plugin| plugin.metadata.id == "example-bundled@bundled"));
-    assert!(installed
-        .iter()
-        .any(|plugin| plugin.metadata.id == "sample-hooks@bundled"));
+    let listed = manager.list_plugins().expect("an older file loads");
+    let ids: Vec<_> = listed.iter().map(|plugin| plugin.metadata.id.as_str()).collect();
+    assert_eq!(ids, ["mine@external"]);
+    assert!(!read().contains("sample-hooks"), "{}", read());
 
     let _ = fs::remove_dir_all(config_home);
-}
-
-#[test]
-fn bundled_sync_prunes_removed_bundled_registry_entries() {
-    let config_home = temp_dir("bundled-prune-home");
-    let bundled_root = temp_dir("bundled-prune-root");
-    let stale_install_path = config_home
-        .join("plugins")
-        .join("installed")
-        .join("stale-bundled-external");
-    write_bundled_plugin(&bundled_root.join("active"), "active", "0.1.0", false);
-    write_file(
-        stale_install_path.join(MANIFEST_RELATIVE_PATH).as_path(),
-        r#"{
-  "name": "stale",
-  "version": "0.1.0",
-  "description": "stale bundled plugin"
-}"#,
-    );
-
-    let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
-    config.install_root = Some(config_home.join("plugins").join("installed"));
-    let manager = PluginManager::new(config);
-
-    let mut registry = InstalledPluginRegistry::default();
-    registry.plugins.insert(
-        "stale@bundled".to_string(),
-        InstalledPluginRecord {
-            kind: PluginKind::Bundled,
-            id: "stale@bundled".to_string(),
-            name: "stale".to_string(),
-            version: "0.1.0".to_string(),
-            description: "stale bundled plugin".to_string(),
-            install_path: stale_install_path.clone(),
-            source: PluginInstallSource::LocalPath {
-                path: bundled_root.join("stale"),
-            },
-            installed_at_unix_ms: 1,
-            updated_at_unix_ms: 1,
-            resolved_commit: None,
-            content_sha256: None,
-        },
-    );
-    manager.store_registry(&registry).expect("store registry");
-    manager
-        .write_enabled_state("stale@bundled", Some(true))
-        .expect("seed bundled enabled state");
-
-    let installed = manager
-        .list_installed_plugins()
-        .expect("bundled sync should succeed");
-    assert!(installed
-        .iter()
-        .any(|plugin| plugin.metadata.id == "active@bundled"));
-    assert!(!installed
-        .iter()
-        .any(|plugin| plugin.metadata.id == "stale@bundled"));
-
-    let registry = manager.load_registry().expect("load registry");
-    assert!(!registry.plugins.contains_key("stale@bundled"));
-    assert!(!stale_install_path.exists());
-
-    let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
+    let _ = fs::remove_dir_all(source);
 }
 
 #[test]
 fn installed_plugin_discovery_rejects_registry_entries_outside_install_root() {
     let config_home = temp_dir("registry-fallback-home");
-    let bundled_root = temp_dir("registry-fallback-bundled");
     let install_root = config_home.join("plugins").join("installed");
     let external_install_path = temp_dir("registry-fallback-external");
     write_file(
@@ -1038,7 +901,6 @@ fn installed_plugin_discovery_rejects_registry_entries_outside_install_root() {
     fs::create_dir_all(&install_root).expect("install root");
 
     let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.install_root = Some(install_root.clone());
     let manager = PluginManager::new(config);
 
@@ -1046,7 +908,6 @@ fn installed_plugin_discovery_rejects_registry_entries_outside_install_root() {
     registry.plugins.insert(
         "registry-fallback@external".to_string(),
         InstalledPluginRecord {
-            kind: PluginKind::External,
             id: "registry-fallback@external".to_string(),
             name: "registry-fallback".to_string(),
             version: "1.0.0".to_string(),
@@ -1078,19 +939,16 @@ fn installed_plugin_discovery_rejects_registry_entries_outside_install_root() {
     }));
 
     let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
     let _ = fs::remove_dir_all(external_install_path);
 }
 
 #[test]
 fn installed_plugin_discovery_prunes_stale_registry_entries() {
     let config_home = temp_dir("registry-prune-home");
-    let bundled_root = temp_dir("registry-prune-bundled");
     let install_root = config_home.join("plugins").join("installed");
     let missing_install_path = temp_dir("registry-prune-missing");
 
     let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.install_root = Some(install_root);
     let manager = PluginManager::new(config);
 
@@ -1098,7 +956,6 @@ fn installed_plugin_discovery_prunes_stale_registry_entries() {
     registry.plugins.insert(
         "stale-external@external".to_string(),
         InstalledPluginRecord {
-            kind: PluginKind::External,
             id: "stale-external@external".to_string(),
             name: "stale-external".to_string(),
             version: "1.0.0".to_string(),
@@ -1126,73 +983,33 @@ fn installed_plugin_discovery_prunes_stale_registry_entries() {
     assert!(!registry.plugins.contains_key("stale-external@external"));
 
     let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
 }
 
 #[test]
-fn persists_bundled_plugin_enable_state_across_reloads() {
-    let config_home = temp_dir("bundled-state-home");
-    let bundled_root = temp_dir("bundled-state-root");
-    write_bundled_plugin(&bundled_root.join("starter"), "starter", "0.1.0", false);
+fn an_enabled_state_outlives_the_manager_that_wrote_it() {
+    let config_home = temp_dir("state-home");
+    let source = temp_dir("state-source");
+    install_local_tool_plugin(&config_home, &source, "demo", "demo_echo");
+    let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
 
-    let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
-    let mut manager = PluginManager::new(config.clone());
-
-    manager
-        .enable("starter@bundled")
-        .expect("enable bundled plugin should succeed");
-    assert_eq!(
-        load_enabled_plugins(&manager.settings_path()).get("starter@bundled"),
-        Some(&true)
-    );
-
-    let mut reloaded_config = PluginManagerConfig::new(&config_home);
-    reloaded_config.bundled_root = Some(bundled_root.clone());
-    reloaded_config.enabled_plugins = load_enabled_plugins(&manager.settings_path());
-    let reloaded_manager = PluginManager::new(reloaded_config);
-    let reloaded = reloaded_manager
-        .list_installed_plugins()
-        .expect("bundled plugins should still be listed");
-    assert!(reloaded
-        .iter()
-        .any(|plugin| { plugin.metadata.id == "starter@bundled" && plugin.enabled }));
+    for enabled in [false, true] {
+        let written = if enabled {
+            manager.enable("demo@external")
+        } else {
+            manager.disable("demo@external")
+        };
+        written.expect("an installed plugin turns on and off");
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.enabled_plugins = load_enabled_plugins(&manager.settings_path());
+        let reloaded = PluginManager::new(config)
+            .list_installed_plugins()
+            .expect("the plugin should still be listed");
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].enabled, enabled);
+    }
 
     let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
-}
-
-#[test]
-fn persists_bundled_plugin_disable_state_across_reloads() {
-    let config_home = temp_dir("bundled-disabled-home");
-    let bundled_root = temp_dir("bundled-disabled-root");
-    write_bundled_plugin(&bundled_root.join("starter"), "starter", "0.1.0", true);
-
-    let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
-    let mut manager = PluginManager::new(config);
-
-    manager
-        .disable("starter@bundled")
-        .expect("disable bundled plugin should succeed");
-    assert_eq!(
-        load_enabled_plugins(&manager.settings_path()).get("starter@bundled"),
-        Some(&false)
-    );
-
-    let mut reloaded_config = PluginManagerConfig::new(&config_home);
-    reloaded_config.bundled_root = Some(bundled_root.clone());
-    reloaded_config.enabled_plugins = load_enabled_plugins(&manager.settings_path());
-    let reloaded_manager = PluginManager::new(reloaded_config);
-    let reloaded = reloaded_manager
-        .list_installed_plugins()
-        .expect("bundled plugins should still be listed");
-    assert!(reloaded
-        .iter()
-        .any(|plugin| { plugin.metadata.id == "starter@bundled" && !plugin.enabled }));
-
-    let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
+    let _ = fs::remove_dir_all(source);
 }
 
 #[test]
@@ -1256,7 +1073,6 @@ fn plugin_registry_report_collects_load_failures_without_dropping_valid_plugins(
     // then
     assert!(report.registry().contains("valid-report@external"));
     assert_eq!(report.failures().len(), 1);
-    assert_eq!(report.failures()[0].kind, PluginKind::External);
     assert!(report.failures()[0]
         .plugin_root
         .ends_with(Path::new("broken")));
@@ -1284,13 +1100,11 @@ fn plugin_registry_report_collects_load_failures_without_dropping_valid_plugins(
 fn installed_plugin_registry_report_collects_load_failures_from_install_root() {
     // given
     let config_home = temp_dir("installed-report-home");
-    let bundled_root = temp_dir("installed-report-bundled");
     let install_root = config_home.join("plugins").join("installed");
     write_external_plugin(&install_root.join("valid"), "installed-valid", "1.0.0");
     write_broken_plugin(&install_root.join("broken"), "installed-broken");
 
     let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.install_root = Some(install_root);
     let manager = PluginManager::new(config);
 
@@ -1307,7 +1121,6 @@ fn installed_plugin_registry_report_collects_load_failures_from_install_root() {
         .ends_with(Path::new("broken")));
 
     let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
 }
 
 #[test]
@@ -1461,7 +1274,6 @@ fn aggregates_and_executes_plugin_tools() {
 #[test]
 fn list_installed_plugins_scans_install_root_without_registry_entries() {
     let config_home = temp_dir("installed-scan-home");
-    let bundled_root = temp_dir("installed-scan-bundled");
     let install_root = config_home.join("plugins").join("installed");
     let installed_plugin_root = install_root.join("scan-demo");
     write_file(
@@ -1474,7 +1286,6 @@ fn list_installed_plugins_scans_install_root_without_registry_entries() {
     );
 
     let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.install_root = Some(install_root);
     let manager = PluginManager::new(config);
 
@@ -1486,13 +1297,11 @@ fn list_installed_plugins_scans_install_root_without_registry_entries() {
         .any(|plugin| plugin.metadata.id == "scan-demo@external"));
 
     let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
 }
 
 #[test]
 fn list_installed_plugins_scans_packaged_manifests_in_install_root() {
     let config_home = temp_dir("installed-packaged-scan-home");
-    let bundled_root = temp_dir("installed-packaged-scan-bundled");
     let install_root = config_home.join("plugins").join("installed");
     let installed_plugin_root = install_root.join("scan-packaged");
     write_file(
@@ -1505,7 +1314,6 @@ fn list_installed_plugins_scans_packaged_manifests_in_install_root() {
     );
 
     let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.install_root = Some(install_root);
     let manager = PluginManager::new(config);
 
@@ -1517,7 +1325,6 @@ fn list_installed_plugins_scans_packaged_manifests_in_install_root() {
         .any(|plugin| plugin.metadata.id == "scan-packaged@external"));
 
     let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
 }
 
 #[test]
@@ -1526,13 +1333,11 @@ fn installed_plugin_discovery_merges_lower_canonical_roots() {
     // or `$HOME/.zo`) must be discovered even though the primary root is empty.
     let primary_home = temp_dir("multiroot-primary-home");
     let secondary_home = temp_dir("multiroot-secondary-home");
-    let bundled_root = temp_dir("multiroot-bundled");
     let primary_install = primary_home.join("plugins").join("installed");
     let secondary_install = secondary_home.join("plugins").join("installed");
     write_external_plugin(&secondary_install.join("lower-demo"), "lower-demo", "2.0.0");
 
     let mut config = PluginManagerConfig::new(&primary_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.install_root = Some(primary_install);
     config.discovery_install_roots = vec![secondary_install];
     let manager = PluginManager::new(config);
@@ -1548,14 +1353,12 @@ fn installed_plugin_discovery_merges_lower_canonical_roots() {
 
     let _ = fs::remove_dir_all(primary_home);
     let _ = fs::remove_dir_all(secondary_home);
-    let _ = fs::remove_dir_all(bundled_root);
 }
 
 #[test]
 fn installed_plugin_discovery_rejects_tampered_registered_lower_plugin() {
     let primary_home = temp_dir("multiroot-tampered-lower-primary");
     let secondary_home = temp_dir("multiroot-tampered-lower-secondary");
-    let bundled_root = temp_dir("multiroot-tampered-lower-bundled");
     let source_root = temp_dir("multiroot-tampered-lower-source");
     write_external_plugin(&source_root, "tampered-lower", "1.0.0");
 
@@ -1569,7 +1372,6 @@ fn installed_plugin_discovery_rejects_tampered_registered_lower_plugin() {
     );
 
     let mut config = PluginManagerConfig::new(&primary_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.discovery_install_roots = vec![secondary_home.join("plugins").join("installed")];
     let manager = PluginManager::new(config);
 
@@ -1584,7 +1386,6 @@ fn installed_plugin_discovery_rejects_tampered_registered_lower_plugin() {
 
     let _ = fs::remove_dir_all(primary_home);
     let _ = fs::remove_dir_all(secondary_home);
-    let _ = fs::remove_dir_all(bundled_root);
     let _ = fs::remove_dir_all(source_root);
 }
 
@@ -1592,7 +1393,6 @@ fn installed_plugin_discovery_rejects_tampered_registered_lower_plugin() {
 fn tampered_primary_registered_plugin_reserves_id_against_lower_root() {
     let primary_home = temp_dir("multiroot-tampered-primary");
     let secondary_home = temp_dir("multiroot-tampered-shadow-lower");
-    let bundled_root = temp_dir("multiroot-tampered-shadow-bundled");
     let primary_source = temp_dir("multiroot-tampered-shadow-primary-source");
     let secondary_source = temp_dir("multiroot-tampered-shadow-secondary-source");
     write_external_plugin(&primary_source, "shadowed", "9.9.9");
@@ -1612,7 +1412,6 @@ fn tampered_primary_registered_plugin_reserves_id_against_lower_root() {
     );
 
     let mut config = PluginManagerConfig::new(&primary_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.discovery_install_roots = vec![secondary_home.join("plugins").join("installed")];
     let manager = PluginManager::new(config);
 
@@ -1630,7 +1429,6 @@ fn tampered_primary_registered_plugin_reserves_id_against_lower_root() {
 
     let _ = fs::remove_dir_all(primary_home);
     let _ = fs::remove_dir_all(secondary_home);
-    let _ = fs::remove_dir_all(bundled_root);
     let _ = fs::remove_dir_all(primary_source);
     let _ = fs::remove_dir_all(secondary_source);
 }
@@ -1641,7 +1439,6 @@ fn installed_plugin_discovery_rejects_symlinked_plugin_directory() {
     use std::os::unix::fs::symlink;
 
     let config_home = temp_dir("symlinked-installed-home");
-    let bundled_root = temp_dir("symlinked-installed-bundled");
     let outside_root = temp_dir("symlinked-installed-outside");
     let install_root = config_home.join("plugins").join("installed");
     write_external_plugin(&outside_root, "symlink-escape", "1.0.0");
@@ -1649,7 +1446,6 @@ fn installed_plugin_discovery_rejects_symlinked_plugin_directory() {
     symlink(&outside_root, install_root.join("escape")).expect("plugin symlink");
 
     let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.install_root = Some(install_root);
     let manager = PluginManager::new(config);
 
@@ -1665,7 +1461,6 @@ fn installed_plugin_discovery_rejects_symlinked_plugin_directory() {
     }));
 
     let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
     let _ = fs::remove_dir_all(outside_root);
 }
 
@@ -1675,14 +1470,12 @@ fn installed_plugin_discovery_prefers_higher_root_on_id_collision() {
     // must resolve to the primary (higher-priority) root's copy.
     let primary_home = temp_dir("multiroot-precedence-primary");
     let secondary_home = temp_dir("multiroot-precedence-secondary");
-    let bundled_root = temp_dir("multiroot-precedence-bundled");
     let primary_install = primary_home.join("plugins").join("installed");
     let secondary_install = secondary_home.join("plugins").join("installed");
     write_external_plugin(&primary_install.join("dup-demo"), "dup-demo", "9.9.9");
     write_external_plugin(&secondary_install.join("dup-demo"), "dup-demo", "1.0.0");
 
     let mut config = PluginManagerConfig::new(&primary_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.install_root = Some(primary_install);
     config.discovery_install_roots = vec![secondary_install];
     let manager = PluginManager::new(config);
@@ -1702,7 +1495,6 @@ fn installed_plugin_discovery_prefers_higher_root_on_id_collision() {
 
     let _ = fs::remove_dir_all(primary_home);
     let _ = fs::remove_dir_all(secondary_home);
-    let _ = fs::remove_dir_all(bundled_root);
 }
 
 #[test]
@@ -1711,13 +1503,11 @@ fn plugin_registry_writes_target_primary_root_only() {
     // lower canonical root used for discovery must stay untouched.
     let primary_home = temp_dir("multiroot-write-primary");
     let secondary_home = temp_dir("multiroot-write-secondary");
-    let bundled_root = temp_dir("multiroot-write-bundled");
     let primary_install = primary_home.join("plugins").join("installed");
     let secondary_install = secondary_home.join("plugins").join("installed");
     write_external_plugin(&secondary_install.join("lower-demo"), "lower-demo", "2.0.0");
 
     let mut config = PluginManagerConfig::new(&primary_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.install_root = Some(primary_install);
     config.discovery_install_roots = vec![secondary_install.clone()];
     let manager = PluginManager::new(config);
@@ -1730,7 +1520,6 @@ fn plugin_registry_writes_target_primary_root_only() {
     registry.plugins.insert(
         "written@external".to_string(),
         InstalledPluginRecord {
-            kind: PluginKind::External,
             id: "written@external".to_string(),
             name: "written".to_string(),
             version: "1.0.0".to_string(),
@@ -1769,29 +1558,6 @@ fn plugin_registry_writes_target_primary_root_only() {
 
     let _ = fs::remove_dir_all(primary_home);
     let _ = fs::remove_dir_all(secondary_home);
-    let _ = fs::remove_dir_all(bundled_root);
-}
-
-fn write_default_enabled_bundled_tool_with_pre_hook(
-    root: &Path,
-    name: &str,
-    version: &str,
-    tool_name: &str,
-) {
-    write_default_enabled_bundled_tool(root, name, version, tool_name);
-    write_file(
-        root.join("hooks").join("pre.sh").as_path(),
-        "#!/bin/sh\nprintf 'pre'\n",
-    );
-    let manifest_path = root.join(MANIFEST_RELATIVE_PATH);
-    let mut manifest: Value =
-        serde_json::from_str(&fs::read_to_string(&manifest_path).expect("bundled manifest"))
-            .expect("bundled manifest json");
-    manifest["hooks"] = serde_json::json!({ "PreToolUse": ["./hooks/pre.sh"] });
-    write_file(
-        &manifest_path,
-        &serde_json::to_string_pretty(&manifest).expect("serialize bundled manifest"),
-    );
 }
 
 fn install_local_tool_plugin(home: &Path, source: &Path, name: &str, tool_name: &str) {
@@ -1810,7 +1576,6 @@ fn seed_stale_external_record(home: &Path) -> Vec<u8> {
     registry_on_disk.plugins.insert(
         "stale-missing@external".to_string(),
         InstalledPluginRecord {
-            kind: PluginKind::External,
             id: "stale-missing@external".to_string(),
             name: "stale-missing".to_string(),
             version: "1.0.0".to_string(),
@@ -1838,17 +1603,10 @@ fn seed_stale_external_record(home: &Path) -> Vec<u8> {
 fn plugin_registry_read_only_loads_all_sources_without_writes_or_cache_pollution() {
     let primary_home = temp_dir("ro-primary-home");
     let secondary_home = temp_dir("ro-secondary-home");
-    let bundled_root = temp_dir("ro-bundled");
     let external_dir = temp_dir("ro-external-dir");
     let installed_source = temp_dir("ro-installed-source");
     let secondary_source = temp_dir("ro-secondary-source");
 
-    write_default_enabled_bundled_tool_with_pre_hook(
-        &bundled_root.join("bundled-tool"),
-        "bundled-tool",
-        "1.0.0",
-        "bundled_echo",
-    );
     install_local_tool_plugin(
         &primary_home,
         &installed_source,
@@ -1862,21 +1620,18 @@ fn plugin_registry_read_only_loads_all_sources_without_writes_or_cache_pollution
         "secondary_echo",
     );
     write_tool_plugin_with_name(&external_dir.join("dir-tool"), "dir-tool", "1.0.0", "dir_echo");
+    write_external_plugin(&external_dir.join("dir-hook"), "dir-hook", "1.0.0");
 
     // Seed a stale record in installed.json so read-only discovery must not rewrite it.
     let registry_bytes_before = seed_stale_external_record(&primary_home);
     let primary_files_before = sorted_files(&primary_home);
 
     let mut config = PluginManagerConfig::new(&primary_home);
-    config.bundled_root = Some(bundled_root.clone());
     config.external_dirs = vec![external_dir.clone()];
     config.discovery_install_roots = vec![secondary_home.join("plugins").join("installed")];
-    config
-        .enabled_plugins
-        .insert("secondary-tool@external".to_string(), true);
-    config
-        .enabled_plugins
-        .insert("dir-tool@external".to_string(), true);
+    for id in ["secondary-tool@external", "dir-tool@external", "dir-hook@external"] {
+        config.enabled_plugins.insert(id.to_string(), true);
+    }
 
     let manager = PluginManager::new(config);
     let read_only_registry = manager
@@ -1890,105 +1645,42 @@ fn plugin_registry_read_only_loads_all_sources_without_writes_or_cache_pollution
     assert_eq!(
         sorted_files(&primary_home),
         primary_files_before,
-        "read-only discovery must not write, lock, lease, or prune files"
+        "read-only discovery must not write files"
     );
     assert_eq!(
         fs::read(manager.registry_path()).expect("registry bytes after"),
         registry_bytes_before,
         "read-only discovery must not rewrite stale installed.json entries"
     );
-    assert!(read_only_registry.contains("example-builtin@builtin"));
-    assert!(read_only_registry.contains("bundled-tool@bundled"));
     assert!(read_only_registry.contains("installed-tool@external"));
     assert!(read_only_registry.contains("secondary-tool@external"));
     assert!(read_only_registry.contains("dir-tool@external"));
     assert!(!read_only_hooks.pre_tool_use.is_empty());
 
-    // Calling read-only first must not cache-poison a subsequent normal sync.
-    let synced_registry = manager
+    // A read-only load first must not stop the normal one from forgetting the
+    // record whose folder is gone.
+    let registry = manager
         .plugin_registry()
-        .expect("normal plugin registry should still sync");
+        .expect("normal plugin registry should load");
     assert_eq!(
         read_only_defs,
-        aggregated_tool_defs(&synced_registry),
+        aggregated_tool_defs(&registry),
         "read-only and normal tool schemas must match"
     );
-    assert!(
-        manager
-            .install_root()
-            .join(".versions")
-            .join("bundled-tool-bundled")
-            .join("current")
-            .exists(),
-        "normal registry call after read-only must still publish bundled plugins"
-    );
+    let records = manager.load_registry().expect("records after a normal load");
+    assert_eq!(records.plugins.keys().collect::<Vec<_>>(), ["installed-tool@external"]);
 
     let _ = fs::remove_dir_all(primary_home);
     let _ = fs::remove_dir_all(secondary_home);
-    let _ = fs::remove_dir_all(bundled_root);
     let _ = fs::remove_dir_all(external_dir);
     let _ = fs::remove_dir_all(installed_source);
     let _ = fs::remove_dir_all(secondary_source);
 }
 
 #[test]
-fn plugin_registry_read_only_rejects_broken_bundled_manifest() {
-    let config_home = temp_dir("ro-broken-bundled-home");
-    let bundled_root = temp_dir("ro-broken-bundled");
-
-    let broken_bundled = bundled_root.join("broken-bundled");
-    write_broken_plugin(&broken_bundled, "broken-bundled");
-    let mut broken_manifest: Value = serde_json::from_str(
-        &fs::read_to_string(broken_bundled.join(MANIFEST_RELATIVE_PATH)).expect("broken manifest"),
-    )
-    .expect("broken manifest json");
-    broken_manifest["defaultEnabled"] = Value::Bool(true);
-    write_file(
-        broken_bundled.join(MANIFEST_RELATIVE_PATH).as_path(),
-        &serde_json::to_string_pretty(&broken_manifest).expect("serialize broken manifest"),
-    );
-
-    let mut files_before = walk_files(&config_home);
-    files_before.sort();
-
-    let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
-    let manager = PluginManager::new(config);
-    let error = manager
-        .plugin_registry_report_read_only()
-        .expect_err("broken bundled manifest must be rejected before building a report");
-    match error {
-        PluginError::ManifestValidation(errors) => {
-            assert!(
-                errors.iter().any(|entry| matches!(
-                    entry,
-                    PluginManifestValidationError::MissingPath { kind, path }
-                        if *kind == "hook" && path.ends_with(Path::new("hooks/missing.sh"))
-                )),
-                "expected missing hook path validation error, got {errors:?}"
-            );
-        }
-        other => panic!("expected manifest validation error, got {other}"),
-    }
-
-    let mut files_after = walk_files(&config_home);
-    files_after.sort();
-    assert_eq!(files_after, files_before);
-    assert!(
-        !config_home.exists(),
-        "read-only discovery must not create or mutate config home"
-    );
-
-    let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
-}
-
-#[test]
 fn plugin_registry_read_only_rejects_tampered_installed() {
     let config_home = temp_dir("ro-tampered-home");
-    let bundled_root = temp_dir("ro-tampered-bundled");
     let external_source = temp_dir("ro-tampered-ext-src");
-    fs::create_dir_all(&bundled_root).expect("empty bundled root");
 
     write_external_plugin(&external_source, "tampered-ext", "1.0.0");
     let mut installer = PluginManager::new(PluginManagerConfig::new(&config_home));
@@ -2004,9 +1696,7 @@ fn plugin_registry_read_only_rejects_tampered_installed() {
     let mut files_before = walk_files(&config_home);
     files_before.sort();
 
-    let mut config = PluginManagerConfig::new(&config_home);
-    config.bundled_root = Some(bundled_root.clone());
-    let manager = PluginManager::new(config);
+    let manager = PluginManager::new(PluginManagerConfig::new(&config_home));
     let report = manager
         .plugin_registry_report_read_only()
         .expect("read-only report should return failures");
@@ -2028,43 +1718,13 @@ fn plugin_registry_read_only_rejects_tampered_installed() {
     );
 
     let _ = fs::remove_dir_all(config_home);
-    let _ = fs::remove_dir_all(bundled_root);
     let _ = fs::remove_dir_all(external_source);
-}
-
-fn write_default_enabled_bundled_tool(root: &Path, name: &str, version: &str, tool_name: &str) {
-    write_tool_plugin_with_name(root, name, version, tool_name);
-    let manifest_path = root.join(MANIFEST_RELATIVE_PATH);
-    let mut manifest: Value =
-        serde_json::from_str(&fs::read_to_string(&manifest_path).expect("bundled manifest"))
-            .expect("bundled manifest json");
-    manifest["defaultEnabled"] = Value::Bool(true);
-    write_file(
-        &manifest_path,
-        &serde_json::to_string_pretty(&manifest).expect("serialize bundled manifest"),
-    );
 }
 
 fn sorted_files(root: &Path) -> Vec<PathBuf> {
     let mut files = walk_files(root);
     files.sort();
     files
-}
-
-fn registry_summary_keys(registry: &PluginRegistry) -> Vec<(String, String, PluginKind, bool, bool)> {
-    registry
-        .summaries()
-        .into_iter()
-        .map(|summary| {
-            (
-                summary.metadata.id,
-                summary.metadata.version,
-                summary.metadata.kind,
-                summary.enabled,
-                summary.metadata.install_record,
-            )
-        })
-        .collect()
 }
 
 fn aggregated_tool_defs(registry: &PluginRegistry) -> Vec<PluginToolDefinition> {
@@ -2074,233 +1734,6 @@ fn aggregated_tool_defs(registry: &PluginRegistry) -> Vec<PluginToolDefinition> 
         .into_iter()
         .map(|tool| tool.definition().clone())
         .collect()
-}
-
-fn seed_secondary_bundled_record(
-    manager: &PluginManager,
-    name: &str,
-    dir: &Path,
-    content_sha256: Option<String>,
-) {
-    let id = format!("{name}@bundled");
-    let mut registry = manager
-        .load_registry()
-        .expect("load secondary installed.json");
-    registry.plugins.insert(
-        id.clone(),
-        InstalledPluginRecord {
-            kind: PluginKind::Bundled,
-            id,
-            name: name.to_string(),
-            version: "1.0.0".to_string(),
-            description: "tool plugin".to_string(),
-            install_path: dir.to_path_buf(),
-            source: PluginInstallSource::LocalPath {
-                path: dir.to_path_buf(),
-            },
-            installed_at_unix_ms: 1,
-            updated_at_unix_ms: 1,
-            resolved_commit: None,
-            content_sha256,
-        },
-    );
-    manager
-        .store_registry(&registry)
-        .expect("store secondary installed.json");
-}
-
-fn failure_keys(failures: &[PluginLoadFailure]) -> Vec<(PathBuf, PluginKind, bool)> {
-    failures
-        .iter()
-        .map(|failure| {
-            (
-                failure.plugin_root.clone(),
-                failure.kind,
-                matches!(failure.error(), PluginError::IntegrityMismatch(_)),
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn plugin_registry_read_only_matches_normal_for_secondary_bundled_active_and_shadowed() {
-    let primary_home = temp_dir("ro-sec-bundled-primary");
-    let secondary_home = temp_dir("ro-sec-bundled-secondary");
-    let primary_bundled_root = temp_dir("ro-sec-bundled-primary-src");
-    let secondary_bundled_root = temp_dir("ro-sec-bundled-secondary-src");
-
-    write_default_enabled_bundled_tool(
-        &secondary_bundled_root.join("secondary-only"),
-        "secondary-only",
-        "1.0.0",
-        "secondary_only_tool",
-    );
-    write_default_enabled_bundled_tool(
-        &secondary_bundled_root.join("shared-bundled"),
-        "shared-bundled",
-        "1.0.0",
-        "shared_v1_tool",
-    );
-    write_default_enabled_bundled_tool(
-        &primary_bundled_root.join("shared-bundled"),
-        "shared-bundled",
-        "2.0.0",
-        "shared_v2_tool",
-    );
-
-    let mut secondary_config = PluginManagerConfig::new(&secondary_home);
-    secondary_config.bundled_root = Some(secondary_bundled_root.clone());
-    let secondary_manager = PluginManager::new(secondary_config);
-    secondary_manager
-        .plugin_registry()
-        .expect("sync secondary bundled plugins");
-
-    let legacy_dir = secondary_manager
-        .install_root()
-        .join("secondary-legacy-bundled");
-    write_default_enabled_bundled_tool(
-        &legacy_dir,
-        "secondary-legacy",
-        "1.0.0",
-        "secondary_legacy_tool",
-    );
-    seed_secondary_bundled_record(&secondary_manager, "secondary-legacy", &legacy_dir, None);
-
-    let primary_files_before = sorted_files(&primary_home);
-    let secondary_files_before = sorted_files(&secondary_home);
-
-    let mut config = PluginManagerConfig::new(&primary_home);
-    config.bundled_root = Some(primary_bundled_root.clone());
-    config.discovery_install_roots = vec![secondary_manager.install_root()];
-    let manager = PluginManager::new(config);
-
-    let read_only_report = manager
-        .plugin_registry_report_read_only()
-        .expect("read-only report should succeed");
-    assert!(!read_only_report.has_failures(), "read-only failures: {:?}", read_only_report.failures());
-    assert_eq!(sorted_files(&primary_home), primary_files_before);
-    assert_eq!(sorted_files(&secondary_home), secondary_files_before);
-    assert!(!primary_home.join("plugins").exists());
-
-    let read_only_registry = read_only_report.registry();
-    assert!(read_only_registry.contains("secondary-only@bundled"));
-    assert!(read_only_registry.contains("secondary-legacy@bundled"));
-    assert_eq!(
-        read_only_registry
-            .get("shared-bundled@bundled")
-            .expect("shared bundled in read-only")
-            .metadata()
-            .version,
-        "2.0.0"
-    );
-
-    let synced_report = manager
-        .plugin_registry_report()
-        .expect("normal report should succeed");
-    assert!(!synced_report.has_failures(), "normal failures: {:?}", synced_report.failures());
-    assert_eq!(
-        registry_summary_keys(read_only_registry),
-        registry_summary_keys(synced_report.registry())
-    );
-    let read_only_tools = aggregated_tool_defs(read_only_registry);
-    assert_eq!(read_only_tools, aggregated_tool_defs(synced_report.registry()));
-    assert!(read_only_tools.iter().any(|tool| tool.name == "secondary_only_tool"));
-    assert!(read_only_tools.iter().any(|tool| tool.name == "secondary_legacy_tool"));
-    assert!(read_only_tools.iter().any(|tool| tool.name == "shared_v2_tool"));
-    assert!(!read_only_tools.iter().any(|tool| tool.name == "shared_v1_tool"));
-
-    let _ = fs::remove_dir_all(primary_home);
-    let _ = fs::remove_dir_all(secondary_home);
-    let _ = fs::remove_dir_all(primary_bundled_root);
-    let _ = fs::remove_dir_all(secondary_bundled_root);
-}
-
-#[test]
-fn plugin_registry_read_only_matches_normal_on_tampered_secondary_bundled() {
-    let primary_home = temp_dir("ro-sec-tampered-primary");
-    let secondary_home = temp_dir("ro-sec-tampered-secondary");
-    let primary_bundled_root = temp_dir("ro-sec-tampered-primary-src");
-    let secondary_bundled_root = temp_dir("ro-sec-tampered-secondary-src");
-    fs::create_dir_all(&primary_bundled_root).expect("empty primary bundled root");
-
-    write_default_enabled_bundled_tool(
-        &secondary_bundled_root.join("secondary-valid"),
-        "secondary-valid",
-        "1.0.0",
-        "secondary_valid_tool",
-    );
-    let mut secondary_config = PluginManagerConfig::new(&secondary_home);
-    secondary_config.bundled_root = Some(secondary_bundled_root.clone());
-    let secondary_manager = PluginManager::new(secondary_config);
-    secondary_manager
-        .plugin_registry()
-        .expect("sync valid secondary bundled plugin");
-
-    let tampered_dir = secondary_manager
-        .install_root()
-        .join("secondary-tampered-bundled");
-    write_default_enabled_bundled_tool(
-        &tampered_dir,
-        "secondary-tampered",
-        "1.0.0",
-        "secondary_tampered_tool",
-    );
-    let digest = super::install::hash_plugin_tree(&tampered_dir).expect("hash tampered dir");
-    seed_secondary_bundled_record(
-        &secondary_manager,
-        "secondary-tampered",
-        &tampered_dir,
-        Some(digest),
-    );
-    write_file(
-        &tampered_dir.join("tampered.sh"),
-        "#!/bin/sh\necho tampered\n",
-    );
-
-    let primary_files_before = sorted_files(&primary_home);
-    let secondary_files_before = sorted_files(&secondary_home);
-
-    let mut config = PluginManagerConfig::new(&primary_home);
-    config.bundled_root = Some(primary_bundled_root.clone());
-    config.discovery_install_roots = vec![secondary_manager.install_root()];
-    let manager = PluginManager::new(config);
-
-    let read_only_report = manager
-        .plugin_registry_report_read_only()
-        .expect("read-only report should return failures");
-    assert_eq!(sorted_files(&primary_home), primary_files_before);
-    assert_eq!(sorted_files(&secondary_home), secondary_files_before);
-    assert!(!primary_home.join("plugins").exists());
-    assert!(read_only_report.registry().contains("secondary-valid@bundled"));
-    assert!(!read_only_report.registry().contains("secondary-tampered@bundled"));
-    assert!(
-        read_only_report.failures().iter().any(|failure| {
-            failure.kind == PluginKind::Bundled
-                && matches!(failure.error(), PluginError::IntegrityMismatch(_))
-        }),
-        "tampered secondary bundled plugin must fail integrity check in read-only mode"
-    );
-
-    let synced_report = manager
-        .plugin_registry_report()
-        .expect("normal report should return failures");
-    assert_eq!(
-        registry_summary_keys(read_only_report.registry()),
-        registry_summary_keys(synced_report.registry())
-    );
-    assert_eq!(
-        aggregated_tool_defs(read_only_report.registry()),
-        aggregated_tool_defs(synced_report.registry())
-    );
-    assert_eq!(
-        failure_keys(read_only_report.failures()),
-        failure_keys(synced_report.failures())
-    );
-
-    let _ = fs::remove_dir_all(primary_home);
-    let _ = fs::remove_dir_all(secondary_home);
-    let _ = fs::remove_dir_all(primary_bundled_root);
-    let _ = fs::remove_dir_all(secondary_bundled_root);
 }
 
 fn walk_files(root: &Path) -> Vec<PathBuf> {

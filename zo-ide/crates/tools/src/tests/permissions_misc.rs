@@ -1,4 +1,4 @@
-//! Permission enforcement plus small utility tools (sleep, config, plan mode, monitor, messaging).
+//! Permission enforcement plus small utility tools (sleep, config, plan mode, messaging).
 //!
 //! Split out of the old flat `tests.rs` (4,133 lines) by domain;
 //! shared fixtures live in the parent module.
@@ -254,7 +254,7 @@ fn config_reads_and_writes_supported_values() {
     std::fs::create_dir_all(cwd.join(".zo")).expect("cwd dir");
     std::fs::write(
         home.join(".zo").join("settings.json"),
-        r#"{"verbose":false}"#,
+        r#"{"autoCompactEnabled":false}"#,
     )
     .expect("write global settings");
 
@@ -265,7 +265,8 @@ fn config_reads_and_writes_supported_values() {
     std::env::remove_var("ZO_CONFIG_HOME");
     std::env::set_current_dir(&cwd).expect("set cwd");
 
-    let get = run_tool("Config", &json!({"setting": "verbose"})).expect("get config");
+    let get =
+        run_tool("Config", &json!({"setting": "autoCompactEnabled"})).expect("get config");
     let get_output: serde_json::Value = serde_json::from_str(&get).expect("json");
     assert_eq!(get_output["value"], false);
 
@@ -679,30 +680,6 @@ fn the_enforcer_reports_what_each_mode_permits() {
     );
 }
 
-// --- Monitor tool tests ---
-
-#[test]
-fn monitor_returns_not_found_when_no_output_file() {
-    let result = run_tool("Monitor", &json!({"process_id": "nonexistent-proc-12345"}))
-        .expect("Monitor should succeed even without output file");
-    let output: serde_json::Value = serde_json::from_str(&result).expect("json");
-    assert_eq!(output["process_id"], "nonexistent-proc-12345");
-    assert_eq!(output["line_count"], 0);
-    assert_eq!(output["source"], "not_found");
-}
-
-#[test]
-fn monitor_rejects_empty_process_id() {
-    let error =
-        run_tool("Monitor", &json!({})).expect_err("Monitor should reject missing process_id");
-    assert!(
-        error.to_string().contains("process_id")
-            || error.to_string().contains("command")
-            || error.to_string().contains("must be provided"),
-        "unexpected error: {error}"
-    );
-}
-
 // --- SendMessage tool tests ---
 
 #[test]
@@ -934,7 +911,8 @@ fn config_and_plan_mode_keep_the_persons_local_file_theirs_unless_they_widen_it(
         runtime::local_file_recorded(&config_home, &real, &std::fs::read(&local).expect("read"))
     };
     assert!(theirs(), "zo recorded the grant");
-    let plain = run_tool("Config", &json!({"setting": "model", "value": "opus"})).expect("set the model");
+    let plain = run_tool("Config", &json!({"setting": "outputStyle", "value": "concise"}))
+        .expect("set the output style");
     assert!(theirs(), "a plain setting keeps the file the person's");
     assert!(!plain.contains("\"note\""), "nothing to say: {plain}");
     run_tool("EnterPlanMode", &json!({})).expect("enter plan mode");

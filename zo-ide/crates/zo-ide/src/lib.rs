@@ -85,14 +85,9 @@ pub(crate) use support::{
 
 pub use doctor::{diagnose as diagnose_environment, DoctorReport, Finding as DoctorFinding};
 pub use preferences::{load as load_preferences, preferences_path, save as save_preferences};
-pub use resume::{
-    continue_session_id, latest_session, list_recent_sessions, list_recent_sessions_limited,
-    render_recent_sessions, ResumeSession,
-};
+pub use resume::{list_recent_sessions_limited, render_recent_sessions, ResumeSession};
 pub use status_format::{
-    context_usage_percent, estimated_cost_usd, format_context_usage, format_cost_usd,
-    format_estimated_cost, format_tokens, format_usage_status, usage_context_tokens,
-    local_offset_seconds,
+    context_usage_percent, format_context_usage, format_tokens, local_offset_seconds,
 };
 
 #[cfg(test)]

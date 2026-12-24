@@ -2674,11 +2674,24 @@ pub(crate) fn chromium_guest_scripts() -> Vec<String> {
     vec![browser_guest_script(BROWSER_RING_JS)]
 }
 
+/// Whether a page may open a window now. Chromium's own blocker is off, so its
+/// rule stands here: a person's press opens one, and in a tab its agent holds so
+/// does what the agent did there. A page that nobody pressed opens none.
+#[cfg(target_os = "macos")]
+fn opens_for_a_press(route: &PopupRoute, by_person: bool, opener: &str) -> bool {
+    by_person || (matches!(route, PopupRoute::Agent { .. }) && spend_press(opener))
+}
+
 /// The gate `on_before_popup` asks. The address walks the same `browsable` every
 /// other address does; about:blank is one of them already, and whatever the popup
 /// moves to next meets `on_before_browse` on its own handler.
 #[cfg(target_os = "macos")]
-pub(crate) fn admit_popup(app: &AppHandle, opener: &str, url: &str) -> Option<AdmittedPopup> {
+pub(crate) fn admit_popup(
+    app: &AppHandle,
+    opener: &str,
+    url: &str,
+    by_person: bool,
+) -> Option<AdmittedPopup> {
     let url = browsable(if url.is_empty() {
         BROWSER_BLANK_URL
     } else {
@@ -2689,6 +2702,9 @@ pub(crate) fn admit_popup(app: &AppHandle, opener: &str, url: &str) -> Option<Ad
     let workspaces = &state.shell_runtime().browser_workspaces;
     let snapshot = workspaces.snapshot(opener).ok()?;
     let route = popup_route(snapshot.as_ref(), state.browser_panes().contains(opener));
+    if !opens_for_a_press(&route, by_person, opener) {
+        return None;
+    }
     let owner = match route {
         PopupRoute::Person { .. } => None,
         PopupRoute::Agent { revision } => {
@@ -6380,6 +6396,8 @@ struct Acts {
     /// What the rest of a line (`a; b; c`) was written without having read, and
     /// when that line had its last answer: none yet to the command that runs.
     line: Option<(Unread, Option<tokio::time::Instant>)>,
+    /// When its agent last acted here, until a window has spent that act.
+    press: Option<tokio::time::Instant>,
 }
 
 impl Acts {
@@ -6410,6 +6428,23 @@ pub(crate) fn note_act(label: &str, act: Act, unread: Unread) {
 
 fn noted(label: &str) -> Option<Acts> {
     acts_on_tabs().get(label).copied()
+}
+
+/// How long an act lets its page open a window: what Chromium gives a person's
+/// press (`kActivationLifespan`), which is spent by the first window too.
+pub(crate) const BROWSER_PRESS_OPENS: Duration = Duration::from_secs(5);
+
+/// An agent is about to act on the tab's page.
+pub(crate) fn note_press(label: &str) {
+    acts_on_tabs().entry(label.to_string()).or_default().press = Some(tokio::time::Instant::now());
+}
+
+/// Take the window that the tab's last act is good for, if it still is for one.
+pub(crate) fn spend_press(label: &str) -> bool {
+    let press = acts_on_tabs()
+        .get_mut(label)
+        .and_then(|acts| acts.press.take());
+    press.is_some_and(|at| at.elapsed() < BROWSER_PRESS_OPENS)
 }
 
 /// The act that no look has waited out yet.
@@ -7232,7 +7267,10 @@ pub(crate) fn note_webview_error(state: State<'_, AppState>, text: String) {
 
 #[cfg(all(test, target_os = "macos"))]
 mod popup_tests {
-    use super::{PopupRoute, agent_popup_stays, popup_labels, popup_route, take_popup_label};
+    use super::{
+        BROWSER_PRESS_OPENS, PopupRoute, agent_popup_stays, note_press, opens_for_a_press,
+        popup_labels, popup_route, spend_press, take_popup_label,
+    };
     use crate::browser_workspace::{Mode, Snapshot};
 
     fn tab(mode: Mode, revision: u64) -> Snapshot {
@@ -7274,6 +7312,34 @@ mod popup_tests {
             PopupRoute::Refused
         );
         assert_eq!(popup_route(None, false), PopupRoute::Refused);
+    }
+
+    /// Chromium's own blocker is off, as it lets no press sent by script open a
+    /// window: its rule stands here, for a person's press and for an agent's.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_opens_one_window_for_one_press_and_none_by_itself() {
+        let (tab, held) = ("browser-one-press", PopupRoute::Agent { revision: 1 });
+        let persons = PopupRoute::Person { revision: None };
+        for route in [&held, &persons] {
+            assert!(!opens_for_a_press(route, false, tab), "nobody pressed");
+            assert!(opens_for_a_press(route, true, tab), "the person did");
+        }
+
+        note_press(tab);
+        assert!(
+            !opens_for_a_press(&persons, false, tab),
+            "a tab of the person's opens one for the person's press only"
+        );
+        assert!(opens_for_a_press(&held, false, tab));
+        assert!(!opens_for_a_press(&held, false, tab), "one for one press");
+
+        note_press(tab);
+        tokio::time::advance(BROWSER_PRESS_OPENS).await;
+        assert!(!opens_for_a_press(&held, false, tab), "long after it");
+
+        note_press(tab);
+        assert!(spend_press(tab), "taken back: it was not sent");
+        assert!(!opens_for_a_press(&held, false, tab));
     }
 
     #[test]

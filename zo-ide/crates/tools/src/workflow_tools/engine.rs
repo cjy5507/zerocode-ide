@@ -274,8 +274,8 @@ impl<'a> RunOptions<'a> {
         self
     }
 
-    /// Attach a live-progress sink (the production path wires a
-    /// `progress::LiveProgressSink`).
+    /// Attach the sink a run's steps are told to (the production path wires a
+    /// `progress::EventLogSink`).
     pub(crate) fn with_progress(mut self, progress: &'a dyn ProgressSink) -> Self {
         self.progress = Some(progress);
         self

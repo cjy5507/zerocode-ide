@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 
 use super::ansi::{Line, Span, Style};
 use super::composer::{Composer, Submission};
+use super::keymap::KEY_ESC;
 use super::wrap::wrap_line;
 
 const PREVIEW_LINE_LIMIT: usize = 3;
@@ -18,31 +19,15 @@ const PREVIEW_LINE_LIMIT: usize = 3;
 pub use super::keymap::KEY_EDIT_QUEUED as EDIT_BINDING;
 
 /// Inputs which have not become committed user turns yet.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PendingInputs {
     pending_steers: VecDeque<String>,
     rejected_steers: VecDeque<String>,
     queued_messages: VecDeque<Submission>,
     submit_steers_after_interrupt: bool,
-    interrupt_binding: String,
-    edit_binding: String,
     /// Helpers of this session running in the background — the interrupt
     /// hint says they keep running.
     running_agents: usize,
-}
-
-impl Default for PendingInputs {
-    fn default() -> Self {
-        Self {
-            pending_steers: VecDeque::new(),
-            rejected_steers: VecDeque::new(),
-            queued_messages: VecDeque::new(),
-            submit_steers_after_interrupt: false,
-            interrupt_binding: "esc".to_string(),
-            edit_binding: EDIT_BINDING.to_string(),
-            running_agents: 0,
-        }
-    }
 }
 
 impl PendingInputs {
@@ -111,24 +96,10 @@ impl PendingInputs {
         self.queued_messages.push_back(submission);
     }
 
-    pub fn set_interrupt_binding(&mut self, binding: impl Into<String>) {
-        let binding = binding.into();
-        if !binding.trim().is_empty() {
-            self.interrupt_binding = binding;
-        }
-    }
-
     /// How many helpers of this session are running now — the interrupt
     /// hint says what the interrupt does to them.
     pub fn set_running_agents(&mut self, running: usize) {
         self.running_agents = running;
-    }
-
-    pub fn set_edit_binding(&mut self, binding: impl Into<String>) {
-        let binding = binding.into();
-        if !binding.trim().is_empty() {
-            self.edit_binding = binding;
-        }
     }
 
     /// Restore the newest Tab-queued draft, replacing the current composer in
@@ -167,7 +138,7 @@ impl PendingInputs {
                 width,
                 "Messages to be submitted after next tool call",
                 Some(Interrupt {
-                    binding: &self.interrupt_binding,
+                    binding: KEY_ESC,
                     agents_keep_running: self.running_agents > 0,
                 }),
             );
@@ -197,7 +168,7 @@ impl PendingInputs {
             }
             lines.push(Line::new(vec![
                 Span::dim("    "),
-                Span::dim(self.edit_binding.clone()),
+                Span::dim(EDIT_BINDING),
                 Span::dim(" edit last queued message"),
             ]));
         }
@@ -305,7 +276,7 @@ fn push_preview(lines: &mut Vec<Line>, text: &str, width: usize, italic: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Line, PendingInputs};
+    use super::{Line, PendingInputs, EDIT_BINDING, KEY_ESC};
     use crate::tui::composer::{Composer, Submission};
 
     fn plain(input: &PendingInputs, width: usize) -> Vec<String> {
@@ -370,10 +341,8 @@ mod tests {
     }
 
     #[test]
-    fn pending_input_hints_render_configured_bindings_as_spans() {
+    fn pending_input_hints_render_their_keys_as_spans() {
         let mut input = PendingInputs::default();
-        input.set_interrupt_binding("f12");
-        input.set_edit_binding("ctrl+up");
         input.push_steer("now".to_string());
         input.push_queued(Submission {
             text: "later".to_string(),
@@ -382,12 +351,12 @@ mod tests {
 
         let lines = input.lines(100);
 
-        assert!(lines.iter().flat_map(|line| &line.spans).any(|span| span.text == "f12"));
+        assert!(lines.iter().flat_map(|line| &line.spans).any(|span| span.text == KEY_ESC));
         assert!(
             lines
                 .iter()
                 .flat_map(|line| &line.spans)
-                .any(|span| span.text == "ctrl+up")
+                .any(|span| span.text == EDIT_BINDING)
         );
     }
 

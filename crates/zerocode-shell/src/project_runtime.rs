@@ -51,6 +51,11 @@ pub(super) const FOLDER_PANEL_MAIN_THREAD_BUDGET: Duration = Duration::from_secs
 /// person never looks for it.
 pub(super) const FOLDER_PANEL_RAISE_DELAY: Duration = Duration::from_millis(350);
 
+/// How long a helper that got ready with the Projects dialog waits for its
+/// panel to be asked for. Past this the next ask starts a new one, half a
+/// second slower.
+pub(super) const FOLDER_PANEL_READY_KEEP: Duration = Duration::from_secs(60);
+
 /// How long the helper's panel may stand before the window kills it and
 /// answers "no folder". A panel nobody answered in a quarter of an hour is
 /// a panel nobody is looking at, and a helper process that stands forever
@@ -420,9 +425,18 @@ pub(super) async fn pick_paths(
             return Err(FOLDER_PANEL_STANDING.to_string());
         }
     };
+    let ready = take_ready_pick_helper();
     note_folder_panel(
         app,
-        &format!("asked (generation {generation}, {})", request.kind.as_str()),
+        &format!(
+            "asked (generation {generation}, {}{})",
+            request.kind.as_str(),
+            if ready.is_some() {
+                ", helper ready"
+            } else {
+                ""
+            }
+        ),
     );
     let replaced = folder_panel_desk().take_replaced();
     if let Some(lost) = replaced {
@@ -442,6 +456,7 @@ pub(super) async fn pick_paths(
     let (cancel, cancelled) = tokio::sync::oneshot::channel();
     let mut helper = Box::pin(run_pick_helper(
         program,
+        ready,
         request,
         FOLDER_PANEL_HELPER_WAIT,
         cancelled,

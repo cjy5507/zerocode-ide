@@ -62,9 +62,6 @@ pub(crate) fn client_fingerprint_user_agent(name: &str) -> Option<&'static str> 
     }
 }
 
-// Each bool is an independent per-endpoint wire capability, not a state
-// machine: grouping them into an enum would not remove a single combination.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenAiCompatConfig {
     pub provider_name: &'static str,
@@ -76,12 +73,6 @@ pub struct OpenAiCompatConfig {
     /// Some compatible providers reject `stream_options`; keep this data-driven
     /// per endpoint instead of keying behavior off provider name strings.
     pub request_stream_usage: bool,
-    /// Whether this provider reports cache-read token counts in its usage
-    /// payload. OpenAI exposes prompt-cache hits via
-    /// `prompt_tokens_details.cached_tokens`; compatible providers that do not
-    /// expose that field keep this `false` so cache figures stay 0 rather than
-    /// being fabricated.
-    pub supports_cache_tokens: bool,
     /// Provider-specific prompt-cache request strategy. Official OpenAI accepts
     /// `prompt_cache_key`; extended retention is model-gated. Compatible
     /// providers generally reject unknown fields and keep request controls off.
@@ -136,7 +127,6 @@ impl OpenAiCompatConfig {
             default_base_url: DEFAULT_XAI_BASE_URL,
             credential_env_vars: XAI_ENV_VARS,
             request_stream_usage: false,
-            supports_cache_tokens: false,
             prompt_cache_strategy: PromptCacheStrategy::NoRequestControls,
             supports_vision: true,
             user_agent: None,
@@ -158,7 +148,6 @@ impl OpenAiCompatConfig {
             default_base_url: DEFAULT_OPENAI_BASE_URL,
             credential_env_vars: OPENAI_ENV_VARS,
             request_stream_usage: true,
-            supports_cache_tokens: true,
             prompt_cache_strategy: PromptCacheStrategy::OpenAiPromptCacheKey,
             supports_vision: true,
             user_agent: None,
@@ -179,7 +168,6 @@ impl OpenAiCompatConfig {
             default_base_url: DEFAULT_GOOGLE_BASE_URL,
             credential_env_vars: GOOGLE_ENV_VARS,
             request_stream_usage: false,
-            supports_cache_tokens: false,
             prompt_cache_strategy: PromptCacheStrategy::NoRequestControls,
             supports_vision: true,
             user_agent: None,
@@ -201,7 +189,6 @@ impl OpenAiCompatConfig {
             default_base_url: DEFAULT_OLLAMA_BASE_URL,
             credential_env_vars: OLLAMA_ENV_VARS,
             request_stream_usage: false,
-            supports_cache_tokens: false,
             prompt_cache_strategy: PromptCacheStrategy::NoRequestControls,
             supports_vision: false,
             user_agent: None,
@@ -255,7 +242,6 @@ impl OpenAiCompatConfig {
             default_base_url: leak(base_url),
             credential_env_vars: env_var_slice(api_key_env),
             request_stream_usage,
-            supports_cache_tokens: false,
             prompt_cache_strategy: PromptCacheStrategy::NoRequestControls,
             // Custom/self-hosted endpoints default vision OFF: a server that
             // does not accept `image_url` parts hard-400s the whole request, so
@@ -361,15 +347,6 @@ pub struct CustomProviderConfig {
     /// images are degraded to a text placeholder.
     #[serde(default)]
     pub supports_vision: Option<bool>,
-    /// Read-only advisory VRAM estimate for local models. Zo displays this
-    /// only when the `model-fit-hints` feature is enabled; it never selects or
-    /// serves a model from the estimate.
-    #[serde(default)]
-    pub estimated_vram_gb: Option<u16>,
-    /// Quantization label paired with [`Self::estimated_vram_gb`], such as
-    /// `Q4_K_M`. Ignored when no estimate is present.
-    #[serde(default)]
-    pub quantization: Option<String>,
     /// Named client-fingerprint preset. `"codex"` or `"claude-code"` make zo
     /// present that client's `User-Agent`, for gateways that only accept a
     /// whitelisted client wire image (a 401 `unauthorized_client_error`
@@ -592,16 +569,6 @@ impl CustomProviderConfig {
             Box::leak(pairs.into_boxed_slice())
         }
     }
-
-    #[must_use]
-    pub fn to_fit_hint(&self) -> Option<super::ModelFitHint> {
-        self.estimated_vram_gb.map(|estimated_vram_gb| {
-            super::ModelFitHint::new(
-                estimated_vram_gb,
-                self.quantization.as_deref().map_or("unknown", leak),
-            )
-        })
-    }
 }
 
 #[derive(Clone)]
@@ -763,15 +730,14 @@ impl OpenAiCompatClient {
         let request = request.for_stream_mode(false);
         let (response, wire) = self.send_with_retry(&request).await?;
         let request_id = request_id_from_headers(response.headers());
-        let config = request_config_for_base_url(self.config(), &self.base_url);
         let mut normalized = match wire {
             Wire::Chat => {
                 let payload = response.json::<ChatCompletionResponse>().await?;
-                normalize_response(&request.model, payload, config)?
+                normalize_response(&request.model, payload)?
             }
             Wire::Responses => {
                 let payload = response.json::<Value>().await?;
-                responses_wire::api_response(&payload, &request.model, config, &self.base_url)
+                responses_wire::api_response(&payload, &request.model, &self.base_url)
             }
         };
         if normalized.request_id.is_none() {
@@ -789,12 +755,7 @@ impl OpenAiCompatClient {
         Ok(MessageStream {
             request_id: request_id_from_headers(response.headers()),
             response,
-            decoder: StreamDecoder::new(
-                wire,
-                request.model.clone(),
-                request_config_for_base_url(self.config(), &self.base_url),
-                &self.base_url,
-            ),
+            decoder: StreamDecoder::new(wire, request.model.clone(), &self.base_url),
             pending: VecDeque::new(),
             failure: None,
             done: false,
@@ -1245,12 +1206,8 @@ impl MessageStream {
         self.pending.clear();
         self.failure = None;
         self.done = false;
-        self.decoder = StreamDecoder::new(
-            wire,
-            self.request.model.clone(),
-            request_config_for_base_url(self.client.config(), &self.client.base_url),
-            &self.client.base_url,
-        );
+        self.decoder =
+            StreamDecoder::new(wire, self.request.model.clone(), &self.client.base_url);
         Ok(())
     }
 }
@@ -1270,15 +1227,15 @@ struct ChatDecoder {
 }
 
 impl StreamDecoder {
-    fn new(wire: Wire, model: String, config: OpenAiCompatConfig, base_url: &str) -> Self {
+    fn new(wire: Wire, model: String, base_url: &str) -> Self {
         match wire {
             Wire::Chat => Self::Chat(Box::new(ChatDecoder {
                 parser: OpenAiSseParser::new(),
-                state: StreamState::new(model, config),
+                state: StreamState::new(model),
             })),
-            Wire::Responses => Self::Responses(Box::new(responses_wire::ResponsesDecoder::new(
-                model, config, base_url,
-            ))),
+            Wire::Responses => {
+                Self::Responses(Box::new(responses_wire::ResponsesDecoder::new(model, base_url)))
+            }
         }
     }
 
@@ -1354,7 +1311,6 @@ const OPENAI_REASONING_BLOCK_INDEX: u32 = u32::MAX;
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug)]
 struct StreamState {
-    config: OpenAiCompatConfig,
     model: String,
     message_started: bool,
     text_started: bool,
@@ -1368,9 +1324,8 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn new(model: String, config: OpenAiCompatConfig) -> Self {
+    fn new(model: String) -> Self {
         Self {
-            config,
             model,
             message_started: false,
             text_started: false,
@@ -1442,14 +1397,7 @@ impl StreamState {
         }
 
         if let Some(usage) = chunk.usage {
-            self.usage = Some(Usage {
-                input_tokens: uncached_prompt_tokens(self.config, &usage),
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: cache_read_tokens(self.config, &usage),
-                output_tokens: usage.completion_tokens,
-                output_tokens_details: None,
-                cache_creation: None,
-            });
+            self.usage = Some(usage.counted());
         }
 
         for choice in chunk.choices {
@@ -1712,35 +1660,36 @@ struct OpenAiUsage {
     prompt_tokens: u32,
     #[serde(default)]
     completion_tokens: u32,
-    #[serde(default)]
-    prompt_tokens_details: PromptTokensDetails,
+    prompt_tokens_details: Option<PromptTokensDetails>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// A server may leave out the whole object or its count, or send `null` for
+/// either.
+#[derive(Debug, Deserialize)]
 struct PromptTokensDetails {
-    #[serde(default)]
-    cached_tokens: u32,
+    cached_tokens: Option<u32>,
 }
 
-/// Cache-read token count to report for a provider's usage payload.
-///
-/// OpenAI exposes prompt-cache hits as
-/// `prompt_tokens_details.cached_tokens`. Other OpenAI-compatible providers
-/// may omit or repurpose that field, so unless the provider explicitly
-/// advertises [`OpenAiCompatConfig::supports_cache_tokens`] we report 0
-/// instead of fabricating a cache read.
-const fn cache_read_tokens(config: OpenAiCompatConfig, usage: &OpenAiUsage) -> u32 {
-    if config.supports_cache_tokens {
-        usage.prompt_tokens_details.cached_tokens
-    } else {
-        0
+impl OpenAiUsage {
+    /// The counts as zo keeps them: what the server says it read from its
+    /// cache apart from the rest of the prompt it is part of. A server that
+    /// says nothing about its cache read nothing from it.
+    fn counted(&self) -> Usage {
+        let cache_read_input_tokens = self
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.cached_tokens)
+            .unwrap_or(0)
+            .min(self.prompt_tokens);
+        Usage {
+            input_tokens: self.prompt_tokens - cache_read_input_tokens,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens,
+            output_tokens: self.completion_tokens,
+            output_tokens_details: None,
+            cache_creation: None,
+        }
     }
-}
-
-const fn uncached_prompt_tokens(config: OpenAiCompatConfig, usage: &OpenAiUsage) -> u32 {
-    usage
-        .prompt_tokens
-        .saturating_sub(cache_read_tokens(config, usage))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1850,13 +1799,12 @@ fn request_config_for_base_url(
 ) -> OpenAiCompatConfig {
     if config.provider_name == "OpenAI" && !is_official_openai_base_url(base_url) {
         // `OPENAI_BASE_URL` can point at any OpenAI-compatible server. Keep the
-        // official OpenAI-only prompt-cache extensions and cache-token accounting
-        // off for those custom endpoints unless they are represented by a richer
-        // first-class config. Treat them as vision-less by default too: many
-        // OpenAI-compatible servers reject `image_url` content parts with a hard
-        // 400, and first-class/custom configs are the opt-in path for vision.
+        // official OpenAI-only prompt-cache extensions off for those custom
+        // endpoints unless they are represented by a richer first-class config.
+        // Treat them as vision-less by default too: many OpenAI-compatible
+        // servers reject `image_url` content parts with a hard 400, and
+        // first-class/custom configs are the opt-in path for vision.
         config.prompt_cache_strategy = PromptCacheStrategy::NoRequestControls;
-        config.supports_cache_tokens = false;
         config.supports_vision = false;
     }
     config
@@ -2484,7 +2432,6 @@ fn should_request_stream_usage(config: OpenAiCompatConfig) -> bool {
 fn normalize_response(
     model: &str,
     response: ChatCompletionResponse,
-    config: OpenAiCompatConfig,
 ) -> Result<MessageResponse, ApiError> {
     let choice = response
         .choices
@@ -2516,23 +2463,7 @@ fn normalize_response(
             .map(|value| normalize_finish_reason(&value)),
         stop_sequence: None,
         stop_details: None,
-        usage: Usage {
-            input_tokens: response
-                .usage
-                .as_ref()
-                .map_or(0, |usage| uncached_prompt_tokens(config, usage)),
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: response
-                .usage
-                .as_ref()
-                .map_or(0, |usage| cache_read_tokens(config, usage)),
-            output_tokens: response
-                .usage
-                .as_ref()
-                .map_or(0, |usage| usage.completion_tokens),
-            output_tokens_details: None,
-            cache_creation: None,
-        },
+        usage: response.usage.as_ref().map(OpenAiUsage::counted).unwrap_or_default(),
         request_id: None,
         thought_signature: None,
         reasoning_replay: None,

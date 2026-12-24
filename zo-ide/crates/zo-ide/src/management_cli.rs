@@ -36,7 +36,7 @@ pub fn plugins(args: &[String], cwd: &Path) -> Result<String, String> {
             if report.has_failures() { return Err(report.failures().iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")); }
             serde_json::Value::Array(report.summaries().iter().map(|plugin| json!({
                 "id":plugin.metadata.id,"name":plugin.metadata.name,"version":plugin.metadata.version,
-                "enabled":plugin.enabled,"kind":plugin.metadata.kind.to_string(),"root":plugin.metadata.root,
+                "enabled":plugin.enabled,"root":plugin.metadata.root,
                 "source":plugin.metadata.source
             })).collect())
         }

@@ -1029,7 +1029,15 @@ pub(super) async fn hook_loop(
                                     &zerocode_core::payload::HookPayload::of(&envelope.payload),
                                 )
                             },
-                            |wanted| conversation_wake::holding_pane(state.inner(), wanted),
+                            // Another pane, never this one: it may be going back to
+                            // the conversation its own copy carries on.
+                            |wanted| {
+                                conversation_wake::holding_pane_but(
+                                    state.inner(),
+                                    wanted,
+                                    Some(report.term),
+                                )
+                            },
                         )
                     };
                     // Replaced, but not stripped: an event that names the same
@@ -1719,13 +1727,17 @@ pub(super) fn note_pane_state(
         );
         // Session status is metadata rather than a lifecycle edge. Keep its
         // last autonomous-work snapshot across the ordinary hook/turn reports
-        // that replace the rest of this row.
-        let autonomy =
-            if report.state == zerocode_core::hook::HookState::Idle || report.session_boundary {
-                None
-            } else {
-                prior.and_then(|held| held.autonomy.clone())
-            };
+        // that replace the rest of this row, and the permission mode the lead
+        // last said with it: a helper's event says the helper's own.
+        let same_session = prior.filter(|_| {
+            report.state != zerocode_core::hook::HookState::Idle && !report.session_boundary
+        });
+        let autonomy = same_session.and_then(|held| held.autonomy.clone());
+        let permission_mode = report
+            .permission_mode
+            .clone()
+            .filter(|_| !report.child_attributed)
+            .or_else(|| same_session.and_then(|held| held.permission_mode.clone()));
         // 재시작을 살아남는 사본 (P0-13): 위 병합을 그대로 원장에 눕힌다 —
         // 병합 규칙을 두 번 쓰면 하나는 틀린다. 워크트리를 아는 소식은 자리를
         // 정하고 그 자리를 기억하며, 워크트리를 모르는 소식
@@ -1831,6 +1843,7 @@ pub(super) fn note_pane_state(
                 finish_mark,
                 before_wait,
                 autonomy,
+                permission_mode,
             },
         );
         // The power system hears every state through this same door: a
@@ -2931,6 +2944,48 @@ pub(super) fn sweep_departed_agents(app: &AppHandle) {
     };
     for term in left {
         clear_departed_agent(app, term);
+    }
+}
+
+/// The panes at rest whose screen stands on a choice of their agent's own
+/// ([`crate::composer_empty::offers_a_choice`]). No hook tells of one, so such
+/// a pane read as one with nothing to ask: of the twenty the restart of
+/// 2026-12-24 brought back, the person could not tell which waited for them.
+///
+/// Said beside the pane's state and never as one. A pane whose STATE is a
+/// question takes its person's own send, and the Enter behind it would pick the
+/// row the choice stands on (`prompt_transaction::beside_a_choice`).
+pub(super) fn sweep_choices(app: &AppHandle) {
+    use zerocode_core::hook::HookState;
+
+    let state = app.state::<AppState>();
+    let spoken: HashSet<TermId> = state
+        .pane_states()
+        .iter()
+        .filter(|(_, held)| matches!(held.state, HookState::Working | HookState::NeedsAttention))
+        .map(|(term, _)| *term)
+        .collect();
+    let resting: Vec<(TermId, &'static str)> = state
+        .agent_terms()
+        .iter()
+        .filter(|(term, _)| !spoken.contains(term))
+        .map(|(term, agent)| (*term, *agent))
+        .collect();
+    let mut offering = Vec::new();
+    for (term, agent) in resting {
+        let held = state.terminals().handle(term);
+        if held.is_some_and(|held| {
+            crate::composer_empty::offers_a_choice(agent, lock_pty(&held).terminal().grid())
+        }) {
+            offering.push(term);
+        }
+    }
+    let standing = {
+        let mut choices = crate::composer_empty::choices();
+        choices.look(offering).then(|| choices.standing())
+    };
+    if let Some(standing) = standing {
+        let _ = app.emit("pane:choices", standing);
     }
 }
 
@@ -4184,6 +4239,11 @@ pub(super) fn pump_loop(app: &AppHandle) {
                     // reached the window holds no parked send for good.
                     let at = Instant::now();
                     let line = prompt_transaction::still_mid_turn(line, pty.last_output_at(), at);
+                    let line = prompt_transaction::beside_a_choice(
+                        line,
+                        draft_agent,
+                        pty.terminal().grid(),
+                    );
                     // The one seam every prompt producer's write crosses:
                     // the delivery is turned against the grid's facts AND
                     // the line's, and what it withholds it withholds here,
@@ -4592,6 +4652,8 @@ pub(super) fn pump_loop(app: &AppHandle) {
             // pane nobody launched one in. One gate, two questions, so the
             // kernel is asked about a pane once per turn of this clock.
             sweep_arrived_agents(app);
+            // And a choice an agent stands on, which it tells nobody of.
+            sweep_choices(app);
             // And a held end whose last piece of work ended with no event.
             settle_parked_dones(app);
         }

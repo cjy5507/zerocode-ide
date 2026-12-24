@@ -518,13 +518,11 @@ pub(super) fn known_worktree_context(
 /// gets is the plain `C:\…` on Windows, not `\\?\C:\…`.
 pub(super) fn matching_folder_workspace(known: &[String], requested: &str) -> Option<PathBuf> {
     let requested = catalog_spelling(requested)?;
-    if !requested.is_dir() || Orchestrator::open(&requested).is_ok() {
-        return None;
-    }
     known
         .iter()
         .filter_map(catalog_spelling)
         .find(|stored| *stored == requested)
+        .filter(|folder| folder.is_dir() && Orchestrator::open(folder).is_err())
 }
 
 pub(super) fn known_folder_workspace(
@@ -544,10 +542,21 @@ pub(super) fn known_workspace_context(
     config_root: &Path,
     requested: &str,
 ) -> Result<KnownWorkspace, String> {
-    if let Ok((orchestrator, worktree)) = known_worktree_context(config_root, requested) {
-        return Ok(KnownWorkspace::Git(Box::new(orchestrator), worktree));
+    let git = || {
+        known_worktree_context(config_root, requested)
+            .map(|(orchestrator, worktree)| KnownWorkspace::Git(Box::new(orchestrator), worktree))
+    };
+    let folder = || known_folder_workspace(config_root, requested).map(KnownWorkspace::Folder);
+    // Git's road opens and lists every stored project before it can say no, so
+    // a path no `.git` stands over is looked for among the folders first.
+    let in_git = Path::new(requested)
+        .ancestors()
+        .any(|dir| dir.join(".git").exists());
+    if in_git {
+        git().or_else(|_| folder())
+    } else {
+        folder().or_else(|_| git())
     }
-    known_folder_workspace(config_root, requested).map(KnownWorkspace::Folder)
 }
 
 /// Resolve the stored workspace directory for one repository.

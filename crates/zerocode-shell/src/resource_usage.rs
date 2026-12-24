@@ -511,6 +511,15 @@ pub fn enumerate_processes() -> Result<ProcessSample, String> {
     }
 }
 
+/// What `root` and everything under it hold, in bytes.
+pub(crate) fn tree_memory(root: u32) -> Option<u64> {
+    let index = ProcessIndex::new(enumerate_processes().ok()?);
+    let members = index.subtree(root);
+    let held = members.iter().filter_map(|pid| index.by_pid.get(pid));
+    let total: u64 = held.map(|row| row.memory).sum();
+    (total > 0).then_some(total)
+}
+
 fn capture_stream(mut reader: impl Read, limit: usize) -> io::Result<CapturedStream> {
     let mut bytes = Vec::with_capacity(limit.min(64 * 1024));
     let mut overflowed = false;

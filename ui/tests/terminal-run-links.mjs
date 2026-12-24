@@ -193,14 +193,14 @@ export async function testTerminalRunLinks(browser, origin, ok) {
         JSON.stringify(STEP_IDS.map((run) => [[shown.second, run]])),
       JSON.stringify(seen.stepped),
     );
-    // The window's own two git reads are left out of the count by name, and
-    // nothing else is: `scm_status` and `upstream_status` read the checkout,
-    // write to no pane and open nothing, and v1.1.200's window asks the same
-    // two during these clicks with no run link in it (t-167212).
-    const GIT_READS = ["scm_status", "upstream_status"];
-    const asked = Object.fromEntries(Object.entries(seen.calls).filter(([name]) => !GIT_READS.includes(name)));
+    // The window's own three reads are left out of the count by name, and
+    // nothing else is: `scm_status` and `upstream_status` read the checkout and
+    // `list_dir` the folders the file tree shows. They write to no pane and open
+    // nothing, and a window with no run link in it asks them too (t-167212).
+    const OWN_READS = ["scm_status", "upstream_status", "list_dir"];
+    const asked = Object.fromEntries(Object.entries(seen.calls).filter(([name]) => !OWN_READS.includes(name)));
     ok(
-      "the clicks write 0 bytes to any pane and open nothing — no key, no input, no link route; no call but pane_open_run, the refused one too, and the window's own git reads",
+      "the clicks write 0 bytes to any pane and open nothing — no key, no input, no link route; no call but pane_open_run, the refused one too, and the window's own reads",
       seen.routed.length === 0 && JSON.stringify(asked) === JSON.stringify({ pane_open_run: 6 }),
       JSON.stringify({ routed: seen.routed, calls: seen.calls }),
     );

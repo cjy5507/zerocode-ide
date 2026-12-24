@@ -42,11 +42,11 @@ const TRUSTED_FILE: &str = "trusted-mcp-servers.json";
 const PLAIN_SETTINGS: [&str; 8] = [
     "model",
     "reasoningEffort",
-    "alwaysThinkingEnabled",
     "outputStyle",
-    "language",
     "autoMemoryEnabled",
-    // Retired key kept here so older settings.local.json files stay plain.
+    // Retired keys kept here so older settings.local.json files stay plain.
+    "alwaysThinkingEnabled",
+    "language",
     "autoDreamEnabled",
     "recallHintEnabled",
 ];

@@ -189,6 +189,45 @@ async fn e2e_restricted_plain_delegation_stays_native_with_a_pane_grant() {
     }
 }
 
+/// An agent whose own file limits its tools is held to them inside the window
+/// too, where a session with full access delegates to the ledger: the helper
+/// runs natively with the file's tools. Asked for as a ledger worker it is
+/// refused, for a worker there would have every tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_an_agent_files_tool_list_holds_where_a_full_access_session_reaches_the_ledger() {
+    const TASK: &str = "LIMITED_BY_ITS_FILE_CHILD: report the fixture without editing it";
+    for explicit in [false, true] {
+        let layout = Layout::new();
+        layout.model_led();
+        let agents = layout.cwd.join(".zo/agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(agents.join("reader.md"), "---\ndescription: Reads\ntools: Read\n---\nYou read.\n").unwrap();
+        let (endpoint, door) = write_hand_started_ledger(&layout);
+        let mut input = json!({"description":"survey fixture", "prompt":TASK,
+            "subagent_type":"reader", "background":false});
+        if explicit { input["worktree"] = json!(false); }
+        let service = ScriptedAnthropicService::ledger_spawn("Agent", input).await.unwrap();
+        let endpoint = endpoint.to_string_lossy();
+        let output = run_pipe_with_env(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
+            &["--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access"], b"Delegate the fixture survey\n",
+            &[("PATH", "/usr/bin:/bin"), ("ZEROCODE_HOOK_ENDPOINT", endpoint.as_ref()), ("ZEROCODE_PANE_KEY", "term-7")]).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let requests = service.request_bodies().await;
+        assert!(!door.join("calls.jsonl").exists(), "a limited agent was handed to the ledger");
+        assert_eq!(requested_native_task(&requests, TASK), !explicit, "{stdout}");
+        if explicit {
+            assert!(stdout.contains("cannot enforce the tools or permissions this agent's file sets"), "{stdout}");
+            continue;
+        }
+        let child: Value = requests.iter()
+            .map(|request| serde_json::from_str(request).unwrap())
+            .find(|body| crate::e2e::scripted::user_text_contains(body, TASK))
+            .unwrap();
+        let offered: Vec<&str> = child["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert_eq!(offered, ["Read"], "the file names one tool");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_restricted_explicit_ledger_choices_are_refused_without_native_substitution() {
     const TASK: &str = "RESTRICTED_PINNED_CHILD: report the fixture";

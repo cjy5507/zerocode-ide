@@ -137,6 +137,87 @@ pub struct BashCommandOutput {
     pub safety_warning: Option<String>,
 }
 
+/// What every plain-text view of a run opens with.
+const VIEW_OPENS: &str = "[bash]";
+/// The notes of that line a reader takes back out of it.
+const ENDED: &str = "exit: ";
+const IN_BACKGROUND: &str = "background_task_id=";
+
+impl BashCommandOutput {
+    /// The line a plain-text view of this run opens on: how it ended, what
+    /// the text under it leaves out and where the whole of it is. The wire's
+    /// view, the cut at the result cap and a fold by a fast model all take it
+    /// from here, and `view_envelope` reads it back.
+    #[must_use]
+    pub fn first_line(&self) -> String {
+        let mut notes: Vec<String> = Vec::new();
+        if self.interrupted {
+            notes.push("interrupted".to_string());
+        }
+        if let Some(id) = &self.background_task_id {
+            notes.push(format!("{IN_BACKGROUND}{id}"));
+        }
+        if self.backgrounded_by_user == Some(true) {
+            notes.push("backgrounded_by_user".to_string());
+        }
+        if self.assistant_auto_backgrounded == Some(true) {
+            notes.push("auto_backgrounded".to_string());
+        }
+        if let Some(word) = &self.return_code_interpretation {
+            notes.push(format!("{ENDED}{word}"));
+        }
+        if self.no_output_expected == Some(true) {
+            notes.push("no_output_expected".to_string());
+        }
+        if let Some(path) = &self.persisted_output_path {
+            let size = self
+                .persisted_output_size
+                .map(|size| format!(" ({size} bytes)"))
+                .unwrap_or_default();
+            notes.push(format!("full output: {path}{size}"));
+        }
+        if let Some(path) = &self.raw_output_path {
+            notes.push(cut_output_note(path));
+        }
+        if let Some(warning) = &self.safety_warning {
+            notes.push(format!("safety: {warning}"));
+        }
+        // A sandbox that is off, was not asked for and did not degrade is the
+        // same ~430 characters of JSON on every run of a session. It is a
+        // note only when it says something: on, asked for, or degraded with a
+        // reason.
+        if let Some(status) = self.sandbox_status.as_ref().filter(|status| {
+            status.enabled || status.active || status.requested.enabled || status.fallback_reason.is_some()
+        }) {
+            if let Ok(rendered) = serde_json::to_string(status) {
+                notes.push(format!("sandbox: {rendered}"));
+            }
+        }
+        if notes.is_empty() {
+            return format!("{VIEW_OPENS}\n");
+        }
+        format!("{VIEW_OPENS} {}\n", notes.join(" · "))
+    }
+}
+
+/// The envelope of a run back from its plain-text view, as far as the view's
+/// [first line](BashCommandOutput::first_line) tells it: for the screen, which
+/// gets a run past the result cap as text. A text that opens on no such line
+/// is output and nothing else.
+#[must_use]
+pub(crate) fn view_envelope(view: &str) -> serde_json::Value {
+    let (first, text) = view.split_once('\n').unwrap_or((view, ""));
+    let Some(notes) = first.strip_prefix(VIEW_OPENS) else {
+        return serde_json::json!({ "stdout": view });
+    };
+    let note = |key: &str| notes.trim_start().split(" · ").find_map(|note| note.strip_prefix(key));
+    serde_json::json!({
+        "stdout": text,
+        "returnCodeInterpretation": note(ENDED),
+        "backgroundTaskId": note(IN_BACKGROUND),
+    })
+}
+
 /// The first line of a shell result the runtime answered with a dedicated
 /// read (`tools::bash_redirect`): which door the read went through, in the
 /// name the model is shown for that tool — `Read`, not the handler's
@@ -3898,11 +3979,9 @@ fn render_capped(head: &[u8], tail: &[u8], total: usize, whole: Option<&str>) ->
 }
 
 /// Where the whole output of a cut run is, and the tool that reads it, in the
-/// name the model is shown: said at the cut (`render_capped`), on the first
-/// line of the result (`cut_output_note`), and above a fold of it
-/// (`tools::dispatch`).
-#[must_use]
-pub fn whole_output_pointer(path: &str) -> String {
+/// name the model is shown: said at the cut (`render_capped`) and on the
+/// first line of the result (`cut_output_note`).
+fn whole_output_pointer(path: &str) -> String {
     format!(
         "whole output: {path} — {} it with offset/limit",
         core_types::tool_names::CoreTool::Read.wire()
@@ -3911,10 +3990,10 @@ pub fn whole_output_pointer(path: &str) -> String {
 
 /// The header note of a result whose run was cut in the middle (t-115139
 /// Z1). A spill path is only ever set on such a run, so the note says the
-/// middle is missing on the first line the model reads, rather than only in
-/// the marker twelve kilobytes down where a skim passes it. The wire view
-/// and the dispatch digest both open with it.
-pub(crate) fn cut_output_note(path: &str) -> String {
+/// middle is missing on the first line the model reads
+/// ([`BashCommandOutput::first_line`]), rather than only in the marker
+/// twelve kilobytes down where a skim passes it.
+fn cut_output_note(path: &str) -> String {
     format!("output cut in the middle — {}", whole_output_pointer(path))
 }
 

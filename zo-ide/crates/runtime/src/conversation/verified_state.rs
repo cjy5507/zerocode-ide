@@ -76,15 +76,7 @@ pub(super) fn tool_verified_state_events(
     result_message: &ConversationMessage,
     tool_input: &str,
 ) -> Vec<VerifiedStateEvent> {
-    tool_verified_state_facts(result_message, tool_input).0
-}
-
-fn tool_verified_state_facts(
-    result_message: &ConversationMessage,
-    tool_input: &str,
-) -> (Vec<VerifiedStateEvent>, Option<String>) {
     let mut events = Vec::new();
-    let mut green_bash = None;
     for block in &result_message.blocks {
         let ContentBlock::ToolResult {
             tool_name,
@@ -107,17 +99,15 @@ fn tool_verified_state_facts(
         if tool_name != "bash" || !bash_result_exited_zero(output) {
             continue;
         }
-        let Some(command) = bash_command(tool_input) else {
+        let Some(mut command) = bash_command(tool_input) else {
             continue;
         };
         if bash_command_is_foreground_check(&command) {
-            let mut check = command.clone();
-            truncate_on_boundary(&mut check, EXEC_CHECK_COMMAND_BYTES);
-            events.push(VerifiedStateEvent::GreenCheck(check));
+            truncate_on_boundary(&mut command, EXEC_CHECK_COMMAND_BYTES);
+            events.push(VerifiedStateEvent::GreenCheck(command));
         }
-        green_bash = Some(command);
     }
-    (events, green_bash)
+    events
 }
 
 /// The `command` of a bash tool input, or `None` when the input does not parse.
@@ -158,14 +148,8 @@ where
         result_message: &ConversationMessage,
         tool_input: &str,
     ) {
-        let (events, green_bash) = tool_verified_state_facts(result_message, tool_input);
-        for event in events {
+        for event in tool_verified_state_events(result_message, tool_input) {
             self.verified_state.record_event(&event);
-        }
-        if let Some(command) = green_bash {
-            // Where bash ran it: the agent's own folder, else this process's.
-            let cwd = self.workspace_cwd.clone().or_else(|| std::env::current_dir().ok());
-            self.verified_state.note_named_run(&command, cwd.as_deref());
         }
     }
 
@@ -273,48 +257,6 @@ mod tests {
     }
 
     #[test]
-    fn friction_named_evidence_requires_the_edited_file_and_its_own_success() {
-        let directory = tempfile::tempdir().expect("workspace");
-        let cwd = directory.path();
-        std::fs::create_dir(cwd.join("sub")).unwrap();
-        let edited = cwd.join("x.py");
-        std::fs::write(&edited, "print(1)").unwrap();
-        std::fs::write(cwd.join("sub/x.py"), "print(2)").unwrap();
-
-        let mut false_evidence = Vec::new();
-        for command in [
-            "python3 x.py > x.py",
-            "/usr/bin/sed -i s/a/b/ x.py",
-            "cat x.py | tee x.py",
-            "python3 x.py | true",
-            "python3 x.py; true",
-            "cd sub && cat x.py",
-            "printf x.py",
-            "python3 - <<'PY'\nopen('x.py', 'w').write('')\nPY",
-            "python3 - <<'PY'\nif False:\n    print(open('x.py').read())\nPY",
-        ] {
-            let mut runtime = static_runtime();
-            runtime.workspace_cwd = Some(cwd.to_path_buf());
-            let path = edited.to_str().unwrap();
-            settle_edit(&mut runtime, "edit", path, false);
-            settle_green_bash(&mut runtime, "read", command);
-            if runtime.verified_state.unverified_edits_this_turn() != vec![path] {
-                false_evidence.push(command);
-            }
-        }
-        assert!(false_evidence.is_empty(), "false evidence: {false_evidence:?}");
-
-        let mut runtime = static_runtime();
-        runtime.workspace_cwd = Some(cwd.to_path_buf());
-        settle_edit(&mut runtime, "edit", edited.to_str().unwrap(), false);
-        settle_bash(&mut runtime, "failed", "python3 ./x.py",
-            r#"{"stdout":"","returnCodeInterpretation":"exit_code:1"}"#);
-        assert_eq!(runtime.verified_state.unverified_edits_this_turn(), vec![edited.to_str().unwrap()]);
-        settle_green_bash(&mut runtime, "read", "python3 - <<'PY'\nimport re\npattern = open('sub/../x.py').read().strip()\nprint(pattern)\nPY");
-        assert!(runtime.verified_state.unverified_edits_this_turn().is_empty());
-    }
-
-    #[test]
     fn friction_a_running_background_check_does_not_verify_an_edit() {
         let mut runtime = static_runtime();
         settle_edit(&mut runtime, "edit", "/repo/check.py", false);
@@ -324,7 +266,6 @@ mod tests {
             "python3 /repo/check.py",
             r#"{"stdout":"","backgroundOutputHeld":true}"#,
         );
-        assert_eq!(runtime.verified_state.unverified_edits_this_turn(), vec!["/repo/check.py"]);
         settle_bash(
             &mut runtime,
             "test",

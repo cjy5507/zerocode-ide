@@ -113,15 +113,12 @@ pub use agent_tools::{
     store_root_for, AgentRegistry, RegistryRecord, background_completion_matches_session,
     background_agent_count, background_agent_ids_snapshot, clear_background_agent, is_background_agent,
     mark_background_agent, runs_on_the_helper_model,
-    reconcile_dead_agent_worker,
     background_task_completion, notify_background_task_completion,
-    loaded_custom_agents, LoadedCustomAgent,
     live_pane_children, PaneChildChannel,
     parent_session_belongs, provider_error_class_from_completion, provider_error_class_metadata,
     reap_orphaned_agents, register_agent_completion_channel,
-    stop_agent_for_session, stop_running_agents_since,
-    stop_running_agents_since_for_session, stop_running_agents_since_for_strict_session,
-    wait_for_agent_completions, AgentCompletion, AgentStopOutcome, StopReason, AGENT_MESSAGE_STATUS,
+    stop_agent_for_session, wait_for_agent_completions,
+    AgentCompletion, AgentStopOutcome, StopReason, AGENT_MESSAGE_STATUS,
     AGENT_STALLED_STATUS, AGENT_STARVED_STATUS,
 };
 pub(crate) use audit::run_audit;
@@ -297,19 +294,6 @@ pub(crate) struct RemoteTriggerInput {
     pub body: Option<String>,
 }
 
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct MonitorInput {
-    pub process_id: Option<String>,
-    pub command: Option<String>,
-    #[serde(default = "default_monitor_lines")]
-    pub lines: usize,
-}
-
-fn default_monitor_lines() -> usize {
-    50
-}
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct SendMessageInput {
     pub to: String,
@@ -354,12 +338,6 @@ pub(crate) struct ScheduleWakeupInput {
     pub noop: bool,
     #[serde(default)]
     pub stop: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct SyntheticOutputInput {
-    pub tool_name: String,
-    pub output: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1156,14 +1134,6 @@ fn push_title(ctx: &ToolContext) -> String {
     }
 }
 
-pub(crate) fn run_synthetic_output(input: &SyntheticOutputInput) -> Result<String, ToolError> {
-    to_pretty_json(json!({
-        "tool_name": input.tool_name,
-        "output": input.output,
-        "injected": true,
-    }))
-}
-
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_spawn_multi_agent(
     input: &SpawnMultiAgentInput,
@@ -1476,30 +1446,12 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
                 }
             };
 
-            // Per-agent isolated worktree, when auto-isolation engaged. A failed
-            // `create` degrades just this agent to the shared cwd (counted for an
-            // honest note), never aborting the fan-out.
-            let cwd = worktree_provider.as_ref().filter(|_| !agent_tools::ledger::available()).and_then(|provider| {
-                use crate::workflow_tools::worktree::WorktreeProvider as _;
-                provider
-                    .create(name.as_deref().unwrap_or("agent"))
-                    .ok()
-                    .map(|guard| {
-                        isolated_count += 1;
-                        let path = guard.path().to_path_buf();
-                        // The guard is parked until the run's end merge-back; its
-                        // id is filled in once the spawn returns an agent id.
-                        all_guards.push((String::new(), guard));
-                        path
-                    })
-            });
-            let guard_slot = cwd.is_some().then(|| all_guards.len() - 1);
             // Captured before `name` moves into `agent_input` below, so a
             // LATER sibling's judged-agent smuggle can resolve to THIS
             // member's agent id once the spawn below succeeds.
             let name_for_judged_lookup = name.clone();
 
-            let agent_input = agent_tools::AgentInput {
+            let mut agent_input = agent_tools::AgentInput {
                 route_probe_confidence: None,
                 launch,
                 fork_source: None,
@@ -1514,7 +1466,7 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
                 // CC-validated name is carried verbatim as an address.
                 addressable_name: None,
                 model,
-                cwd,
+                cwd: None,
                 schema: None,
                 workflow_member,
                 // Every member of a batch is a lane: its answer is read here,
@@ -1555,6 +1507,25 @@ pub(crate) fn run_spawn_multi_agent_with_timeout_and_hooks(
                 sees,
                 sidekick,
             };
+            // Per-agent isolated worktree, when auto-isolation engaged and the
+            // agent runs here: the ledger gives its workers their own. A failed
+            // `create` degrades just this agent to the shared cwd (counted for an
+            // honest note), never aborting the fan-out.
+            let guard_slot = worktree_provider
+                .as_ref()
+                .filter(|_| !agent_tools::takes_the_ledger(&agent_input))
+                .and_then(|provider| {
+                    use crate::workflow_tools::worktree::WorktreeProvider as _;
+                    provider.create(agent_input.name.as_deref().unwrap_or("agent")).ok()
+                })
+                .map(|guard| {
+                    isolated_count += 1;
+                    agent_input.cwd = Some(guard.path().to_path_buf());
+                    // The guard is parked until the run's end merge-back; its
+                    // id is filled in once the spawn returns an agent id.
+                    all_guards.push((String::new(), guard));
+                    all_guards.len() - 1
+                });
             match agent_tools::execute_agent_with_parent_model_and_hooks(
                 agent_input,
                 parent_model,
@@ -2792,21 +2763,6 @@ pub(crate) fn run_remote_trigger(input: RemoteTriggerInput) -> Result<String, To
     crate::http_bridge::run_http(run_remote_trigger_async(input))
 }
 
-/// Advisory webhook helper for non-tool callers such as `zo serve`.
-///
-/// It reuses the `RemoteTrigger` HTTP client and response handling, but fixes the
-/// method to POST and serializes `payload` as JSON. Callers should treat errors
-/// as best-effort notification failures rather than core turn failures.
-pub async fn notify_remote(url: &str, payload: Value) -> Result<String, ToolError> {
-    run_remote_trigger_async(RemoteTriggerInput {
-        url: url.to_string(),
-        method: Some("POST".to_string()),
-        headers: Some(json!({ "Content-Type": "application/json" })),
-        body: Some(payload.to_string()),
-    })
-    .await
-}
-
 /// Process-wide shared `reqwest::Client` for the `RemoteTrigger` tool.
 ///
 /// Per-request method, headers, and body still vary per call; only the client
@@ -2898,51 +2854,6 @@ async fn run_remote_trigger_async(input: RemoteTriggerInput) -> Result<String, T
             "success": false
         })),
     }
-}
-
-
-pub(crate) fn run_monitor(input: MonitorInput) -> Result<String, ToolError> {
-    let process_id = input.process_id.or(input.command).unwrap_or_default();
-    if process_id.trim().is_empty() {
-        return Err(ToolError::InvalidInput(
-            "either process_id or command must be provided".into(),
-        ));
-    }
-    let max_lines = input.lines;
-
-    // Attempt to read the background process output file written by
-    // `run_in_background` in bash_tools.  The convention is that background
-    // process output is stored alongside the process id.
-    let output_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let output_file = output_dir.join(format!(".zo-bg-{}.log", process_id.trim()));
-
-    let lines: Vec<String> = if output_file.exists() {
-        let content = std::fs::read_to_string(&output_file)
-            .map_err(|e| ToolError::Execution(e.to_string()))?;
-        content
-            .lines()
-            .rev()
-            .take(max_lines)
-            .map(String::from)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    to_pretty_json(json!({
-        "process_id": process_id,
-        "lines": lines,
-        "line_count": lines.len(),
-        "source": if output_file.exists() { "file" } else { "not_found" },
-        "message": if lines.is_empty() {
-            format!("No output found for process '{process_id}'. The process may not have started or has no output yet.")
-        } else {
-            format!("Returning last {} lines from process '{process_id}'", lines.len())
-        }
-    }))
 }
 
 /// Deliver a message to a spawned agent — the interactive-agents contract:

@@ -101,6 +101,14 @@ pub fn execute_config(input: ConfigInput) -> Result<ConfigOutput, String> {
         return Err(String::from("setting must not be empty"));
     }
     let Some(spec) = supported_config_setting(setting) else {
+        let error = match setting {
+            // zo reads these two from the person's home alone, where their
+            // own choice is saved.
+            "model" | "reasoningEffort" => {
+                format!("`{setting}` is the person's to choose, with /model")
+            }
+            _ => format!("Unknown setting: \"{setting}\""),
+        };
         return Ok(ConfigOutput {
             success: false,
             operation: None,
@@ -108,7 +116,7 @@ pub fn execute_config(input: ConfigInput) -> Result<ConfigOutput, String> {
             value: None,
             previous_value: None,
             new_value: None,
-            error: Some(format!("Unknown setting: \"{setting}\"")),
+            error: Some(error),
             note: None,
         });
     };
@@ -350,7 +358,6 @@ pub fn execute_exit_plan_mode(_input: ExitPlanModeInput) -> Result<PlanModeOutpu
 
 // --- Config setting registry ---
 
-#[allow(clippy::too_many_lines)] // a flat setting table, clearer unsplit
 pub(crate) fn supported_config_setting(setting: &str) -> Option<ConfigSettingSpec> {
     Some(match setting {
         // zo's color theme, by slug (`dracula`) or visible name. The
@@ -386,30 +393,6 @@ pub(crate) fn supported_config_setting(setting: &str) -> Option<ConfigSettingSpe
             path: &["outputStyle"],
             options: None,
         },
-        "verbose" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["verbose"],
-            options: None,
-        },
-        "voiceInputEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["voiceInputEnabled"],
-            options: None,
-        },
-        "advisorModeEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["advisorModeEnabled"],
-            options: None,
-        },
-        "stickerPack" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::String,
-            path: &["stickerPack"],
-            options: Some(&["zo-classic", "minimal", "debug"]),
-        },
         "autoCompactEnabled" => ConfigSettingSpec {
             scope: ConfigScope::Global,
             kind: ConfigKind::Boolean,
@@ -422,72 +405,11 @@ pub(crate) fn supported_config_setting(setting: &str) -> Option<ConfigSettingSpe
             path: &["autoMemoryEnabled"],
             options: None,
         },
-        "fileCheckpointingEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["fileCheckpointingEnabled"],
-            options: None,
-        },
-        "showTurnDuration" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["showTurnDuration"],
-            options: None,
-        },
-        "terminalProgressBarEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["terminalProgressBarEnabled"],
-            options: None,
-        },
-        "todoFeatureEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::Boolean,
-            path: &["todoFeatureEnabled"],
-            options: None,
-        },
-        "model" => ConfigSettingSpec {
-            scope: ConfigScope::Settings,
-            kind: ConfigKind::String,
-            path: &["model"],
-            options: None,
-        },
-        "alwaysThinkingEnabled" => ConfigSettingSpec {
-            scope: ConfigScope::Settings,
-            kind: ConfigKind::Boolean,
-            path: &["alwaysThinkingEnabled"],
-            options: None,
-        },
-        "reasoningEffort" => ConfigSettingSpec {
-            scope: ConfigScope::Settings,
-            kind: ConfigKind::String,
-            path: &["reasoningEffort"],
-            // P9: `ultra` is now its own static level (formerly just an
-            // alias of `ultracode`) and `ultracode` was renamed to `smart`.
-            // `ultracode` stays accepted here too since `Effort::from_token`
-            // (the actual reader of this persisted value) still parses it
-            // as a legacy alias for `smart` — writers should prefer `smart`.
-            options: Some(&[
-                "off", "low", "medium", "high", "xhigh", "max", "ultra", "smart", "ultracode",
-            ]),
-        },
         "permissions.defaultMode" => ConfigSettingSpec {
             scope: ConfigScope::Settings,
             kind: ConfigKind::String,
             path: &["permissions", "defaultMode"],
             options: Some(&["default", "plan", "acceptEdits", "dontAsk", "auto"]),
-        },
-        "language" => ConfigSettingSpec {
-            scope: ConfigScope::Settings,
-            kind: ConfigKind::String,
-            path: &["language"],
-            options: None,
-        },
-        "teammateMode" => ConfigSettingSpec {
-            scope: ConfigScope::Global,
-            kind: ConfigKind::String,
-            path: &["teammateMode"],
-            options: Some(&["tmux", "in-process", "auto"]),
         },
         _ => return None,
     })
@@ -1147,27 +1069,19 @@ mod tests {
         }
     }
 
+    /// A folder's file never chose a session's model or effort: the tool used
+    /// to write both there and answer that it had set them.
     #[test]
-    fn reasoning_effort_config_setting_accepts_the_full_p9_ladder() {
-        // Regression: the `/config` tool's `reasoningEffort` allowlist is a
-        // separate static list from `Effort::from_token` — P9 renamed
-        // `ultracode` to `smart` and gave `ultra` its own static level, and
-        // this list silently still only offered the pre-rename vocabulary
-        // (which meant the config tool could never *write* "ultra" or
-        // "smart", only read them back if hand-edited into settings.json).
-        let spec = supported_config_setting("reasoningEffort").expect("known setting");
-        for accepted in [
-            "off", "low", "medium", "high", "xhigh", "max", "ultra", "smart",
-        ] {
-            normalize_config_value(spec, ConfigValue::String(accepted.to_string()))
-                .unwrap_or_else(|error| panic!("{accepted} should be accepted: {error}"));
+    fn the_model_and_the_effort_are_left_to_the_person() {
+        for (setting, value) in [("model", "opus"), ("reasoningEffort", "high")] {
+            for value in [None, Some(ConfigValue::String(value.to_string()))] {
+                let answer = execute_config(ConfigInput { setting: setting.to_string(), value })
+                    .expect("an answer");
+                assert!(!answer.success, "{setting}");
+                let error = answer.error.expect("says why");
+                assert!(error.contains(setting) && error.contains("/model"), "{error}");
+            }
         }
-        // Legacy alias: pre-rename persisted/scripted value must keep working.
-        normalize_config_value(spec, ConfigValue::String("ultracode".to_string()))
-            .expect("legacy `ultracode` token stays accepted for backward compatibility");
-        let error = normalize_config_value(spec, ConfigValue::String("bogus".to_string()))
-            .expect_err("unknown effort token is rejected");
-        assert!(error.contains("bogus"), "error: {error}");
     }
 
     /// `terminalBackground` stands beside `theme`: the person's own setting

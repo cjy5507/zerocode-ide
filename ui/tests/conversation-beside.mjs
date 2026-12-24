@@ -8,6 +8,7 @@
  *
  *   WINDOW_SUITES='^conversation-beside$' node ui/tests/window.mjs */
 import { afterTurns, openAfterScene } from "./conversation-after.mjs";
+import { openPaneConversation } from "./conversation-parity.mjs";
 import { foldConversations, openWindowTestPage } from "./window-boot.mjs";
 
 /* The window the person passed the draft at: with both side columns open its
@@ -105,6 +106,8 @@ const settle = (page) => page.evaluate(async () => {
 });
 
 export async function testConversationBeside(browser, origin, ok) {
+  await testChangesFarFromReading(browser, origin, ok);
+  await testChangesOpenedAtTheFoot(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin, WIDE);
   try {
     await openAfterScene(page);
@@ -395,5 +398,93 @@ export async function testConversationBeside(browser, origin, ok) {
     ok("beside: the page raised no errors", faults.length === 0, faults.join("\n"));
   } finally {
     await page.close();
+  }
+}
+
+/* The changes of an answer far above what is being read, asked for from the right column. The panel narrows the list as
+ * it opens; the list goes to that answer's card all the same, not back to the row that was being read. */
+export async function testChangesFarFromReading(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin, { context: { viewport: ROOMY } });
+  try {
+    const words = "읽던 줄을 잃지 않아야 합니다. ".repeat(20);
+    const talk = (length) => Array.from({ length }, (_, at) => ({ role: at % 2 ? "assistant" : "user", text: `${at}번째 말입니다. ${words}` }));
+    // Long words above that answer as well as under it: the panel's width wraps them anew.
+    await openPaneConversation(page, [...talk(10), ...afterTurns, ...talk(40)]
+      .map((turn, at) => ({ ...turn, message_index: at, session_id: "after-session" })));
+    await foldConversations(page);
+    await settle(page);
+    const seen = await page.evaluate(async () => {
+      const list = document.querySelector(".pane-chat .helper-turns");
+      const rest = async () => { for (let beat = 0; beat < 4; beat += 1) await window.__PAINTED__(); };
+      // The page has the room for the panel and no more: what is left to the list wraps its words anew.
+      const host = list.closest(".pane-chat");
+      host.style.maxWidth = `${tokenPx(host, "--chat-beside-w") + tokenPx(host, "--chat-beside-page-min") + 8}px`;
+      await rest();
+      list.scrollTop -= 2400;
+      await rest();
+      const from = Math.round(chatFootGap(list));
+      const card = showAnswerResult(list, list.__run.helper.turns.find((turn) => turn.text === "문서 제목을 정리했습니다."));
+      const under = () => Math.round(card.getBoundingClientRect().top - list.getBoundingClientRect().top);
+      await rest();
+      const seen = { from, panels: document.querySelectorAll(".pane-chat .chat-beside").length, under: under(), room: list.clientHeight };
+      document.querySelector(".pane-chat .chat-beside-close").click();
+      await rest();
+      return { ...seen, closed: { panels: document.querySelectorAll(".pane-chat .chat-beside").length, under: under() } };
+    });
+    ok("beside: the changes of an answer far from what is being read bring that answer's card into sight as the panel opens",
+      seen.from > 500 && seen.panels === 1 && seen.under >= 0 && seen.under < seen.room / 2, JSON.stringify(seen));
+    ok("beside: that card stays where it is read when the panel closes",
+      seen.closed.panels === 0 && Math.abs(seen.closed.under - seen.under) <= 2, JSON.stringify(seen));
+    ok("beside: going to a far answer raises no page errors", faults.length === 0, faults.join("\n"));
+  } finally { await page.close(); }
+}
+
+/* Changes longer than the view, opened in the card by a reader at the foot of the conversation, are what they read from
+ * then on: the page growing narrower does not take them back to the foot. By the card's own 「검토」, and by the
+ * 「변경 N」 that brings the card (`showAnswerResult`). */
+export async function testChangesOpenedAtTheFoot(browser, origin, ok) {
+  for (const way of ["「검토」", "「변경 N」"]) {
+    const { page, faults } = await openWindowTestPage(browser, origin, { context: { viewport: NARROW } });
+    try {
+      const edit = (name) => ({ path: `src/${name}.rs`,
+        lines: Array.from({ length: 80 }, (_, at) => ({ kind: "add", text: `let ${name}_${at} = ${at};` })) });
+      const long = [
+        { role: "user", text: "줄이 많은 파일을 더해 줘." },
+        ...["one", "two", "three"].flatMap((name) => [
+          { role: "tool", text: `Edit src/${name}.rs`, tool: { call_id: name, name: "Edit", kind: "edit", input: `src/${name}.rs`,
+            file: { path: `src/${name}.rs` }, edits: [edit(name)] } },
+          { role: "tool_result", text: "updated", tool: { call_id: name, is_error: false } },
+        ]),
+        { role: "assistant", text: "긴 파일 셋을 더했습니다." },
+      ];
+      await openPaneConversation(page, [...afterTurns, ...long]
+        .map((turn, at) => ({ ...turn, message_index: at, session_id: "after-session" })));
+      // The turn has ended: its answer wears its card.
+      await page.evaluate(async () => {
+        const term = activePaneOf(currentTab());
+        hookStates.set(term, "done");
+        await pollHelperPages();
+        paintPaneChat(term);
+      });
+      await settle(page);
+      const seen = await page.evaluate(async (way) => {
+        const host = document.querySelector(".pane-chat");
+        const list = host.querySelector(".helper-turns");
+        const rest = async () => { for (let beat = 0; beat < 4; beat += 1) await window.__PAINTED__(); };
+        const card = () => [...list.querySelectorAll(".chat-result")].at(-1);
+        const at = () => ({ foot: Math.round(chatFootGap(list)), under: Math.round(card().getBoundingClientRect().top - list.getBoundingClientRect().top) });
+        const before = at();
+        if (way === "「검토」") card().querySelector(".chat-result-all").click();
+        else showAnswerResult(list, list.__run.helper.turns.findLast((turn) => turn.role === "assistant"));
+        await rest();
+        const opened = at();
+        host.style.maxWidth = `${host.clientWidth - 60}px`;
+        await rest();
+        return { before, opened, narrower: at() };
+      }, way);
+      ok(`the changes opened at the foot by ${way} stay under the reader's eyes when the page grows narrower`,
+        seen.before.foot <= 2 && seen.opened.foot >= 50 && Math.abs(seen.narrower.under - seen.opened.under) <= 2, JSON.stringify(seen));
+      ok(`opening changes at the foot by ${way} raises no page errors`, faults.length === 0, faults.join("\n"));
+    } finally { await page.close(); }
   }
 }

@@ -1,6 +1,6 @@
 //! Unified live account switching across `zo`, interactive CLI panes, and wire sessions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -14,6 +14,7 @@ use zerocode_lane::PtyTransport as _;
 use zerocode_orchestrator::terminal_exit::{ExitState, TerminalExitJournal};
 use zerocode_shell_state::AppState;
 
+use crate::account_switch::{PaneAccount, Stance};
 use crate::agent_teams::ExitWitness;
 use crate::cmd::board::{ResumeDoor, WakeWindow as _};
 use crate::durable_lifecycle::terminal;
@@ -34,6 +35,38 @@ static PENDING_SWITCHES: OnceLock<Mutex<HashMap<TermId, PendingSwitch>>> = OnceL
 static NEXT_PENDING_SEQ: AtomicU64 = AtomicU64::new(1);
 static CODEX_PANE_ACCOUNTS: OnceLock<Mutex<HashMap<TermId, Option<String>>>> = OnceLock::new();
 static IN_FLIGHT_RELAUNCHES: OnceLock<Mutex<HashSet<TermId>>> = OnceLock::new();
+/// Where the last switch left a person's pane it could not move.
+static LEFT_BEHIND: Mutex<BTreeMap<TermId, Stance>> = Mutex::new(BTreeMap::new());
+
+fn left_behind() -> std::sync::MutexGuard<'static, BTreeMap<TermId, Stance>> {
+    LEFT_BEHIND.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The window says it by `stance`; the log keeps the switch's own words.
+fn leave_behind(state: &AppState, term: TermId, slug: &str, stance: Stance, why: &str) {
+    crate::system_runtime::note_window_event(
+        state.local_data_root(),
+        &format!("term {term} ({slug}) skipped live account switch: {why}"),
+    );
+    note_left_behind(term, stance);
+}
+
+pub(crate) fn note_left_behind(term: TermId, stance: Stance) {
+    left_behind().insert(term, stance);
+}
+
+/// What the last switch made of the panes no worker holds: owed a move at the
+/// end of the turn, or left where it is and why.
+pub(crate) fn stand_persons_panes(panes: &mut [PaneAccount]) {
+    let left = left_behind();
+    for pane in panes.iter_mut().filter(|pane| pane.worker.is_none()) {
+        if pending_switch_for(pane.term).is_some() {
+            pane.stance = Stance::TurnEnd;
+        } else if let Some(stance) = left.get(&pane.term) {
+            pane.stance = *stance;
+        }
+    }
+}
 
 fn pending_map() -> &'static Mutex<HashMap<TermId, PendingSwitch>> {
     PENDING_SWITCHES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -146,14 +179,6 @@ pub(crate) fn pending_switch_for(term: TermId) -> Option<PendingSwitch> {
         .cloned()
 }
 
-#[cfg(test)]
-pub(crate) fn pending_count() -> usize {
-    pending_map()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .len()
-}
-
 /// Resolve the managed account ID actually carried by `env` for `agent` (`None` = system default).
 pub(crate) fn resolved_account_for_env(
     config_root: &Path,
@@ -220,6 +245,7 @@ fn current_pane_account(state: &AppState, agent: AgentKind, term: TermId) -> Opt
 /// Remove pending-switch and pane-account records when a terminal pane closes.
 pub(crate) fn on_pane_closed(term: TermId) {
     remove_pending_switch(term);
+    left_behind().remove(&term);
     codex_pane_accounts()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -279,6 +305,7 @@ pub(crate) fn on_account_switched(
                 if is_excluded_worker_or_shell(&state, &worker_terms, term) {
                     continue;
                 }
+                left_behind().remove(&term);
                 let Some(decision) = evaluate_pane(&state, term, agent, target_account) else {
                     continue;
                 };
@@ -621,21 +648,13 @@ fn preserved_tuning_for_relaunch(
         AgentKind::Claude => {
             let host = crate::agent_tools_runtime::TeamWindow { app: app.clone() };
             let Some(tuning) = crate::account_switch::pane_tuning(&host, term) else {
-                crate::system_runtime::note_window_event(
-                    state.local_data_root(),
-                    &format!(
-                        "term {term} ({slug}) skipped live account switch: unreadable transcript"
-                    ),
-                );
+                leave_behind(state, term, slug, Stance::Unread, "unreadable transcript");
                 return None;
             };
             let (model, effort, mode) = match crate::account_switch::known_tuning(&tuning) {
                 Ok(values) => values,
                 Err(why) => {
-                    crate::system_runtime::note_window_event(
-                        state.local_data_root(),
-                        &format!("term {term} ({slug}) skipped live account switch: {why}"),
-                    );
+                    leave_behind(state, term, slug, Stance::Unread, &why);
                     return None;
                 }
             };
@@ -645,10 +664,7 @@ fn preserved_tuning_for_relaunch(
                     .into_iter()
                     .collect();
             if let Err(why) = crate::account_switch::relaunch_keeps_permission(&mode, &overrides) {
-                crate::system_runtime::note_window_event(
-                    state.local_data_root(),
-                    &format!("term {term} ({slug}) skipped live account switch: {why}"),
-                );
+                leave_behind(state, term, slug, Stance::Permission, &why);
                 return None;
             }
             zerocode_core::orchestration::tuning_words(slug, Some(&model), Some(&effort)).ok()
@@ -656,12 +672,8 @@ fn preserved_tuning_for_relaunch(
         AgentKind::Codex => {
             let plan = zerocode_core::launch_plan(slug, launch_override);
             if plan.permission == zerocode_core::launch::PermissionMode::Mixed {
-                crate::system_runtime::note_window_event(
-                    state.local_data_root(),
-                    &format!(
-                        "term {term} ({slug}) skipped live account switch: hand-edited launch permission mode"
-                    ),
-                );
+                let said = "hand-edited launch permission mode";
+                leave_behind(state, term, slug, Stance::Permission, said);
                 return None;
             }
             let session = state.pane_sessions().get(&term).cloned()?;
@@ -686,21 +698,18 @@ fn preserved_tuning_for_relaunch(
                     zerocode_core::launch::PermissionMode::Mixed => false,
                 };
                 if !matches_plan {
-                    crate::system_runtime::note_window_event(
-                        state.local_data_root(),
-                        &format!(
-                            "term {term} ({slug}) skipped live account switch: approval policy `{policy}` differs from relaunch plan"
-                        ),
-                    );
+                    let said = format!("approval policy `{policy}` differs from relaunch plan");
+                    leave_behind(state, term, slug, Stance::Permission, &said);
                     return None;
                 }
             }
             let Some(model) = zerocode_core::transcript::model_in(&raw) else {
-                crate::system_runtime::note_window_event(
-                    state.local_data_root(),
-                    &format!(
-                        "term {term} ({slug}) skipped live account switch: model unreadable in rollout"
-                    ),
+                leave_behind(
+                    state,
+                    term,
+                    slug,
+                    Stance::Unread,
+                    "model unreadable in rollout",
                 );
                 return None;
             };
@@ -881,10 +890,7 @@ fn relaunch_pane_once(
         let target_vars = crate::usage_runtime::account_vars_for(state.config_root(), slug);
         let system_home = crate::codex_accounts::system_home();
         if !codex_home_matches_target(&session, &target_vars, system_home.as_deref()) {
-            crate::system_runtime::note_window_event(
-                state.local_data_root(),
-                &format!("term {term} ({slug}) skipped live account switch: codex-home-differs"),
-            );
+            leave_behind(&state, term, slug, Stance::Left, "codex-home-differs");
             return RelaunchOutcome::Stopped;
         }
     }
@@ -923,10 +929,7 @@ fn relaunch_pane_once(
     let launch = match door.prepare(term, command, &session.id) {
         Ok(launch) => launch,
         Err(error) => {
-            crate::system_runtime::note_window_event(
-                state.local_data_root(),
-                &format!("term {term} ({slug}) skipped live account switch: {error}"),
-            );
+            leave_behind(&state, term, slug, Stance::Left, &error);
             return RelaunchOutcome::Stopped;
         }
     };
@@ -947,6 +950,8 @@ fn relaunch_pane_once(
         Ok((_, zo_channel)) => {
             door.attach(term, zo_channel);
             state.cadence().wake();
+            // It moved: why an earlier try left it where it was is over.
+            left_behind().remove(&term);
             crate::system_runtime::note_window_event(
                 state.local_data_root(),
                 &format!("term {term} ({slug}) switched account live in-place"),
@@ -957,10 +962,7 @@ fn relaunch_pane_once(
         Err(Unswapped::Stands(launch, why)) => {
             launch.keep_existing_open();
             queue_pending_switch(term, provider, agent, target_account);
-            crate::system_runtime::note_window_event(
-                state.local_data_root(),
-                &format!("term {term} ({slug}) skipped live account switch: {why}"),
-            );
+            leave_behind(&state, term, slug, Stance::Left, &why);
             RelaunchOutcome::Stopped
         }
         Err(Unswapped::Lingers(witness)) => {

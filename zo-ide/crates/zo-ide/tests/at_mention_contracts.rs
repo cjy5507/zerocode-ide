@@ -33,7 +33,7 @@ fn the_popup_row_cap_is_one_named_constant_read_by_the_mention_popup() {
             "the mention popup spells its cap by name, not as 8: {line}"
         );
     }
-    assert!(mention.contains("rows.len().clamp(1, MAX_POPUP_ROWS)"), "codex calculate_required_height");
+    assert!(mention.contains("MAX_POPUP_ROWS.min(self.rows.len())"), "codex render_rows draws at most that many");
 }
 
 #[test]

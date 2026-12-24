@@ -15,7 +15,6 @@ mod cache;
 // spawn path (`misc_tools::agent_tools::spawn`), a sibling module tree, not a
 // descendant of `workflow_tools` — so both need to be nameable from outside.
 pub(crate) mod engine;
-mod event_store;
 mod graph_store;
 mod graph_host;
 #[cfg(test)]
@@ -30,15 +29,8 @@ mod spec;
 mod wait;
 pub(crate) mod worktree;
 
-// Phase-6: best-effort artifact-metadata recording into the SQLite store, called
-// from `crate::artifacts` after the content-addressed bytes are written.
-pub(crate) use event_store::record_artifact_meta;
-
 pub use engine::request_foreground_workflow_cancel;
-pub use progress::{
-    event_log_terminal_status, event_phase_statuses, event_timeline_lines, read_event_log,
-    EventPhase, WorkflowEventKind, WorkflowEventRecord,
-};
+use progress::{WorkflowEventKind, WorkflowEventRecord};
 
 use std::time::Duration;
 
@@ -417,16 +409,10 @@ pub(crate) fn run_workflow(
         .map(|provider| if validated.mode == WorkflowMode::Graph {
             provider.with_current_workspace()
         } else { provider });
-    // Live-progress sink: stamps `.zo/workflows/_active.progress.json` at each
-    // topology boundary for the TUI to poll into a workflow tree. Declared before
-    // `opts` so it outlives the borrow; a non-project cwd disables writes (no error).
-    let progress = progress::LiveProgressSink::new(run_id.clone(), parent_session_id);
-    // Phase-3 shadow mode: append every topology event to `<run_id>.events.jsonl`
-    // in parallel with the snapshot, so the run timeline is replayable/auditable
-    // (`progress::read_event_log`). Tee'd through the engine's single sink seam so
-    // the engine signature is unchanged. Both sinks outlive the `opts` borrow.
+    // Every step of the run goes to `<run_id>.events.jsonl`, which the
+    // `WorkflowRuns` tool reads back. Declared before `opts` so it outlives the
+    // borrow; a non-project cwd disables writes (no error).
     let events = progress::EventLogSink::new(run_id.clone());
-    let tee = progress::TeeProgressSink::new(vec![&progress, &events]);
     // Verification-command runner for `repeat.until = "command_green"`: runs the
     // command in the main working tree. Declared before `opts` so it outlives
     // the borrow; harmless (never invoked) unless a phase declares command_green.
@@ -451,7 +437,7 @@ pub(crate) fn run_workflow(
     if let Some(provider) = worktree_provider.as_ref() {
         opts = opts.with_worktree(provider);
     }
-    opts = opts.with_progress(&tee).with_check(&check);
+    opts = opts.with_progress(&events).with_check(&check);
     if let Some(store) = &graph_store {
         opts.graph = Some(engine::graph::GraphRunOptions {
             strict_accounting: input.get("__zo_scheduled").and_then(Value::as_bool) == Some(true),
@@ -2354,8 +2340,8 @@ mod tests {
 
     #[test]
     fn workflow_run_writes_replayable_event_log() {
-        // Phase-3 end-to-end: the real engine drives the append-only event log,
-        // and `read_event_log` reconstructs the run timeline from it alone.
+        // End to end: the real engine drives the append-only event log, and the
+        // reader reconstructs the run timeline from it alone.
         // Env-free — an explicit path keeps it off the process-global
         // `ZO_WORKFLOW_STORE` (the resume-cache tests' isolation pattern).
         let dir = std::env::temp_dir().join(format!("zo-wf-events-e2e-{}", std::process::id()));

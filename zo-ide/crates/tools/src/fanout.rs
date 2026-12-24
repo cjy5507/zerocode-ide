@@ -11,10 +11,9 @@
 //! plumbing.
 //!
 //! **Blocking contract.** Both functions block until their agents finish. The
-//! caller MUST invoke them inside `tokio::task::spawn_blocking` — the
-//! `is_long_running` routing that keeps the
-//! TUI render loop ticking applies only to model-driven tool dispatch, not to a
-//! host-initiated call.
+//! caller MUST invoke them inside `tokio::task::spawn_blocking` — the turn loop
+//! does so for model-driven tool dispatch, which keeps the TUI render loop
+//! ticking, but not for a host-initiated call.
 //!
 //! **Permission contract.** `run_fanout_spawn_with_timeout_and_hooks` runs agents unconditionally.
 //! `SpawnMultiAgent` requires `DangerFullAccess`, so the caller MUST gate on

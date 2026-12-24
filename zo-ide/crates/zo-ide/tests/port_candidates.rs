@@ -9,9 +9,7 @@ use zo_ide::doctor::{DoctorReport, Finding, Status};
 use zo_ide::effort::Effort;
 use zo_ide::preferences::{load_from_path, save_to_path};
 use zo_ide::resume::{list_recent_sessions_limited, render_recent_sessions, session_cwd_path};
-use zo_ide::status_format::{
-    context_usage_percent, format_estimated_cost, format_usage_status,
-};
+use zo_ide::status_format::{context_usage_percent, format_context_usage};
 
 fn test_root(label: &str) -> PathBuf {
     static COUNTER: OnceLock<Mutex<u64>> = OnceLock::new();
@@ -131,8 +129,7 @@ fn resume_rows_include_cwd_and_first_prompt() {
 
 #[test]
 #[allow(clippy::float_cmp)]
-fn status_helpers_report_context_cost_and_tokens() {
-    let model = "gpt-5.4";
+fn status_helpers_report_the_context_a_request_used() {
     let usage = runtime::TokenUsage {
         input_tokens: 50_000,
         output_tokens: 2_000,
@@ -141,9 +138,9 @@ fn status_helpers_report_context_cost_and_tokens() {
         output_tokens_details: None,
     };
     assert_eq!(context_usage_percent(100_000, 200_000), 50.0);
-    assert!(format_estimated_cost(model, usage).starts_with('$'));
-    let status = format_usage_status(model, usage, 200_000);
-    assert!(status.contains("ctx 50.0%"));
-    assert!(status.contains("tokens 102.0k"));
-    assert!(status.contains("cost $"));
+    // The answer's own 2,000 tokens are not context the request carried.
+    assert_eq!(
+        format_context_usage(u64::from(usage.context_tokens()), 200_000),
+        "ctx 50.0% (100.0k/200.0k)"
+    );
 }

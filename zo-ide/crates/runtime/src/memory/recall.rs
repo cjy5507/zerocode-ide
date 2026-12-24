@@ -53,9 +53,9 @@ pub struct LexicalMemoryRetriever {
     /// that index from disk; a vault of thousands of pages re-read and
     /// re-tokenized on every such reload would turn a memory write into a
     /// visible stall. The corpus is instead read once when the retriever is
-    /// built and pinned for its lifetime, exactly as the dense half is: a page
-    /// this session writes is recalled by the next process, which is what the
-    /// promotion at session end produces anyway.
+    /// built and pinned for its lifetime: a page this session writes is recalled
+    /// by the next process, which is what the promotion at session end produces
+    /// anyway.
     corpus: Vec<std::sync::Arc<IndexedCorpusPage>>,
     /// Who links AT each corpus page, from the same scan the pages came from.
     /// Rebuilt per scan rather than stored on a page, because a page is an
@@ -1310,8 +1310,7 @@ impl LexicalMemoryRetriever {
     /// match; in a message of one run it would be the only evidence, so that
     /// run has to name something first ([`Names::named`]). A Latin word is
     /// matched whole already, and every other query ranks exactly as it
-    /// always did. `None` rather than an empty list, so the hybrid does not
-    /// ask its dense half either.
+    /// always did.
     fn query_tokens_for_recall(&self, query: &str, index: &MemoryIndex) -> Option<BTreeSet<String>> {
         let mut query_tokens = BTreeSet::new();
         let mut runs = 0usize;
@@ -2469,204 +2468,26 @@ impl Names {
     }
 }
 
-/// Load the project memory retriever: lexical-only by default, or a lexical +
-/// dense RRF hybrid when the `memory-embed` feature is on and the embedding
-/// model loads. Returns `None` when there is no memory index. The boxed trait
-/// object lets the runtime hold either backend behind one type (DIP).
+/// Load the project memory retriever, or `None` when there is nothing to
+/// recall from. The boxed trait object lets the runtime hold any backend
+/// behind one type (DIP).
 ///
-/// `demand` is the source the lexical half asks on every recall for what
-/// readers did with the pages it recalled before ([`RecallDemandSource`]);
-/// `None` ranks as before, which is what a probe or a host with no recall
-/// seat asks for.
+/// `demand` is the source the retriever asks on every recall for what readers
+/// did with the pages it recalled before ([`RecallDemandSource`]); `None` ranks
+/// as before, which is what a probe or a host with no recall seat asks for.
 #[must_use]
 pub fn load_memory_retriever(
     cwd: &Path,
     active_model: Option<&str>,
     demand: Option<Arc<dyn RecallDemandSource>>,
 ) -> Option<std::sync::Arc<dyn MemoryRetriever + Send + Sync>> {
-    let (roots, stamp, entries) = read_watched_stores(cwd);
-    let corpus = second_brain_corpus();
-    if entries.is_empty() && corpus.pages.is_empty() {
-        return None;
-    }
-    let active_project = active_project_from_cwd(cwd);
-    let seated = move |lexical: LexicalMemoryRetriever| match demand {
-        Some(source) => lexical.with_demand_source(source),
-        None => lexical,
+    let retriever = load_lexical_memory_retriever(cwd, active_model)?;
+    let retriever = match demand {
+        Some(source) => retriever.with_demand_source(source),
+        None => retriever,
     };
-    #[cfg(feature = "memory-embed")]
-    {
-        if let Some(memory_dir) = nearest_memory_root(cwd) {
-            if let Ok(dense) = crate::memory::embed_fastembed::DenseMemoryRetriever::new(
-                entries.clone(),
-                &memory_dir,
-            ) {
-                // Only the lexical half follows the stores: re-embedding every
-                // body mid-session is the expensive work this seam exists to
-                // keep off the turn. A memory written this session is therefore
-                // recalled by its words immediately and by its meaning next
-                // process — better than not at all, and it costs no turn time.
-                let lexical = seated(
-                    LexicalMemoryRetriever::watching(roots, stamp, entries)
-                        .with_corpus(corpus)
-                        .with_active_model(active_model)
-                        .with_active_project(active_project.as_deref()),
-                );
-                return Some(std::sync::Arc::new(hybrid::HybridMemoryRetriever::new(
-                    lexical, dense,
-                )));
-            }
-        }
-    }
-    Some(std::sync::Arc::new(seated(
-        LexicalMemoryRetriever::watching(roots, stamp, entries)
-            .with_corpus(corpus)
-            .with_active_model(active_model)
-            .with_active_project(active_project.as_deref()),
-    )))
+    Some(Arc::new(retriever))
 }
-
-/// Global per-project memory directory that owns the embedding cache.
-#[cfg(feature = "memory-embed")]
-fn nearest_memory_root(cwd: &Path) -> Option<std::path::PathBuf> {
-    crate::memory::paths::global_memory_read_roots(cwd)
-        .into_iter()
-        .find(|root| {
-            let path = root.dir.join(crate::memory::paths::MEMORY_INDEX_FILE);
-            std::fs::read_to_string(&path).is_ok_and(|content| !content.trim().is_empty())
-        })
-        .map(|root| root.dir)
-}
-
-/// Lexical + dense fusion. Only compiled with the `memory-embed` feature.
-#[cfg(feature = "memory-embed")]
-mod hybrid {
-    use std::collections::BTreeMap;
-
-    use core_types::{MemoryEntry, MemoryHit, MemoryRetriever};
-
-    use super::LexicalMemoryRetriever;
-    use crate::memory::embed_fastembed::DenseMemoryRetriever;
-
-    /// Standard Reciprocal Rank Fusion constant.
-    const RRF_K: f32 = 60.0;
-
-    /// Fuses a lexical and a dense ranking via Reciprocal Rank Fusion so an
-    /// entry surfaced by either signal is recalled, and ones surfaced by both
-    /// rank highest.
-    pub struct HybridMemoryRetriever {
-        lexical: LexicalMemoryRetriever,
-        dense: DenseMemoryRetriever,
-    }
-
-    impl HybridMemoryRetriever {
-        #[must_use]
-        pub fn new(lexical: LexicalMemoryRetriever, dense: DenseMemoryRetriever) -> Self {
-            Self { lexical, dense }
-        }
-    }
-
-    impl MemoryRetriever for HybridMemoryRetriever {
-        fn recall(&self, query: &str, k: usize) -> Vec<MemoryHit> {
-            if k == 0 {
-                return Vec::new();
-            }
-            // Pull a wider pool from each signal, then fuse down to k. A query
-            // that gives the lexical half nothing to go on asks neither half.
-            let pool = k.saturating_mul(3).max(k);
-            let Some(lexical) = self.lexical.recall_by_words(query, pool) else {
-                return Vec::new();
-            };
-            let dense = self.dense.recall(query, pool);
-            rrf_fuse(&[lexical, dense], k)
-        }
-    }
-
-    /// Reciprocal Rank Fusion over ranked hit lists, keyed by slug. Each list
-    /// contributes `1/(K + rank)` (0-based). Sorted by fused score desc, slug
-    /// asc, truncated to `k`.
-    pub(super) fn rrf_fuse(lists: &[Vec<MemoryHit>], k: usize) -> Vec<MemoryHit> {
-        let mut fused: BTreeMap<String, (f32, MemoryEntry)> = BTreeMap::new();
-        for list in lists {
-            for (rank, hit) in list.iter().enumerate() {
-                #[allow(clippy::cast_precision_loss)]
-                let contribution = 1.0 / (RRF_K + rank as f32);
-                fused
-                    .entry(hit.entry.slug.clone())
-                    .and_modify(|(score, _)| *score += contribution)
-                    .or_insert((contribution, hit.entry.clone()));
-            }
-        }
-        let mut ranked: Vec<(f32, MemoryEntry)> = fused.into_values().collect();
-        ranked.sort_by(|(a, ea), (b, eb)| {
-            b.partial_cmp(a)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| ea.slug.cmp(&eb.slug))
-        });
-        ranked
-            .into_iter()
-            .take(k)
-            .map(|(score, entry)| MemoryHit {
-                entry,
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                score: (score * 10_000.0) as u32,
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::rrf_fuse;
-        use core_types::{MemoryEntry, MemoryHit};
-
-        fn hit(slug: &str, score: u32) -> MemoryHit {
-            MemoryHit {
-                entry: MemoryEntry {
-                    slug: slug.to_string(),
-                    path: format!("{slug}.md"),
-                    summary: format!("summary for {slug}"),
-                },
-                score,
-            }
-        }
-
-        #[test]
-        fn rrf_rewards_entries_ranked_by_both_signals() {
-            let _lock = crate::test_env_lock();
-            // `shared` is rank-1 in lexical and rank-0 in dense; `lex_only` and
-            // `dense_only` each appear in just one list. Agreement should win.
-            let lexical = vec![hit("lex_only", 9), hit("shared", 5)];
-            let dense = vec![hit("shared", 8), hit("dense_only", 7)];
-
-            let fused = rrf_fuse(&[lexical, dense], 3);
-
-            assert_eq!(fused[0].entry.slug, "shared");
-            let slugs: Vec<&str> = fused.iter().map(|h| h.entry.slug.as_str()).collect();
-            assert!(slugs.contains(&"lex_only") && slugs.contains(&"dense_only"));
-        }
-
-        #[test]
-        fn rrf_truncates_to_k() {
-            let _lock = crate::test_env_lock();
-            let a = vec![hit("a", 1), hit("b", 1), hit("c", 1)];
-            assert_eq!(rrf_fuse(&[a], 2).len(), 2);
-        }
-
-        #[test]
-        fn rrf_preserves_zero_score_lexical_hits() {
-            let _lock = crate::test_env_lock();
-            let lexical = vec![hit("lex-valid", 5), hit("lex-neighbor", 0)];
-            let dense = vec![hit("dense-valid", 7)];
-
-            let fused = rrf_fuse(&[lexical, dense], 5);
-            let slugs: Vec<&str> = fused.iter().map(|h| h.entry.slug.as_str()).collect();
-            assert_eq!(slugs, vec!["dense-valid", "lex-valid", "lex-neighbor"]);
-        }
-    }
-}
-
-#[cfg(feature = "memory-embed")]
-pub use hybrid::HybridMemoryRetriever;
 
 #[cfg(test)]
 mod tests {

@@ -116,13 +116,13 @@ fn every_close_of_a_terminal_tab_says_its_road_and_whose_hand() {
 }
 
 #[test]
-fn every_restart_stands_its_notice_first_and_says_its_door() {
+fn every_restart_says_its_door_and_a_waits_stands_its_notice_first() {
     let backend = shipped_backend();
     let main = strip_rust_comments(include_str!("../../src/main.rs"));
     assert!(
         !main.contains("            relaunch_window,\n"),
-        "the restart road is a command again — a window could restart with no \
-         notice on the screen"
+        "the restart road is a command again — a window could restart past the \
+         way out"
     );
     for command in ["leave_hold", "boot_after_restart"] {
         assert!(
@@ -166,11 +166,11 @@ fn every_restart_stands_its_notice_first_and_says_its_door() {
     let exiting = include_str!("../../src/exit_runtime.rs");
     let going = block_after(
         exiting,
-        "fn go(state: &mut Exiting, asking: Asking, choice: Choice, now_ms: i64) -> ExitBeat {",
+        "fn go(state: &mut Exiting, asking: Asking, now_ms: i64) -> ExitBeat {",
     );
     assert!(
         going.contains("asking.patience().notice_ms") && going.contains("noticed(state, now_ms)"),
-        "a decided road no longer raises the table's notice:\n{going}"
+        "a wait's gap no longer raises the table's notice:\n{going}"
     );
     let step = block_after(exiting, "fn step(");
     assert!(
@@ -187,7 +187,7 @@ fn every_restart_stands_its_notice_first_and_says_its_door() {
         "listen(\"exit:notice\"",
         "invoke(\"leave_hold\"",
         "invoke(\"boot_after_restart\")",
-        "standExitNotice(await invoke(\"leave_now\", { road, door, by, closeId }, { hand: flowHand(started) }))",
+        "invoke(\"leave_now\", { road, door, by, closeId }, { hand: flowHand(started) })",
         "invoke(\"leave_when_idle\", { road, door, by, closeId }, { hand: flowHand(started) })",
         "invoke(\"leave_cancel\", { closeId })",
     ] {

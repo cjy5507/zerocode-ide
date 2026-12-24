@@ -44,8 +44,9 @@ zo line forget <job> · zo line restore <job>
   too) and --last ones only fill a slot nothing else wants. --solo takes the
   first slot only (a whole suite); --quiet runs alone (a measurement): from
   its turn nothing new starts until the machine is empty. Nothing starts while
-  the line is paused or the disk is below its floor; near it, the folders of
-  idle slots go first. The floor is 16 GiB free, or the whole GiB that
+  the line is paused, the disk is below its floor or macOS says that memory
+  runs short (`list` says the last two as `held`); near the floor, the folders
+  of idle slots go first. The floor is 16 GiB free, or the whole GiB that
   ZO_LINE_DISK_FLOOR_GIB names in the environment of the zo that put the job
   in (0 for none). Cargo builds in the slot's own folder (zo's home,
   build-slots/targets/<slot>), the job's workspace crates removed from it
@@ -257,6 +258,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Ended, String> {
         look_every: LOOK_EVERY,
         env: |name| std::env::var_os(name),
         free: free_bytes,
+        memory_is_short: line::memory_is_short,
         start_waiter,
     };
     match verb {
@@ -277,7 +279,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Ended, String> {
             put_receipt(&line, &job, json!({ "job": job.id, "place": places.get(&job.id) }))
         }
         Verb::Wait(id) => wait(&line, &machine, &id, std::env::var_os(WAITER_ENV).as_deref()).map(Ended::Ran),
-        Verb::List { all, history } => listing(&line, cwd, all, history),
+        Verb::List { all, history } => listing(&line, &machine, cwd, all, history),
         Verb::Log(id) => log_tail(&line, &id),
         Verb::Retry(id) => {
             let old = line.job(&id).map_err(|error| error.to_string())?;
@@ -688,6 +690,8 @@ struct MachineRules {
     env: fn(&str) -> Option<OsString>,
     /// The free bytes of the disk a folder is on.
     free: fn(&Path) -> Option<u64>,
+    /// Whether the system says that its memory runs short.
+    memory_is_short: fn() -> bool,
     /// Starts a job's waiter on its own and returns its pid (`start_waiter`).
     start_waiter: fn(&Line, &str) -> Result<u32, String>,
 }
@@ -849,6 +853,7 @@ fn turn_of(line: &Line, machine: &MachineRules, id: &str, ended: &mut Vec<Job>) 
         taken: taken.into_iter().filter(|slot| !running_slots.contains(slot)).collect(),
         slots: machine.at_once,
         disk_low: disk_low(disk_free, machine.floor_gib),
+        memory_short: (machine.memory_is_short)(),
         paused: pause.is_some(),
     };
     let turn = line.turn();
@@ -858,7 +863,7 @@ fn turn_of(line: &Line, machine: &MachineRules, id: &str, ended: &mut Vec<Job>) 
     for slot in order {
         let next = match line::next_up(&jobs, slot, &state, &ended, turn) {
             Ok(next) => next.map(|job| job.id.clone()),
-            Err(Hold::QuietWanted | Hold::Paused | Hold::DiskLow) => None,
+            Err(Hold::QuietWanted | Hold::Paused | Hold::DiskLow | Hold::MemoryShort) => None,
         };
         if next.as_deref() != Some(id) {
             continue;
@@ -1401,7 +1406,7 @@ const LIST_ENDED_SHOWN: usize = 10;
 /// 245 KB of one-line JSON a shell result cut. `--history` lists every job
 /// of this project, and `--all` every job of every project as it always has:
 /// a script finds an old job's code there by its id (the independent review).
-fn listing(line: &Line, cwd: &Path, all: bool, history: bool) -> Result<Ended, String> {
+fn listing(line: &Line, machine: &MachineRules, cwd: &Path, all: bool, history: bool) -> Result<Ended, String> {
     let history = history || all;
     let project = project_of(cwd);
     let jobs = line.jobs();
@@ -1417,6 +1422,9 @@ fn listing(line: &Line, cwd: &Path, all: bool, history: bool) -> Result<Ended, S
         .map(|job| listed(job, places.get(&job.id).copied()))
         .collect();
     let mut answer = json!({ "paused": line.pause(), "jobs": shown });
+    if let Some(why) = held_by_the_machine(line, machine) {
+        answer["held"] = json!(why);
+    }
     if older > 0 {
         answer["olderEndedJobs"] = json!(older);
         answer["note"] = json!(format!(
@@ -1424,6 +1432,14 @@ fn listing(line: &Line, cwd: &Path, all: bool, history: bool) -> Result<Ended, S
         ));
     }
     said(&answer)
+}
+
+/// What the machine holds the line for, in words: nothing starts while it stands.
+fn held_by_the_machine(line: &Line, machine: &MachineRules) -> Option<String> {
+    if disk_low((machine.free)(line.root()), machine.floor_gib) {
+        return Some(format!("the disk has less than its floor of {} GiB free", machine.floor_gib));
+    }
+    (machine.memory_is_short)().then(|| "macOS says that memory runs short".to_owned())
 }
 
 /// One job as `zo line list` shows it, with its place when it waits. A waiting
@@ -1562,6 +1578,7 @@ mod tests {
             // The job names its own build folder unless a test says otherwise: these runs make none.
             env: |name| (name == "CARGO_TARGET_DIR").then(|| OsString::from("own")),
             free: |_| None,
+            memory_is_short: || false,
             // No process starts here: a test that wants a waiter given names the one it gets.
             start_waiter: |_, _| Err("a test starts no waiter".to_owned()),
         }
@@ -2347,6 +2364,34 @@ mod tests {
         assert!(left.is_empty(), "both idle slots' folders went: {left:?}");
     }
 
+    /// A job whose turn has come waits while memory runs short, and the list says what holds it.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_waits_while_memory_runs_short_and_the_list_says_why() {
+        let home = tempfile::tempdir().expect("a zo home");
+        let cwd = tempfile::tempdir().expect("a folder");
+        let line = Line::at(home.path());
+        line.make().expect("folders");
+        let slots = home.path().join(SLOTS_FOLDER);
+        std::fs::create_dir_all(&slots).expect("the slots' folder");
+        let job = put(&line, cwd.path(), "w-1", &["echo ran"]);
+        let held = |machine: &MachineRules| {
+            let Ok(Ended::Said(text)) = listing(&line, machine, cwd.path(), true, false) else {
+                panic!("a listing");
+            };
+            serde_json::from_str::<serde_json::Value>(&text).expect("json")["held"].clone()
+        };
+
+        let short = MachineRules { memory_is_short: || true, ..rules(&slots) };
+        assert!(matches!(take_turn(&line, &short, &job.id), Ok(Turn::Wait)));
+        assert_eq!(held(&short), "macOS says that memory runs short");
+        let full = MachineRules { floor_gib: 16, free: |_| Some(1 << 30), ..rules(&slots) };
+        assert_eq!(held(&full), "the disk has less than its floor of 16 GiB free");
+
+        assert!(held(&rules(&slots)).is_null());
+        assert_eq!(run_job(&line, &rules(&slots), &job.id, false), Ok(0));
+    }
+
     /// The line's floor is its default unless `ZO_LINE_DISK_FLOOR_GIB` names
     /// another in whole GiB, 0 for none; a word that is no such number is
     /// refused, not read as the default (t-119309). No floor holds nothing
@@ -2390,7 +2435,7 @@ mod tests {
             ended.push(job.id);
         }
         let waiting = put(&line, cwd.path(), "w-live", &["true"]);
-        let Ok(Ended::Said(text)) = listing(&line, cwd.path(), false, false) else {
+        let Ok(Ended::Said(text)) = listing(&line, &rules(home.path()), cwd.path(), false, false) else {
             panic!("a listing");
         };
         let listed: serde_json::Value = serde_json::from_str(&text).expect("json");
@@ -2431,7 +2476,7 @@ mod tests {
             .expect("ended");
             ids.push(job.id);
         }
-        let Ok(Ended::Said(text)) = listing(&line, one.path(), true, false) else {
+        let Ok(Ended::Said(text)) = listing(&line, &rules(home.path()), one.path(), true, false) else {
             panic!("a listing");
         };
         let every: serde_json::Value = serde_json::from_str(&text).expect("json");
@@ -2441,7 +2486,7 @@ mod tests {
         assert_eq!(first["job"]["rc"], 7, "{first}");
         assert!(every.get("olderEndedJobs").is_none(), "{every}");
 
-        let Ok(Ended::Said(text)) = listing(&line, one.path(), false, false) else {
+        let Ok(Ended::Said(text)) = listing(&line, &rules(home.path()), one.path(), false, false) else {
             panic!("a listing");
         };
         let ours: serde_json::Value = serde_json::from_str(&text).expect("json");

@@ -109,6 +109,11 @@ pub(super) struct PaneState {
     /// working pane is doing, not a new state colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) autonomy: Option<zerocode_core::board::BoardCardAutonomy>,
+    /// The permission mode the lead last said it runs in
+    /// ([`hooks::PaneHookReport::permission_mode`]), kept through the events
+    /// that do not say one: an account switch holds the pane's relaunch to it.
+    #[serde(skip)]
+    pub(super) permission_mode: Option<String>,
 }
 
 /// A pane the board can draw, from what this process knows about it.
@@ -186,6 +191,9 @@ pub(super) struct PaneAgent {
     /// slot. Other agents and older zo builds simply omit it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) autonomy: Option<zerocode_core::board::BoardCardAutonomy>,
+    /// Its screen stands on a choice no hook told of (`pane_runtime::sweep_choices`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) choice: bool,
 }
 
 /// The helpers running inside one pane's agent.

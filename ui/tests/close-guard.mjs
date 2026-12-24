@@ -28,14 +28,15 @@ import { openWindowTestPage, recordBootPhases, waitBootSettled } from "./window-
  *                      pointer, Computer Use, the seats by id, the outcome —
  *                      and no word a person wrote;
  *                   ⑦ the new words read in four catalogs.
- *   restart-notice  ① a restart door goes by the way out's notice, never the
- *                      restart road itself: 「10초 뒤 1.1.86(으)로 다시
- *                      시작합니다 — 취소」, the person's last key reported;
- *                   ② the beat's next line is said in place, and a key held
+ *   restart-notice  ① a restart door goes at once by the way out, never the
+ *                      restart road itself, and stands no notice;
+ *                   ② a wait's gap stands 「10초 뒤 1.1.86(으)로 다시
+ *                      시작합니다 — 취소」 with the person's last key reported,
+ *                      the beat's next line is said in place, and a key held
  *                      while it stands is said to the backend once a line;
  *                   ③ 「취소」 takes the line down and tells the backend;
- *                   ④ 「지금 다시 시작」 after the census's question also goes
- *                      by the notice;
+ *                   ④ 「지금 다시 시작」 after the census's question goes at
+ *                      once too;
  *                   ⑤ the window a restart started says which build it came
  *                      back as, once;
  *                   ⑥ the new words read in four catalogs.
@@ -328,10 +329,7 @@ export async function testRestartNotice({ browser, origin, ok, faults }) {
       window.__ANSWER__.leave_cancel = heard("cancel");
       let requestId = 0;
       window.__ANSWER__.leave_when_idle = heard("arm", (args) => ({ requestId: ++requestId, road: args.road, running: 1, unknown: 0, waitedMin: 0, waitMin: 30 }));
-      // The backend's first notice line for a restart; a close went at once.
-      window.__ANSWER__.leave_now = heard("now", (args) => (args.road === "restart"
-        ? { requestId: ++requestId, road: "restart", door: args.door ?? null, seconds: 10, held: false }
-        : null));
+      window.__ANSWER__.leave_now = heard("now");
       window.__IDLE__ = { busy: false, workers: 0, turning: 0, background: 0, unknown: 0, running: 0, gap: true };
       window.__BUSY__ = { busy: true, workers: 2, turning: 1, background: 1, unknown: 0, running: 1, gap: false };
       window.__CENSUS__ = window.__IDLE__;
@@ -365,29 +363,36 @@ export async function testRestartNotice({ browser, origin, ok, faults }) {
     await page.keyboard.press("ArrowDown");
     await press('.toast[data-notice="update"] .toast-action');
     await page.waitForTimeout(150);
-    const pressed = {
-      notices: await notices(),
-      want: await page.evaluate(() => t("exit.noticeTo", "{{seconds}}초 뒤 {{version}}(으)로 다시 시작합니다", { seconds: 10, version: "1.1.86" })),
-      road: await road(),
-    };
+    const pressed = { notices: await notices(), road: await road() };
     const went = pressed.road.find(([kind]) => kind === "now")?.[1] ?? null;
     ok(
-      "a restart door with nothing busy goes by the way out's notice and never the restart road itself — 「10초 뒤 1.1.86(으)로 다시 시작합니다」 with its 취소, the hand that pressed it named, and the person's last key reported (t-67936: restarts with no notice 0)",
+      "a restart door with nothing busy goes at once by the way out, never the restart road itself, naming the hand that pressed it and standing no notice",
       went?.road === "restart" && went.door === "update-toast" && went.unasked === true && went.by === "person click" &&
-        !pressed.road.some(([kind]) => kind === "relaunch") &&
-        pressed.notices.length === 1 && pressed.notices[0] === pressed.want &&
-        pressed.road.some(([kind, args]) => kind === "hold" && Number.isInteger(args.agoMs) && args.agoMs >= 0),
+        !pressed.road.some(([kind]) => kind === "relaunch" || kind === "hold") && pressed.notices.length === 0,
       JSON.stringify(pressed),
     );
 
-    /* ② — the beat's next line, said in place; a key while it stands, said once a line. */
-    const holdsBefore = (await road()).filter(([kind]) => kind === "hold").length;
-    await page.evaluate(() => {
-      for (const handler of window.__LISTENERS__["exit:notice"] ?? []) {
-        handler({ payload: { requestId: 1, road: "restart", door: "update-toast", seconds: 4, held: true } });
-      }
-    });
-    await page.waitForTimeout(80);
+    /* ② — a wait's gap: its notice, then the beat's next line, said in place; a key while it stands, said once a line. */
+    const beat = async (seconds, held) => {
+      await page.evaluate((line) => {
+        for (const handler of window.__LISTENERS__["exit:notice"] ?? []) handler({ payload: line });
+      }, { requestId: 1, road: "restart", door: "update-toast", seconds, held });
+      await page.waitForTimeout(80);
+    };
+    await beat(10, false);
+    const raised = {
+      notices: await notices(),
+      want: await page.evaluate(() => t("exit.noticeTo", "{{seconds}}초 뒤 {{version}}(으)로 다시 시작합니다", { seconds: 10, version: "1.1.86" })),
+      holds: (await road()).filter(([kind]) => kind === "hold"),
+    };
+    ok(
+      "a wait that found its gap stands 「10초 뒤 1.1.86(으)로 다시 시작합니다」 before it goes, and the person's last key is reported (t-67936)",
+      raised.notices.length === 1 && raised.notices[0] === raised.want &&
+        raised.holds.length === 1 && Number.isInteger(raised.holds[0][1].agoMs) && raised.holds[0][1].agoMs >= 0,
+      JSON.stringify(raised),
+    );
+    const holdsBefore = raised.holds.length;
+    await beat(4, true);
     const holdsAfterLine = (await road()).filter(([kind]) => kind === "hold").length;
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
@@ -417,7 +422,7 @@ export async function testRestartNotice({ browser, origin, ok, faults }) {
       JSON.stringify(cancelled),
     );
 
-    /* ④ — work in progress: the census's question, then 「지금 다시 시작」 — by the notice too. */
+    /* ④ — work in progress: the census's question, then 「지금 다시 시작」 — at once too. */
     await page.evaluate(() => {
       window.__CENSUS__ = window.__BUSY__;
       window.__ROAD__ = [];
@@ -430,10 +435,10 @@ export async function testRestartNotice({ browser, origin, ok, faults }) {
     const now = { questioned, notices: await notices(), road: await road() };
     const nowWent = now.road.find(([kind]) => kind === "now")?.[1] ?? null;
     ok(
-      "「지금 다시 시작」 after the census's question goes by the notice as well, naming the hand that answered — never the restart road itself",
+      "「지금 다시 시작」 after the census's question goes at once as well, naming the hand that answered — never the restart road itself",
       questioned && nowWent?.road === "restart" && nowWent.door === "window-material" && nowWent.unasked === undefined &&
         typeof nowWent.by === "string" && nowWent.by.startsWith("person ") &&
-        !now.road.some(([kind]) => kind === "relaunch") && now.notices.length === 1,
+        !now.road.some(([kind]) => kind === "relaunch") && now.notices.length === 0,
       JSON.stringify(now),
     );
     await page.evaluate(() => {

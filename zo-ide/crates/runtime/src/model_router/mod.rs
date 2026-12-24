@@ -8,7 +8,6 @@
 mod accuracy;
 mod agent_route;
 mod attempt;
-mod assignment;
 mod calibration;
 mod completion;
 mod decision;
@@ -26,12 +25,6 @@ mod tiering;
 mod tests;
 
 pub use attempt::{spawn_attempt_key, turn_attempt_key};
-pub use assignment::{
-    recommend_auto_assignments, recommend_auto_assignments_with_feedback,
-    recommend_auto_assignments_with_options,
-    recommend_role_fallbacks, recommend_role_fallbacks_with_learned_specialty, AssignmentConfidence,
-    AssignmentSource, AutoAssignmentOptions, AutoAssignmentPlan, InventorySummary, TargetAssignment,
-};
 pub use inventory::{
     ListPrice, ModelDescriptor, ModelInventory, ModelSource, UsableModelInventory, MICRO_USD_PER_USD, RELEASE_RANKS_PER_MAJOR,
 };

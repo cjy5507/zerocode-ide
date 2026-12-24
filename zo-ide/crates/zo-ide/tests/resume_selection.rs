@@ -270,6 +270,37 @@ async fn a_new_conversation_records_the_persons_own_provider_it_opens_at() {
     assert_eq!(record["provider"], "acme-own", "{record}");
 }
 
+/// A `--settings` file gives a new conversation its model and effort. The
+/// saved default is the next one's, a reopened conversation keeps the model it
+/// ran on, and the folder's own settings name a model for nobody.
+#[tokio::test]
+async fn a_settings_file_gives_a_new_conversation_its_model_and_effort() {
+    let fixture = Fixture::new();
+    fixture.declare_providers(json!([
+        provider("acme-own"), provider_serving("acme-saved", "saved-model"), provider_serving("acme-run", "run-model"),
+    ]));
+    let home = fixture.root.path().join("config/settings.json");
+    let mut saved: Value = serde_json::from_str(&fs::read_to_string(&home).unwrap()).unwrap();
+    saved["model"] = json!("saved-model");
+    saved["reasoningEffort"] = json!("low");
+    fs::write(&home, saved.to_string()).unwrap();
+    fs::create_dir(fixture.cwd.join(".zo")).unwrap();
+    fs::write(fixture.cwd.join(".zo/settings.json"), json!({"model":"folder-model", "reasoningEffort":"max"}).to_string()).unwrap();
+    let file = fixture.root.path().join("run.json");
+    fs::write(&file, json!({"model":"run-model", "reasoningEffort":"high"}).to_string()).unwrap();
+    let file = file.to_str().unwrap();
+
+    let run = fixture.run(&["--settings", file, "--status", "--permission-mode", "read-only"]).await;
+    assert!(run.starts_with("run-model · read-only · effort high · "), "{run}");
+    let next = fixture.run(&["--status", "--permission-mode", "read-only"]).await;
+    assert!(next.starts_with("saved-model · read-only · effort low · "), "{next}");
+
+    fixture.session("on-its-own-model", vec![vec![text("Continue at my provider")]], 1);
+    fixture.ran_at_the_own_provider("on-its-own-model");
+    let reopened = fixture.run(&["--resume", "on-its-own-model", "--settings", file, "--status", "--permission-mode", "read-only"]).await;
+    assert!(reopened.starts_with("acme-model "), "{reopened}");
+}
+
 /// Settings that cannot be read stop the reopen as what they are. Read as no
 /// providers at all, they refused the conversation as if its provider's row
 /// were gone, and told the person to put back a row that is still there.

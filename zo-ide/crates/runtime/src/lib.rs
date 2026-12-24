@@ -53,7 +53,6 @@ pub mod model_catalog;
 pub mod model_discovery;
 pub mod model_home;
 pub mod model_router;
-pub mod notifications;
 mod oauth;
 pub mod permission;
 pub mod persons_words;
@@ -81,7 +80,6 @@ pub mod subagent_panes;
 pub mod summary_compression;
 pub mod task_packet;
 pub mod task_registry;
-mod team_inbox_digest;
 pub mod team_cron_registry;
 #[cfg(test)]
 pub(crate) mod test_root;
@@ -91,7 +89,6 @@ pub mod tool_cancel;
 pub mod tool_guard;
 pub mod trust_resolver;
 pub mod verified_state;
-pub mod worker_boot;
 
 // Re-export modules from core-types so that `crate::json`, `crate::session`,
 // `crate::usage`, `crate::lane_events`, and `crate::sse` still resolve for
@@ -104,7 +101,7 @@ pub use core_types::usage;
 
 pub use bash::{
     dedicated_read_note, execute_bash, execute_bash_with_tasks, interrupt_foreground_bash, replace_bash_transport_output,
-    split_dedicated_read, timeout_stderr, timeout_stderr_with_background_advice, whole_output_pointer, BashCommandInput,
+    split_dedicated_read, timeout_stderr, timeout_stderr_with_background_advice, BashCommandInput,
     BashCommandOutput, CommandEnding, BASH_TRANSPORT_MAX_BYTES,
 };
 #[cfg(unix)]
@@ -134,7 +131,7 @@ pub use compact::relevance::{
 };
 pub use compact::{
     apply_compaction, compact_session, compact_session_with, compaction_system_prompt,
-    distill_session_state, edited_file_paths, estimate_session_tokens, format_compact_summary,
+    edited_file_paths, estimate_session_tokens, format_compact_summary,
     heal_cleared_tool_results,
     get_compact_continuation_message, is_edit_result_tool, is_pre_clear_original_of,
     microcompact_clearable_estimate, microcompact_quote, microcompact_session, prepare_compaction,
@@ -160,7 +157,7 @@ pub use config::{
     McpRemoteServerConfig, McpSdkServerConfig, McpServerConfig, McpStdioServerConfig, McpTransport,
     McpWebSocketServerConfig, OAuthConfig, ResolvedPermissionMode, RuntimeConfig,
     RuntimeFeatureConfig, RuntimeHookConfig, RuntimePermissionRuleConfig, RuntimePluginConfig,
-    RuntimeSecondBrainConfig, RuntimeShipConfig, ScopedMcpServerConfig, UntrustedMcpServer,
+    RuntimeSecondBrainConfig, ScopedMcpServerConfig, UntrustedMcpServer,
     TRUSTED_MCP_SERVERS_FILE, ZO_SETTINGS_SCHEMA_NAME,
     narrow_broad_allow_always_rules, take_allow_always_narrow_notice, AllowAlwaysNarrowing,
     take_allow_always_session_only_notice,
@@ -193,7 +190,7 @@ pub use conversation::{
     declare_attendance, declare_classifier_fallback, declared_attendance,
     declared_classifier_fallback, env_deadline_extension, env_turn_budgets,
     final_assistant_text, ClassifierFallback,
-    flush_pending_tool_events, prompt_cache_record_to_event, record_non_anthropic_prompt_cache_usage, push_output_block, push_refusal_category, redacted_thinking_data_to_string, refusal_category_of, response_to_events, ApiClient, ApiRequest,
+    flush_pending_tool_events, prompt_cache_record_to_event, record_non_anthropic_prompt_cache_usage, record_non_anthropic_usage_beside_turn, push_output_block, push_refusal_category, redacted_thinking_data_to_string, refusal_category_of, response_to_events, ApiClient, ApiRequest,
     AssistantEvent, AsyncApiClient, Attendance, AutoCompactionEvent, BudgetExhausted,
     ConcurrentDispatchFn, ConcurrentResultDispatchFn, ConversationRuntime, DeepGateConfig, DeepMode, ManualCompaction,
     DeepOutcome, ExecContract, PromptCacheEvent, ProviderStateBlob, RuntimeError, StaticToolExecutor,
@@ -225,8 +222,7 @@ pub use core_types::{
     ContentBlock, ConversationMessage, CouncilOutcome, IncrementalSseParser, JsonError, JsonValue,
     LaneEvent, LaneEventBlocker, LaneEventName, LaneEventStatus, LaneFailureClass, MemoryEntry,
     MemoryHit, MemoryRetriever, MessageRole, ModelPricing, OutputTokensDetails, Session,
-    SessionCompaction, SessionError, SessionFork, SseEvent, TokenUsage, UsageCostEstimate,
-    UsageTracker,
+    SessionCompaction, SessionError, SessionFork, SseEvent, TokenUsage, UsageTracker,
 };
 pub use file_ops::{
     edit_file, glob_search, grep_search, process_alive, read_file, replace_file_atomic, write_file,
@@ -236,16 +232,10 @@ pub use file_ops::{
 #[cfg(unix)]
 pub use file_ops::process_alive_from_probe;
 pub use file_read_registry::{FileFreshness, FileReadRegistry};
-pub use verified_state::{
-    VerifiedStateEvent, VerifiedStateLedger, VERIFIED_STATE_REMINDER_PREFIX,
-};
+pub use verified_state::{VerifiedStateEvent, VerifiedStateLedger};
 pub use hooks::{
     HookAbortOrigin, HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter,
     HookRunResult, HookRunner,
-};
-pub use team_inbox_digest::{
-    ensure_session_channel_subscription, team_inbox_manual_ack, team_inbox_snapshot,
-    team_inbox_store_root, team_inbox_unread_count, TeamInboxSnapshot, TeamInboxSnapshotRow,
 };
 pub use mcp::{
     mcp_server_signature, mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp,
@@ -261,20 +251,17 @@ pub use mcp_references::{
     ReferenceSource,
 };
 pub use mcp_lifecycle_hardened::{
-    McpDegradedReport, McpErrorSurface, McpFailedServer, McpLifecyclePhase, McpLifecycleState,
-    McpLifecycleValidator, McpPhaseResult,
+    McpDegradedReport, McpErrorSurface, McpFailedServer, McpLifecyclePhase,
 };
 pub use mcp_sse::{connect_mcp_sse, McpSseProcess};
 pub use mcp_stdio::{
     spawn_mcp_stdio_process, InboundEvent, JsonRpcError, JsonRpcId, JsonRpcRequest,
-    JsonRpcResponse, ManagedMcpTool, McpDiscoveryClass, McpDiscoveryFailure, McpGetPromptParams,
-    McpGetPromptResult, McpInitializeClientInfo, McpInitializeParams, McpInitializeResult,
-    McpInitializeServerInfo, McpListPromptsParams, McpListPromptsResult, McpListResourcesParams,
-    McpListResourcesResult, McpListToolsParams, McpListToolsResult, McpPrompt, McpPromptArgument,
-    McpPromptMessage, McpReadResourceParams, McpReadResourceResult, McpResource,
-    McpResourceContents, McpServerManager, McpServerManagerError, McpStdioProcess, McpTool,
-    McpToolCallContent, McpToolCallParams, McpToolCallResult, McpToolDiscoveryReport,
-    RelistedServer, UnsupportedMcpServer,
+    JsonRpcResponse, ManagedMcpTool, McpDiscoveryClass, McpInitializeClientInfo,
+    McpInitializeParams, McpInitializeResult, McpInitializeServerInfo, McpListResourcesParams,
+    McpListResourcesResult, McpListToolsParams, McpListToolsResult, McpReadResourceParams,
+    McpReadResourceResult, McpResource, McpResourceContents, McpServerManager,
+    McpServerManagerError, McpStdioProcess, McpTool, McpToolCallContent, McpToolCallParams,
+    McpToolCallResult, RelistedServer, UnsupportedMcpServer,
 };
 pub use mcp_ws::{connect_mcp_ws, McpWsProcess};
 pub use model_inventory::{
@@ -302,17 +289,13 @@ pub use model_router::{
     CALIBRATION_BINS, PROBABILITY_SUM_TOLERANCE,
     read_route_outcomes,
     SEAT_SAMPLE_SOURCE,
-    recommend_auto_assignments,
-    recommend_auto_assignments_with_feedback,
-    recommend_auto_assignments_with_options,
-    recommend_role_fallbacks, recommend_role_fallbacks_with_learned_specialty, record_route_outcome,
+    record_route_outcome,
     recommended_effort_for,
     route_model, route_model_fallback_candidates,
     resolve_verdict_basis, route_outcome_log_path, summarize_decisions_by_kind,
     summarize_route_outcomes, summarize_route_outcomes_with_canonicalizer, verify_metrics,
     weakest_decision_kind, weighted_feedback_hint_for_route_key, AccuracyReport, AgentRouteStat,
-    AssignmentSource,
-    AutoAssignmentOptions, AutoAssignmentPlan, BuiltinSubagentProfile, CompletionStep, DecisionKind,
+    BuiltinSubagentProfile, CompletionStep, DecisionKind,
     PlanShape, RouteTaxCall, ROUTE_TAX_ROUTE_KEY,
     OUTCOME_COMPLETED, OUTCOME_FAILED, OUTCOME_STOPPED,
     choose_plan, plan_candidates, plan_evidence_from_records, score_plan, ChoiceReason,
@@ -358,7 +341,7 @@ pub use prompt::{
     output_style, prepend_bullets, skill_body, skill_search_roots,
     split_system_with_identity, teaches_clarifying_questions, ContextFile, ProjectContext,
     PromptBuildError, PromptMode, PromptToolReach,
-    render_reminders, SkillIndexEntry, SkillInvocationMode, SkillTriggers, SkillsIndexRoad,
+    render_reminders, SkillIndexEntry, SkillInvocationMode, SkillsIndexRoad,
     SystemPromptBuilder,
     ReminderCandidate, SKILLS_INDEX_HEADING, SKILL_INDEX_BUDGET_TOKENS, MAX_REMINDER_LINES,
     MAX_REMINDER_TOKENS,
@@ -367,10 +350,7 @@ pub use prompt::{
     frontier_model_name, retarget_prompt_model, CLAUDE_CODE_IDENTITY,
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY, delegation_first_line, DELEGATION_HEADING,
 };
-pub use skills::{
-    build_skill_recommendation_reminder, recommend_skills, SkillDecision, SkillMatchInput,
-    SkillRecommendation, SKILL_RECOMMENDATION_REMINDER_PREFIX,
-};
+pub use skills::SKILL_RECOMMENDATION_REMINDER_PREFIX;
 pub use skill_sources::{SkillCandidate, SkillCatalog, SkillSource};
 pub use sandbox::{
     build_linux_sandbox_command, detect_container_environment, detect_container_environment_from,
@@ -389,10 +369,7 @@ pub mod commit_ledger;
 pub mod turn_trace;
 pub use turn_trace::{TurnOutcome, TurnRecord};
 
-pub use stale_branch::{
-    apply_policy, check_freshness, BranchFreshness, StaleBranchAction, StaleBranchEvent,
-    StaleBranchPolicy,
-};
+pub use stale_branch::{check_freshness, BranchFreshness};
 pub use task_packet::TaskPacket;
 
 /// Env flag enabling per-phase turn timing logs (set to any value).
@@ -406,10 +383,6 @@ pub fn turn_profiling_enabled() -> bool {
     std::env::var(PROFILE_TURN_ENV).is_ok()
 }
 pub use trust_resolver::{TrustConfig, TrustDecision, TrustEvent, TrustPolicy, TrustResolver};
-pub use worker_boot::{
-    Worker, WorkerEvent, WorkerEventKind, WorkerEventPayload, WorkerFailure, WorkerFailureKind,
-    WorkerPromptTarget, WorkerReadySnapshot, WorkerRegistry, WorkerStatus, WorkerTrustResolution,
-};
 
 /// Writes one diagnostic line straight to stderr, past libtest's output capture, so
 /// the line is on record even when the test is killed while it waits (t-43412).
@@ -474,11 +447,5 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     // nowhere in the test. Cleared on every acquisition rather than once at
     // init, because the second-brain tests set it themselves under this lock.
     std::env::remove_var(crate::second_brain::VAULT_ENV);
-    // The window exports the project's team inbox the same way
-    // (`ZO_TEAM_INBOX_STORE`), so a turn in a test run from inside a pane would
-    // read, and write, the person's own inbox instead of the one the test made
-    // under its cwd. Cleared on every acquisition for the same reason as the
-    // vault: a test sets it under this lock to check exactly that.
-    std::env::remove_var(crate::team_inbox_digest::STORE_ENV);
     guard
 }

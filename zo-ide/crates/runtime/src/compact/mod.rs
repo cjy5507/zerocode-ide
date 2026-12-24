@@ -1053,51 +1053,6 @@ pub fn heal_cleared_tool_results(messages: &mut [ConversationMessage], session: 
     restore_microcompacted_bodies(messages, session, &[]);
 }
 
-const STATE_DISTILL_MAX_CHARS: usize = 1_600;
-
-/// Build a deterministic, bounded working-state snapshot without removing any
-/// transcript messages.
-///
-/// This is the cheap "state distill" tier used before full compaction: it gives
-/// the model a compact anchor for the current goal/files/next work while the
-/// original transcript remains intact. It deliberately reuses the same local
-/// extraction helpers as deterministic compaction, so this tier cannot
-/// fabricate unseen identifiers and has no provider round-trip.
-#[must_use]
-pub fn distill_session_state(session: &Session) -> Option<String> {
-    let messages = session.messages.as_ref();
-    if messages.is_empty() {
-        return None;
-    }
-
-    let mut lines = vec!["# Distilled working state".to_string()];
-    if let Some(current_work) = infer_current_work(messages) {
-        lines.push(format!("- Current work: {current_work}"));
-    }
-
-    let recent_requests = collect_recent_role_summaries(messages, MessageRole::User, 2);
-    if !recent_requests.is_empty() {
-        lines.push("- Recent user requests:".to_string());
-        lines.extend(recent_requests.into_iter().map(|request| format!("  - {request}")));
-    }
-
-    let pending_work = infer_pending_work(messages);
-    if !pending_work.is_empty() {
-        lines.push("- Pending/next signals:".to_string());
-        lines.extend(pending_work.into_iter().map(|item| format!("  - {item}")));
-    }
-
-    let key_files = collect_key_files(messages);
-    if !key_files.is_empty() {
-        lines.push(format!("- Key files: {}", key_files.join(", ")));
-    }
-
-    if lines.len() == 1 {
-        return None;
-    }
-    Some(truncate_summary(&lines.join("\n"), STATE_DISTILL_MAX_CHARS))
-}
-
 /// This is the primary entry point for compaction with a custom summarizer.
 #[must_use]
 pub fn compact_session_with<S: CompactionSummarizer>(

@@ -150,8 +150,9 @@ pub(crate) use appearance::{
 pub(crate) use onboarding::{
     cancel_folder_panel, choose_paths, choose_project, clone_repository, clone_target_name,
     close_onboarding, create_project, default_project_parent, make_folder, mark_first_run_seen,
-    mark_onboarding, plan_project_folder, recall_folder_panel, reopen_onboarding,
-    save_onboarding_step, set_guide_dismissed, setup_guide, start_git, tip_verdict, tour_decision,
+    mark_onboarding, plan_project_folder, ready_folder_panel, recall_folder_panel,
+    reopen_onboarding, save_onboarding_step, set_guide_dismissed, setup_guide, start_git,
+    tip_verdict, tour_decision,
 };
 
 pub(crate) use agent_launch::{
@@ -253,12 +254,13 @@ pub(crate) use project::{
 
 pub(crate) use terminal::{
     agent_terms, answer_approval, answer_ask, answer_secret, close_lane, close_mirror_term,
-    close_term, end_all_terminal_sessions, end_terminal_session, focus_lane, key_input, lane_fold,
-    lane_lines, lane_scroll, launch_agent_tab, mirror_ready, mouse_input, open_mirror_term,
-    open_term_tab, open_term_tab_in, open_terminal, pane_effort, pane_effort_press, pane_image,
-    pane_log, paste_input, resize_lane, send_prompt, ssh_agent_seated, subagent_log, term_focus,
-    term_fold, term_has_running_process, term_key, term_lines, term_mouse, term_paste, term_resize,
-    term_scroll, term_search, term_text, term_view_to_line, terminal_sessions, text_input,
+    close_term, conversation_title, end_all_terminal_sessions, end_terminal_session, focus_lane,
+    key_input, lane_fold, lane_lines, lane_scroll, launch_agent_tab, mirror_ready, mouse_input,
+    open_mirror_term, open_term_tab, open_term_tab_in, open_terminal, pane_effort,
+    pane_effort_press, pane_image, pane_log, paste_input, resize_lane, send_prompt,
+    ssh_agent_seated, subagent_log, term_focus, term_fold, term_has_running_process, term_key,
+    term_lines, term_mouse, term_paste, term_resize, term_scroll, term_search, term_text,
+    term_view_to_line, terminal_sessions, text_input,
 };
 
 pub(crate) use scm::{

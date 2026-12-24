@@ -8193,7 +8193,10 @@ fn the_beat_notifies_one_stalled_worker_without_turn_end_nags() {
 /// jobs of its own was read as one that finished without a report (m-158429,
 /// confidence 0.55). The cause is a fact the window holds, not a guess: told
 /// at full confidence, with no plain `stalled` notice beside it and no
-/// question to the stall seat.
+/// question to the stall seat. A line job is not told at all: the line tells
+/// the worker its end, and each such letter woke a coordinator that had
+/// nothing to do — 87 of the 344 one took in two days told of a worker waiting
+/// on its own work (2026-12-24).
 ///
 /// Under the real window's own rule: the held end keeps the pane `working`,
 /// and a `working` hook younger than [`zerocode_core::interrupt::STALE_AFTER_MS`]
@@ -8206,11 +8209,11 @@ fn a_quiet_worker_waiting_on_its_own_work_is_told_as_waiting() {
     use zerocode_core::interrupt::STALE_AFTER_MS;
     use zerocode_core::orchestration::STALL_JUDGED_REASON;
     let folder = tempfile::tempdir().expect("a line of its own");
-    for (band, shell, job, waits) in [
-        (9_130, true, None, true),
-        (9_132, false, Some("running"), true),
-        (9_134, false, Some("passed"), false),
-        (9_136, false, None, false),
+    for (band, shell, job, told) in [
+        (9_130, true, None, Some("long_running_tool")),
+        (9_132, false, Some("running"), None),
+        (9_134, false, Some("passed"), Some("stalled")),
+        (9_136, false, None, Some("stalled")),
     ] {
         let (leader, worker_term) = (band, band + 1);
         let _window = the_window();
@@ -8265,7 +8268,14 @@ fn a_quiet_worker_waiting_on_its_own_work_is_told_as_waiting() {
             .iter()
             .filter(|body| body["reason"] == STALL_JUDGED_REASON)
             .collect();
-        if waits {
+        let Some(told) = told else {
+            assert!(
+                late.is_empty(),
+                "{band}: a wait in the line was news: {late:?}"
+            );
+            continue;
+        };
+        if told == "long_running_tool" {
             assert_eq!(
                 stalled, 0,
                 "{band}: a waiting worker read as stalled: {late:?}"
@@ -8354,11 +8364,9 @@ fn quiet_notices(host: &dyn Host, team: &str, worker: &str, now_ms: i64) -> Vec<
         .collect()
 }
 
-/// The notice that a worker waits is no notice that it stalled (t-158340):
-/// the SAME worker, in the SAME ledger, told as waiting on its build line
-/// job, whose job then ends while it stays silent, is told stalled — once.
-/// Before, the waiting notice spent the silence's one notice, and a worker
-/// that never spoke again after its job ended was never told at all.
+/// A worker's wait in the build line does not spend its silence's one notice
+/// (t-158340): the SAME worker, in the SAME ledger, nobody told while its job
+/// is open, whose job then ends while it stays silent, is told stalled — once.
 #[test]
 fn a_silence_after_the_work_it_waited_on_is_told_as_a_stall_once() {
     use zerocode_core::interrupt::STALE_AFTER_MS;
@@ -8413,15 +8421,7 @@ fn a_silence_after_the_work_it_waited_on_is_told_as_a_stall_once() {
     crate::agent_teams::forget_term(worker_term);
     crate::agent_teams::forget_term(leader);
 
-    assert_eq!(reasons(&waiting, "stalled"), 0, "{waiting:?}");
-    assert_eq!(reasons(&waiting, STALL_JUDGED_REASON), 1, "{waiting:?}");
-    assert!(
-        waiting
-            .iter()
-            .any(|body| body["reason"] == STALL_JUDGED_REASON
-                && body["cause"] == "long_running_tool"),
-        "{waiting:?}"
-    );
+    assert!(waiting.is_empty(), "{waiting:?}");
     assert_eq!(
         reasons(&after, "stalled"),
         1,
@@ -8432,7 +8432,7 @@ fn a_silence_after_the_work_it_waited_on_is_told_as_a_stall_once() {
         1,
         "the same silence was told twice: {later:?}"
     );
-    assert_eq!(reasons(&later, STALL_JUDGED_REASON), 1, "{later:?}");
+    assert_eq!(reasons(&later, STALL_JUDGED_REASON), 0, "{later:?}");
 }
 
 /// A death travels the whole road: a term that exits reaches the
@@ -12826,6 +12826,7 @@ fn unsubmitted_pointer_never_acquires_a_durable_delivery_watermark() {
         11_009,
         newest,
         super::AdviceHistory::default(),
+        &mut Vec::new(),
     );
     assert!(
         !super::delivered_before(run, address, newest),
@@ -15134,6 +15135,8 @@ struct AtItsWall {
     /// Whether the pane's last answer is a wall — and the next one will be.
     walled: std::sync::atomic::AtomicBool,
     cause: crate::quota_wall::StallCause,
+    /// How often the person at this pane was told that mail waits untyped.
+    told: std::sync::atomic::AtomicUsize,
 }
 
 impl AtItsWall {
@@ -15148,7 +15151,26 @@ impl AtItsWall {
             in_flight: Mutex::new(None),
             walled: std::sync::atomic::AtomicBool::new(walled),
             cause,
+            told: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn told(&self) -> usize {
+        self.told.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The guard's answer to the line in flight, on whatever beat the test
+    /// gives it: the line holds a person's draft.
+    fn refuses(&self) {
+        let settle = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .take()
+            .expect("a line in flight");
+        let _ = settle.send(zerocode_pty::DeliveryOutcome::Refused(
+            zerocode_pty::ready::Refusal::HoldsADraft,
+        ));
     }
 
     fn typed(&self) -> usize {
@@ -15233,6 +15255,16 @@ impl Host for AtItsWall {
     }
     fn agent_of(&self, _term: u32) -> Option<String> {
         Some(zerocode_core::AgentKind::Claude.slug().to_string())
+    }
+    fn mail_waiting_not_typed(&self, term: u32, _why: &str) {
+        // As beside a draft below: the letter that goes with it asks the ledger.
+        assert!(
+            !crate::agent_teams::table_is_held_by_current_thread(),
+            "mail that waits was told with the team table held"
+        );
+        if term == self.term {
+            self.told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
     fn pane_wall(&self, term: u32, agent: &str) -> Option<crate::quota_wall::PaneWall> {
         assert_eq!(agent, zerocode_core::AgentKind::Claude.slug());
@@ -15412,6 +15444,69 @@ fn a_pane_at_its_wall_is_told_once_while_it_stands_and_once_when_it_lifts() {
     crate::orchestration_pointer_mailbox::forget_term(LEADER);
 }
 
+/// In the window the answer to a line comes beats after the beat that typed
+/// it, and it is read with the team table held. The pane and the sender are
+/// told once the table is down: the letter asks the ledger, and its actor may
+/// be waiting for that very table. On 2026-12-24 each waited for the other,
+/// and the ledger answered nobody until the window was started again.
+#[test]
+fn a_refusal_read_on_a_later_beat_is_told_with_the_team_table_down() {
+    const LEADER: u32 = 13_040;
+    const WORKER: u32 = 13_041;
+    let _window = the_window();
+    let _turn = one_beat_at_a_time();
+    let team = format!("team-late-refusal-{LEADER}");
+    let (_run_id, worker, pane) = a_worker_carrying_work(&team, LEADER, WORKER);
+    super::pane_turn_began(WORKER, clock());
+    let host = AtItsWall::new(LEADER, crate::quota_wall::StallCause::QuotaWall, false);
+    let held = crate::agent_teams::current_pane_capability(&team, &pane)
+        .expect("the split minted the worker a capability");
+    let worker_says = |line: &str| {
+        let said = run(
+            &host,
+            Vec::new(),
+            &team,
+            &pane,
+            &held,
+            &words(line),
+            clock(),
+        );
+        assert_eq!(said.exit_code, 0, "{}", said.stderr);
+        said.stdout
+    };
+    worker_says(&format!(
+        "send --type status --body late --retry-request late-{worker}"
+    ));
+    super::pane_turn_began(LEADER, clock());
+    super::pane_turn_ended(LEADER, clock(), false, clock());
+
+    super::tick(&host, &[], clock());
+    assert_eq!(
+        (host.typed(), host.told()),
+        (1, 0),
+        "(lines typed, notices) on the beat that typed the line"
+    );
+    host.refuses();
+    super::tick(&host, &[], clock());
+    assert_eq!(
+        (host.typed(), host.told()),
+        (1, 1),
+        "(lines typed, notices) on the beat that read the refusal"
+    );
+    assert_eq!(
+        worker_says("check --peek")
+            .matches("was NOT pointed")
+            .count(),
+        1,
+        "the sender was not told exactly once"
+    );
+
+    super::pane_turn_began(LEADER, clock());
+    crate::agent_teams::forget_term(LEADER);
+    crate::agent_teams::forget_term(WORKER);
+    crate::orchestration_pointer_mailbox::forget_term(LEADER);
+}
+
 /// A pane whose line holds a person's draft, as the guarded door meets it:
 /// the pump's answer to each advice line is the guard's own reading of the
 /// same fact (`human_input::line_of`) — refused while the draft stands,
@@ -15524,6 +15619,13 @@ impl Host for BesideADraft {
         )
     }
     fn mail_waiting_not_typed(&self, term: u32, why: &str) {
+        /* The notice goes with a letter, and the letter asks the ledger. Its
+         * actor may be waiting for the team table that very moment, so a pass
+         * that tells with the table in its hand never comes back. */
+        assert!(
+            !crate::agent_teams::table_is_held_by_current_thread(),
+            "mail that waits was told with the team table held"
+        );
         self.told
             .lock()
             .unwrap_or_else(|held| held.into_inner())
@@ -26498,6 +26600,8 @@ struct Switching {
     /// taken yet — a test takes them out (t-46106).
     typed: Mutex<std::collections::HashSet<u32>>,
     sessions: Mutex<std::collections::HashMap<u32, zerocode_core::ProviderSession>>,
+    /// The permission mode a pane's hooks last said, when a test says one.
+    modes: Mutex<std::collections::HashMap<u32, String>>,
     accounts: Mutex<std::collections::HashMap<u32, crate::agent_teams::PaneLogin>>,
     /// The account a pane opened NOW runs as — the window's selection.
     selected: std::sync::Arc<Mutex<Option<String>>>,
@@ -26539,6 +26643,7 @@ impl Switching {
             not_claude: Mutex::new(std::collections::HashSet::new()),
             typed: Mutex::new(std::collections::HashSet::new()),
             sessions: Mutex::new(std::collections::HashMap::new()),
+            modes: Mutex::new(std::collections::HashMap::new()),
             accounts: Mutex::new(std::collections::HashMap::new()),
             selected: std::sync::Arc::new(Mutex::new(Some("a-fixture".to_string()))),
             logins: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -26749,6 +26854,9 @@ impl Host for Switching {
     }
     fn provider_session(&self, term: u32) -> Option<zerocode_core::ProviderSession> {
         self.sessions.lock().unwrap().get(&term).cloned()
+    }
+    fn permission_mode(&self, term: u32) -> Option<String> {
+        self.modes.lock().unwrap().get(&term).cloned()
     }
     fn pane_login(&self, term: u32) -> Option<crate::agent_teams::PaneLogin> {
         self.accounts.lock().unwrap().get(&term).cloned()
@@ -30309,6 +30417,48 @@ fn rewrite_transcript(path: &Path, change: impl Fn(&mut serde_json::Value)) {
     std::fs::write(path, rows).expect("rewritten");
 }
 
+/// A branched conversation's transcript names its mode far behind the tail
+/// (Claude Code 2.1.356): the pane moves on the mode its hooks say. A mode a
+/// relaunch would not start in still keeps it, and so do two words that part.
+#[test]
+fn a_pane_moves_on_the_mode_its_hooks_say() {
+    let unread = "does not say its current permission mode";
+    let bypass = "bypassPermissions";
+    for (leader, written, said, stays) in [
+        (92_100, false, Some(bypass), None),
+        (92_200, true, Some(bypass), None),
+        (92_300, false, None, Some(unread)),
+        (92_400, false, Some("plan"), Some("runs in `plan`")),
+        (92_500, true, Some("plan"), Some(unread)),
+    ] {
+        let stood = WalledClaude::stand(leader, 0);
+        if !written {
+            rewrite_transcript(&stood.transcript, |row| {
+                if let Some(held) = row.as_object_mut() {
+                    held.remove("permissionMode");
+                }
+            });
+        }
+        if let Some(said) = said {
+            let mut modes = stood.host.modes.lock().unwrap();
+            modes.insert(leader + 1, said.to_string());
+        }
+        let at = stood.began + 20_000;
+        let plan = stood.plan(at);
+        stood.host.seating_onto(leader + 2);
+        let applied =
+            crate::account_switch::apply_with(&stood.host, &stood.world, &plan.token, "auto", at)
+                .expect("the default moves");
+        let pane = &applied.panes[0];
+        assert_eq!(pane.ok, stays.is_none(), "{written} {said:?}: {applied:?}");
+        if let Some(needle) = stays {
+            let why = pane.why.as_deref().unwrap_or_default();
+            assert!(why.contains(needle), "{written} {said:?}: {why}");
+            assert!(stood.host.closed().is_empty(), "{written} {said:?}");
+        }
+    }
+}
+
 /// What a pane runs is read off its own transcript, or the pane is not
 /// moved (astra R5): a transcript whose newest words are behind a tool
 /// output longer than the tail, and a CLI that never wrote its effort,
@@ -33693,9 +33843,20 @@ fn followup_a_refusal_after_an_unreached_line_raises_the_notice_its_standing_cla
             .lock()
             .unwrap()
             .insert(key.clone(), receipt);
-        standing =
-            super::advice_standing(&host, &key.0, &key.1, host.term, "fixture-mail", history)
-                .flatten();
+        let mut unsaid = Vec::new();
+        standing = super::advice_standing(
+            &host,
+            &key.0,
+            &key.1,
+            host.term,
+            "fixture-mail",
+            history,
+            &mut unsaid,
+        )
+        .flatten();
+        for told in unsaid {
+            super::tell_unpointed(&host, told);
+        }
         let told = host.told.lock().unwrap().len();
         notices.push((told, host.cleared().len()));
         assert!(
@@ -33751,8 +33912,15 @@ fn followup_successful_advice_clears_only_a_previously_notified_condition() {
                 .unwrap()
                 .insert(key.clone(), receipt);
             host.cleared.lock().unwrap().clear();
-            let result =
-                super::advice_standing(&host, &key.0, &key.1, host.term, "fixture-mail", history);
+            let result = super::advice_standing(
+                &host,
+                &key.0,
+                &key.1,
+                host.term,
+                "fixture-mail",
+                history,
+                &mut Vec::new(),
+            );
             assert!(result.is_some());
             assert_eq!(
                 host.cleared().len(),

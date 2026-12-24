@@ -59,17 +59,15 @@ impl Effort {
             Effort::High => api::EffortLevel::High.preset_budget_tokens(),
             Effort::Xhigh => api::EffortLevel::Xhigh.preset_budget_tokens(),
             Effort::Max => api::EffortLevel::Max.preset_budget_tokens(),
-            // Between Max (24_000) and Smart (28_000) — a distinct value so
-            // `from_budget`/`step_for_budget` reverse lookups can tell the two
-            // apart. Matches the CLI ladder order (Max < Ultra < Smart), which
-            // also mirrors `effort_rank`'s Max < Ultra ordering (`runtime_bridge.rs`).
+            // Between Max (24_000) and Smart (28_000). Matches the CLI ladder
+            // order (Max < Ultra < Smart), which also mirrors `effort_rank`'s
+            // Max < Ultra ordering (`runtime_bridge.rs`).
             Effort::Ultra => api::EffortLevel::Ultra.preset_budget_tokens(),
             // Above Ultra's 26_000 so budget-derived paths (`effort_level_for_budget`,
             // which has no Ultra bucket and tops out at Max) tier Smart at least
             // as high as Max/Ultra. Smart's *named* wire tier is the band floor
             // (`Xhigh`, see `level()`) carried independently of this legacy
-            // budget, so this value must still remain distinct from Ultra's
-            // 26_000 for `from_budget`/`step_for_budget`.
+            // budget.
             Effort::Smart => 28_000,
         }
     }
@@ -212,20 +210,6 @@ impl Effort {
             .iter()
             .copied()
             .find(|preset| preset.band_ceiling().is_none() && preset.level() == Some(level))
-    }
-
-    /// Resolve the level whose budget matches `budget` exactly. A `None`
-    /// or zero budget maps to [`Effort::Off`]; any other unmatched value
-    /// returns `None` (the caller treats it as a custom budget).
-    #[must_use]
-    pub fn from_budget(budget: Option<u32>) -> Option<Effort> {
-        match budget {
-            None | Some(0) => Some(Effort::Off),
-            Some(value) => Self::ALL
-                .iter()
-                .copied()
-                .find(|level| level.budget() == value),
-        }
     }
 }
 

@@ -15,8 +15,7 @@ pub struct MemoryHit {
 
 /// Domain interface for query-aware memory recall.
 ///
-/// Implementations live outside `core-types` so runtime can choose lexical,
-/// BM25, or feature-gated dense retrieval without coupling callers to an
+/// Implementations live outside `core-types` so callers are not coupled to an
 /// indexing backend.
 pub trait MemoryRetriever {
     fn recall(&self, query: &str, k: usize) -> Vec<MemoryHit>;

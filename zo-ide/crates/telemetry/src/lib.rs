@@ -13,7 +13,7 @@ mod harness_attest;
 
 pub use harness_attest::{
     ablation_set, ablation_spec_error, attest_ablated, attest_declined, attest_failed, attest_fired,
-    harness_attest_snapshot, AblationSet, AblationSpecError, FeatureAttestation, FeatureHealth,
+    harness_attest_snapshot, AblationSet, AblationSpecError, FeatureAttestation,
     HarnessAttestLedger, HarnessFeature, ABLATED_REASON, ABLATION_ENV,
 };
 

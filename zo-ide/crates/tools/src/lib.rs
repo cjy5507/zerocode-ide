@@ -59,7 +59,6 @@ mod team_tools;
 mod tool_digest;
 pub mod wakeup_store;
 mod web_tools;
-mod worker_tools;
 mod workflow_tools;
 mod workspace_scope_guard;
 mod workspace_checkpoint;
@@ -170,7 +169,6 @@ pub use misc_tools::{
     mark_session_process, registry_locator_for, store_root_for, AgentRegistry, RegistryRecord,
 };
 pub use misc_tools::{stranded_proposed_skills, ProposedSkill};
-pub use misc_tools::{loaded_custom_agents, LoadedCustomAgent};
 pub use misc_tools::{live_pane_children, PaneChildChannel};
 pub use misc_tools::{
     send_agent_message, send_agent_message_for_session, AgentSendOutcome,
@@ -199,14 +197,11 @@ pub use misc_tools::{
     background_agent_count, background_agent_ids_snapshot, execute_config, execute_enter_plan_mode,
     execute_exit_plan_mode, forget_plan_mode_put_backs, is_background_agent,
     runs_on_the_helper_model,
-    reconcile_dead_agent_worker,
     mark_background_agent,
-    background_task_completion, notify_background_task_completion, notify_remote,
+    background_task_completion, notify_background_task_completion,
     parent_session_belongs,
     register_agent_completion_channel,
-    reap_orphaned_agents, stop_agent_for_session, stop_running_agents_since,
-    stop_running_agents_since_for_session,
-    stop_running_agents_since_for_strict_session, wait_for_agent_completions, AgentCompletion,
+    reap_orphaned_agents, stop_agent_for_session, wait_for_agent_completions, AgentCompletion,
     AgentStopOutcome, StopReason,
     ConfigInput, ConfigOutput, ConfigValue, EnterPlanModeInput, ExitPlanModeInput, PlanModeOutput,
     AGENT_MESSAGE_STATUS, AGENT_STALLED_STATUS, AGENT_STARVED_STATUS, provider_error_class_from_completion,
@@ -223,10 +218,7 @@ pub use registry::{
     ToolManifestEntry, ToolOffer, ToolReach, ToolRegistry, ToolSource, ToolSpec, ADVISOR_HOOK,
 };
 pub use team_tools::{ensure_team_inbox_store, host_post_team_inbox_update};
-pub use workflow_tools::{
-    event_log_terminal_status, event_phase_statuses, event_timeline_lines, read_event_log,
-    request_foreground_workflow_cancel, EventPhase, WorkflowEventKind, WorkflowEventRecord,
-};
+pub use workflow_tools::request_foreground_workflow_cancel;
 pub use workspace_checkpoint::{
     WorkspaceRestorePreview,
     render_workspace_checkpoint_list, render_workspace_restore_summary, WorkspaceCheckpoint,

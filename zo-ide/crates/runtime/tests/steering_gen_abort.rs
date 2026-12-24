@@ -164,8 +164,7 @@ async fn collect_blocks(mut rx: mpsc::Receiver<RenderBlock>) -> Vec<RenderBlock>
 // The re-issue is the kind of feature the attest ledger exists for: when it
 // works it settles NOTHING (no assistant message, no iteration record), so a
 // build where it silently stopped firing produces the same transcript as a
-// build where it works. `/smart doctor` and `/refine` read the ledger, so a
-// firing that is never recorded reads as a dead feature.
+// build where it works. The ledger is where these tests tell the two apart.
 
 /// The ledger is PROCESS-wide by design and every test in this binary shares
 /// it, so an exact-delta assertion would be a coin flip under cargo's default

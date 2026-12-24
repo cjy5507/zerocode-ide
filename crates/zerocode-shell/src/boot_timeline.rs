@@ -1,7 +1,7 @@
 //! The window's own record of how long it took to come up (t-20078).
 //!
 //! Every start writes one JSON file and one window-log line saying, in
-//! milliseconds since the process began, when each boot phase was reached.
+//! milliseconds since `main` began, when each boot phase was reached.
 //! Nothing but phase names and numbers goes in: no paths, no titles, no
 //! terminal text — the file is safe to attach to a report.
 //!
@@ -26,6 +26,7 @@ const LOG_TAG: &str = "boot-timeline";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
+    EngineLoaded,
     ChromiumReady,
     SettingsRead,
     LedgerReady,
@@ -45,7 +46,8 @@ impl Phase {
     /// The order a healthy boot reaches them in. Phases the window cannot
     /// reach in the same order (a restore that finds nothing to restore still
     /// reports) are still reported in this order.
-    pub(crate) const ORDER: [Phase; 13] = [
+    pub(crate) const ORDER: [Phase; 14] = [
+        Phase::EngineLoaded,
         Phase::SettingsRead,
         Phase::LedgerReady,
         Phase::WebviewCreated,
@@ -78,7 +80,7 @@ impl Phase {
     /// resumes run behind the browser restore and finish whenever they do.
     pub(crate) fn rank(self) -> usize {
         match self {
-            Phase::SettingsRead => 0,
+            Phase::EngineLoaded | Phase::SettingsRead => 0,
             Phase::LedgerReady => 1,
             Phase::WebviewCreated => 2,
             Phase::RendererUp => 3,
@@ -97,13 +99,18 @@ impl Phase {
     }
 
     /// A phase a healthy boot may never reach: no browser tab was stored, so
-    /// no browser pane opened and the engine never started (low-spec 3).
+    /// no browser pane opened and the engine never started (low-spec 3), and
+    /// only macOS loads the engine's library, before the settings.
     pub(crate) fn optional(self) -> bool {
-        matches!(self, Phase::FirstBrowserTab | Phase::ChromiumReady)
+        matches!(
+            self,
+            Phase::EngineLoaded | Phase::FirstBrowserTab | Phase::ChromiumReady
+        )
     }
 
     pub(crate) fn key(self) -> &'static str {
         match self {
+            Phase::EngineLoaded => "engine_loaded",
             Phase::ChromiumReady => "chromium_ready",
             Phase::SettingsRead => "settings_read",
             Phase::LedgerReady => "ledger_ready",
@@ -189,7 +196,7 @@ impl Timeline {
         serde_json::json!({
             "version": TIMELINE_VERSION,
             "app_version": env!("CARGO_PKG_VERSION"),
-            "unit": "ms since process start",
+            "unit": "ms since main began",
             "complete": self.complete(),
             "phases": phases,
         })
@@ -229,8 +236,8 @@ fn recorder() -> &'static Recorder {
     })
 }
 
-/// The first line of `main`: the clock starts here, so every number is the
-/// time since the process began.
+/// The first line of `main`: the clock starts here, so what the system did
+/// before it is in no number.
 pub(crate) fn begin() {
     let _ = recorder();
 }
@@ -332,6 +339,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "engine_loaded",
                 "settings_read",
                 "ledger_ready",
                 "webview_created",

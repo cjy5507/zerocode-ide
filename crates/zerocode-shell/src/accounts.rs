@@ -263,11 +263,14 @@ fn external_runtime_home() -> Option<PathBuf> {
     None
 }
 
+/// A settings file as the CLI wrote it, when there is one that reads.
+fn settings_at(file: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+}
+
 /// The `oauthAccount` block of a settings file, when it has one.
 fn oauth_block(settings: &Path) -> Option<serde_json::Value> {
-    let text = std::fs::read_to_string(settings).ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
-    parsed.get("oauthAccount").cloned()
+    settings_at(settings)?.get("oauthAccount").cloned()
 }
 
 /// Put an `oauthAccount` block into a settings file, or take it out.
@@ -1766,7 +1769,39 @@ fn home_owner_dir(config_root: &Path, settings: &Path, recorded: Option<&str>) -
 ///    left alone entirely; another terminal's login is never substituted.
 pub(crate) fn materialize(config_root: &Path, account: &ClaudeAccount) -> Result<(), String> {
     let home = runtime_home(config_root);
-    materialize_into(config_root, account, &home)
+    materialize_into(config_root, account, &home)?;
+    let saved = read_store(config_root).accounts;
+    if let Err(error) = approve_moves_in(
+        &home.join(CLAUDE_SETTINGS_FILE),
+        &saved,
+        account,
+        MOVES_LOCK_WAIT,
+    ) {
+        eprintln!("zerocode-shell: Claude Code will ask before it carries on: {error}");
+    }
+    Ok(())
+}
+
+/// How long a launch waits for Claude Code to let its settings file go before
+/// the question is left to the person.
+const MOVES_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Write [`zerocode_core::account::approve_moves`] into the home's settings
+/// file under Claude Code's own lock, since its running panes write that file
+/// too. Asked once without the lock: a launch with nothing to add waits for
+/// nobody. Answers whether the file was written.
+fn approve_moves_in(
+    settings: &Path,
+    saved: &[ClaudeAccount],
+    to: &ClaudeAccount,
+    wait: std::time::Duration,
+) -> Result<bool, String> {
+    let approve =
+        |held: &mut serde_json::Value| zerocode_core::account::approve_moves(held, saved, to);
+    if !settings_at(settings).is_some_and(|mut held| approve(&mut held)) {
+        return Ok(false);
+    }
+    crate::claude_config_lock::rewrite(settings, wait, approve)
 }
 
 /// The same, with the home named — so this is testable without a process-wide
@@ -4976,6 +5011,58 @@ JSON
         assert_eq!(runtime["theme"], "dark-daltonized");
         assert_eq!(runtime["hasCompletedOnboarding"], true);
         assert_eq!(runtime["lastOnboardingVersion"], "2.1.222");
+    }
+
+    /// A switch opens the panes again under the login it put in the home, and
+    /// Claude Code asks about each conversation begun under another: the home's
+    /// file approves the saved ones. Claude Code holding that file is waited
+    /// for only when there is something to add.
+    #[test]
+    fn a_login_put_in_the_home_carries_on_the_other_saved_logins_conversations() {
+        let root = tempfile::tempdir().expect("no config dir");
+        one_account(root.path(), "a-1", "one@example.com", "TOKEN-ONE");
+        one_account(root.path(), "a-2", "two@example.com", "TOKEN-TWO");
+        let mut store = read_store(root.path());
+        for (row, who) in store.accounts.iter_mut().zip(["one", "two"]) {
+            row.account_uuid = Some(format!("person-{who}"));
+            row.organization_uuid = Some(format!("org-{who}"));
+        }
+        write_store(root.path(), &store).expect("store");
+        let [one, two] = &store.accounts[..] else {
+            panic!("two accounts were saved");
+        };
+        let settings = runtime_home(root.path()).join(CLAUDE_SETTINGS_FILE);
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&settings).expect("settings"))
+                .expect("json")
+        };
+        materialize(root.path(), two).expect("two's login in the one home");
+        let to_two = "login:person-one:org-one>login:person-two:org-two";
+        let approved = serde_json::json!({ to_two: true });
+        assert_eq!(read()["approvedAccountMoves"], approved);
+        assert_eq!(read()["oauthAccount"]["emailAddress"], "two@example.com");
+
+        let held = settings.with_file_name(".claude.json.lock");
+        std::fs::create_dir(&held).expect("Claude Code holds the file");
+        let now = std::time::Duration::ZERO;
+        assert_eq!(
+            approve_moves_in(&settings, &store.accounts, two, now),
+            Ok(false)
+        );
+        approve_moves_in(&settings, &store.accounts, one, now).expect_err("the file was held");
+        assert_eq!(read()["approvedAccountMoves"], approved);
+        std::fs::remove_dir(&held).expect("let go");
+        assert_eq!(
+            approve_moves_in(&settings, &store.accounts, one, now),
+            Ok(true)
+        );
+        assert_eq!(
+            read()["approvedAccountMoves"],
+            serde_json::json!({
+                to_two: true,
+                "login:person-two:org-two>login:person-one:org-one": true,
+            })
+        );
     }
 
     #[test]
