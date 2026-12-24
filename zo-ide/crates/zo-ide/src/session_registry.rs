@@ -121,9 +121,8 @@ fn named_session_path(name: &str) -> Result<Option<PathBuf>, Box<dyn std::error:
 
 // The canonical sidecar filter lives in `runtime::session_control` so serve
 // rehydration, session listing, and `resume latest` all exclude the same
-// non-transcript companions (`.vault.jsonl`, `.rot-<ts>.jsonl`, `.todos.json`,
-// `.prefs.json`). Re-exported here rather than duplicated so the two paths can
-// never drift apart.
+// non-transcript companions. Re-exported here rather than duplicated so the two
+// paths can never drift apart.
 use runtime::session_control::is_managed_session_file;
 
 fn recent_session_candidates(
@@ -173,7 +172,7 @@ pub(crate) fn list_managed_sessions_limited(
     let mut seen = std::collections::HashSet::new();
     for (path, modified) in recent_session_candidates(None)? {
         let session = session_summary(path, modified);
-        if !session.has_user_input || session.id.ends_with(".system-prompt") || !seen.insert(session.id.clone()) {
+        if !session.has_user_input || !seen.insert(session.id.clone()) {
             continue;
         }
         sessions.push(session);
@@ -213,7 +212,7 @@ fn search_session_summaries_inner(
             if !is_managed_session_file(&path) { continue; }
             let modified = entry.metadata()?.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |time| time.as_millis());
             let row = session_summary(path, modified);
-            if !row.has_user_input || row.id.ends_with(".system-prompt") { continue; }
+            if !row.has_user_input { continue; }
             let cwd = crate::resume::load_session_cwd(&row.path);
             if cwd_filter.is_some_and(|filter| cwd.as_deref() != Some(filter)) { continue; }
             if exact_name && row.name.as_deref().map(str::to_lowercase).as_deref() != Some(query.as_str()) { continue; }
