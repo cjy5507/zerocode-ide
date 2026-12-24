@@ -392,7 +392,7 @@ pub fn is_server_fault(error_message: &str) -> bool {
 /// throttle, restoring the 300 s budget and the 120 s account cool-down the
 /// scope split exists to prevent (caught by live-firing the real binary, not by
 /// the unit tests, which classified the bare head). The retry-exhaustion hint
-/// ("Rate limited. Try: …") carried the same hazard before that.
+/// ("Rate limited. …") carried the same hazard before that.
 pub const HINT_SEPARATOR: &str = "\n\n  ";
 
 /// The machine-readable head of an error string: everything before the first

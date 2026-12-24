@@ -2760,6 +2760,42 @@ fn streaming_request() -> MessageRequest {
 }
 
 
+/// A rate limit that lifts long after these retries end is asked once, and its
+/// wait goes up with it — in both ways a server words it.
+#[tokio::test]
+async fn a_rate_limit_longer_than_the_retries_is_asked_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    for header in ["retry-after: 600", "retry-after-ms: 600000"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                read_http_request(&mut conn).await;
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let answer = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\n{header}\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{{}}"
+                );
+                conn.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let client = OpenAiCompatClient::new("token", OpenAiCompatConfig::openai())
+            .with_base_url(format!("http://{addr}/v1"))
+            .with_retry_policy(2, Duration::from_millis(1), Duration::from_millis(1));
+
+        let error = client.stream_message(&streaming_request()).await.expect_err("the server refuses");
+        server.abort();
+
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(600)), "{header}: {error}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{header}");
+    }
+}
+
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn openai_compat_stalled_precommit_stream_restarts_and_recovers() {

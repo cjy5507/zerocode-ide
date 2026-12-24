@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use super::endpoint_capabilities::{self, ReasoningAnswer};
@@ -870,20 +870,35 @@ impl OpenAiCompatClient {
                 Err(error) => return Err(error),
             };
 
-            if attempts > self.max_retries {
+            let Some(wait) = self.wait_before_retry(attempts, &retryable_error)? else {
                 break retryable_error;
-            }
-
-            tokio::time::sleep(super::retry_backoff::spread_backoff(
-                self.backoff_for_attempt(attempts)?,
-            ))
-            .await;
+            };
+            tokio::time::sleep(wait).await;
         };
 
         Err(ApiError::RetriesExhausted {
             attempts,
             last_error: Box::new(last_error),
         })
+    }
+
+    /// How long to wait after attempt number `attempts`, or `None` to make no
+    /// other. The wait the server asked for is kept as far as these retries
+    /// reach. A capacity refusal that asks for more goes up at once, with the
+    /// wait on it: the turn can wait it out or change model, this can only
+    /// ask again.
+    fn wait_before_retry(
+        &self,
+        attempts: u32,
+        error: &ApiError,
+    ) -> Result<Option<Duration>, ApiError> {
+        let reach = self.max_backoff * (self.max_retries + 1);
+        let asked = error.retry_after().unwrap_or_default();
+        if attempts > self.max_retries || (error.is_rate_limit() && asked > reach) {
+            return Ok(None);
+        }
+        let own = super::retry_backoff::spread_backoff(self.backoff_for_attempt(attempts)?);
+        Ok(Some(own.max(asked.min(reach))))
     }
 
     /// A 401 from a router the window keeps a key for points at that key
@@ -2666,12 +2681,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
         return Ok(response);
     }
 
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(std::time::Duration::from_secs);
+    let retry_after = super::retry_headers::retry_after(response.headers(), SystemTime::now());
 
     let body = response.text().await.unwrap_or_default();
     let parsed_error = serde_json::from_str::<ErrorEnvelope>(&body).ok();

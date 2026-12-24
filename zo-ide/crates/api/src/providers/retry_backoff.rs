@@ -4,8 +4,8 @@
 //! at the same instant and collide again — a thundering herd that keeps the
 //! shared rate bucket saturated. We spread our *own* computed backoff by a
 //! deterministic per-thread jitter so N parallel sub-agents de-correlate their
-//! retries. A server-provided `Retry-After` is authoritative and is used
-//! verbatim by callers — it never reaches this module.
+//! retries. A wait the server asks for is not spread: callers keep it as it is,
+//! as far as their own retries reach, and it never reaches this module.
 //!
 //! The strategy (per-thread LCG, multiplicative band) and ratio were chosen in
 //! a simulation of parallel clients on one rate bucket, where they beat
