@@ -7,15 +7,11 @@ use std::time::Duration;
 
 use api::sync_bridge::lock_recovered;
 use tokio::process::Child;
-use tokio::time::{sleep_until, timeout, Instant};
+use tokio::time::timeout;
 
 use super::{TaskReach, TaskRegistry, BACKGROUND_WATCH_SLICE};
 use crate::background_log::{exit_line, Capture, BACKGROUND_BASH};
 use crate::task_registry::TaskStatus;
-
-/// Wall time from handoff of a command that passed its time limit. One the
-/// person moved has none, as a command started in the background has none.
-pub(super) const TIME_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Default)]
 pub(crate) struct Groups {
@@ -114,10 +110,7 @@ pub(super) fn start(
     child: Child,
     pid: u32,
     prefixes: [&[u8]; 2],
-    limit: Option<Duration>,
 ) -> io::Result<(String, TaskReach)> {
-    let limit_or_zero = limit.unwrap_or_default();
-    let deadline = Instant::now() + limit_or_zero;
     let mut running = Running { child, pid, groups: Arc::clone(&registry.promoted_groups) };
     if !lock_recovered(&running.groups).add(pid) {
         kill_tree(pid);
@@ -145,7 +138,6 @@ pub(super) fn start(
         let ending = loop {
             tokio::select! {
                 biased;
-                () = sleep_until(deadline), if limit.is_some() => break Err(format!("[background time limit reached: {} ms]", limit_or_zero.as_millis())),
                 _ = scope.wait_for(|closed| *closed) => break Err("[session ended]".to_owned()),
                 result = &mut drain, if !drained => {
                     drained = true;

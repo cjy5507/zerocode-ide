@@ -1050,7 +1050,7 @@ pub fn execute_bash_with_tasks(
     // A promoted child and its pipes need the same IO driver after this call
     // returns, even when the caller used a short-lived or current-thread runtime.
     let runtime = shell_runtime()?;
-    let run = execute_bash_async(input, sandbox_status, cwd, live_writer, tasks.cloned(), session_id, promoted::TIME_LIMIT);
+    let run = execute_bash_async(input, sandbox_status, cwd, live_writer, tasks.cloned(), session_id);
     let result = match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread => {
             std::thread::scope(|scope| scope.spawn(|| runtime.block_on(run)).join())
@@ -1073,7 +1073,6 @@ async fn execute_bash_async(
     live_output: crate::live_output::LiveOutputWriter,
     tasks: Option<TaskRegistry>,
     owner_session: Option<&str>,
-    background_limit: Duration,
 ) -> io::Result<BashCommandOutput> {
     let mut command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true, input.run_as_allowed)?;
 
@@ -1217,7 +1216,6 @@ async fn execute_bash_async(
                     let (task_id, reach) = promoted::start(
                         registry, owner_session, &input.command, child, pid,
                         [stdout_cap.prefix_for_task(&stdout), stderr_cap.prefix_for_task(&stderr)],
-                        (!by_person).then_some(background_limit),
                     )?;
                     let advice = match reach {
                         TaskReach::TaskTools => "Read with TaskOutput(task_id), wait for completion, or stop with TaskStop.",
@@ -1227,7 +1225,7 @@ async fn execute_bash_async(
                     let moved = if by_person {
                         format!("The person moved this command to the background. Continuing as background task {task_id}.")
                     } else {
-                        format!("Foreground timeout of {effective_timeout_ms} ms reached. Continuing as background task {task_id} for up to {} s.", background_limit.as_secs())
+                        format!("Foreground timeout of {effective_timeout_ms} ms reached. Continuing as background task {task_id}.")
                     };
                     return Ok(BashCommandOutput {
                         stdout,
@@ -3062,7 +3060,7 @@ mod tests {
 
     /// The registry-backed dispatch — what the bash tool actually uses — may
     /// make the stronger promise, because its background branch creates a real
-    /// task whose log `TaskOutput` reads.
+    /// task whose log `TaskOutput` reads. The task has no time limit to name.
     #[test]
     fn a_registry_backed_caller_is_pointed_at_task_output() {
         let registry = TaskRegistry::new_in_memory();
@@ -3073,9 +3071,10 @@ mod tests {
         std::env::remove_var("ZO_BASH_TIMEOUT_MS");
 
         assert!(!output.interrupted);
-        registry.stop(output.background_task_id.as_deref().expect("continued task")).unwrap();
+        let id = output.background_task_id.as_deref().expect("continued task");
+        registry.stop(id).unwrap();
         assert!(
-            output.stderr.contains("TaskOutput(task_id)"),
+            output.stderr.ends_with(&format!("Continuing as background task {id}. Read with TaskOutput(task_id), wait for completion, or stop with TaskStop.")),
             "a registry-backed timeout is pollable: {}",
             output.stderr
         );
@@ -3083,19 +3082,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn promoted_bash_ends_its_process_group_on_limit_stop_or_its_owners_end() {
-        for cause in ["limit", "stop", "close", "helper"] {
+    fn promoted_bash_ends_its_process_group_on_stop_or_its_owners_end() {
+        for cause in ["stop", "close", "helper"] {
             let cwd = tempfile::tempdir().unwrap();
             let cmd = "sleep 60 & echo $$ > leader; wait";
             let registry = TaskRegistry::new_in_memory();
             let guard = registry.held_bash_output_guard();
             let helper = registry.moved_bash_guard();
             let live = registry.live_background_process_count(Some(cause));
-            let budget = if cause == "limit" { Duration::from_millis(200) } else { Duration::from_secs(60) };
             let result = super::shell_runtime().unwrap().block_on(super::execute_bash_async(
                 input(cmd, Some(1000)), super::sandbox_status_for_cwd(cwd.path()),
                 cwd.path().to_owned(), crate::live_output::register(None).writer(),
-                Some(registry.clone()), Some(cause), budget,
+                Some(registry.clone()), Some(cause),
             )).unwrap();
             let id = result.background_task_id.expect("promoted");
             let pid = std::fs::read_to_string(cwd.path().join("leader")).unwrap().trim().parse().unwrap();
@@ -3103,11 +3101,10 @@ mod tests {
             match cause {
                 "stop" => { registry.stop(&id).unwrap(); }
                 "close" => drop(guard),
-                "helper" => {
+                _ => {
                     drop(helper);
                     assert!(!*registry.held_output_scope().borrow(), "a helper's `server &` keeps its pipes");
                 }
-                _ => {}
             }
             wait_for(Duration::from_secs(5), || (live.load() == 0).then_some(()));
             assert_group_empty(pid);
@@ -3116,9 +3113,6 @@ mod tests {
                 assert_eq!(task.status, TaskStatus::Stopped);
             } else {
                 assert_eq!(task.status, TaskStatus::Failed);
-            }
-            if cause == "limit" {
-                assert!(task.output.contains("[background time limit reached: 200 ms]"), "{}", task.output);
             }
         }
     }
@@ -3174,11 +3168,11 @@ mod tests {
         wait_for(Duration::from_secs(20), || (live.load() == 0).then_some(()));
     }
 
-    /// The command goes on with no time limit of its own, and the model gets
-    /// its output so far, the id, and who moved it.
+    /// The command goes on, and the model gets its output so far, the id, and
+    /// who moved it.
     #[cfg(unix)]
     #[test]
-    fn a_command_the_person_moves_goes_on_without_a_limit() {
+    fn a_command_the_person_moves_goes_on() {
         let cwd = tempfile::tempdir().unwrap();
         let registry = TaskRegistry::new_in_memory();
         assert!(!registry.move_foreground_runs(), "nothing runs yet");
@@ -3188,7 +3182,7 @@ mod tests {
             super::shell_runtime().unwrap().block_on(super::execute_bash_async(
                 input("echo early; while [ ! -e go ]; do sleep 0.05; done; echo late", Some(600_000)),
                 super::sandbox_status_for_cwd(&folder),
-                folder.clone(), writer, Some(tasks), Some("moved"), Duration::ZERO,
+                folder.clone(), writer, Some(tasks), Some("moved"),
             ))
         });
         wait_for(Duration::from_secs(20), || live.tail(64).stdout_tail.contains("early").then_some(()));
