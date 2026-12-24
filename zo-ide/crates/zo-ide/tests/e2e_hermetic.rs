@@ -9490,7 +9490,7 @@ async fn e2e_a_conversation_gpt_wrote_continues_on_claude() {
 const C10956_GPT_SESSION: &str = "session-1790000010956-1";
 /// ③ (t-10956): a conversation larger than the next model's window is
 /// compacted before the first request on it — a 1M-window model's
-/// conversation taken up by a 258k one — and the request that follows fits
+/// conversation taken up by a 200k one — and the request that follows fits
 /// and is answered. The summary request cannot fit that window either; the
 /// local fold ends the compaction, as it did before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9577,14 +9577,14 @@ const C10956_WIDE_SESSION: &str = "session-1790000010956-2";
 const C10956_CEILING_SESSION: &str = "session-1790000010956-3";
 /// Lines per message in the wide transcripts: about ten thousand characters.
 const C10956_WIDE_LINES: usize = 200;
-/// Exchanges past a 258k window (about 300k estimated tokens) and past a
+/// Exchanges past a 200k window (about 300k estimated tokens) and past a
 /// 200k ceiling but inside the declared 1M (about 230k).
 const C10956_WIDE_EXCHANGES: usize = 60;
 const C10956_CEILING_EXCHANGES: usize = 46;
 /// The smaller model's window, and the ceiling a provider serves under the
 /// window declared for its model — the one measured on 2026-09-10 (`211352
 /// tokens > 200000 maximum`).
-const C10956_SMALL_WINDOW: usize = 258_000;
+const C10956_SMALL_WINDOW: usize = 200_000;
 const C10956_CEILING: usize = 200_000;
 const C10956_SESSION: &str = "session-1790000010956-0";
 /// Exchanges in the long transcript, and lines per message: about 48k

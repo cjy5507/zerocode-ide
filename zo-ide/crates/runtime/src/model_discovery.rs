@@ -3394,7 +3394,7 @@ fn discovered_row(
 ) -> Value {
     // A family's shipped window and class are the best statement about a
     // release the provider did not describe: the GPT cap (user-directed
-    // 258k) and Anthropic's 1M/258k split both live in the shipped rows, and
+    // 258k) and Anthropic's 1M/200k split both live in the shipped rows, and
     // a list lowers them but never lifts them.
     let head_window = head.map(api::context_window_for_model);
     let context_window = match (model.context_window, head_window) {

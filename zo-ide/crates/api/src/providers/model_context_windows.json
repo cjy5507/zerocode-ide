@@ -334,7 +334,7 @@
       "ids": [
         "claude-haiku-4-5-20251001"
       ],
-      "context_window": 258000,
+      "context_window": 200000,
       "max_request_bytes": 33554432,
       "class": "fast",
       "effort_levels": [
@@ -343,7 +343,7 @@
         "high",
         "max"
       ],
-      "source": "Executor tier per the user-declared hierarchy. context_window/max_output_tokens are informational only — see claude-fable-5 entry note. | Request BODY byte ceiling (NOT the token context window): Anthropic Messages API documents a 32MB maximum request size; a 413 request_too_large is returned above it. PROVENANCE: assistant knowledge, NOT user-confirmed — correct this figure if the documented limit differs. Consumed by request_too_large_preflight in providers/anthropic.rs to reject an oversized body before upload; an absent value simply disables the preflight."
+      "source": "Executor tier per the user-declared hierarchy. Context window: Anthropic's models overview (read 2026-12-25), 200K tokens. | Request BODY byte ceiling (NOT the token context window): Anthropic Messages API documents a 32MB maximum request size; a 413 request_too_large is returned above it. PROVENANCE: assistant knowledge, NOT user-confirmed — correct this figure if the documented limit differs. Consumed by request_too_large_preflight in providers/anthropic.rs to reject an oversized body before upload; an absent value simply disables the preflight."
     },
     {
       "provider": "google",

@@ -4817,7 +4817,7 @@ fn context_window_for_canonical(
     //
     // Reordering is a no-op for the built-in catalog: every Anthropic row
     // declares exactly what the guess below would have returned (fable/opus/
-    // sonnet-5 → 1M, haiku → 258k), so this only changes the answer for a model
+    // sonnet-5 → 1M, haiku-4-5 → 200k), so this only changes the answer for a model
     // somebody actually declared. `context_window_declaration_beats_the_name_guess`
     // pins both halves of that.
     if let Some(window) = custom_provider_context_window(raw_model, canonical_lower)
@@ -4844,10 +4844,10 @@ fn context_window_guess(canonical_lower: &str) -> u64 {
     {
         return 1_000_000;
     }
-    // Older Sonnet and Haiku top out at 258k in the environments Zo targets.
+    // Older Sonnet tops out at 258k in the environments Zo targets.
     // Apply that cap before the conservative Claude fallback so HUD/compaction
     // never advertises more context than these models can actually accept.
-    if canonical_lower.contains("sonnet") || canonical_lower.contains("haiku") {
+    if canonical_lower.contains("sonnet") {
         return 258_000;
     }
 
@@ -6582,7 +6582,7 @@ mod tests {
             ("claude-opus-5", 1_000_000),
             ("claude-opus-4-8", 1_000_000),
             ("claude-sonnet-5", 1_000_000),
-            ("claude-haiku-4-5-20251001", 258_000),
+            ("claude-haiku-4-5-20251001", 200_000),
         ] {
             assert_eq!(
                 context_window_for_model(model),
@@ -7863,18 +7863,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_sonnet_and_haiku_are_capped_at_258k_even_with_1m_suffix() {
+    fn legacy_sonnet_and_haiku_keep_their_windows_even_with_1m_suffix() {
         assert_eq!(context_window_for_model("claude-sonnet-4-6"), 258_000);
         assert_eq!(context_window_for_model("claude-sonnet-4-6[1m]"), 258_000);
-        assert_eq!(context_window_for_model("haiku"), 258_000);
-        assert_eq!(
-            context_window_for_model("claude-haiku-4-5-20251001"),
-            258_000
-        );
-        assert_eq!(
-            context_window_for_model("claude-haiku-4-5-20251001[1m]"),
-            258_000
-        );
+        // The undated id has no row of its own, so it is the name that answers.
+        for haiku in [
+            "haiku",
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-haiku-4-5-20251001[1m]",
+        ] {
+            assert_eq!(context_window_for_model(haiku), 200_000, "{haiku}");
+        }
     }
 
     #[test]
