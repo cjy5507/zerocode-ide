@@ -7572,6 +7572,9 @@ struct Stalled {
     /// the silence is a silence again. Told as waiting, not as stalled, and
     /// asked of nobody.
     waiting: bool,
+    /// Whether some of that work is a build line job: the line tells the
+    /// worker its end, by the job's cap at the latest, so its wait is no news.
+    on_the_line: bool,
 }
 
 /// The addresses the build line's open jobs will tell their ends to
@@ -7726,6 +7729,11 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
                     .get(worker.pane.as_str())
                     .copied()?;
                 let since_ms = host.quiet_since(term, worker.started_ms, now_ms)?;
+                let on_the_line = line_waiters.contains(&format!(
+                    "{}{}",
+                    zerocode_core::orchestration::WORKER_ADDRESS_PREFIX,
+                    worker.id
+                ));
                 let failure = TurnFailed::standing(run, &dispatch.id);
                 // The coordinator already knows why this turn stopped. A
                 // generic stall notice would replace that failure and let
@@ -7767,12 +7775,8 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
                     task: dispatch.task.clone(),
                     checkout: worker.checkout.clone(),
                     awaiting_reply: run.awaiting_reply(&worker.id),
-                    waiting: host.background_running(term)
-                        || line_waiters.contains(&format!(
-                            "{}{}",
-                            zerocode_core::orchestration::WORKER_ADDRESS_PREFIX,
-                            worker.id
-                        )),
+                    waiting: on_the_line || host.background_running(term),
+                    on_the_line,
                 })
             })
         })
@@ -7956,6 +7960,7 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
         });
         match transient {
             Some(marker) => stopped.push((one, marker)),
+            None if one.on_the_line => {}
             // What it waits on is the window's fact, not a guess (t-158340).
             None if one.waiting => waiting.push(zerocode_core::orchestration::StallJudged {
                 worker: one.worker,
