@@ -5,14 +5,15 @@
 //! `two-face = "0.5"`). 우리도 같은 잠금값을 문다 — two-face 0.5.1 · syntect
 //! 5.3.0, codex `Cargo.lock` 그대로.
 //!
-//! # 테마는 하나로 못 박는다
+//! # 테마는 셋 가운데서 고른다
 //!
-//! codex 는 터미널 배경을 `OSC 10/11` 로 물어 밝으면 `catppuccin-latte`,
-//! 어둡거나 **대답이 없으면** `catppuccin-mocha` 를 고른다
-//! (`adaptive_default_theme_selection`). 캡처를 뜨는 PTY 는 그 질의에 답하지
-//! 않으므로 실측은 언제나 mocha 쪽이고, [`super::palette`] 의 상수들도 그
-//! 테마에서 뽑은 값이다(`TABLE_HEADER` = `rgb(249,226,175)`). 그래서 여기서도
-//! mocha 를 고정한다 — 결정적이라 골든 바이트가 성립한다.
+//! - 사람이 `/theme` 로 고른 테마는 제 문법 테마로 그린다. 터미널이 16색뿐이면
+//!   그러지 않는다.
+//! - 그 밖의 코드는 `ansi` 테마, 곧 터미널의 열여섯 색으로 그린다
+//!   (`code_theme_for`).
+//! - 푸터가 빌리는 색은 그때 `catppuccin-mocha` 에서, 밝은 배경이면
+//!   `catppuccin-latte` 에서 온다(`theme_for`). codex 의
+//!   `adaptive_default_theme_selection` 과 같다.
 //!
 //! # 스타일 변환 규칙(원본 주석 그대로)
 //!

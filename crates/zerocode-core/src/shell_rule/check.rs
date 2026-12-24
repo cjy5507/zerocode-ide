@@ -79,16 +79,14 @@ pub fn project_checks_in(command: &str) -> impl Iterator<Item = &'static str> + 
 /// Measured on the deep lanes this is the DOMINANT check shape — the model
 /// writes an ad-hoc assert script per stage rather than a `pytest` run — and
 /// the marker list above cannot name it because the command line carries no
-/// tool name, just `python3 -`. Without this arm the verified-state ledger
-/// records nothing in exactly the sessions it was built for (observed live:
-/// ten turns, an empty ledger, every injection declined `no_green_checks`).
+/// tool name, just `python3 -`. Without this arm a session that checks its
+/// work this way counts as one that checked nothing.
 ///
 /// The `assert`/`raise` requirement keeps data-transform heredocs (scripts
 /// that only compute or write) out: a green transform proves nothing worth
 /// carrying, and recording one would let a tree-mutating script masquerade as
-/// a still-true check. A script that both asserts and writes files can still
-/// slip in — a known limit, mitigated by the observation's own wording (the
-/// harness never claims coverage, it lists edits and lets the model judge).
+/// a still-true check. A script that both asserts and writes files still
+/// passes for a check — a known limit.
 fn command_is_assert_heredoc(command: &str) -> bool {
     let Some(heredoc) = command.find("<<") else {
         return false;

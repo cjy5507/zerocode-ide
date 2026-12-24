@@ -14,14 +14,13 @@
 //! Keys are bold, their words dim; only the count itself wears the warning
 //! colour ([`palette::WARNING_NOTICE`]).
 //!
-//! While a turn runs the row says what Enter and Tab do to the draft — Enter
-//! adds it to the running turn, Tab queues it as the next turn — and a third,
-//! quiet row names the transcript keys (the approved zo conversation
-//! design's footer):
+//! While a turn runs the row names the keys that act on it; with a draft in
+//! the field it says what Enter and Tab do to the draft instead — Enter adds
+//! it to the running turn, Tab queues it as the next turn:
 //!
 //! ```text
+//!   esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
 //!   enter to add to this turn · tab to queue next turn
-//!   ctrl + t transcript · [ / ] previous / next turn · native copy & scroll
 //! ```
 
 use super::ansi::{Line, Span, Style};
