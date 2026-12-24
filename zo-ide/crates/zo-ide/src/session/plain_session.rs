@@ -2908,12 +2908,6 @@ impl PlainSession {
         }
     }
 
-    /// 재개된 세션의 이전 대화를 화면 셀 재료로 — 새 세션이면 빈 목록.
-    #[must_use]
-    pub fn replay_items(&self) -> Vec<ReplayItem> {
-        replay_items_from(&self.runtime.session().messages)
-    }
-
     /// First paint is a bounded recent page. The transcript viewer reads the
     /// full saved history on demand, so opening a chat never repaints its
     /// lifetime. The page comes cut where `cuts` say a turn ended

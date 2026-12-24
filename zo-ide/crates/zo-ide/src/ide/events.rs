@@ -45,7 +45,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 use crate::ide::channel::{self, auth::TokenPolicy, state::{ChannelState, HelperOwner}};
-use crate::session::plain_session::{ReplayItem, StatusSnapshot};
+use crate::session::plain_session::StatusSnapshot;
 use crate::session::subagent_progress::SubagentProgressWatcher;
 use tools::AgentRegistry;
 use crate::sinks::SerializableRenderBlock;
@@ -53,7 +53,7 @@ use crate::sinks::SerializableRenderBlock;
 pub use channel::auth::TOKEN_ENV;
 pub(crate) use channel::state::{NamedSteer, SelectedCommand};
 pub use channel::state::{
-    AccountCard, ActivityCard, Answer, Command, HistoryEntry, PromptKind, StatusCard,
+    AccountCard, ActivityCard, Answer, Command, PromptKind, StatusCard,
 };
 pub use channel::wire::{
     ResolvedBy, TurnOutcome, TurnPhase, FRAME_PROMPT_RESOLVED, FRAME_SESSION_STATUS,
@@ -189,7 +189,7 @@ impl EventsChannel {
         self.state.finish_conversation_action(ticket, result);
     }
     /// 소켓만 붙인다 — 주소·발견 파일도 받아들이기 루프도 [`Self::serve`] 가
-    /// 낸다. 그 사이에 초기 capability·상태·히스토리를 채우면 첫 요청부터
+    /// 낸다. 그 사이에 초기 capability·상태를 채우면 첫 요청부터
     /// 진실을 듣는다(그 전에 온 연결은 커널 대기열에서 기다린다). tokio
     /// 런타임 **안**에서 불러야 한다(`main.rs` 의 `block_on` 안).
     ///
@@ -441,11 +441,6 @@ impl EventsChannel {
             },
         );
         self.state.set_status(card);
-    }
-
-    /// 하이드레이션 히스토리(구독한 클라이언트가 처음 받는 것)를 갈아 끼운다.
-    pub fn set_history(&self, items: &[ReplayItem]) {
-        self.state.set_history(history_from_replay(items));
     }
 
     /// 턴 시작 — 번호를 발급하고 `turn{phase:"start"}` 를 낸다.
@@ -1061,48 +1056,6 @@ pub fn status_card(status: &StatusSnapshot, cwd: &Path) -> StatusCard {
         autonomy: status.autonomy.clone(),
         activity: None,
     }
-}
-
-/// 재개 재생 항목 → 구독 하이드레이션 히스토리.
-///
-/// 모양은 `zo serve` 의 `HistoryEntry`(`{role,text}`) 와 같다. 하네스
-/// `first_question_in` 이 `role == "user"` 인 첫 줄에서 세션 이름을 읽으므로,
-/// 역할 딱지는 장식이 아니라 계약이다.
-#[must_use]
-pub fn history_from_replay(items: &[ReplayItem]) -> Vec<HistoryEntry> {
-    items
-        .iter()
-        .map(|item| match item {
-            ReplayItem::User(text) => HistoryEntry {
-                role: "user".to_string(),
-                text: text.clone(),
-            },
-            ReplayItem::Assistant(text) => HistoryEntry {
-                role: "assistant".to_string(),
-                text: text.clone(),
-            },
-            ReplayItem::AgentResult {
-                label,
-                status,
-                body,
-                ..
-            } => {
-                let verdict = match status {
-                    runtime::message_stream::AgentResultStatus::Completed => "completed",
-                    runtime::message_stream::AgentResultStatus::Failed => "failed",
-                    runtime::message_stream::AgentResultStatus::Running => "running",
-                };
-                HistoryEntry {
-                    role: "tool".to_string(),
-                    text: format!("{label} {verdict}\n{body}"),
-                }
-            }
-            ReplayItem::ToolCall { name, input, .. } => HistoryEntry {
-                role: "tool".to_string(),
-                text: format!("{name}({input})"),
-            },
-        })
-        .collect()
 }
 
 /// A control that reached a running or unsupported frontend executes nothing.
@@ -2065,34 +2018,5 @@ mod tests {
         drop(relay);
         let boundary = subscriber.next().await;
         assert_eq!(boundary, serde_json::json!({"type": "subagents", "running": [], "seq": 2}));
-    }
-
-    #[test]
-    fn history_keeps_the_role_the_harness_reads() {
-        let history = history_from_replay(&[
-            ReplayItem::Assistant("나는 답이다".to_string()),
-            ReplayItem::User("첫 물음".to_string()),
-        ]);
-        let value = serde_json::to_value(&history).expect("serialize");
-        assert_eq!(
-            zerocode_first_question(&value).as_deref(),
-            Some("첫 물음"),
-            "역할 딱지가 없으면 세션 이름이 어시스턴트 말로 잡힌다"
-        );
-    }
-
-    /// 하네스 `first_question_in` 의 규칙(역할이 user 인 첫 줄)을 그대로 두고
-    /// 잰다 — 하네스 크레이트는 dev-dep 이라 통합 테스트에서만 링크된다.
-    fn zerocode_first_question(history: &serde_json::Value) -> Option<String> {
-        history.as_array()?.iter().find_map(|entry| {
-            let object = entry.as_object()?;
-            if object.get("role").and_then(serde_json::Value::as_str)? != "user" {
-                return None;
-            }
-            object
-                .get("text")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        })
     }
 }

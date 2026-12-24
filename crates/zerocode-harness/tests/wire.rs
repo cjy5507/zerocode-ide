@@ -5,9 +5,7 @@
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use zerocode_harness::{
-    Client, HarnessError, Incoming, ServeErrorKind, classify, first_question_in, method,
-};
+use zerocode_harness::{Client, HarnessError, Incoming, ServeErrorKind, classify, method};
 
 #[test]
 fn the_jsonrpc_key_alone_decides_response_versus_render_frame() {
@@ -20,61 +18,6 @@ fn the_jsonrpc_key_alone_decides_response_versus_render_frame() {
     // A frame that happens to carry an `id` is still a frame.
     let frame = classify(r#"{"type":"tool_use","id":"toolu_1"}"#).expect("classify");
     assert!(matches!(frame, Incoming::Frame(_)));
-}
-
-/// The session name comes out of the history, and the history's schema belongs
-/// to a server whose types we cannot import. So the extraction is tolerant by
-/// construction, and these pin what that tolerance covers — including the shapes
-/// that must yield nothing rather than a wrong name.
-#[test]
-fn the_first_question_is_read_from_whatever_shape_the_history_uses() {
-    // Plain strings: the first entry is what was asked.
-    assert_eq!(
-        first_question_in(&json!(["드레인 게이트 봉인 리팩터링", "on it"])).as_deref(),
-        Some("드레인 게이트 봉인 리팩터링")
-    );
-
-    // The shape the server really sends — `{role, text}`, roles drawn from
-    // `system | user | assistant | tool`. A transcript opens with the system
-    // prompt, so entry zero is exactly the wrong answer.
-    assert_eq!(
-        first_question_in(&json!([
-            { "role": "system", "text": "you are zo" },
-            { "role": "assistant", "text": "hello" },
-            { "role": "user", "text": "fix the flaky drain test" },
-            { "role": "user", "text": "and then run it" },
-        ]))
-        .as_deref(),
-        Some("fix the flaky drain test")
-    );
-    assert_eq!(
-        first_question_in(&json!([{ "role": "tool", "text": "bash: ok" }])),
-        None
-    );
-
-    // An untagged object is still usable — refusing it would leave every
-    // session showing its id.
-    assert_eq!(
-        first_question_in(&json!([{ "content": "  add lane rails  " }])).as_deref(),
-        Some("add lane rails")
-    );
-}
-
-#[test]
-fn a_history_that_names_nothing_yields_no_name_rather_than_a_wrong_one() {
-    assert_eq!(first_question_in(&json!([])), None);
-    assert_eq!(first_question_in(&Value::Null), None);
-    assert_eq!(first_question_in(&json!({ "not": "an array" })), None);
-    assert_eq!(first_question_in(&json!(["   ", "\t\n"])), None);
-    assert_eq!(
-        first_question_in(&json!([{ "role": "assistant", "text": "hello" }])),
-        None
-    );
-    // A shape we have never seen must degrade quietly, not guess.
-    assert_eq!(
-        first_question_in(&json!([{ "unknown_future_key": "fix the tests" }])),
-        None
-    );
 }
 
 #[test]
@@ -294,7 +237,7 @@ async fn a_server_that_hangs_up_mid_request_is_reported_as_closed() {
 }
 
 #[tokio::test]
-async fn capabilities_are_an_additive_rpc_and_typed_history_does_not_rename_the_session() {
+async fn capabilities_are_an_additive_rpc_and_a_typed_frame() {
     let receipt = json!({"protocol":{"name":"zo-events","major":1,"minor":0},"revision":7,
         "process":{"instance_id":"fixture-process","pid":42,"build":{"git_sha":null}},
         "identity":{"channel_session_id":"endpoint","session_id":"active"}});
@@ -321,10 +264,6 @@ async fn capabilities_are_an_additive_rpc_and_typed_history_does_not_rename_the_
         classify(&frame.to_string()).expect("typed frame"),
         Incoming::Frame(_)
     ));
-    assert_eq!(
-        first_question_in(&json!([{"role":"user","text":"hello"}, frame])).as_deref(),
-        Some("hello")
-    );
 }
 
 #[tokio::test]

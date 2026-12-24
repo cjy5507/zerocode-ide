@@ -821,9 +821,8 @@ fn open_events_channel(
     let mut channel = tokio_rt.block_on(EventsChannel::bind(&config))?;
     channel.install_capabilities(requested, session, brief, contract);
     // 창이 붙자마자 묻는 것들(`session.list`/`info`/`subscribe`)이 첫 요청부터
-    // 진실을 말하도록, 상태와 히스토리를 세우는 자리에서 한 번 밀어 넣는다.
+    // 진실을 말하도록, 상태를 세우는 자리에서 한 번 밀어 넣는다.
     channel.publish_status(&session.status(), &session.cwd);
-    channel.set_history(&session.replay_items());
     tokio_rt.block_on(async { channel.serve(&config) })?;
     let discovery_file = config.discovery_file.clone();
     events::install(channel);

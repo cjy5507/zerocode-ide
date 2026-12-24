@@ -8191,7 +8191,7 @@ impl App {
     ///     [`Ui::block`] 에 먹인다 — 셀 조립부는 한 벌뿐이다.
     /// - **안전한 항목만 재생한다.** 원본이 "only safe-to-replay items are
     ///   rendered to avoid triggering side effects" 라 적는 자리이고,
-    ///   `PlainSession::replay_items` 가 이미 System·thinking 을 빼고
+    ///   `plain_session::replay_items_from` 이 이미 System·thinking 을 빼고
     ///   `ToolResult` 를 그 호출에 붙여 준다.
     ///
     /// 도구 미리보기·결과 본문은 라이브 스트림과 **같은 함수**로 만든다
@@ -8240,9 +8240,6 @@ impl App {
                 self.sync_goal_display();
                 self.session_card();
                 self.replay_history();
-                if let Some(channel) = events::channel() {
-                    channel.set_history(&self.session().replay_items());
-                }
             }
             response
         })
