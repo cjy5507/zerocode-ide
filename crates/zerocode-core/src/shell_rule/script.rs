@@ -68,6 +68,10 @@ pub(crate) struct Command {
     /// it holds what the shell fills in when it runs (`< $F`, `<<< $((x))`,
     /// a `$X` in the body) — the words above never show it.
     pub(crate) filled: bool,
+    /// Its text as typed, from its first assignment or word to its last word.
+    pub(crate) typed: String,
+    /// A redirection sends output of it into a file.
+    pub(crate) writes: bool,
 }
 
 /// One word as the shell hands it to a command.
@@ -450,7 +454,7 @@ impl Reader<'_> {
             if self.peek() == Some('<') {
                 // A here-string: one word, read like any other.
                 self.at += 1;
-                if let Some(text) = self.redirect_target(command) {
+                if let Some((text, _)) = self.redirect_target(command) {
                     command.here.push(text);
                 }
                 return;
@@ -483,6 +487,8 @@ impl Reader<'_> {
             return;
         }
         let copies = self.peek() == Some('&');
+        // `<>` makes the file it reads.
+        let writes = first == '>' || self.peek() == Some('>');
         if copies || matches!(self.peek(), Some('>' | '|')) {
             self.at += 1;
         }
@@ -496,7 +502,10 @@ impl Reader<'_> {
                 return;
             }
         }
-        self.redirect_target(command);
+        let target = self.redirect_target(command);
+        let descriptor = |to: &str| copies && to.bytes().all(|byte| byte.is_ascii_digit());
+        command.writes |= writes
+            && !target.is_some_and(|(to, sure)| sure && (descriptor(&to) || is_no_file(&to)));
     }
 
     /// `&>file`: a redirection of both streams, its `&` passed. dash ends the
@@ -506,7 +515,8 @@ impl Reader<'_> {
         if self.peek() == Some('>') {
             self.at += 1;
         }
-        self.redirect_target(command);
+        let target = self.redirect_target(command);
+        command.writes |= !target.is_some_and(|(to, sure)| sure && is_no_file(&to));
         self.skip_blanks();
         self.unsure |= self
             .peek()
@@ -515,8 +525,9 @@ impl Reader<'_> {
 
     /// The word after a redirection: a file, not an argument — but what it
     /// substitutes still runs, and bash opens a connection where another
-    /// shell looks for a file `/dev/tcp/…`. Its letters come back.
-    fn redirect_target(&mut self, command: &mut Command) -> Option<String> {
+    /// shell looks for a file `/dev/tcp/…`. Its letters come back, and whether
+    /// they are all of it.
+    fn redirect_target(&mut self, command: &mut Command) -> Option<(String, bool)> {
         self.skip_blanks();
         if self.peek().is_none_or(is_word_end) {
             return None;
@@ -525,9 +536,10 @@ impl Reader<'_> {
         self.unsure |= ["/dev/tcp/", "/dev/udp/"]
             .iter()
             .any(|net| target.text.starts_with(net));
-        command.filled |= target.expands();
+        let sure = !target.expands();
+        command.filled |= !sure;
         command.nested.extend(target.subs);
-        Some(target.text)
+        Some((target.text, sure))
     }
 
     /// Read the bodies of the here-documents opened on the line just ended.
@@ -1131,6 +1143,7 @@ impl Reader<'_> {
     /// `case`s still open.
     fn end_command(&mut self, pipeline: &mut Pipeline, command: &mut Command, cases: &mut usize) {
         let mut taken = std::mem::take(command);
+        let mut typed: Option<std::ops::Range<usize>> = None;
         loop {
             let lead = taken
                 .words
@@ -1151,7 +1164,10 @@ impl Reader<'_> {
                 } else {
                     taken.assigned || !self.is_keyword(&word)
                 };
-                taken.assigned |= is_assignment(&word);
+                if is_assignment(&word) {
+                    taken.assigned = true;
+                    typed = Some(typed.map_or(word.at.start, |typed| typed.start)..word.at.end);
+                }
                 taken.nested.extend(word.subs);
             }
             if !self.open_body(&mut taken.words) {
@@ -1169,6 +1185,10 @@ impl Reader<'_> {
                 }
             }
         }
+        if let (Some(first), Some(last)) = (taken.words.first(), taken.words.last()) {
+            typed = Some(typed.map_or(first.at.start, |typed| typed.start)..last.at.end);
+        }
+        taken.typed = typed.map_or_else(String::new, |typed| self.chars[typed].iter().collect());
         if !taken.words.is_empty()
             || !taken.nested.is_empty()
             || !taken.here.is_empty()
@@ -1176,6 +1196,13 @@ impl Reader<'_> {
             || taken.filled
         {
             pipeline.push(taken);
+        } else if taken.writes {
+            // `> file` behind a group is the group's, and alone it empties
+            // the file.
+            match pipeline.last_mut() {
+                Some(group) => group.writes = true,
+                None => pipeline.push(taken),
+            }
         }
     }
 }
@@ -1193,6 +1220,11 @@ fn parameter_name(inside: &str) -> String {
     } else {
         identifier
     }
+}
+
+/// Whether output sent to `target` ends up in no file.
+fn is_no_file(target: &str) -> bool {
+    matches!(target, "/dev/null" | "/dev/stdout" | "/dev/stderr")
 }
 
 /// Whether `c`, unquoted, ends a word.

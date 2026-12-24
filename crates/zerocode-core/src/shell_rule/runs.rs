@@ -84,6 +84,17 @@ pub(super) trait Walker {
         upstream: &[Command],
         fed: bool,
     );
+
+    /// The programs of `command` come next. `handed`: it stands in a script a
+    /// shell is handed, or in a piece of a text the shells may read apart.
+    fn command(&mut self, _command: &Command, _handed: bool) {}
+
+    /// `words` start what the walk goes on to: the program behind a wrapper,
+    /// a script file, or a `script` the shell is handed.
+    fn starts(&mut self, _words: &[Word], _script: bool) {}
+
+    /// The shells may read a text apart ([`Script::unsure`]).
+    fn unsure(&mut self) {}
 }
 
 /// Walk `command` with `walker`, when it is worth reading.
@@ -130,6 +141,9 @@ impl<W: Walker> Walk<'_, W> {
     fn text(&mut self, text: &str, depth: usize) {
         let script = script::read(text);
         self.script(&script, depth);
+        if script.unsure {
+            self.walker.unsure();
+        }
         if script.unsure && !self.pieces {
             self.pieces = true;
             for piece in split_command_segments(text) {
@@ -151,6 +165,7 @@ impl<W: Walker> Walk<'_, W> {
                 for nested in command.scripts() {
                     self.script(nested, depth);
                 }
+                self.walker.command(command, depth > 0);
                 self.step(&command.words, command, &pipeline[..at], depth, inside);
             }
         }
@@ -191,18 +206,24 @@ impl<W: Walker> Walk<'_, W> {
                 if program == "env"
                     && let Some(text) = split_string(options, rest)
                 {
+                    self.walker.starts(words, true);
                     self.run_text(&text, false, depth);
                     break;
                 }
                 fed |= program == "xargs";
                 self.hungry |= program == "xargs" && options.iter().any(replaces);
                 if !rest.is_empty() || !(fed || matches!(program.as_str(), "sudo" | "doas")) {
+                    self.walker.starts(words, false);
                     words = rest;
                     wrapped = true;
                     continue;
                 }
                 // `sudo -s` starts a shell, and `xargs env` what it reads.
                 script = Some(ShellScript::Input);
+            }
+            if script.is_some() || program == "eval" {
+                self.walker
+                    .starts(words, !matches!(script, Some(ShellScript::File)));
             }
             let text = match script {
                 Some(ShellScript::Text(word)) => Some((word.text.clone(), word.expands())),
@@ -230,6 +251,7 @@ impl<W: Walker> Walk<'_, W> {
             }
             if wrapped && first.text.contains(char::is_whitespace) {
                 // `flock f -c 'kill 1'`, `watch 'kill 1'`.
+                self.walker.starts(words, true);
                 self.run_text(&letters(words, " "), false, depth);
             }
             for words in started_by(&program, args) {
