@@ -519,42 +519,35 @@ pub(crate) fn enforce_workspace_boundary(
 /// boundary check sees the true destination.
 ///
 /// `fs::write` follows a symlink at the leaf to its target and resolves every
-/// symlink and `..` in the parent directories through the OS. So we (1) follow the
-/// whole leaf-symlink chain (bounded against cycles), then (2) `canonicalize` the
-/// deepest existing ancestor — which resolves intermediate symlinked directories
-/// and `..` segments soundly (lexical `..` collapsing is UNSOUND across a symlink:
-/// `ws/d/..` is `/` when `ws/d -> /outside`, not `ws`) — and re-append the missing
-/// tail (the file being created). This closes the dangling-leaf, whole-chain,
-/// symlinked-directory-in-target, and `..`-through-a-symlink workspace escapes.
+/// symlink and `..` in the parent directories through the OS. So we follow a leaf
+/// symlink, one that leads to nothing yet as well, and `canonicalize` the deepest
+/// existing ancestor — which resolves intermediate symlinked directories and `..`
+/// segments soundly (lexical `..` collapsing is UNSOUND across a symlink: `ws/d/..`
+/// is `/` when `ws/d -> /outside`, not `ws`) — and re-append the missing tail (the
+/// file being created).
+///
+/// Until neither changes the path. One pass is not enough: a `..` that takes back
+/// a folder that is not there, or a file, leaves a path no pass has looked at, and
+/// `ws/new/../link` is `ws/link`, which may lead out of the workspace.
 pub(crate) fn resolve_for_boundary_check(path: &Path) -> std::path::PathBuf {
-    // Matches the Linux `MAXSYMLINKS` chain bound; ample for any real link graph.
-    const MAX_SYMLINK_HOPS: usize = 40;
+    // Twice the links a system follows to open one file, and some.
+    const MOST_PASSES: usize = 128;
     let mut current = path.to_path_buf();
-    for _ in 0..MAX_SYMLINK_HOPS {
-        match current.symlink_metadata() {
-            // A symlink leaf: `fs::write` follows it, so follow it too. A relative
-            // target is joined against the link's parent; the NEXT iteration
-            // re-lstats the composed path, so an intermediate symlinked directory
-            // in the target is resolved on the following pass rather than trusted
-            // by its in-workspace lexical name.
-            Ok(meta) if meta.file_type().is_symlink() => match std::fs::read_link(&current) {
-                Ok(target) if target.is_absolute() => current = target,
-                Ok(target) => {
-                    let base = current.parent().unwrap_or_else(|| Path::new(""));
-                    current = base.join(target);
-                }
-                Err(_) => break,
-            },
-            // A real file/dir, or a missing leaf `fs::write` would create at this
-            // exact location — stop following.
-            _ => break,
+    for _ in 0..MOST_PASSES {
+        let next = match current.read_link() {
+            // A relative target starts from the link's own folder.
+            Ok(target) => current.parent().unwrap_or_else(|| Path::new("")).join(target),
+            Err(_) => lexically_normalize(&resolve_existing_ancestor(&current)),
+        };
+        // As text: two paths that differ by a `/.` or a slash at the end are equal.
+        if next.as_os_str() == current.as_os_str() {
+            return next;
         }
+        current = next;
     }
-    // The existing ancestor is canonicalized (symlink-free); collapse any `.`/`..`
-    // left in the not-yet-created tail against it. This is sound precisely because
-    // the resolved path has no symlink for a `..` to cross — the unsound case
-    // (`..` past a symlinked dir) was already resolved by `canonicalize` above.
-    lexically_normalize(&resolve_existing_ancestor(&current))
+    // Links in a circle, or more of them than any system follows: it opens nothing
+    // by this path either.
+    path.to_path_buf()
 }
 
 /// Collapse `.`/`..` segments in an already symlink-resolved path without
@@ -2054,7 +2047,7 @@ mod read_image_tests {
 #[cfg(test)]
 mod boundary_tests {
     use super::{
-        enforce_read_before_write, record_file_observation, restore_workspace_checkpoint,
+        enforce_read_before_write, record_file_observation, resolve_for_boundary_check, restore_workspace_checkpoint,
         run_apply_patch, run_edit_file, run_grep_search, run_read_file, run_write_file,
         ApplyPatchInput, EditFileInput, ReadFileInput, WriteFileInput,
     };
@@ -2534,6 +2527,80 @@ mod boundary_tests {
         );
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    /// Every path of up to three steps over a workspace with links that lead out of
+    /// it, against the system itself: what it opens by the path is what the resolver
+    /// names, and what the resolver names has no link left on its way.
+    #[test]
+    #[cfg(unix)]
+    fn a_path_is_resolved_to_the_file_the_system_opens() {
+        const STEPS: [&str; 12] = ["..", ".", "", "new", "file", "dir", "out", "to-file", "to-new", "loop", "by-dir", "by-new"];
+        let base = temp_dir("resolved-paths");
+        std::fs::create_dir_all(base.join("ws/dir")).expect("workspace dir");
+        std::fs::create_dir_all(base.join("outside/dir")).expect("outside dir");
+        let base = base.canonicalize().expect("real path");
+        let workspace = base.join("ws");
+        for file in ["ws/file", "ws/dir/file", "outside/file"] {
+            std::fs::write(base.join(file), "x").expect("file");
+        }
+        for (link, to) in [
+            ("out", "../outside"),
+            ("to-file", "../outside/file"),
+            ("to-new", "../outside/new"),
+            ("loop", "loop"),
+            ("by-dir", "dir/../to-file"),
+            ("by-new", "new/../to-new"),
+        ] {
+            std::os::unix::fs::symlink(to, workspace.join(link)).expect("link");
+        }
+
+        let mut paths = vec![workspace.clone()];
+        let mut from = 0;
+        for _ in 0..3 {
+            let longer: Vec<_> = paths[from..].iter().flat_map(|path| STEPS.map(|step| path.join(step))).collect();
+            from = paths.len();
+            paths.extend(longer);
+        }
+        for path in paths {
+            let resolved = resolve_for_boundary_check(&path);
+            if let Ok(opened) = path.canonicalize() {
+                assert_eq!(resolved, opened, "{}", path.display());
+            }
+            let there = resolved.ancestors().find(|place| place.symlink_metadata().is_ok()).expect("a folder that is there");
+            match there.canonicalize() {
+                Ok(real) => assert_eq!(real, there, "a link is left in {} for {}", resolved.display(), path.display()),
+                Err(_) => assert!(
+                    std::fs::OpenOptions::new().append(true).create(true).open(&resolved).is_err(),
+                    "{} is written through a link for {}",
+                    resolved.display(),
+                    path.display()
+                ),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A step into a folder that is not there and back leaves the link behind it
+    /// unread: `new/../evil` was checked as a file of the workspace and written
+    /// where `evil` leads.
+    #[test]
+    #[cfg(unix)]
+    fn write_through_a_link_behind_a_missing_folder_denied() {
+        let workspace = temp_dir("link-behind-missing-ws");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let outside = temp_dir("link-behind-missing-target.txt");
+        std::fs::write(&outside, "theirs").expect("outside file");
+        std::fs::write(workspace.join("file"), "x").expect("a file");
+        std::os::unix::fs::symlink(&outside, workspace.join("evil")).expect("link");
+        for path in ["new/../evil", "file/../evil", "new/../new/../evil"] {
+            let input = WriteFileInput { path: path.to_owned(), content: "ours".to_owned() };
+            let result = run_write_file(&input, Some(&workspace_write_enforcer()), &context(Some(&workspace)));
+            assert!(matches!(result, Err(ToolError::PermissionDenied { .. })), "{path}: {result:?}");
+            assert_eq!(std::fs::read_to_string(&outside).expect("still there"), "theirs", "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_file(&outside);
     }
 
     fn danger_full_access_enforcer() -> PermissionEnforcer {
