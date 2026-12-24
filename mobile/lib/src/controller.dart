@@ -1185,6 +1185,9 @@ class AppController extends ChangeNotifier {
     _enter(await _erase(pairing) ? Start(notice) : const Start(Notice.eraseFailed));
   }
 
+  // The PC types a task into the agent's own line, so it takes no line break.
+  static String _oneLine(String text) => text.replaceAll(RegExp(r'\s+'), ' ');
+
   Future<String> _delegateToPc(int session, int bridgeId, String agent, String task) async {
     final normalized = agent.trim().toLowerCase();
     if (normalized != 'claude' && normalized != 'codex' && normalized != 'gemini') {
@@ -1218,10 +1221,12 @@ class AppController extends ChangeNotifier {
     final sendReply = await _sendPcAssistant(session, bridgeId, {
       'action': 'send',
       'key': selectedKey,
-      'text': task,
+      'text': _oneLine(task),
     });
     if (sendReply.status != 200 || sendReply.value is! Map) {
-      return 'PC agent $normalized rejected the task (status ${sendReply.status}).';
+      final value = sendReply.value;
+      final error = value is Map && value['error'] is String ? value['error'] : 'status ${sendReply.status}';
+      return 'PC agent $normalized rejected the task ($error).';
     }
     var readKey = ((sendReply.value as Map)['key'] as String?) ?? selectedKey;
     _pairedAssistant.syncPcKey(readKey);
@@ -1283,7 +1288,8 @@ class AppController extends ChangeNotifier {
         return 'The PC agent failed to complete the task$detail.';
       }
     }
-    return 'The PC agent is still working (timed out after 60s); check the IDE/Work tab for progress.';
+    return 'The PC agent is still working after 60 seconds, and this phone cannot read its answer any more. '
+        'Longer work belongs in start_pc_task, which the Work tab shows.';
   }
 
   String _requestId() {
@@ -1455,7 +1461,7 @@ class AppController extends ChangeNotifier {
       'action': 'start',
       'folder': {'root': rootId, 'path': segments},
       'agent': agentId,
-      'text': prompt,
+      'text': _oneLine(prompt),
       'requestId': _requestId(),
     });
     if (startReply.status != 200 ||

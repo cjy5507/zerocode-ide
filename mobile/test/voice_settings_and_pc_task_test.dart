@@ -433,7 +433,7 @@ void main() {
           chatCall('t1', 'start_pc_task', {
             'root': 'Projects', // case-insensitive match by name!
             'agent': 'Claude', // case-insensitive match!
-            'prompt': 'Implement auth tests',
+            'prompt': 'Implement auth tests:\n\n- sign in\n\t- sign out',
             'subpath': 'mobile/sub',
             'create_folder': 'new-feature',
           }),
@@ -493,7 +493,7 @@ void main() {
         'path': ['mobile', 'sub', 'new-feature'],
       });
       expect(startCall.body?['agent'], 'claude');
-      expect(startCall.body?['text'], 'Implement auth tests');
+      expect(startCall.body?['text'], 'Implement auth tests: - sign in - sign out', reason: 'the PC takes one line');
       expect(
         startCall.body?['requestId'],
         matches(RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')),
