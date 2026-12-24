@@ -1407,3 +1407,20 @@ fn the_door_logs_a_cut_off_change_on_a_work_browser_and_nothing_it_read() {
         "the line holds the tab, the verb, the cause and the exit code only"
     );
 }
+
+/// An agent's page is laid out as a desktop's however its tab came: one it
+/// opens is born at `AGENT_PAGE_SIZE`; one its page opens is built by CEF before
+/// the window hears of it and, hidden, keeps the size it was born at.
+#[test]
+fn a_tab_an_agents_page_opens_is_born_at_the_size_of_the_agents_own() {
+    let window = include_str!("../../../../ui/shell-browser.js");
+    let own = window
+        .lines()
+        .find(|line| line.starts_with("const AGENT_PAGE_SIZE = "))
+        .expect("the size an agent's own tab is born at");
+    let popup = block_after(CEF, "const POPUP_BIRTH_SEAT: Rect = Rect {");
+    for side in ["width: 1280", "height: 800"] {
+        assert!(own.contains(side), "{side}: {own}");
+        assert!(popup.contains(side), "{side}: {popup}");
+    }
+}
