@@ -52,6 +52,7 @@ pub mod agents;
 pub mod activity;
 pub mod app;
 pub mod bell;
+mod btw;
 pub mod cells;
 pub mod clipboard_paste;
 pub mod composer;

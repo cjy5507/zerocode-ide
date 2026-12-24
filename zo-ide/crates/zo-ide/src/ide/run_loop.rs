@@ -1238,6 +1238,7 @@ fn handle_slash<W: Write>(
             | Slash::Warnings
             | Slash::Rewind
             | Slash::Copy
+            | Slash::Btw
             | Slash::Clear,
         ) => unknown_command(renderer, name),
         None => unlisted_command(renderer, &session.cwd, session.permission_mode, session.named_permission_mode.is_some(), name, arg),

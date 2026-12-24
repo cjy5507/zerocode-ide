@@ -135,6 +135,16 @@ pub const WORKING: &str = "Working";
 /// (t-10956) — a job that can take minutes on a large one.
 pub const COMPACTING: &str = "Compacting conversation";
 
+/// `/btw`: the popup row, and what the person is told.
+pub const BTW_COMMAND_DESCRIPTION: &str = "ask about this conversation on the side, kept out of it";
+pub const BTW_USAGE: &str = "btw: /btw <question> answers beside the work, and the conversation never holds it";
+pub const BTW_NO_CONVERSATION: &str = "Nothing to ask about yet — /btw reads the conversation so far";
+pub const BTW_ONE_REQUEST: &str = "This model answers one request at a time — ask again when the turn has ended";
+pub const BTW_HELD_ELSEWHERE: &str = "/btw cannot read this model's conversation, which its own program holds — ask it as a normal prompt";
+pub const BTW_ANSWERING: &str = "Answering…";
+pub const BTW_NO_WORDS: &str = "The model answered without a word. Ask it as a normal prompt.";
+pub const BTW_WANTED_TOOL: &str = "The model wanted to look something up, which /btw does not do. Ask it as a normal prompt.";
+
 /// `/rewind` (t-19459): the popup row, and what the person is told.
 pub const REWIND_COMMAND_DESCRIPTION: &str = "recover a turn, list checkpoints or restore files";
 pub const REWIND_USAGE: &str = "rewind: /rewind opens recovery · /rewind list lists checkpoints · /rewind N [force] restores files · /rewind turn drops the last turn";

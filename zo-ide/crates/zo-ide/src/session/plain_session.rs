@@ -1426,6 +1426,24 @@ impl PlainSession {
             .map(ConversationRuntime::steering_handle)
     }
 
+    /// What a side question reads: the conversation as it stands, and while the
+    /// caller keeps the handle, each request a turn sends. `None` where the
+    /// model's own program holds the conversation.
+    pub(crate) fn share_sent_request(&mut self) -> Option<runtime::SentRequest> {
+        if self.runtime.try_runtime()?.api_client().antigravity().is_some() {
+            return None;
+        }
+        let client = TurnHarness::build_live_client(
+            &self.runtime,
+            self.allowed_tools.clone(),
+            thinking_config_for(self.effort),
+            self.effort.and_then(Effort::level),
+            self.effort.and_then(Effort::band_ceiling),
+            None,
+        );
+        Some(self.runtime.try_runtime_mut()?.share_sent_request(client))
+    }
+
     /// Start the one interactive completion consumer after the Tokio runtime
     /// is live. Registration itself happened in [`Self::open`], so completions
     /// that race frontend startup wait in the unbounded channel rather than

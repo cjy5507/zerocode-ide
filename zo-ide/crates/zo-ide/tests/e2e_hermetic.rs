@@ -8203,6 +8203,74 @@ async fn e2e_a_compactions_summary_is_written_while_the_turn_goes_on() {
     assert_eq!(beside, 1, "the cost ledger names the summary's row");
 }
 
+/// `/btw` typed while a command runs is answered before the command ends: it
+/// repeats the request the turn last sent and adds the question, its answer
+/// stands on a page that Esc closes without touching the turn, and the turn's
+/// next request holds neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_side_question_is_answered_while_a_command_runs_and_leaves_no_trace() {
+    const QUESTION: &str = "which folder is this about?";
+    const ANSWER: &str = "The answer to every later request.";
+    const ROWS: usize = 40;
+
+    let layout = Layout::new();
+    let hold = layout.root.path().join("hold");
+    fs::create_dir(&hold).expect("make the held command's folder");
+    let service = ScriptedAnthropicService::held_tool(&hold, ANSWER).await.expect("start held-tool script");
+    let mut run = PtyRun::spawn(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &interactive_args(),
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    let painted = Instant::now();
+    run.send(b"Run the held command\r").expect("send prompt");
+    wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+
+    run.send(format!("/btw {QUESTION}\r").as_bytes()).expect("ask on the side");
+    run.wait_for_screen(ANSWER, ROWS, TEST_TIMEOUT);
+    assert_eq!(service.request_bodies().await.len(), 2, "the turn still waits for its command");
+
+    // An Esc in the first seconds reads as the head of a late palette reply.
+    std::thread::sleep(LATE_OSC_WINDOW.saturating_sub(painted.elapsed()));
+    run.send(b"\x1b").expect("close the page");
+    run.wait_until(0, TEST_TIMEOUT, |bytes| {
+        let mut screen = Screen::new(ROWS);
+        screen.feed(bytes);
+        !screen.visible().iter().any(|row| row.contains(ANSWER))
+    });
+    fs::write(hold.join("release"), "").expect("let the held command end");
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
+    let _ = run.finish();
+
+    let bodies = service.request_bodies().await;
+    let [first, side, next] = &bodies[..] else {
+        panic!("two requests of the turn and one side question: {} came", bodies.len());
+    };
+    let (sent, read) = (conversation_blocks(first), conversation_blocks(side));
+    assert!(read.starts_with(&sent), "the side question reads something the turn had not sent");
+    assert_eq!(read.len(), sent.len() + 1, "it adds the question and nothing else");
+    assert!(side.contains(QUESTION) && !next.contains(QUESTION), "the question entered the conversation");
+    assert!(!next.contains(ANSWER), "the side answer entered the conversation");
+    // The cache marker the conversation has no use for stands on the last tool.
+    let part = |body: &str, key: &str| {
+        let mut body: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+        for tool in body["tools"].as_array_mut().expect("tools") {
+            tool.as_object_mut().expect("a tool").remove("cache_control");
+        }
+        body[key].take()
+    };
+    for key in ["model", "system", "tools", "thinking", "output_config"] {
+        assert_eq!(part(side, key), part(first, key), "`{key}` differs from the turn's");
+    }
+    let beside = read_request_rows(&layout).iter().filter(|(_, row)| row["beside_turn"] == true).count();
+    assert_eq!(beside, 1, "the cost ledger names the side question's row");
+}
+
 /// The conversation a request carries: each block with its role, without the
 /// cache marker, which moves from one request to the next.
 fn conversation_blocks(body: &str) -> Vec<(String, serde_json::Value)> {

@@ -37,13 +37,14 @@ use runtime::message_stream::{
     AgentResultStatus, BlockIdGen, NotificationRoad, PermissionDecision, RenderBlock, SystemLevel,
     ToolCallId, ToolCallStatus, ToolPresentation, ToolPreview, ToolResultBody,
 };
-use runtime::PermissionMode;
+use runtime::{NoSideQuestion, PermissionMode};
 
 #[cfg(unix)]
 const PASTE_LIMIT_NOTICE: &str = "Paste discarded: limit is 16 MiB. Paste smaller sections.";
 
 use super::agents;
 use super::bell;
+use super::btw::Aside;
 use super::transcript;
 use super::tty;
 use super::ansi::{Hyperlink, Line, Style};
@@ -903,6 +904,9 @@ struct Ui {
     /// does not switch. Taken with the session a turn runs in
     /// ([`App::lend_session`]).
     permission_cell: Option<std::sync::Arc<std::sync::Mutex<Option<PermissionMode>>>>,
+    /// What the running work last sent, for a `/btw` typed meanwhile; `None`
+    /// between turns, and on a model whose own program holds the conversation.
+    sent_request: Option<runtime::SentRequest>,
     /// Display label used by the footer and session card (`~/…` below HOME).
     cwd: String,
     /// Exact filesystem identity used by the resume picker's `[Cwd]` filter.
@@ -1937,6 +1941,7 @@ impl Ui {
     ///   함수라 프레임마다 달라진다.
     /// - 확정 행을 스크롤백으로 흘려보내는 커밋 애니메이션
     ///   ([`Self::commit_stream`]) — 아직 흘릴 것이 남아 있을 때.
+    /// - 아직 오고 있는 `/btw` 답([`warnings::Viewer::moves`]).
     /// - Max·Ultra·Smart를 새로 고른 뒤 2.5초 안에 끝나는 컴포저/푸터 전환.
     ///
     /// 그 밖의 화면(컴포저·피커·팝업·다이얼로그·히스토리)은 **사건이 있어야**
@@ -1946,6 +1951,7 @@ impl Ui {
     /// 넓혀야 한다.
     fn animating(&self) -> bool {
         if self.transcript().is_some_and(transcript::Transcript::needs_poll) { return true; }
+        if matches!(self.footer_view(), Some(FooterView::Page(page)) if page.moves()) { return true; }
         // The quit reminder has to be painted away when its second lapses.
         if self.status.is_some() || self.quit_reminder_until().is_some() {
             return true;
@@ -3276,6 +3282,7 @@ impl Ui {
         let opens_panel = match Slash::from_word(name) {
             Some(Slash::Model) => arg.trim().is_empty(),
             Some(Slash::Harness) => true,
+            Some(Slash::Btw) => !arg.trim().is_empty(),
             _ => false,
         };
         if !opens_panel {
@@ -4288,6 +4295,30 @@ impl Ui {
             return;
         }
         self.overlay = Some(ViewportOverlay::Footer(FooterView::Page(self.warnings.viewer())));
+    }
+
+    /// `/btw <question>`: `question` asked behind what `sent` holds, and its
+    /// answer on the footer page. A turn goes on under it.
+    fn ask_aside(&mut self, sent: Option<runtime::SentRequest>, question: &str) {
+        if self.parked.is_some() || self.overlay.is_some() {
+            return;
+        }
+        let refused = if question.is_empty() {
+            super::strings::BTW_USAGE
+        } else if let Some(sent) = sent {
+            match sent.side_question(question, self.turn_running()) {
+                Ok(asked) => {
+                    let page = warnings::Viewer::aside(Aside::ask(question, asked));
+                    self.overlay = Some(ViewportOverlay::Footer(FooterView::Page(page)));
+                    return;
+                }
+                Err(NoSideQuestion::NoConversation) => super::strings::BTW_NO_CONVERSATION,
+                Err(NoSideQuestion::OneRequestAtATime) => super::strings::BTW_ONE_REQUEST,
+            }
+        } else {
+            super::strings::BTW_HELD_ELSEWHERE
+        };
+        self.note(SystemLevel::Info, refused);
     }
 
     /// `/help`: the `?` card, printed into the transcript whole, where no
@@ -6157,6 +6188,7 @@ impl Ui {
             Some(Slash::Help) => self.help_card(),
             Some(Slash::Copy) => self.copy_last_answer(),
             Some(Slash::Warnings) => self.open_warnings(),
+            Some(Slash::Btw) => self.ask_aside(self.sent_request.clone(), arg),
             Some(Slash::Model) if arg.is_empty() => self.open_model_picker(),
             // codex `SlashCommand::Resume::available_during_task()` 는 참이다 —
             // 턴 중에도 피커를 띄운다. 확정한 세션으로 갈아 끼우는 것만 턴
@@ -7404,6 +7436,7 @@ impl App {
                 permission_mode: session.permission_mode,
                 named_permission_mode: session.named_permission_mode,
                 permission_cell: None,
+                sent_request: None,
                 cwd,
                 session_cwd,
                 settings_path: crate::preferences::preferences_path(),
@@ -8370,6 +8403,10 @@ impl App {
             Slash::Copy => self.ui.copy_last_answer(),
             Slash::Help => self.ui.help_card(),
             Slash::Warnings => self.ui.open_warnings(),
+            Slash::Btw => {
+                let sent = self.session_mut().share_sent_request();
+                self.ui.ask_aside(sent, arg);
+            }
             // codex 는 `/status` 에 한 줄이 아니라 카드로 답한다 — 조립은
             // `status_format::session_status_card` 한 함수뿐이고, 파이프도
             // 같은 행을 인쇄한다.
@@ -8534,13 +8571,15 @@ impl App {
 
     /// The session, lent to work that runs while the screen keeps reading
     /// keys, and with it the cell a mode changed meanwhile must land in: every
-    /// rebuilt session (`/model`, `/new`, `/resume`) has a cell of its own.
+    /// rebuilt session (`/model`, `/new`, `/resume`) has a cell of its own. The
+    /// screen keeps what the session last sent, for a `/btw` asked meanwhile.
     fn lend_session(&mut self) -> PlainSession {
-        let session = self
+        let mut session = self
             .session
             .take()
             .expect("the session is only away while a turn runs");
         self.ui.permission_cell = Some(session.permission_cell());
+        self.ui.sent_request = session.share_sent_request();
         session
     }
 
@@ -9442,6 +9481,7 @@ impl App {
         let cancelled = verdict.cancelled;
         ui.status = None;
         ui.active_effort = None;
+        ui.sent_request = None;
         ui.publish_working_activity(turn_scaffold.ide);
         // What the turn leaves running, said on its end frame and its `Stop`:
         // a pane whose shell or helper still works is not at rest (t-158340).
@@ -9666,6 +9706,7 @@ impl App {
         let cancelled = matches!(outcome, Ok(CompactReport::Cancelled));
         ui.turn_prompt_guard.clear_turn_cancelled();
         ui.status = None;
+        ui.sent_request = None;
         ui.publish_working_activity(scaffold.ide);
         scaffold.finish(&outcome);
         match &outcome {
@@ -11022,6 +11063,7 @@ fn test_ui() -> Ui {
         permission_mode: PermissionMode::WorkspaceWrite,
         named_permission_mode: None,
         permission_cell: None,
+        sent_request: None,
         cwd: "/test".to_string(),
         session_cwd: std::path::PathBuf::from("/test"),
         settings_path: std::env::temp_dir().join(format!("zo-test-ui-{}.json", std::process::id())),
@@ -11046,6 +11088,10 @@ fn test_ui() -> Ui {
 #[cfg(test)]
 #[path = "app_slash_tests.rs"]
 mod slash_tests;
+
+#[cfg(test)]
+#[path = "app_btw_tests.rs"]
+mod btw_tests;
 
 #[cfg(test)]
 mod tests {

@@ -36,9 +36,9 @@ zo models --refresh
 ```
 `zo commands --json`은 현재 폴더에서 호출할 수 있는 내장·사용자·활성 플러그인 명령과 출처를 보여 준다. 발견 중에는 명령이나 훅을 실행하지 않는다. 내장 명령이 같은 이름의 사용자·플러그인 명령보다 우선한다.
 
-기본 TUI에서 `/model`을 열고 모델명·별칭·공급자를 입력하면 연결된 후보만 좁혀진다. ↑↓로 모델, ←→로 추론 강도를 고르고 Enter로 적용한다. Ctrl+S는 이번 대화와 새 대화 기본값 사이의 저장 범위를 바꾼다. Tab으로 보조 모델을 지정하면 실제 위임 때만 사용한다. 자동 위임을 고르면 기존 라우터가 선택한다. Esc는 적용 전 변경을 취소한다. `/harness`는 주·보조 모델, 권한, 실제 도구 수, 고정 입력의 로컬 추정치와 모델 프로파일의 출처를 보여준다. `/result`는 최근 도구 실행의 원문을 열고, 같은 턴에 실패가 있으면 그 근거를 먼저 보여준다.
+기본 TUI에서 `/model`을 열고 모델명·별칭·공급자를 입력하면 연결된 후보만 좁혀진다. ↑↓로 모델, ←→로 추론 강도를 고르고 Enter로 적용한다. Ctrl+S는 이번 대화와 새 대화 기본값 사이의 저장 범위를 바꾼다. Tab으로 보조 모델을 지정하면 실제 위임 때만 사용한다. 자동 위임을 고르면 기존 라우터가 선택한다. Esc는 적용 전 변경을 취소한다. `/harness`는 주·보조 모델, 권한, 실제 도구 수, 고정 입력의 로컬 추정치와 모델 프로파일의 출처를 보여준다. `/result`는 최근 도구 실행의 원문을 열고, 같은 턴에 실패가 있으면 그 근거를 먼저 보여준다. `/btw <질문>`은 도는 턴을 멈추지 않고 지금까지의 대화를 두고 묻는다. 답은 따로 열린 칸에만 뜨고 질문도 답도 대화에 남지 않는다.
 
-내장 슬래시: `/model /fast /thinking /theme /permissions /plan /new /resume /find /diff /fork /rename /export /copy /compact /rewind /goal /loop /status /context /harness /result /warnings /help /exit /clear`.
+내장 슬래시: `/model /fast /thinking /theme /permissions /plan /new /resume /find /diff /fork /rename /export /copy /compact /rewind /goal /loop /btw /status /context /harness /result /warnings /help /exit /clear`.
 Enter는 보내고 Ctrl+J는 새 줄을 연다. macOS·Linux의 ZeroCode 창에서는 Shift+Enter도 된다.
 모델의 셸 명령이 도는 동안 Ctrl+B를 누르면 그 명령은 뒤에서 계속 돌고, 모델은 그때까지의 출력을 받아 바로 이어 간다. Windows·Linux의 ZeroCode 창에서는 창이 이 키를 쓴다.
 Ctrl+R은 앞서 보낸 프롬프트(다른 세션의 것도)를 찾는다. 친 말이 든 가장 새 프롬프트가 입력칸에 서고, Ctrl+R을 다시 누르면 더 오래된 것으로 간다. Enter는 그 글을 보내지 않고 초안으로 두고, Esc는 쓰던 초안을 되돌린다.
