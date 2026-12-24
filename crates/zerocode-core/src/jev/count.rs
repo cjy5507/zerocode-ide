@@ -79,7 +79,7 @@ pub fn sent(path: &Path) -> u64 {
 
 /// Count one request in `path` and answer its place in the day — the count
 /// including it. The first request of a day clears the files of earlier days
-/// ([`forget_earlier_days`]).
+/// (`forget_earlier_days`).
 ///
 /// # Errors
 /// A day file that cannot be created or written.
@@ -183,7 +183,7 @@ pub fn sent_in_the_hour(path: &Path) -> io::Result<u64> {
 /// Count one request in `path`, an hour file, and answer its place in the
 /// hour. The first request a file counts clears the hour files of earlier
 /// hours, whatever their key — never its own hour's nor a later one's, for
-/// the reason the day's count keeps today's ([`forget_earlier_days`]).
+/// the reason the day's count keeps today's (`forget_earlier_days`).
 ///
 /// # Errors
 /// An hour file that cannot be created or written.
