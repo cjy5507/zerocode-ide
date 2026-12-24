@@ -7,23 +7,6 @@
   isolation: isolate;
 }
 .work-private:has(.work-house-screen) > [inert] { visibility: hidden; }
-.work-private:has(.work-chat-crew) + .work-nav {
-  width: 100%;
-  padding: var(--space-2) var(--work-gap);
-  margin: 0;
-  border: 0;
-  border-top: var(--work-keyline);
-  border-radius: 0;
-  background: var(--surface-abyss);
-}
-.work-private:has(.work-chat-crew) + .work-nav::before { display: none; }
-.work-private:has(.work-chat-crew) + .work-nav button {
-  flex-direction: column;
-  gap: var(--space-1);
-  font: var(--type-label-12);
-  --work-icon: var(--space-5);
-}
-.work-private:has(.work-chat-crew) + .work-nav button[aria-current] { color: var(--signal-ready-ink); }
 .work-private:has(.work-chat-crew) > .work-chat-head {
   padding-block: var(--space-2);
   margin-bottom: var(--space-1);

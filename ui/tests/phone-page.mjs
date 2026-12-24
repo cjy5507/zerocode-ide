@@ -5565,7 +5565,8 @@ export async function testPhonePage(browser, ok) {
         const top = await asked();
         ok("the question, the folded work and the start of a long conclusion stand together", Math.abs(top) < 2, String(top));
         if (process.env.PHONE_SHOTS) await page.screenshot({path:join(process.env.PHONE_SHOTS,"adaptive-result.png")});
-        await panel.locator("summary").first().click();
+        // A tap does not scroll. Playwright's click would, to show the whole line.
+        await panel.locator("summary").first().dispatchEvent("click");
         ok("the original reply is one tap away", (await panel.innerText()).includes("가격을 확인했어요."));
         await page.setViewportSize({ width: 320, height: 480 });
         await page.waitForTimeout(200);
@@ -9108,6 +9109,17 @@ export async function testPhonePage(browser, ok) {
         ok("paired installed app renders Work, Assistant and Settings bottom tabs",
           JSON.stringify(tabs) === '["list","assistant","settings"]' &&
           await tab("list").getAttribute("aria-current") === "page", JSON.stringify(tabs));
+        const bars = [];
+        for (const id of tabs) {
+          await tab(id).click();
+          bars.push(await page.locator(".work-nav").evaluate((bar) => {
+            const { left, right, top, bottom } = bar.getBoundingClientRect();
+            return [left, innerWidth - right, innerHeight - bottom, bottom - top].join(" ");
+          }));
+        }
+        ok("the tab bar has one shape on every tab, over the whole width at the bottom",
+          new Set(bars).size === 1 && bars[0].startsWith("0 0 0 "), JSON.stringify(bars));
+        await tab("list").click();
 
         const beforeOpen = (await sent()).length;
         await tab("settings").click();

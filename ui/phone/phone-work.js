@@ -1204,7 +1204,6 @@ self.phoneWork = function phoneWork(context) {
           ["assistant", "work.assistant", "assistant"],
           ...(device ? [["settings", "settings.tab", "settings"]] : []),
         ];
-    tabs.dataset.tabs = String(items.length);
     for (const [id, text, glyph] of items) {
       const tab = button("", node("span", "", id === "assistant" ? assistant.displayName() : t(text)), once(() => {
         if (mode !== id) go(id);
@@ -1213,7 +1212,6 @@ self.phoneWork = function phoneWork(context) {
       tab.dataset.tab = id;
       tabs.append(tab);
     }
-    tabs.style.setProperty("--tabs", items.length);
     return tabs;
   }
 
@@ -1225,11 +1223,9 @@ self.phoneWork = function phoneWork(context) {
     const bar = existing ?? nav();
     if (existing) root.querySelector(":scope > section").replaceWith(screen);
     else root.replaceChildren(screen, bar);
-    for (const [i, tab] of [...bar.children].entries()) {
-      if (tab.dataset.tab === mode) {
-        bar.style.setProperty("--active", i);
-        tab.setAttribute("aria-current", "page");
-      } else tab.removeAttribute("aria-current");
+    for (const tab of bar.children) {
+      if (tab.dataset.tab === mode) tab.setAttribute("aria-current", "page");
+      else tab.removeAttribute("aria-current");
     }
   }
 
@@ -1348,7 +1344,6 @@ self.phoneWork = function phoneWork(context) {
   function cancelSwipe(dropGhost = false) {
     if (swipe?.axis) {
       swipe.screen.style.removeProperty("transform");
-      swipe.bar.style.removeProperty("--drag");
       root.classList.remove("work-panning");
     }
     swipe = null;
@@ -1421,7 +1416,6 @@ self.phoneWork = function phoneWork(context) {
       startMode: mode,
       tabs,
       screen: root.querySelector(":scope > section"),
-      bar: root.querySelector(":scope > .work-nav"),
       width: vw,
       axis: null,
       scrollers: scrollAncestors(target),
@@ -1465,7 +1459,6 @@ self.phoneWork = function phoneWork(context) {
     const distance = adjacent ? Math.max(-1, Math.min(1, dx / swipe.width)) : 0;
     root.classList.add("work-panning");
     swipe.screen.style.transform = `translate3d(${distance * SWIPE.maxMinPx}px,0,0)`;
-    swipe.bar.style.setProperty("--drag", -distance);
   }, { passive: true });
 
   addEventListener("touchend", (event) => {
