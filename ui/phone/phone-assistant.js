@@ -14,11 +14,14 @@ self.phoneAssistant = function phoneAssistant(context) {
   // it, so 1.1.217 is never cut.
   const CLAUSE = /[.!?,;:](?=\s)|[。？！，、；：\n]/g;
   const SENTENCE = /[.!?](?=\s)|[。？！\n]/g;
+  // Where a written answer makes its point: its first paragraph, with the
+  // heading that may stand over it.
+  const OPENING = /^\s*(?:#{1,6} .*\n\s*)*[^]*?(?=\n\s*\n|$)/;
+  // What went wrong with the voice matters only until the person moves on.
+  const VOICE_NOTES = ["assistant.noAudio", "assistant.unheard", "assistant.unread"];
   const endpoint = "/api/assistant";
   // The installed page carries the same limits as its Dart bridge. A
   // partial binding must never turn a local chat into a PC instruction.
-  // What went wrong with the voice matters only until the person moves on.
-  const VOICE_NOTES = ["assistant.noAudio", "assistant.unheard", "assistant.unread"];
   const nativeLimit = name => Number(document.querySelector(`meta[name="${name}"]`)?.content) || undefined;
   const inputLimit = nativeLimit("assistant-input-bytes");
   const photoLimit = nativeLimit("assistant-photo-limit");
@@ -399,10 +402,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     closePickerSheet();
     closeHubSheet();
     dismissToast?.();
+    if (VOICE_NOTES.includes(failure)) failure = "";
     visible = false;
     storageNode = null;
     syncSheetStorage = null;
-    if (VOICE_NOTES.includes(failure)) failure = "";
     appSheet = null;
     root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = callView = optionsPill = turnStatus = expandDraft = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
     skillDismissed = false;
@@ -6085,9 +6088,12 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   // Reads a reply aloud as it arrives, and what is left once the turn ends.
+  // Live voice asks for a short one and reads it all. A dictated question gets
+  // a written answer, so only its opening is read; the rest is there to see.
   function follow(status) {
-    const said = turns.slice(reply.from).filter((turn) => turn.role === "assistant").map((turn) => turn.text);
-    if (live) said.push(live);
+    const heard = (text) => liveVoice ? text : OPENING.exec(text)[0];
+    const said = turns.slice(reply.from).filter((turn) => turn.role === "assistant").map((turn) => heard(turn.text));
+    if (live) said.push(heard(live));
     const idle = status === "idle";
     const next = pieces(said.join("\n"), reply, idle);
     const ok = reply.spoke;
@@ -6198,13 +6204,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     await stopped;
     if (run !== audio) return;
     queue = pieces(words, { said: 0, spoke: false, fenced: false, code: false }, true);
+    failure = "";
     void drain();
   }
 
   function startLive() {
     if (liveVoice || !canTalk() || pending || waiting || listening || spoken === "speaking" || text.trim()) return;
     liveVoice = true;
-    failure = "";
     void hear();
   }
 

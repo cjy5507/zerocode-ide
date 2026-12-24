@@ -333,6 +333,9 @@ the same chat. The review itself needs no separate background model call.
 ### Voice and phone actions
 
 The microphone dictates editable words. Review them and press **Send**.
+The answer comes in writing, and the phone reads its first paragraph aloud.
+Tap **Read aloud** under an answer to hear all of it.
+
 The waveform starts **Live voice**, which sends a completed utterance,
 reads the reply in pieces and listens again. Stop, typing, an approval
 request or leaving the conversation interrupts the loop. Interim captions

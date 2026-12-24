@@ -6291,6 +6291,31 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "a dictated question is answered in writing, and only the opening of the answer is read aloud", async () => {
+      const phone = await oneAction({ next: 0, status: "idle", skipped: false, live: "", events: [] });
+      const { page, answer, sent } = phone;
+      const speech = async () => (await sent()).filter((m) => m.path === "speak").map((m) => m.body.text);
+      const question = { role: "user", text: "저녁 추천해 줘" };
+      const written = "## 추천\n\n**다온**을 권합니다. 조용한 방이 있습니다.\n\n- 영업시간 11시~21시\n- 1인 2만 원";
+      try {
+        await page.getByRole("button", { name: await said(page, "assistant.voice"), exact: true }).click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("listen", 200, { text: question.text });
+        await page.locator(".work-send").click();
+        await answer("/api/assistant", 200, { ...oneVoice, key: "b2" });
+        await answer("/api/assistant", 200, { ...oneVoice, key: "b2", page: { next: 1, events: [question], status: "working", skipped: false,
+          live: written.slice(0, written.indexOf("- 1인")) } });
+        await answer("speak", 200, null);
+        await page.clock.runFor(250);
+        await answer("/api/assistant", 200, { ...oneVoice, key: "b2", page: { next: 2, events: [{ role: "assistant", text: written }], status: "idle",
+          skipped: false, live: "" } });
+        const read = await speech();
+        ok("the point is read, and the list below it only shown", read.join(" ") === "추천 다온을 권합니다. 조용한 방이 있습니다." &&
+          (await page.locator(".work-private .work-log").innerText()).includes("영업시간") && !phone.faults.length,
+          JSON.stringify({ read, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "the places an answer names stand on a map under it, and a press names only a number", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 660 }, colorScheme: "dark" });
       const { page, answer, sent } = phone;
