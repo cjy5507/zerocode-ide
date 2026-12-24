@@ -28,12 +28,14 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
-    /// The model a launch names: for zo the route's, and else the call's own.
-    /// Both stand only where the person named a model in this turn, and theirs
-    /// is the one that runs, as it is off the ledger.
+    /// The model a launch names: for zo the route's, else the call's own, else
+    /// the one the person's agent file names. The first two stand only where the
+    /// person named a model in this turn, and theirs is the one that runs, as it
+    /// is off the ledger.
     pub(crate) fn model(&self, input: &AgentInput) -> Option<String> {
         let zo_agent = self.agent.as_deref().unwrap_or("zo") == "zo";
         input.route_model.clone().filter(|_| zo_agent).or_else(|| input.model.clone())
+            .or_else(|| zo_agent.then(|| super::persons_agent_file_model(input.subagent_type.as_deref())).flatten())
     }
 
     pub(crate) fn effective_effort(&self, input: &AgentInput, model: Option<&str>) -> Option<String> {

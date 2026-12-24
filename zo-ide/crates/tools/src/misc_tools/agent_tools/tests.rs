@@ -1519,6 +1519,34 @@ fn only_the_persons_own_definition_names_their_model() {
     assert_eq!(super::persons_custom_agent_model(None), None);
 }
 
+/// A model the person's own agent file names runs as written: an older release
+/// stays that release, of whatever provider the parent is.
+#[test]
+fn the_persons_agent_file_names_a_model_of_any_provider() {
+    let store = TempAgentStore::new("agent-file-model");
+    let definitions = tempfile::tempdir().expect("definitions");
+    std::fs::write(
+        definitions.path().join("reader.md"),
+        "---\nname: reader\ndescription: Reads\ntools: read_file\nmodel: claude-sonnet-4-6\n---\nRead and report.",
+    )
+    .expect("a definition");
+    let env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _vars = [
+        crate::tests::Var::set(&env, "ZO_AGENT_DEFS_DIR", definitions.path()),
+        crate::tests::Var::set(&env, "ZO_AGENT_STORE", &store.path),
+        crate::tests::Var::unset(&env, AGENT_MODEL_ENV),
+    ];
+    for parent in ["gpt-5.5-fast", "claude-opus-4-8"] {
+        let input: AgentInput = serde_json::from_value(serde_json::json!({
+            "description": "read notes", "prompt": "Read the notes and report.", "subagent_type": "reader"
+        }))
+        .expect("agent input");
+        let manifest = execute_agent_with_spawn_and_parent_model(input, |_job| Ok(()), Some(parent))
+            .expect("the helper starts");
+        assert_eq!(manifest.model.as_deref(), Some("claude-sonnet-4-6"), "under {parent}");
+    }
+}
+
 #[test]
 fn custom_agent_tools_override_resolved_allowlist() {
     let custom = CustomAgent {

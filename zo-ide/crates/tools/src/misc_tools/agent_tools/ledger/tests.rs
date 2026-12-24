@@ -1188,6 +1188,28 @@ fn a_launch_runs_the_model_the_person_named_over_the_calls() {
     assert_eq!(codex.model(&input).as_deref(), Some("asked-model"));
 }
 
+/// The model a person's own agent file names is the model its ledger worker is
+/// started on. A worker of another CLI does not take it: the file names it for zo.
+#[test]
+fn a_ledger_launch_takes_the_model_of_the_persons_agent_file() {
+    let definitions = tempfile::tempdir().unwrap();
+    std::fs::write(
+        definitions.path().join("triage.md"),
+        "---\nname: triage\ndescription: Sorts tickets\nmodel: claude-sonnet-4-6\n---\nSort them.",
+    )
+    .unwrap();
+    let _defs = crate::tests::EnvGuard::set("ZO_AGENT_DEFS_DIR", definitions.path().to_string_lossy().as_ref());
+    let mut input: AgentInput = serde_json::from_value(json!({
+        "description": "sort", "prompt": "sort the tickets", "subagent_type": "triage"
+    }))
+    .expect("agent input");
+    assert_eq!(Launch::default().model(&input).as_deref(), Some("claude-sonnet-4-6"));
+    let codex = Launch { agent: Some("codex".to_string()), ..Launch::default() };
+    assert_eq!(codex.model(&input), None);
+    input.model = Some("asked-model".to_string());
+    assert_eq!(Launch::default().model(&input).as_deref(), Some("asked-model"));
+}
+
 #[test]
 fn read_only_roles_and_non_git_dirs_default_to_shared_worktree() {
     for role in ["code-reviewer", "Explore", "Plan", "deep-research", "research"] {

@@ -930,6 +930,14 @@ fn persons_custom_agent_model(agent: Option<&CustomAgent>) -> Option<&str> {
     agent.filter(|agent| agent.persons).and_then(|agent| agent.model.as_deref())
 }
 
+/// The model the person's own file for `subagent_type` names
+/// ([`persons_custom_agent_model`]), for the roads that hold no definition:
+/// the router and the ledger.
+pub(crate) fn persons_agent_file_model(subagent_type: Option<&str>) -> Option<String> {
+    let (_resolved, custom) = resolve_subagent_type_and_custom_agent(subagent_type);
+    persons_custom_agent_model(custom.as_ref()).map(api::resolve_model_alias)
+}
+
 /// One gate for primary implementation picks and their quota fallbacks.
 fn implementation_model_refusal(model: &str, parent: Option<&str>, person_pin: bool) -> Option<String> {
     if person_pin { return None; }
@@ -1353,6 +1361,12 @@ where
         .route_source
         .as_deref()
         .is_some_and(super::smart_router::route_source_is_a_persons);
+    // The person's own agent file names it: it runs as written, of any provider,
+    // where neither the call nor `ZO_AGENT_MODEL` names one.
+    let unset = |model: Option<&str>| model.is_none_or(|model| model.trim().is_empty());
+    let persons_file_model = persons_custom_agent_model(custom_agent.as_ref()).filter(|_| {
+        unset(input.model.as_deref()) && unset(std::env::var(AGENT_MODEL_ENV).ok().as_deref())
+    });
     // A trusted Smart-route model (host, config-driven, already gated to the
     // connected inventory) is honored verbatim unless ZO_AGENT_MODEL is set:
     // that env var is the user's explicit all-agents override and still wins.
@@ -1376,18 +1390,24 @@ where
             &input.description,
             &input.prompt,
         ),
-        None => subagent_profile::try_resolve_agent_model_selection(
-            input.model.as_deref(),
-            input.allow_cross_provider,
-            custom_agent
-                .as_ref()
-                .and_then(|agent| agent.model.as_deref()),
-            &resolved_subagent_type,
-            parent_model,
-            &input.description,
-            &input.prompt,
-        )
-        .map_err(|error| ToolError::InvalidInput(error.to_string()))?,
+        None => match persons_file_model {
+            Some(model) => AgentModelSelection {
+                model: api::resolve_model_alias(model),
+                thinking_budget_tokens: None,
+            },
+            None => subagent_profile::try_resolve_agent_model_selection(
+                input.model.as_deref(),
+                input.allow_cross_provider,
+                custom_agent
+                    .as_ref()
+                    .and_then(|agent| agent.model.as_deref()),
+                &resolved_subagent_type,
+                parent_model,
+                &input.description,
+                &input.prompt,
+            )
+            .map_err(|error| ToolError::InvalidInput(error.to_string()))?,
+        },
     }
     };
     // Model-authored explicit ids are normalized by `try_resolve` above.

@@ -899,6 +899,13 @@ fn smart_model_for_fields(
         &context.inventory,
         crate::misc_tools::agent_tools::supports_file_edits(implementation_kind),
     );
+    // The person's own agent file names its model, and only a rule of their
+    // settings stands over that, never the router's pick or a repository's rule.
+    if !route_source_is_a_persons(route_source_label_for(decision.source, &request))
+        && crate::misc_tools::agent_tools::persons_agent_file_model(subagent_type).is_some()
+    {
+        return None;
+    }
     let fallback_models = route_model_fallback_candidates(
         &request,
         &context.inventory,
