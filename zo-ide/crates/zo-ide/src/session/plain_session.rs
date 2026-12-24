@@ -3393,12 +3393,24 @@ fn sync_goal_reminder(
     goal: Option<(&str, GoalPhase)>,
     had_reminder: bool,
 ) {
-    let reminder = goal_reminder(goal, had_reminder);
     if let Some(inner) = runtime.try_runtime_mut() {
-        inner.replace_transient_system_reminder_by_prefix(
-            PERSISTENT_GOAL_REMINDER_PREFIX,
-            reminder.as_deref(),
-        );
+        set_goal_reminder(inner, goal, had_reminder);
+    }
+}
+
+/// A live goal is said again as the conversation grows past it; that there is
+/// none any more is news, and is told once.
+fn set_goal_reminder<C: runtime::ApiClient, T: runtime::ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    goal: Option<(&str, GoalPhase)>,
+    had_reminder: bool,
+) {
+    let live = goal.is_some();
+    let reminder = goal_reminder(goal, had_reminder);
+    if live {
+        runtime.replace_transient_system_reminder_by_prefix(PERSISTENT_GOAL_REMINDER_PREFIX, reminder.as_deref());
+    } else {
+        runtime.set_persisted_compaction_notice(PERSISTENT_GOAL_REMINDER_PREFIX, reminder.as_deref());
     }
 }
 
@@ -4002,6 +4014,22 @@ mod tests {
             third_turn(prompt, [&with, &solo, &with], |conversation, line| super::sync_helper_notice(conversation, line));
         let (told_with, told_solo) = (format!("{}{with}", super::HELPER_NOTICE), format!("{}{solo}", super::HELPER_NOTICE));
         heard_once_and_last(&requests, began, &told_with, &[told_with.as_str(), told_solo.as_str()]);
+    }
+
+    /// A goal cleared, set and cleared again: the third turn tells once that
+    /// there is none, however long it runs, though the first told the same.
+    #[test]
+    fn a_cleared_goal_is_told_once_and_again_after_another_goal() {
+        let _env = crate::test_env_lock();
+        let _stores = super::super::task_continuity::tests::Stores::new();
+        let goal = Some(("ship it", GoalPhase::Running));
+        let cleared = goal_reminder(None, true).expect("the cleared line");
+        let active = goal_reminder(goal, true).expect("the goal");
+        let (requests, began) =
+            third_turn("system".to_string(), [None, goal, None], |conversation, goal| {
+                super::set_goal_reminder(conversation, goal, true);
+            });
+        heard_once_and_last(&requests, began, &cleared, &[cleared.as_str(), active.as_str()]);
     }
 
     /// A runtime rebuilt for another model keeps advice as it was, the

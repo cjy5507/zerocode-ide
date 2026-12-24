@@ -25007,6 +25007,74 @@ fn session_start_hook_injects_low_trust_reminder_on_first_turn() {
     assert!(reminder.contains("> session context banner"));
 }
 
+/// What a `SessionStart` and a `PostCompact` hook say is told once, not again
+/// each time its copy scrolls past the dedupe window. Words that changed are
+/// told, and so is a copy a compaction took.
+#[test]
+fn a_lifecycle_hooks_words_are_told_once_and_again_when_they_changed() {
+    type Runtime = ConversationRuntime<NoopApiClient, StaticToolExecutor>;
+    fn start(runtime: &mut Runtime, words: &str) -> String {
+        let reminder = super::reminders::build_session_start_hook_context_reminder(&[words.to_string()])
+            .expect("the hook's words");
+        *runtime.pending_session_start_hook_context.lock().expect("pending words") = Some(reminder.clone());
+        runtime.apply_pending_session_start_hook_context();
+        reminder
+    }
+    fn ten_requests(runtime: &mut Runtime) {
+        for round in 0..10 {
+            let answer = ContentBlock::Text { text: format!("answer {round}") };
+            runtime.session.push_message(ConversationMessage::assistant(vec![answer])).expect("an answer");
+            runtime.session.push_user_text(format!("user msg {round}: {}", "m".repeat(400))).expect("a message");
+            runtime.build_request(None).expect("a request");
+        }
+    }
+    fn copies(runtime: &Runtime, reminder: &str) -> usize {
+        let copy = crate::convert_messages::wrap_reminder(reminder);
+        runtime
+            .session
+            .messages
+            .iter()
+            .flat_map(|message| message.blocks.iter())
+            .filter(|block| matches!(block, ContentBlock::Text { text } if *text == copy))
+            .count()
+    }
+
+    let _store = HermeticTodoStore::pin();
+    let config = RuntimeFeatureConfig::default().with_hooks(
+        RuntimeHookConfig::default().with_post_compact(vec![shell_snippet(
+            r#"printf '{"hookSpecificOutput":{"additionalContext":"after compaction"}}'"#,
+        )]),
+    );
+    let mut runtime = ConversationRuntime::new_with_features(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".to_string()],
+        &config,
+    );
+    runtime.session.push_user_text("go").expect("the first message");
+
+    let first = start(&mut runtime, "first words");
+    ten_requests(&mut runtime);
+    assert_eq!(copies(&runtime, &first), 1, "told once");
+
+    let second = start(&mut runtime, "second words");
+    ten_requests(&mut runtime);
+    assert_eq!((copies(&runtime, &first), copies(&runtime, &second)), (1, 1), "the changed words, once");
+
+    let compaction = crate::CompactionConfig {
+        preserve_recent_messages: 2,
+        max_estimated_tokens: 100,
+        ..crate::CompactionConfig::default()
+    };
+    assert!(runtime.apply_auto_compaction(compaction).is_some());
+    ten_requests(&mut runtime);
+    let after = super::reminders::build_post_compact_hook_context_reminder(&["after compaction".to_string()])
+        .expect("the hook's words");
+    assert_eq!((copies(&runtime, &second), copies(&runtime, &after)), (1, 1), "each once after the compaction");
+}
+
 #[test]
 fn pre_compact_denial_blocks_auto_compaction() {
     let mut hooks = RuntimeHookConfig::default();

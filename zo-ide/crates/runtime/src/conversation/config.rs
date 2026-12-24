@@ -1081,7 +1081,7 @@ where
             .ok()
             .and_then(|mut guard| guard.take());
         if let Some(reminder) = pending {
-            self.replace_transient_system_reminder_by_prefix(
+            self.set_persisted_compaction_notice(
                 super::reminders::SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX,
                 Some(&reminder),
             );
