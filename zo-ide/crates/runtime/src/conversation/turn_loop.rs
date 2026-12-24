@@ -118,7 +118,7 @@ pub(super) fn bash_command_is_foreground_check(command: &str) -> bool {
     command_is_check_shaped(command) && !shell_has_background_list(command)
 }
 
-/// Storage cap for one check command the session ledger records
+/// Cap for one check command the verified-state ledger records
 /// (`conversation::verified_state`).
 pub(super) const EXEC_CHECK_COMMAND_BYTES: usize = 240;
 
