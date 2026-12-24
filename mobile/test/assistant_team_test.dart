@@ -573,6 +573,22 @@ void main() {
       ..add(jsonEncode({'results': [{'url': at(30)}, {'url': at(40)}]}))
       ..add(jsonEncode({'url': at(30), 'text': 'words'}), asked: at(30));
     expect(under('No link.'), [20, 21, 41, 1, 10, 11, 12, 13]);
+
+    // Read first, an article may lead to a sign-in page. Found by its name, it replaces that one,
+    // but not a page which was read for itself or which another address led to as well.
+    for (final (asked, left) in [
+      ([21], 'Page 21'),
+      ([30, 21], 'Home'),
+      ([21, 30], 'Home'),
+      ([21, 22], 'Home'),
+    ]) {
+      final evidence = WebEvidence();
+      for (final page in asked) {
+        evidence.add(jsonEncode({'url': at(30), 'title': 'Home', 'text': 'words'}), asked: at(page));
+      }
+      evidence.add(jsonEncode({'results': [{'url': at(21), 'title': 'Page 21'}]}));
+      expect([for (final row in evidence.rows) (row['kind'], row['title'])], [('page', left)], reason: '$asked');
+    }
   });
 
   test('only a successful tool read upgrades a result, and a local-only account reads the page too', () async {

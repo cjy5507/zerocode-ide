@@ -11,6 +11,9 @@ class WebEvidence {
   /// The other address of a page that has moved.
   final _moved = <String, String>{};
 
+  /// The one address that led to a page nothing else has found or read.
+  final _led = <String, String>{};
+
   List<Map<String, String>> get rows => _rows.values.take(limit).toList(growable: false);
   List<String> get urls => _rows.keys.take(limit).toList(growable: false);
 
@@ -43,9 +46,11 @@ class WebEvidence {
       final url = result['url'];
       // A page that has moved stays as a search found it: it may have moved to a sign-in page.
       final found = _rows[url == asked ? _moved[asked] : asked];
+      final own = _rows.containsKey(url) && _led[url] != asked;
       if (text is! String || text.trim().isEmpty || !_record({...result, ...?found}, read: true)) return;
       if (url is String && url != asked) {
         if (found != null) _rows.remove(url);
+        if (!own) _led[url] = asked;
         _moved[url] = asked;
         _moved[asked] = url;
       }
@@ -63,13 +68,19 @@ class WebEvidence {
   bool _record(Map row, {bool read = false}) {
     final url = row['url'];
     if (url is! String || url.length > 512 || parseAnswerLink(url) == null) return false;
-    if (!read && (_rows.containsKey(url) || _rows.containsKey(_moved[url]))) return true;
     final title = row['title'];
+    final named = title is String && title.trim().isNotEmpty;
+    _led.remove(url);
+    if (!read && (_rows.containsKey(url) || _rows.containsKey(_moved[url]))) {
+      // Read first, it may have led to a sign-in page. Found by its name, it replaces that one.
+      if (!named || _led[_moved[url]] != url) return true;
+      _rows.remove(_moved[url]);
+      read = true;
+    }
     _rows[url] = {
       'url': url,
       'kind': read ? 'page' : 'search',
-      if (title is String && title.trim().isNotEmpty)
-        'title': String.fromCharCodes(title.replaceAll(_controls, ' ').trim().runes.take(120)),
+      if (named) 'title': String.fromCharCodes(title.replaceAll(_controls, ' ').trim().runes.take(120)),
     };
     return true;
   }
