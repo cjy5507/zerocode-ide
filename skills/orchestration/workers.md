@@ -75,11 +75,11 @@ With a team grant and `zerocode-orc` on `PATH`, zo's `Agent`, members of
 Claude Code or Codex coordinator. Set `agent` to an exact catalog id and
 carry any requested `model` and `effort` unchanged. The tools validate the
 catalog and the launch receipt; a refusal is returned without a provider
-substitution. A read-only role (**code-reviewer**, explore, plan, research,
-verifier) defaults to `worktree: false` and sends `--shared` for the team
-leader's checkout, as every role does outside a git repository; any other
-defaults to `worktree: true`. Give a reviewer the commit or path to read, and
-set `worktree: true` when it will build or change Git state.
+substitution. A read-only role (**code-reviewer**, explore, plan, research)
+defaults to `worktree: false` and sends `--shared` for the team leader's
+checkout, as every role does outside a git repository; any other, a verifier
+too, defaults to `worktree: true`. Give a reviewer the commit or path to read,
+and set `worktree: true` when it will build or change Git state.
 
 The tool reuses the pane's current run, including when this pane is a
 worker, and creates a run on first summon only when none is bound. The

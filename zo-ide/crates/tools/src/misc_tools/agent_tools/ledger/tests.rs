@@ -639,6 +639,31 @@ fn an_agent_call_returns_before_a_slow_worker_start_answers() {
     assert_eq!(receipt["ledgerStart"], json!({"run":"run-1","task":"t-4","retryRequest":start.retry_request}), "{receipt}");
 }
 
+/// A person's `SubagentStart` and `SubagentStop` hooks run for a ledger worker
+/// as for any helper, once each, and its result says how long it worked.
+#[cfg(unix)]
+#[test]
+fn a_ledger_helper_runs_the_persons_hooks_and_says_its_time() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "worker_done", true);
+    let seen = root.path().join("hooks.txt");
+    let hook = |word: &str| vec![format!("echo {word} >> '{}'", seen.display())];
+    let hooks = runtime::RuntimeHookConfig::default().with_subagent_lifecycle(hook("start"), hook("stop"));
+    let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","agent":"codex","model":"exact-model","effort":"low","worktree":true})).unwrap();
+    input.launch.selected = true;
+    input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-hooks", &root.path().join("store")));
+    let launch = input.launch.clone();
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
+        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, Some(&hooks))
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(20));
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].status, "completed", "{results:?}");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap_or_default(), "start\nstop\n");
+    assert!(results[0].run.elapsed.is_some(), "{results:?}");
+}
+
 /// A worker-start the window refuses reaches the parent through the
 /// completion channel every agent settles through: the `Agent` call has
 /// already returned its receipt by then.
@@ -1165,10 +1190,11 @@ fn a_launch_runs_the_model_the_person_named_over_the_calls() {
 
 #[test]
 fn read_only_roles_and_non_git_dirs_default_to_shared_worktree() {
-    for role in ["code-reviewer", "Explore", "Plan", "deep-research", "research", "verifier"] {
+    for role in ["code-reviewer", "Explore", "Plan", "deep-research", "research"] {
         assert!(is_read_only_ledger_role(Some(role)), "{role} should be read-only");
     }
-    for role in ["general-purpose", "worker", ""] {
+    // A verifier builds, and the status line's helper edits a file.
+    for role in ["general-purpose", "worker", "Verification", "statusline-setup", ""] {
         assert!(!is_read_only_ledger_role(Some(role)), "{role} should not be read-only");
     }
     assert!(!is_read_only_ledger_role(None));

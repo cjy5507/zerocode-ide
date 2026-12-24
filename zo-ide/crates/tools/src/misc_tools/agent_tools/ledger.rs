@@ -267,12 +267,15 @@ fn start_args(launch: &Launch, model: Option<&str>, task: &str, prompt: &TextFil
 const PANE_CUT_REFUSAL: &str = "another pane is still being cut";
 
 /// How often and how far apart the launch asks again after that refusal: a cut
-/// takes a second or two, so eight asks a second and a half apart outlast it,
-/// and a window that never stops cutting still answers within about twelve
-/// seconds instead of hanging the spawn.
+/// takes a second or two, so twenty asks a second and a half apart outlast a
+/// queue of them, and a window that never stops cutting fails the start within
+/// about half a minute.
 const PANE_CUT_ASKS: u32 = 20;
 const PANE_CUT_PAUSE: Duration = Duration::from_millis(1500);
 
+/// The roles that only read, by the resolved name: they share the leader's
+/// checkout unless the call says otherwise, and are told not to edit or build
+/// there. A verifier builds, so it is not one.
 fn is_read_only_ledger_role(subagent_type: Option<&str>) -> bool {
     let normalized = subagent_type
         .map(str::trim)
@@ -285,11 +288,9 @@ fn is_read_only_ledger_role(subagent_type: Option<&str>) -> bool {
             | "plan"
             | "deep-research"
             | "research"
-            | "verifier"
             | "reviewer"
             | "auditor"
             | "claude-code-guide"
-            | "statusline-setup"
     )
 }
 
@@ -487,6 +488,7 @@ fn start_and_watch(
     worktree_explicit: bool,
 ) {
     let _registration = super::spawn::pane_worker_registration(&job);
+    fire_hook(&job, runtime::HookEvent::SubagentStart, "running", None, None);
     let (launch, started) = match start_worker(client, launch, model.as_deref(), &task, &prompt, &job.manifest.agent_id) {
         Ok(receipt) => (launch.clone(), Ok(receipt)),
         Err(failure)
@@ -769,12 +771,22 @@ fn heed_stops_from_attempt(attempt: &Value, client: &Client, seat: &Seat, manife
 fn prepare_completion(job: &AgentJob, report: Report) -> Result<AgentCompletion, ToolError> {
     super::manifest::persist_agent_terminal_state(&job.manifest, report.status, report.result.as_deref(), report.failure.clone())?;
     let held = super::manifest::load_agent_manifest_from_scanned_path(std::path::Path::new(&job.manifest.manifest_file))?;
+    // The ledger counts neither the worker's tools nor its tokens; the time is on the record.
+    let run = super::spawn::run_from_manifest(&held, 0);
     Ok(AgentCompletion { agent_id: job.manifest.agent_id.clone(), name: job.manifest.name.clone(),
         status: held.status, result: report.result, structured: report.structured,
-        error: report.failure.or(held.error), run: core_types::helper_run::HelperRun::default() })
+        error: report.failure.or(held.error), run })
 }
 
+/// The person's hook for a helper that starts or ends, with the words every other road gives it.
+fn fire_hook(job: &AgentJob, event: runtime::HookEvent, status: &str, result: Option<&str>, failure: Option<&str>) {
+    let _ = runtime::HookRunner::new(job.hook_config.clone())
+        .run_lifecycle_event(event, &super::agent_runtime::subagent_hook_context(job, status, result, failure));
+}
+
+/// Every way a started worker's helper ends comes through here once.
 fn notify(job: &AgentJob, completion: AgentCompletion) {
+    fire_hook(job, runtime::HookEvent::SubagentStop, &completion.status, completion.result.as_deref(), completion.error.as_deref());
     super::completion::notify_agent_completion(completion,
         Some(job.manifest.run_generation), Some(PathBuf::from(&job.manifest.manifest_file)));
 }

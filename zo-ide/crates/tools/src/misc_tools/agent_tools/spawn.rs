@@ -510,7 +510,7 @@ fn reconcile_completion_terminal_status(
 /// starts, and `startedAt`/`completedAt` bracket the run — a manifest that has
 /// not been stamped with an end yet is measured against now, which is what a
 /// still-arriving completion means.
-fn run_from_manifest(stored: &AgentOutput, output_tokens: u64) -> HelperRun {
+pub(super) fn run_from_manifest(stored: &AgentOutput, output_tokens: u64) -> HelperRun {
     let epoch = |value: Option<&str>| value.and_then(|value| value.parse::<u64>().ok());
     let started = epoch(stored.started_at.as_deref());
     let finished =
