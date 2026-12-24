@@ -3123,7 +3123,7 @@ fn a_newly_discovered_flagship_takes_the_top_band_and_the_old_top_falls_to_secon
     // implements inside zo — the spawn's own gate would decline it — so zo's
     // large work stays on the lone implementer.
     let large = RouteRequest::for_target(
-        RoutingTarget::WorkflowPhase { phase_id: "implement".to_string(), subagent: None },
+        RoutingTarget::Subagent(SubagentProfileId::custom("implement").unwrap()),
         RouteRole::Coding,
         "gpt-5.6-terra",
     )
@@ -3160,7 +3160,7 @@ fn implementation_walks_the_provider_ladder_by_the_tasks_complexity() {
     let route = |main: &str, complexity, risk, prior_failures| {
         let inventory = top_tier_probe_inventory(main);
         let request = RouteRequest::for_target(
-            RoutingTarget::WorkflowPhase { phase_id: "implement".to_string(), subagent: None },
+            RoutingTarget::Subagent(SubagentProfileId::custom("implement").unwrap()),
             RouteRole::Coding,
             main,
         )
@@ -3294,7 +3294,7 @@ fn an_older_release_of_a_connected_lineage_is_superseded_and_never_implements() 
     assert_eq!(dynamic_deep_tier_models(&inventory), vec!["claude-fable-5-1".to_string()]);
 
     let request = RouteRequest::for_target(
-        RoutingTarget::WorkflowPhase { phase_id: "implement".to_string(), subagent: None },
+        RoutingTarget::Subagent(SubagentProfileId::custom("implement").unwrap()),
         RouteRole::Coding,
         "claude-fable-5",
     )

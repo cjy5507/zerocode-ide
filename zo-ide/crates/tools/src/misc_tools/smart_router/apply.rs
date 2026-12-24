@@ -798,7 +798,7 @@ fn apply_configured_route_override(
             .subagents
             .get(profile.key())
             .map(|rule| (rule, settings.repository_subagents.contains(profile.key()))),
-        _ => None,
+        RoutingTarget::RoleFallback(_) => None,
     };
     let role = role_key(request.effective_role());
     let on_the_role = settings
