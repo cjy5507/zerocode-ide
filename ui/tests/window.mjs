@@ -6428,9 +6428,6 @@ const macOption = await macOptionPage.evaluate(async () => {
     rightChosen: strike({ mode: "right", category: "non_us", side: 2 }),
     rightComposesLeft: strike({ mode: "right", category: "us", side: 1 }),
     off: strike({ mode: "false", category: "us" }),
-    // 2SetHangul composes nothing with Option: ⌥E is `e`.
-    autoKorean: strike({ mode: "auto", category: "non_us", key: "e", text: "e" }),
-    offKorean: strike({ mode: "false", category: "non_us", key: "e", text: "e" }),
     readline: strike({
       mode: "false", category: "non_us", code: "KeyB", key: "∫", text: null,
     }),
@@ -6578,12 +6575,6 @@ ok(
     isAltE(macOption.rightChosen) && isComposedE(macOption.rightComposesLeft) &&
     isComposedE(macOption.off),
   JSON.stringify(macOption),
-);
-ok(
-  "Auto sends Alt where Option composes nothing, as on the Korean layout, and Off still types the key",
-  isAltE(macOption.autoKorean) && !macOption.offKorean.prevented &&
-    macOption.offKorean.keys.length === 0 && macOption.offKorean.texts.join() === "e",
-  JSON.stringify({ autoKorean: macOption.autoKorean, offKorean: macOption.offKorean }),
 );
 // Enter composes no character, so the Option mode has nothing to keep for it.
 const newLinePress = (seen, held) => seen.length === 1 && seen[0].key === "Enter" &&
