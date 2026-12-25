@@ -487,7 +487,7 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
             }
             "--last-message" => {
                 let Some(path) = args.get(index + 1).filter(|path| !path.starts_with('-') || path.as_str() == "-") else {
-                    return Err(format!("--last-message needs a file path\n\n{USAGE}"));
+                    return Err("--last-message needs a file path".to_string());
                 };
                 last_message = Some(PathBuf::from(path));
                 index += 2;
@@ -551,7 +551,7 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
                 index += 1;
             }
             other if !other.starts_with('-') && action == Action::Repl => { prompt_words.push(other.to_string()); index += 1; }
-            other => return Err(format!("unknown argument '{other}'\n\n{USAGE}")),
+            other => return Err(format!("unknown argument '{other}' (zo --help lists every flag)")),
         }
     }
 
@@ -715,7 +715,7 @@ fn allowed_tool_names(raw: &str) -> Result<Option<crate::AllowedToolSet>, String
         .filter(|name| !name.is_empty() && !REMOVED_TOOLS.iter().any(|gone| gone.eq_ignore_ascii_case(name)))
         .partition(|name| name.starts_with("mcp__"));
     if mcp.is_empty() && builtin.is_empty() {
-        return Err(format!("--allowed-tools needs at least one tool name\n\n{USAGE}"));
+        return Err("--allowed-tools needs at least one tool name".to_string());
     }
     let mut allowed = tools::GlobalToolRegistry::builtin()
         .normalize_allowed_tools(&[builtin.join(",")])
@@ -1042,6 +1042,16 @@ mod tests {
             undocumented.is_empty(),
             "parsed but absent from USAGE: {undocumented:?}"
         );
+    }
+
+    /// A wrong option is said in one line. The whole help came with it, 134
+    /// lines that pushed the one that mattered off the screen.
+    #[test]
+    fn a_wrong_option_is_said_in_one_line() {
+        for wrong in [&["--bogus"][..], &["--last-message", "--json"], &["--allowed-tools", ","]] {
+            let said = parse(&args(wrong)).map(|_| ()).expect_err("refused");
+            assert!(said.contains(wrong[0]) && said.lines().count() == 1, "{said}");
+        }
     }
 
     #[test]

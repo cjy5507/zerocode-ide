@@ -82,6 +82,7 @@ async fn ordinary_exits_are_quiet_and_a_bad_option_is_explained_once() {
     failed(&bad, "--unknown-option-for-test");
     let error = String::from_utf8_lossy(&bad.stderr);
     assert_eq!(error.matches("--unknown-option-for-test").count(), 1, "{error}");
+    assert_eq!(error.lines().count(), 1, "{error}");
     assert!(!error.contains("process exit reason="), "{error}");
 }
 
