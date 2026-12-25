@@ -1599,7 +1599,7 @@ fn build_injects_skills_index_after_dynamic_boundary() {
         git_status: None,
         git_diff: None,
         instruction_files: Vec::new(),
-        memory_index: None,
+        memory_indexes: Vec::new(),
         skills_index: vec![SkillIndexEntry::new(
             "debugger".to_string(),
             Some("Diagnose failing tests".to_string()),
@@ -1688,12 +1688,16 @@ fn discovers_and_injects_persistent_memory_locator() {
                 "- [Auth](auth.md) — JWT lives in httpOnly cookies\n",
             )
             .expect("write memory index");
+            let local_dir = crate::memory::paths::memory_write_dir(root, true);
+            fs::create_dir_all(&local_dir).expect("local memory dir");
+            fs::write(local_dir.join("MEMORY.md"), "- [A](a.md) — one\n- [B](b.md) — two\n")
+                .expect("write local memory index");
 
             let context = ProjectContext::discover(&nested, "2026-05-31").expect("context should load");
-            let memory = context
-                .memory_index
-                .clone()
-                .expect("memory index should be discovered from the global project root");
+            let indexes = context.memory_indexes.clone();
+            let [memory, local] = indexes.as_slice() else {
+                panic!("both memory indexes should be discovered from the global project root: {indexes:?}");
+            };
             assert!(memory.content.contains("JWT lives in httpOnly cookies"));
             assert!(memory.path.starts_with(&config_home));
 
@@ -1708,12 +1712,16 @@ fn discovers_and_injects_persistent_memory_locator() {
             // The locator names the store's index file in the host's own
             // separators, so match the discovered path rather than a `/` literal.
             assert!(memory.path.ends_with(Path::new("memory").join("MEMORY.md")));
-            assert!(prompt.contains(&memory.path.display().to_string()));
+            let both = format!(
+                "available at {} (1 entries) and {} (2 entries). Each entry",
+                memory.path.display(),
+                local.path.display()
+            );
+            assert!(prompt.contains(&both), "{prompt}");
             assert!(prompt.contains("global per-project memory store"));
             assert!(prompt.contains("NOT a session transcript, live todo list, or current task-plan store"));
             assert!(prompt.contains("session_recall"));
             assert!(prompt.contains("/resume"));
-            assert!(prompt.contains("(1 entries)"));
             assert!(
                 !prompt.contains("JWT lives in httpOnly cookies"),
                 "query-aware request recall owns pointer-line injection; the base prompt stays compact"
@@ -1738,7 +1746,7 @@ fn empty_memory_index_is_ignored() {
 
             let context = ProjectContext::discover(root, "2026-05-31").expect("context should load");
             assert!(
-                context.memory_index.is_none(),
+                context.memory_indexes.is_empty(),
                 "a blank MEMORY.md must not be injected"
             );
         },
@@ -2110,7 +2118,7 @@ fn the_overlapped_walk_finds_exactly_what_the_serial_one_finds() {
         overlapped.instruction_files, serial.instruction_files,
         "the concurrent walk must find the same instruction files"
     );
-    assert_eq!(overlapped.memory_index, serial.memory_index);
+    assert_eq!(overlapped.memory_indexes, serial.memory_indexes);
     assert_eq!(
         overlapped.skills_index, serial.skills_index,
         "and the same skills, in the same order"

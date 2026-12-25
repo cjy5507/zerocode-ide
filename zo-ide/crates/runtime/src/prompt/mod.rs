@@ -25,7 +25,7 @@ use sections::{
     get_finish_rule_section, get_simple_doing_tasks_section, get_simple_intro_section,
     get_simple_system_section, get_skills_and_docs_section, get_solo_delegation_section,
     get_turn_discipline_section,
-    render_config_section, render_memory_index, render_second_brain_section, CLARIFICATION_HEADING,
+    render_config_section, render_memory_indexes, render_second_brain_section, CLARIFICATION_HEADING,
     TASK_WORK_HEADING,
 };
 
@@ -266,10 +266,11 @@ pub struct ProjectContext {
     pub git_status: Option<String>,
     pub git_diff: Option<String>,
     pub instruction_files: Vec<ContextFile>,
-    /// Global per-project `memory/MEMORY.md` index for `cwd`, if any.
-    /// Only the compact index is carried into the prompt — full entries stay
-    /// on disk and the model reads them on demand, keeping token cost low.
-    pub memory_index: Option<ContextFile>,
+    /// The memory indexes of `cwd`'s project that hold anything, in the order
+    /// they are read ([`crate::memory::paths::memory_index_candidates`]). The
+    /// prompt names them and counts their entries — the entries stay on disk
+    /// and the model reads them on demand, keeping token cost low.
+    pub memory_indexes: Vec<ContextFile>,
     /// Skills discovered from Zo roots plus enabled local Claude Code/Codex
     /// user and plugin catalogs.
     /// Only frontmatter metadata is carried; the skill body is loaded on demand.
@@ -294,7 +295,7 @@ impl ProjectContext {
         let instruction_files = discover_instruction_files(&cwd);
         log_prompt_boot_component("prompt/instructions", instruction_started);
         let memory_started = std::time::Instant::now();
-        let memory_index = discover_memory_index(&cwd);
+        let memory_indexes = discover_memory_indexes(&cwd);
         log_prompt_boot_component("prompt/memory-index", memory_started);
         let skills_started = std::time::Instant::now();
         let skills_index = discover_all_skills(&cwd);
@@ -307,7 +308,7 @@ impl ProjectContext {
             git_status: None,
             git_diff: None,
             instruction_files,
-            memory_index,
+            memory_indexes,
             skills_index,
             skills_index_road,
         })
@@ -623,8 +624,8 @@ impl SystemPromptBuilder {
                     }
                 });
             }
-            if let Some(memory) = &project_context.memory_index {
-                sections.push(render_memory_index(memory));
+            if !project_context.memory_indexes.is_empty() {
+                sections.push(render_memory_indexes(&project_context.memory_indexes));
             }
         }
         if let Some(vault) = &self.second_brain {
@@ -1076,22 +1077,21 @@ const INSTRUCTION_FILE_NAMES: &[&str] = &[
 /// directory holds that CLI's private notes to itself, not a project's rules.
 const INSTRUCTION_FOLDER_FILES: &[(&str, &str)] = &[(".zo", "context.md"), (".zo", "CONTEXT.md")];
 
-/// Find the persistent-memory index for `cwd` in Zo's global per-project
-/// store (`memory/MEMORY.md`) and then the machine-local overlay
-/// (`memory.local/MEMORY.md`). Read-only and best-effort: any IO error or
-/// absent file yields `None` so a missing memory store never blocks prompt
-/// assembly. Only the index is loaded as a locator; query-aware merged recall of
-/// the global stores happens in `memory::recall`, and individual entries stay on
-/// disk for on-demand reads, keeping the per-turn token cost to the small index.
-fn discover_memory_index(cwd: &Path) -> Option<ContextFile> {
-    for path in crate::memory::paths::memory_index_candidates(cwd) {
-        if let Ok(content) = fs::read_to_string(&path) {
-            if !content.trim().is_empty() {
-                return Some(ContextFile::new(path, content));
-            }
-        }
-    }
-    None
+/// Find the persistent-memory indexes for `cwd` in Zo's global per-project
+/// stores: the durable one (`memory/MEMORY.md`) and the machine-local overlay
+/// (`memory.local/MEMORY.md`), where notes go by default. Read-only and
+/// best-effort: an IO error or an absent file yields none, so a missing memory
+/// store never blocks prompt assembly. An index is loaded as a locator only;
+/// query-aware merged recall of the global stores happens in `memory::recall`,
+/// and individual entries stay on disk for on-demand reads.
+fn discover_memory_indexes(cwd: &Path) -> Vec<ContextFile> {
+    crate::memory::paths::memory_index_candidates(cwd)
+        .into_iter()
+        .filter_map(|path| {
+            let content = fs::read_to_string(&path).ok()?;
+            (!content.trim().is_empty()).then(|| ContextFile::new(path, content))
+        })
+        .collect()
 }
 
 /// Every active skill `cwd` can call by name (proposed drafts excluded). The

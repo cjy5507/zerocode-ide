@@ -507,7 +507,7 @@ pub(super) fn get_skills_and_docs_section() -> String {
 /// Static section teaching the model how to use the file-based persistent
 /// memory. Lives before the dynamic boundary so it is prompt-cached: the
 /// protocol is identical every turn. The project's actual memory *index* is
-/// injected separately in the dynamic region (see [`render_memory_index`]),
+/// injected separately in the dynamic region (see [`render_memory_indexes`]),
 /// so this section costs no per-project tokens beyond the one-time cache miss.
 pub(super) fn get_memory_protocol_section() -> String {
     let items = prepend_bullets(vec![
@@ -527,15 +527,16 @@ pub(super) fn get_memory_protocol_section() -> String {
 /// request builder injects query-aware top-k entries separately, so this avoids
 /// paying for the full MEMORY.md index on every request while still telling the
 /// model where to look when recall has no match.
-pub(super) fn render_memory_index(memory: &ContextFile) -> String {
-    let entry_count = memory
-        .content
-        .lines()
-        .filter(|line| line.trim_start().starts_with("- ["))
-        .count();
+pub(super) fn render_memory_indexes(indexes: &[ContextFile]) -> String {
+    let named = indexes
+        .iter()
+        .map(|index| {
+            let entries = index.content.lines().filter(|line| line.trim_start().starts_with("- [")).count();
+            format!("{} ({entries} entries)", index.path.display())
+        })
+        .collect::<Vec<_>>()
+        .join(" and ");
     format!(
-        "# Persistent project memory\nPersistent memory index available at {} ({} entries). Each entry is a Markdown file in Zo's global per-project memory store. This is durable project memory, NOT a session transcript, live todo list, or current task-plan store; recover prior-session work with the `session_recall` tool or `/resume`. The current request may include a `# Recalled memory` section with relevant entries; if it does not and durable project memory would help, read the index file directly. These notes may be stale — verify any current-state claim against the source before relying on it.",
-        memory.path.display(),
-        entry_count
+        "# Persistent project memory\nPersistent memory index available at {named}. Each entry is a Markdown file in Zo's global per-project memory store. This is durable project memory, NOT a session transcript, live todo list, or current task-plan store; recover prior-session work with the `session_recall` tool or `/resume`. The current request may include a `# Recalled memory` section with relevant entries; if it does not and durable project memory would help, read the index file directly. These notes may be stale — verify any current-state claim against the source before relying on it."
     )
 }

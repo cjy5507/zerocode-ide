@@ -2807,7 +2807,7 @@ fn runs_user_to_tool_to_result_loop_end_to_end_and_tracks_usage() {
             git_status: None,
             git_diff: None,
             instruction_files: Vec::new(),
-            memory_index: None,
+            memory_indexes: Vec::new(),
             skills_index: Vec::new(),
             skills_index_road: crate::SkillsIndexRoad::Index,
         })

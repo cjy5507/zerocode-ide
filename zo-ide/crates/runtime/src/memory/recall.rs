@@ -4296,6 +4296,65 @@ mod tests {
         );
     }
 
+    /// The checkout `name` and a worktree linked to it, both under `root`, as
+    /// `git worktree add` leaves them.
+    fn checkout_with_worktree(root: &Path, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let repo = root.join(name);
+        let worktree = root.join("wt-dir");
+        let registered = repo.join(".git").join("worktrees").join("feat-1");
+        fs::create_dir_all(&registered).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(registered.join("commondir"), "../..\n").unwrap();
+        fs::write(worktree.join(".git"), format!("gitdir: {}\n", registered.display())).unwrap();
+        fs::write(registered.join("gitdir"), worktree.join(".git").to_string_lossy().as_bytes()).unwrap();
+        (repo, worktree)
+    }
+
+    /// A linked worktree reads and writes the notes of the checkout it was cut
+    /// from, also when that is opened through a link. What an earlier zo kept
+    /// under the worktree itself is still read there, and a shared note of the
+    /// same name wins over it.
+    #[test]
+    fn a_worktree_shares_the_notes_of_the_checkout_it_was_cut_from() {
+        let _lock = crate::test_env_lock();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let canonical = temp.path().canonicalize().expect("canonical tempdir");
+        let root = core_types::paths::without_verbatim_prefix(&canonical);
+        let (repo, worktree) = checkout_with_worktree(&root, "alpha-repo");
+        let nested = worktree.join("crates");
+        fs::create_dir_all(&nested).expect("nested dir");
+        let config_home = root.join("home").join(".zo");
+        with_config_home(&config_home, || {
+            let own = config_home.join("projects").join(crate::project_slug(&worktree)).join("memory.local");
+            fs::create_dir_all(&own).expect("the worktree's own store");
+            fs::write(own.join("MEMORY.md"), "- [both](both.md) — old\n- [kept](kept.md) — of the worktree\n").expect("own index");
+            let note = |cwd: &Path, slug: &str, summary: &str| {
+                let request = crate::memory::MemoryWriteRequest {
+                    slug: slug.to_string(),
+                    summary: summary.to_string(),
+                    body: "A note.".to_string(),
+                };
+                crate::memory::write_hand_written_memory_entry(cwd, true, &request).expect("a note is written");
+            };
+            note(&repo, "main", "of the checkout");
+            note(&nested, "both", "new");
+            let read = |cwd: &Path| {
+                merged_entries(cwd).into_iter().map(|entry| (entry.slug, entry.summary)).collect::<Vec<_>>()
+            };
+            let told = |notes: &[(&str, &str)]| {
+                notes.iter().map(|(slug, summary)| ((*slug).to_string(), (*summary).to_string())).collect::<Vec<_>>()
+            };
+            assert_eq!(read(&repo), told(&[("both", "new"), ("main", "of the checkout")]));
+            assert_eq!(read(&nested), told(&[("both", "new"), ("kept", "of the worktree"), ("main", "of the checkout")]));
+            #[cfg(unix)]
+            {
+                let link = root.join("link");
+                std::os::unix::fs::symlink(&repo, &link).expect("a link to the checkout");
+                assert_eq!(read(&link), read(&repo));
+            }
+        });
+    }
+
     #[test]
     fn load_lexical_memory_retriever_reads_root_memory_from_nested_cwd() {
         let _lock = crate::test_env_lock();
@@ -5013,24 +5072,9 @@ mod tests {
     #[test]
     fn active_project_from_cwd_resolves_linked_worktree_to_main_repo_name() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("alpha-repo");
-        let worktree_git = repo.join(".git").join("worktrees").join("feat-1");
-        fs::create_dir_all(&worktree_git).unwrap();
-        fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
-
-        let wt_dir = temp.path().join("wt-dir");
-        let nested = wt_dir.join("crates").join("runtime");
+        let (_repo, worktree) = checkout_with_worktree(temp.path(), "alpha-repo");
+        let nested = worktree.join("crates").join("runtime");
         fs::create_dir_all(&nested).unwrap();
-        fs::write(
-            wt_dir.join(".git"),
-            format!("gitdir: {}\n", worktree_git.display()),
-        )
-        .unwrap();
-        fs::write(
-            worktree_git.join("gitdir"),
-            wt_dir.join(".git").to_string_lossy().as_bytes(),
-        )
-        .unwrap();
 
         assert_eq!(
             super::active_project_from_cwd(&nested).as_deref(),
