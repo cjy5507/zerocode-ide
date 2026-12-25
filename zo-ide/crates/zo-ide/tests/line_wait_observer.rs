@@ -490,16 +490,16 @@ fn a_zo_line_run_that_stands_keeps_its_job_however_long_it_waits() {
 /// its `zo` was given (`ZO_LINE_DISK_FLOOR_GIB`), whatever this disk holds — so
 /// these tests run on any disk, where below 17 GiB free they said `skipped:`
 /// and passed in no time. No floor runs a job; a floor no disk reaches holds
-/// one, its waiter standing, after the line ran the other. Before, zo read no
+/// one, its waiter standing, and holds up nobody behind it. Before, zo read no
 /// floor but its own 16 GiB: above it both jobs ran, below it neither did.
 #[test]
 fn a_job_waits_or_runs_by_the_floor_its_zo_was_given_whatever_the_disk_holds() {
     let fixture = Fixture::new();
+    let held = fixture.add_under(UNREACHED_FLOOR, "v", r#"echo held >> "$0""#, "ran");
+    // Behind it in the line, and goes first: the waiter reads the other's floor in its record.
     let free = fixture.add("u", r#"echo free >> "$0""#, "ran");
     until(&format!("{free}, under no floor, ends"), || fixture.job(&free).state.ended());
     assert_eq!(fixture.job(&free).state, JobState::Passed);
-    // Put in only now: a job at the head of the line that its waiter holds back holds every job behind it.
-    let held = fixture.add_under(UNREACHED_FLOOR, "v", r#"echo held >> "$0""#, "ran");
     // `add` returns once the waiter holds its lock, and the waiter looks every 500 ms: by now it has looked
     // more than once, and found the disk below its floor.
     std::thread::sleep(SETTLE);

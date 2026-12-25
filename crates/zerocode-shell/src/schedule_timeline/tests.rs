@@ -1587,6 +1587,7 @@ fn a_project_with_no_queue_shows_its_jobs_on_the_machines_line() {
         quiet: false,
         solo: false,
         cap_secs: 600,
+        floor_gib: None,
         command: vec!["cargo".into(), "test".into()],
         notify: None,
         notify_run: None,
