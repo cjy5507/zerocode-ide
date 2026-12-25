@@ -4753,6 +4753,7 @@ const LEADS_OR_CHOOSES = `
   <a href="/memo/1">메모 1 <button aria-label="삭제">×</button></a>
   <div onclick="open(1)"><span data-press>메모 1</span> <button aria-label="삭제">×</button></div>
   <div onclick="open(2)"><b data-press>나이키 에어포스 1 07 로우 트리플 화이트 남녀공용 운동화 270mm</b> <span onclick="del(2)">삭제</span></div>
+  <div onclick="open(3)"><b data-press>나이키 에어포스 1 07 로우 트리플 화이트 남녀공용 운동화 270mm</b> <em>구매하기</em></div>
   <button role="tab">고속충전기</button>
   <label><input type="text"> <span data-press>결제 금액</span></label>
   <div><input data-press aria-label="주문자 이름"></div>
@@ -4776,6 +4777,8 @@ const ACTS = `
   <a href="/orders/3#pay" onclick="go()">결제하기</a>
   <button>위 주문 내용을 모두 확인하였으며 정보 제공과 결제 진행에 동의합니다. 총 128,000원 결제하기</button>
   <div onclick="order()"><span data-press>12,000원</span> <em>결제하기</em></div>
+  <div onclick="order()">위 주문 내용을 모두 확인하였으며 정보 제공과 결제 진행에 동의합니다. 총 128,000원 결제하기</div>
+  <div><label data-press for="paid"><img width="60" height="20"></label><input id="paid" type="button" value="결제하기"></div>
   <div style="cursor: pointer"><span data-press>12,000원</span> <em>결제하기</em></div>
   <a href="/goods/9">무선 청소기 <span data-press onclick="buy(9); return false">바로구매</span></a>
   <a href="/bbs/delete.php?wr_id=3" onclick="del(this.href); return false;">삭제</a>
@@ -4786,6 +4789,7 @@ const ACTS = `
   <a href="/post.php?post=1&amp;action=delete">Delete Permanently</a>
   <a href="/cart/?remove_item=ab12" aria-label="Remove Beanie from cart">×</a>
   <a href="/Products/Delete/3">Delete</a>
+  <a href="/posts/3/destroy">글 삭제</a>
   <a href="/member/memberDelete.do?id=3">회원 삭제</a>
   <a data-method="delete" href="/posts/3">Delete this post</a>
   <label><input type="checkbox"> 파일 삭제</label>
