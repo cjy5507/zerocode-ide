@@ -306,8 +306,8 @@ pub fn decide(step: u32, signals: &StepSignals, judgment: Option<StepJudgment>) 
     }
 }
 
-/// The effort one request carries, as the governor resolved it: the same
-/// field a wire request reads (`effort`).
+/// The effort one request carries, as the governor resolved it or a skill
+/// names it: the same field a wire request reads (`effort`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffortStep {
@@ -740,6 +740,9 @@ fn unix_millis() -> u64 {
         .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Heads the line that tells the model which effort a skill asks for.
+pub(super) const SKILL_EFFORT_PREFIX: &str = "[zo:skill-effort]";
+
 /// The shell tool's name, as its results name it.
 const BASH_TOOL: &str = "bash";
 
@@ -809,8 +812,36 @@ where
         Some(cap)
     }
 
+    /// The effort a skill of this turn names, while the wire can follow it: a
+    /// level is not worth the conversation's cached prefix, so where a change
+    /// would cost it the skill's level is left alone
+    /// (`api::effort_change_keeps_the_cache`).
+    pub(super) fn skill_effort_step(&self) -> Option<EffortStep> {
+        if self.step_effort_stands_aside() {
+            return None;
+        }
+        let effort = self.tool_executor.skill_effort()?;
+        let (model, _) = self.wire_model()?;
+        ::api::effort_change_keeps_the_cache(model).then_some(EffortStep { effort })
+    }
+
+    /// Say it when a skill the last batch read changed the effort. The line is
+    /// new input, and a changed level starts where new input does: behind tool
+    /// results alone Claude would keep the old one until the person's next
+    /// message.
+    pub(super) fn tell_skill_effort(&mut self, before: Option<EffortStep>) {
+        let Some(step) = self.skill_effort_step().filter(|step| Some(*step) != before) else {
+            return;
+        };
+        let notice = format!(
+            "{SKILL_EFFORT_PREFIX} The skill you just read asks for `{}` effort for the rest of this turn.",
+            step.effort.label()
+        );
+        self.set_turn_notice(SKILL_EFFORT_PREFIX, Some(&notice));
+    }
+
     pub(super) fn effective_effort_step(&self) -> Option<EffortStep> {
-        let step = self.step_effort_for_request()?;
+        let step = self.skill_effort_step().or_else(|| self.step_effort_for_request())?;
         let Some(cap) = self.effective_effort_ceiling() else {
             return Some(step);
         };
@@ -890,6 +921,11 @@ where
     }
 
     fn decide_next_step(&mut self) {
+        // A skill's level holds for the turn: there is nothing to decide, and
+        // no row may say that a step was moved.
+        if self.skill_effort_step().is_some() {
+            return;
+        }
         // The wire model and the attempt are read before the state is
         // borrowed: the row names both, and the state is what decides.
         let wire = self.wire_model().map(|(model, _)| model.to_string());

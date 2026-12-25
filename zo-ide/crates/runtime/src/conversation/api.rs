@@ -54,8 +54,9 @@ pub struct ApiRequest {
     /// final structured-output turn (workflow 8c), so a schema phase is
     /// guaranteed to emit the captured tool call.
     pub tool_choice: Option<::api::ToolChoice>,
-    /// The step effort governor's effort for THIS request
-    /// (`conversation/step_effort.rs`), or `None` for the client's own. When
+    /// The effort a skill of the turn names, else the step effort governor's
+    /// for THIS request (`conversation/step_effort.rs`), or `None` for the
+    /// client's own. When
     /// set, a client puts it on the wire request as `effort` in place of the
     /// turn's — the same field every backend already reads — and sizes any
     /// legacy thinking budget from the same level. It may LOWER effort: a
@@ -88,9 +89,10 @@ pub struct ApiRequest {
     /// Stored history is never rewritten by it: the next turn starts again
     /// from the budget.
     pub picture_cap: Option<usize>,
-    /// Whether this is a compaction's summary request. Only the record a
-    /// quiet stream leaves reads it (t-71285): a summary's quiet is the
-    /// compaction's wait.
+    /// Whether this is a compaction's summary request. The record a quiet
+    /// stream leaves reads it (t-71285): a summary's quiet is the compaction's
+    /// wait. The clients read it too: a summary's change of effort stays its
+    /// own (`with_own_effort_marks`).
     pub compaction_summary: bool,
 }
 

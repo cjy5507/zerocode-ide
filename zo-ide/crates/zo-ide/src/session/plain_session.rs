@@ -233,6 +233,9 @@ pub struct PlainSession {
     send_words: SendWords,
     pending_scheduled_workflow: Option<serde_json::Value>,
     last_scheduled_workflow_status: Option<String>,
+    /// The effort the typed skill or command file that opens the next turn
+    /// asks for. The turn takes it at its start.
+    pub(crate) opening_effort: Option<api::EffortLevel>,
 }
 
 /// `PlainSession::open` 에 들어간 런치 플래그의 되읽기 — `/resume` 으로 세션을
@@ -1312,6 +1315,7 @@ impl PlainSession {
             send_words: SendWords::default(),
             pending_scheduled_workflow: None,
             last_scheduled_workflow_status: None,
+            opening_effort: None,
         };
         if persistence == SessionPersistence::Persisted {
             // Persisted sessions publish their initial snapshot (a clean resumed
@@ -1579,6 +1583,7 @@ impl PlainSession {
         hook_abort_signal: HookAbortSignal,
         user_cancel_requested: Arc<AtomicBool>,
     ) -> Result<runtime::TurnSummary, TurnAborted> {
+        let opening_effort = self.opening_effort.take();
         self.invocation
             .check_remaining()
             .inspect_err(|_| self.clear_notice_mark())
@@ -1622,6 +1627,7 @@ impl PlainSession {
         // 가 bearer 를 복제해 가므로 그 **전**이어야 이번 턴이 새 토큰을 쓴다 —
         // 이 자리를 잃으면 긴 세션이 턴 도중 401 로 죽는다.
         let complexity = TurnHarness::setup_model_led_turn(&mut self.runtime, input);
+        hold_skill_effort(&mut self.runtime, opening_effort);
         let named_effort = self.effort.and_then(Effort::level);
         let live_client: Arc<dyn runtime::AsyncApiClient> = TurnHarness::build_live_client(
             &self.runtime,
@@ -1671,6 +1677,9 @@ impl PlainSession {
             }
             None => Err(TurnAborted::Failed("runtime not available".to_string())),
         };
+        // A skill's level ends with its turn: a `/compact` typed next is asked
+        // at the session's own.
+        hold_skill_effort(&mut self.runtime, None);
         self.finish_workspace_checkpoint(turn_message_from);
         // The Jev seats' labels for this turn (t-5806): whether the note the
         // recall seat put first was read, and what became of each guarded
@@ -3376,6 +3385,18 @@ fn apply_active_model(runtime: &mut BuiltRuntime, model: &str) {
             .tool_registry_mut()
             .context()
             .set_active_model(model);
+    }
+}
+
+/// The effort a skill names for the turn that runs now
+/// ([`tools::HandedOn::skill_effort`]); `None` when none does.
+fn hold_skill_effort(runtime: &mut BuiltRuntime, level: Option<api::EffortLevel>) {
+    if let Some(inner) = runtime.try_runtime_mut() {
+        inner
+            .tool_executor_mut()
+            .tool_registry_mut()
+            .context()
+            .set_skill_effort(level);
     }
 }
 

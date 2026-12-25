@@ -45,6 +45,30 @@ impl crate::permission::PermissionPrompter for Yes {
     }
 }
 
+/// One turn of `runtime`, headless or streamed, and what reached the screen:
+/// nothing, headless.
+pub(super) fn turn<C: ApiClient, T: ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    streamed: bool,
+) -> Vec<RenderBlock> {
+    if !streamed {
+        runtime.run_turn("do the work", None).expect("the headless turn ends");
+        return Vec::new();
+    }
+    let screen = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    screen.block_on(async {
+        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(256);
+        runtime
+            .run_turn_streaming("do the work", render_tx, Arc::new(Yes))
+            .await
+            .expect("the streamed turn ends");
+        std::iter::from_fn(|| render_rx.try_recv().ok()).collect()
+    })
+}
+
 /// The folder the tools of these turns work in, apart from the one hooks run
 /// in, as a helper's worktree is.
 const WORKTREE: &str = "worktree";
@@ -103,27 +127,13 @@ fn called_with_hooks(
             vec!["system".to_string()],
             &RuntimeFeatureConfig::default().with_hooks(hooks.clone()),
         );
-        let mut warned = Vec::new();
-        if streamed {
-            let screen = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            screen
-                .block_on(async {
-                    let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(256);
-                    let ended = runtime.run_turn_streaming("change the files", render_tx, Arc::new(Yes)).await;
-                    while let Ok(block) = render_rx.try_recv() {
-                        if let RenderBlock::System { level: SystemLevel::Warn, text, .. } = block {
-                            warned.push(text);
-                        }
-                    }
-                    ended
-                })
-                .expect("the streamed turn ends");
-        } else {
-            runtime.run_turn("change the files", None).expect("the headless turn ends");
-        }
+        let warned = turn(&mut runtime, streamed)
+            .into_iter()
+            .filter_map(|block| match block {
+                RenderBlock::System { level: SystemLevel::Warn, text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
         let told = runtime
             .session()
             .messages

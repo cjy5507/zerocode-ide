@@ -625,6 +625,17 @@ enum RefreshSchedule {
 const PER_MESSAGE_EFFORT_BETA: &str = "mid-conversation-output-config-2026-07-01";
 /// The catalog capability of a model that takes [`PER_MESSAGE_EFFORT_BETA`].
 pub(crate) const PER_MESSAGE_EFFORT_CAPABILITY: &str = "per_message_effort";
+
+/// Whether the effort can change inside a conversation with `model` as an
+/// effort-only message ([`EffortMarks`]), which keeps the cached prefix: no
+/// surface refused one in this process, no cloud gateway stands between, and
+/// the model's catalog row says it takes them.
+pub(crate) fn takes_effort_changes(model: &str, through_gateway: bool) -> bool {
+    !PER_MESSAGE_EFFORT_REFUSED.load(Ordering::Relaxed)
+        && !through_gateway
+        && super::model_has_capability(model, PER_MESSAGE_EFFORT_CAPABILITY)
+}
+
 /// Conversations one session (or one session-less client) keeps marks for:
 /// its own, and the side requests that may share its client.
 const EFFORT_MARK_CONVERSATIONS: usize = 8;
@@ -1383,13 +1394,19 @@ impl AnthropicClient {
     /// adds and the refreshes it would plan are its own to lose, and its
     /// ledger row says what it was ([`PromptCache::record_beside_turn`]).
     pub(crate) fn beside_turn(&self) -> Self {
-        let marks = self.effort_marks.lock().unwrap_or_else(PoisonError::into_inner).clone();
         Self {
             idle_refresh: None,
-            effort_marks: Arc::new(Mutex::new(marks)),
             beside_turn: true,
-            ..self.clone()
+            ..self.clone().with_own_effort_marks()
         }
+    }
+
+    /// This client on a copy of its conversations' marks: a change it adds is
+    /// its own to lose, in this process.
+    pub(crate) fn with_own_effort_marks(mut self) -> Self {
+        let marks = self.effort_marks.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        self.effort_marks = Arc::new(Mutex::new(marks));
+        self
     }
 
     /// Write a diagnostic line to stderr, unless it would land on a screen:
@@ -1685,10 +1702,7 @@ impl AnthropicClient {
     }
 
     fn can_mark_effort(model: &str, through_gateway: bool, body: &Value) -> bool {
-        !PER_MESSAGE_EFFORT_REFUSED.load(Ordering::Relaxed)
-            && !through_gateway
-            && super::model_has_capability(model, PER_MESSAGE_EFFORT_CAPABILITY)
-            && Self::body_has_thinking_on(body)
+        takes_effort_changes(model, through_gateway) && Self::body_has_thinking_on(body)
     }
 
     /// Every header of the request profile, its `anthropic-beta` cut to what

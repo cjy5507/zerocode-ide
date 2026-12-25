@@ -66,16 +66,19 @@ async fn e2e_context_in_the_pipe_prints_what_fills_the_window() {
 /// A skill typed while a turn runs is opened once, when its turn comes. It was
 /// opened as it was typed, and again as the queue handed it on: the model read
 /// the skill twice, the second time with all of the first as its `ARGUMENTS`.
+/// The effort it names opens its turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_skill_typed_mid_turn_reaches_the_model_once() {
     let layout = Layout::new();
     let skill = layout.cwd.join(".zo").join("skills").join("dual-brain");
     fs::create_dir_all(&skill).expect("the skill folder");
-    fs::write(skill.join("SKILL.md"), "---\ndescription: two reviewers\n---\nReview it twice.\n").expect("the skill");
+    fs::write(skill.join("SKILL.md"), "---\ndescription: two reviewers\neffort: low\n---\nReview it twice.\n")
+        .expect("the skill");
     let hold = layout.root.path().join("hold");
     fs::create_dir(&hold).expect("make the held command's folder");
     let service = ScriptedAnthropicService::held_tool(&hold, "Answered.\n").await.expect("start held-tool script");
-    let mut run = pty(&layout, service.base_url(), &interactive_args());
+    let args = ["--model", "claude-opus-5-5", "--effort", "max", "--permission-mode", "danger-full-access"];
+    let mut run = pty(&layout, service.base_url(), &args);
     run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the held command\r").expect("send prompt");
     wait_for_path(&hold.join("started"), TEST_TIMEOUT);
@@ -89,7 +92,9 @@ async fn e2e_a_skill_typed_mid_turn_reaches_the_model_once() {
 
     let request: serde_json::Value =
         serde_json::from_str(&service.request_bodies().await[2]).expect("a request is JSON");
-    let turn = request["messages"].as_array().and_then(|sent| sent.last()).expect("the skill's turn").to_string();
+    let sent = request["messages"].as_array().expect("the messages sent");
+    assert_eq!(sent.last().expect("the change of effort")["output_config"]["effort"], "low", "{request}");
+    let turn = sent.iter().rfind(|message| message["role"] == "user").expect("the skill's turn").to_string();
     for once in ["Base directory for this skill: ", "Review it twice.", "ARGUMENTS: the parser"] {
         assert_eq!(turn.matches(once).count(), 1, "{once:?} in {turn}");
     }

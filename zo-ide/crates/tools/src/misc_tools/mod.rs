@@ -707,6 +707,11 @@ pub(crate) fn run_skill(input: SkillInput, ctx: &ToolContext) -> Result<String, 
     let output = skill_tools::execute_skill_at(input, &tool_cwd(ctx))?;
     let text = to_pretty_json(&output)?;
     ctx.note_artifact_skill_read(std::path::Path::new(&output.path));
+    // A range of lines carries no heading, and a skill that names no level
+    // leaves the one in force.
+    if let Some(level) = runtime::skill_effort(&output.prompt) {
+        ctx.set_skill_effort(Some(level));
+    }
     if let Some(cwd) = graded_turn(ctx) {
         note_loaded_skill(&cwd, &output.name);
     }

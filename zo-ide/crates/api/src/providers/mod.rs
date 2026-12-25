@@ -1821,6 +1821,40 @@ pub fn first_party_lineup(model: &str) -> Option<ProviderKind> {
     }
 }
 
+/// Whether the effort can change inside a conversation with `model` and leave
+/// its cached prefix as it is. A level asked for in the middle of one is
+/// followed only then.
+///
+/// Claude takes a change in place, where the model and the surface do
+/// (`anthropic::takes_effort_changes`). OpenAI and Google say that a changed
+/// level loses the prefix, and of xAI's models nothing is known. A name that
+/// holds one of these makers' words counts as theirs, on the person's own
+/// machine too (`gpt-oss`). Any other model keeps it, unless its catalog row
+/// serves another id at another level: every change of level zo has on record
+/// there read all that the request before it had cached.
+#[must_use]
+pub fn effort_change_keeps_the_cache(model: &str) -> bool {
+    // A relay or a cloud names a model behind its maker: `vendor/gpt-…`,
+    // `anthropic.claude-…`.
+    let wire = wire_model_id(model);
+    let served = wire.rsplit('/').next().unwrap_or(&wire).to_ascii_lowercase();
+    let lineup = ["claude", "gpt", "gemini", "grok"].iter().find_map(|word| served.find(word));
+    let served = lineup.map_or(served.as_str(), |at| &served[at..]);
+    match first_party_lineup(served) {
+        None => wire_model_for_effort(&wire, EffortLevel::Low) == wire_model_for_effort(&wire, EffortLevel::Max),
+        Some(ProviderKind::Anthropic) => {
+            // Claude itself is asked: the name gives it to no other maker's
+            // client (`openai/claude-…`), and no connection of the person's own
+            // serves it. Where their model catalog sends a bare id is not seen here.
+            split_provider_model_ref(model).is_none_or(|(maker, _)| {
+                maker.eq_ignore_ascii_case("anthropic") || maker.eq_ignore_ascii_case("claude")
+            }) && custom_provider_for_model(&resolve_model_alias(model)).is_none()
+                && anthropic::takes_effort_changes(&wire, cloud_gateway::cloud_gateway_active())
+        }
+        Some(_) => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderMetadata {
     pub provider: ProviderKind,
@@ -5153,7 +5187,8 @@ mod tests {
         PromptCacheStrategy, ProviderKind, STREAM_IDLE_TIMEOUT_ENV, STREAM_IDLE_TIMEOUT_MS,
         apply_non_anthropic_identity, context_window_for_model,
         declared_model_class, detect_provider_kind,
-        effective_effort_for_model, effort_budget_with_floor, effort_level_for_budget, effort_rank,
+        effective_effort_for_model, effort_budget_with_floor, effort_change_keeps_the_cache,
+        effort_level_for_budget, effort_rank,
         ProviderCatalogEntry, catalog_entry_for_token, catalog_provider_for_canonical,
         explicit_non_claude_provider_kind, first_party_lineup,
         is_openai_builtin_model_prefix,
@@ -7803,6 +7838,67 @@ mod tests {
         assert_eq!(first_party_lineup("grok-5"), Some(ProviderKind::Xai));
         assert_eq!(first_party_lineup("deepseek-chat"), None);
         assert_eq!(first_party_lineup("llama3.3"), None);
+    }
+
+    /// A changed effort is followed inside a conversation only where the cached
+    /// prefix stays: on the Claude models that take it in place, asked at
+    /// Claude itself, and on a model of no first-party lineup that is served
+    /// under one id at every level. Of the two Claude names the relay lists, the
+    /// one zo's own registry names still goes to Claude.
+    #[test]
+    fn a_changed_effort_keeps_the_cache_where_it_rides_in_the_conversation() {
+        let _lock = crate::test_env_lock();
+        let _catalog = EnvVarGuard::set(
+            MODEL_CONTEXT_WINDOWS_ENV,
+            Some(
+                r#"{"models":[
+                    {"provider":"custom","ids":["dated-1"],"wire":"dated-1-2026-08-01"},
+                    {"provider":"custom","ids":["tiered-1"],"wire":{"low":"tiered-1-low","high":"tiered-1-high"}}
+                ]}"#,
+            ),
+        );
+        let _state = RouterTestState;
+        super::refresh_custom_providers_from_json(
+            r#"[{"name":"acme","base_url":"https://gateway.example.com/v1","models":["claude-opus-5-5","claude-opus-5","dated-1","tiered-1"],"requires_auth":false}]"#,
+        )
+        .expect("the relay reads");
+        for model in [
+            "claude-opus-5",
+            "anthropic/claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "deepseek-chat",
+            "acme/some-model",
+            "acme/dated-1",
+            "llama3.3",
+        ] {
+            assert!(effort_change_keeps_the_cache(model), "{model}");
+        }
+        for model in [
+            "claude-sonnet-5",
+            "claude-opus-4-8",
+            "claude-opus-5-5",
+            "openai/claude-opus-5-5",
+            "acme/claude-opus-5-5",
+            "acme/anthropic.claude-opus-5-5",
+            "global.anthropic.claude-opus-5-5",
+            "gpt-6.2-sol",
+            "acme/gpt-6.2-sol",
+            "acme/openai.gpt-6.2-sol",
+            "acme/databricks-gpt-6-2",
+            "gemini-3.8-flash",
+            "acme/google.gemini-3.8-flash",
+            "grok-5",
+            "gpt-oss:20b",
+            "acme/tiered-1",
+        ] {
+            assert!(!effort_change_keeps_the_cache(model), "{model}");
+        }
+        for alias in ["opus", "sonnet", "haiku", "grok"] {
+            let named = super::resolve_model_alias(alias);
+            assert_eq!(effort_change_keeps_the_cache(alias), effort_change_keeps_the_cache(&named), "{alias}");
+        }
+        assert!(!super::anthropic::takes_effort_changes("claude-opus-5-5", true), "a cloud gateway takes none");
     }
 
     /// The capability facts a lineup used to be named for are catalog rows

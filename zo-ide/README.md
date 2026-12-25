@@ -102,6 +102,7 @@ JSON의 다른 칸은 종료 코드가 `0`일 때 `hookSpecificOutput` 안에 �
 GPT 모델은 파일을 `apply_patch`로 고친다. `matcher`가 `Edit`이나 `Write`에 맞고 `apply_patch`에는 맞지 않는 훅은 패치가 그렇게 바꾸는 파일마다 한 번씩, `tool_name`이 `Edit`이나 `Write`이고 `tool_input`이 `{"file_path": <전체 경로>}`인 호출로 돈다(`old_string`과 `content`는 없다). `PreToolUse`에서 한 파일을 거절하면 패치 전체가 멈추고, `"permissionDecision": "allow"`는 훅이 패치의 모든 파일을 허락해야 듣는다. 이 호출의 `updatedInput`은 쓰지 않고 경고로 한 번 알리며, 그와 함께 온 `allow`는 세지 않는다. `PostToolUse`에는 지워지거나 옮겨 가서 없는 파일을 알리지 않고, 한 파일을 거절해도 그 훅은 나머지 파일에 마저 돈다. `apply_patch`에 맞는 훅은 패치 전체를 `tool_input.input`으로 한 번 받는다.
 
 권한 모드 `read-only | workspace-write | danger-full-access`(Claude Code 별칭 수용), effort `off…max|ultra|smart`.
+스킬이나 명령 파일의 머리에 `effort: low`처럼 적으면 그 턴은 끝날 때까지 그 깊이로 일한다. 깊이를 바꾸면 캐시를 잃는 모델(GPT · Gemini · Grok, 옛 Claude와, 직접 붙인 연결이나 클라우드로 부르는 Claude)의 대화는 세션의 깊이로 남고, 거기서 시작한 도우미만 그 깊이를 따른다. 도우미는 시작한 깊이를 지켜, 나중에 이어서 시켜도 그대로다. ZeroCode 창에서 여는 워커의 깊이는 부르는 쪽이 적지 않으면 창이 정한다.
 
 ## 자동화 그래프
 

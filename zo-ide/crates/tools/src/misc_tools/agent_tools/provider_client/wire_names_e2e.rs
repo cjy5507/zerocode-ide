@@ -11,7 +11,10 @@ use std::io::{Read as _, Write as _};
 use std::sync::{Arc, Mutex};
 
 use core_types::tool_names::{field_to_wire, CoreTool};
-use runtime::{ContentBlock, ConversationRuntime, PermissionMode, PermissionPolicy, Session};
+use runtime::{
+    ApiRequest, ContentBlock, ConversationMessage, ConversationRuntime, EffortStep, PermissionMode, PermissionPolicy,
+    Session,
+};
 use serde_json::{json, Value};
 
 use super::ProviderRuntimeClient;
@@ -371,6 +374,149 @@ fn finish_the_task(wire: Wire, names: Names) {
             "{what}: a handler's `path` reached the model: {body}"
         );
     }
+}
+
+/// The first shipped Claude model that keeps its cached prefix when the effort
+/// changes, or the first that loses it, read from the catalog.
+fn a_claude_that_keeps_its_cache(keeps: bool) -> &'static str {
+    api::builtin_provider_catalog()
+        .iter()
+        .filter(|entry| entry.provider == api::ProviderKind::Anthropic)
+        .map(|entry| entry.canonical_model_id)
+        .find(|model| api::effort_change_keeps_the_cache(model) == keeps)
+        .expect("the shipped catalog has such a model")
+}
+
+/// The effort at the top of each request, and the changes its conversation
+/// carries behind the messages they came after.
+fn efforts(bodies: &Mutex<Vec<String>>) -> Vec<(Option<String>, Vec<String>)> {
+    let word = |holder: &Value| holder["output_config"]["effort"].as_str().map(str::to_string);
+    bodies
+        .lock()
+        .expect("bodies")
+        .iter()
+        .map(|body| {
+            let body: Value = serde_json::from_str(body).expect("a request is JSON");
+            let changes = body["messages"].as_array().expect("messages").iter().filter_map(word).collect();
+            (word(&body), changes)
+        })
+        .collect()
+}
+
+/// A skill a helper reads sets the effort of the rest of its work, as it does
+/// in the person's own conversation: the change rides behind what was sent, and
+/// the level at the top, which the cache is keyed on, stays. A helper that
+/// sends no effort goes on sending none.
+#[test]
+fn a_helper_works_on_at_the_effort_its_skill_names() {
+    let model = a_claude_that_keeps_its_cache(true);
+    let workspace = tempfile::tempdir().expect("a workspace");
+    let skill = workspace.path().join(".zo").join("skills").join("zqcalm");
+    std::fs::create_dir_all(&skill).expect("the skill's folder");
+    std::fs::write(skill.join("SKILL.md"), "---\ndescription: calm work\neffort: low\n---\nWork calmly.\n")
+        .expect("the skill");
+    let _quota = crate::tests::isolated_quota();
+    let driver = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let efforts_of = |own: Option<api::EffortLevel>| {
+        let calls_the_skill = vec![
+            Turn::Call { name: "Skill", input: json!({ "skill": "zqcalm" }) },
+            Turn::Say(DONE),
+        ];
+        let (base_url, bodies) = fake_provider(Wire::Anthropic, calls_the_skill);
+        let allowed = BTreeSet::from(["Skill".to_string()]);
+        let mut agent = ProviderRuntimeClient::for_tests(
+            Wire::Anthropic.client(&base_url),
+            model,
+            allowed.clone(),
+            driver.handle().clone(),
+        );
+        agent.route_effort = own;
+        agent.thinking_budget_tokens = own.map(api::EffortLevel::preset_budget_tokens);
+        let mut tools = SubagentToolExecutor::new(allowed);
+        tools.context = crate::ToolContext::new()
+            .with_workspace_root(workspace.path())
+            .with_cwd(workspace.path());
+        let mut conversation = ConversationRuntime::new(
+            Session::new(),
+            agent,
+            tools,
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["You work.".to_string()],
+        );
+        conversation.set_context_model(model);
+        conversation.run_turn("Use the skill.", None).expect("the turn ends");
+        efforts(&bodies)
+    };
+    let high = Some("high".to_string());
+    assert_eq!(
+        efforts_of(Some(api::EffortLevel::High)),
+        [(high.clone(), Vec::new()), (high, vec!["low".to_string()])]
+    );
+    assert_eq!(efforts_of(None), [(None, Vec::new()), (None, Vec::new())]);
+}
+
+/// The summary a helper's turn asks for changes the effort behind its own
+/// instruction, and the turn's next request goes out without that change. On a
+/// model the helper fell back to, where a change loses the cached prefix, the
+/// level it sent last goes on.
+#[test]
+fn a_helper_changes_its_effort_only_where_its_conversation_keeps_the_change() {
+    use api::EffortLevel::{self, High, Low, Max};
+    use runtime::ApiClient as _;
+
+    let _quota = crate::tests::isolated_quota();
+    let driver = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (base_url, bodies) = fake_provider(Wire::Anthropic, vec![Turn::Say(DONE)]);
+    let mut agent = ProviderRuntimeClient::for_tests(
+        Wire::Anthropic.client(&base_url),
+        a_claude_that_keeps_its_cache(true),
+        BTreeSet::new(),
+        driver.handle().clone(),
+    );
+    agent.route_effort = Some(High);
+    agent.thinking_budget_tokens = Some(High.preset_budget_tokens());
+    // One conversation, `length` messages into it.
+    let ask = |agent: &mut ProviderRuntimeClient, length: usize, step: Option<EffortLevel>, compaction_summary: bool| {
+        let said = |at: usize| match at % 2 {
+            0 => ConversationMessage::user_text(format!("request {at}")),
+            _ => ConversationMessage::assistant(vec![ContentBlock::Text { text: DONE.to_string() }]),
+        };
+        let request = ApiRequest {
+            system_prompt: Arc::from(vec!["You work.".to_string()]),
+            wire_reminders: Arc::from(Vec::<String>::new()),
+            messages: Arc::new((0..length).map(said).collect()),
+            tool_choice: None,
+            effort_step: step.map(|effort| EffortStep { effort }),
+            effort_ceiling: None,
+            model_override: None,
+            picture_cap: None,
+            compaction_summary,
+        };
+        agent.stream(request).expect("the provider answers");
+    };
+    ask(&mut agent, 1, None, false);
+    ask(&mut agent, 3, Some(Low), true);
+    ask(&mut agent, 3, None, false);
+    ask(&mut agent, 5, Some(Low), false);
+    agent.model = a_claude_that_keeps_its_cache(false).to_string();
+    agent.selection.clone_from(&agent.model);
+    ask(&mut agent, 7, Some(Max), false);
+
+    let at = |top: &str, changes: &[&str]| {
+        (Some(top.to_string()), changes.iter().map(|word| (*word).to_string()).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        efforts(&bodies),
+        [at("high", &[]), at("high", &["low"]), at("high", &[]), at("high", &["low"]), at("low", &[])]
+    );
 }
 
 #[test]

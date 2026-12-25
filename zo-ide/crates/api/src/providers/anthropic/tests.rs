@@ -3158,12 +3158,12 @@ mod effort_marks {
         assert_eq!((marked, sent), (false, body("high", &[user("a")])));
     }
 
-    /// A summary sent beside the turn may ask for another effort. Its mark
-    /// stands after its own instruction, a message the conversation never
-    /// gets: in the conversation's marks it would fall between a tool call
-    /// and its result.
+    /// A summary, sent beside the turn or inside it, may ask for another
+    /// effort. Its mark stands after its own instruction, a message the
+    /// conversation never gets: in the conversation's marks it would fall
+    /// between a tool call and its result.
     #[test]
-    fn a_request_beside_the_turn_keeps_its_change_to_itself() {
+    fn a_summary_keeps_its_change_to_itself() {
         let client = crate::AnthropicClient::new("key");
         let send = |client: &crate::AnthropicClient, effort: &str, messages: &[Value]| {
             let mut sent = body(effort, messages);
@@ -3174,7 +3174,9 @@ mod effort_marks {
         send(&client, "low", &[user("a"), assistant("b"), user("c")]);
 
         let summarize = [user("a"), assistant("b"), user("c"), user("summarize")];
-        let beside = send(&client.beside_turn(), "max", &summarize);
+        let [beside, inside] = [client.beside_turn(), client.clone().with_own_effort_marks()]
+            .map(|summarizer| send(&summarizer, "max", &summarize));
+        assert_eq!(beside, inside);
         let goes_on = [user("a"), assistant("b"), user("c"), assistant("calls a tool"), tool_results()];
         let next = send(&client, "low", &goes_on);
 
@@ -3464,6 +3466,7 @@ mod retry_ladder {
         let client = AnthropicClient::new("test-key")
             .with_base_url(format!("http://{addr}"))
             .with_prompt_cache(crate::PromptCache::new(session));
+        assert!(crate::effort_change_keeps_the_cache("claude-sonnet-5-5"));
         let first = sonnet_request_at(crate::types::EffortLevel::Xhigh, vec![InputMessage::user_text("hi")]);
         let mut stream = client.stream_message(&first).await.expect("the first request is answered");
         while stream.next_event().await.expect("event parses").is_some() {}
@@ -3498,10 +3501,23 @@ mod retry_ladder {
         };
         assert_eq!(messages(1), 4, "the refused attempt carried the effort-only message");
         assert_eq!(messages(2), 3, "the retry dropped it");
+        let top_level = |at: usize| {
+            let body: serde_json::Value = serde_json::from_slice(&requests[at].1).expect("request body");
+            body["output_config"]["effort"].as_str().map(str::to_string)
+        };
+        assert_eq!(
+            [0, 1, 2].map(top_level),
+            ["xhigh", "xhigh", "max"].map(|level| Some(level.to_string())),
+            "the retry asks for the changed level at the top"
+        );
         assert!(
             !requests[2].0.contains("mid-conversation-output-config"),
             "the retry dropped the per-message effort beta: {}",
             requests[2].0
+        );
+        assert!(
+            !crate::effort_change_keeps_the_cache("claude-sonnet-5-5"),
+            "from here on a changed effort moves the top level, which the cache is keyed on"
         );
     }
 }

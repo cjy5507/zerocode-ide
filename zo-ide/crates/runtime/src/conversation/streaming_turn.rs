@@ -896,7 +896,6 @@ where
         self.heuristic_stop_nudges = 0;
         self.progress_marker_at_last_signal = 0;
         self.full_compactions_this_turn = 0;
-        self.begin_step_effort_turn(false);
         self.fold_finished_refusal_turn();
         self.refusal_compaction = None;
         // Reset the per-leg refusal override before deciding whether the
@@ -921,6 +920,8 @@ where
         // Refusal-dry sees the would-be wire model only after the ordinary
         // refusal reset and quota/escalation state have settled.
         self.begin_turn_refusal_fallback();
+        // Behind them all: the turn's first step is read on the model it runs on.
+        self.begin_step_effort_turn(false);
         // A user turn is genuine new intent: reset the cross-turn re-read tally
         // so legitimately re-reading the same file across separate user-driven
         // turns never accumulates into a false cross-turn stop.
@@ -3169,6 +3170,7 @@ where
             // batch actually accomplished rather than what it merely attempted.
             let batch_results_from = tool_results.len();
             let mut batch_hard_stops = ToolBatchRepetitionHardStops::default();
+            let skill_effort = self.skill_effort_step();
             for (idx, p) in prepared.iter().enumerate() {
                 if waves.peek().is_some_and(|wave| wave[0] == idx) {
                     let wave = waves.next().unwrap_or_default();
@@ -3546,6 +3548,7 @@ where
             // turn loop) so the next streamed request keeps the plan in view.
             self.nudge_serial_reads_after_batch();
             self.govern_step_after_batch();
+            self.tell_skill_effort(skill_effort);
             self.reinject_todo_progress_reminder();
             self.fire_post_batch_lifecycle_hooks_async().await;
         }

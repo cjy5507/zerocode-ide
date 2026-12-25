@@ -62,12 +62,8 @@ pub(crate) struct ProviderRuntimeClient {
     workflow_member: bool,
     /// Optional thinking budget picked by the smart sub-agent router.
     thinking_budget_tokens: Option<u32>,
-    /// Named reasoning-effort tier the Smart router recommends for this
-    /// agent's route (smuggled `__zo_route_effort` → `AgentInput.route_effort`
-    /// → `AgentJob.route_effort`; today only ever `Ultra`, and only when the
-    /// resolved model's declared ceiling actually reaches it — see
-    /// `model_router::policy::recommended_effort_for`). Merged with the
-    /// budget-derived effort by RANK in [`Self::stream`] (never by
+    /// What `client_route_effort` leaves of [`AgentJob::route_effort`]. Merged
+    /// with the budget-derived effort by RANK in [`Self::stream`] (never by
     /// re-deriving from the merged budget number — `api::effort_level_for_budget`
     /// structurally cannot produce `Ultra`), mirroring
     /// `runtime_bridge::effort_with_budget_floor`'s semantics for the main
@@ -75,6 +71,9 @@ pub(crate) struct ProviderRuntimeClient {
     /// cannot depend on the CLI crate). `None` is the byte-identical default:
     /// every code path that predates this field leaves it `None`.
     route_effort: Option<api::EffortLevel>,
+    /// The level last named for a request ([`ApiRequest::effort_step`]) on a
+    /// model that takes a changed one without losing its cached prefix.
+    held_step: Option<runtime::EffortStep>,
     /// Optional per-call ceiling on provider-request concurrency, carried from
     /// the flat `SpawnMultiAgent` `concurrency` argument. Caps the governor's
     /// admission to `min(live_limit, this)` so a smaller user value actually
@@ -356,6 +355,7 @@ impl ProviderRuntimeClient {
             workflow_member,
             thinking_budget_tokens,
             route_effort,
+            held_step: None,
             api_concurrency,
             rate_limit_fallback_models: rate_limit_fallback_models.into(),
             cancel_signal,
@@ -427,6 +427,17 @@ impl ProviderRuntimeClient {
     /// listing one wire id each keep their own limit.
     fn request_max_tokens(&self, model_override: Option<&str>) -> u32 {
         max_tokens_for_model(model_override.unwrap_or(self.selection.as_str()))
+    }
+
+    /// The client a request goes out on. A summary's keeps its change of effort
+    /// to itself ([`ProviderClient::with_own_effort_marks`]).
+    fn request_client(&self, compaction_summary: bool) -> ProviderClient {
+        let client = self.client.clone();
+        if compaction_summary {
+            client.with_own_effort_marks()
+        } else {
+            client
+        }
     }
 
     fn switch_runtime_model(
@@ -1131,10 +1142,23 @@ impl ProviderRuntimeClient {
         let route_effort = self
             .route_effort
             .map(|level| api::effective_effort_for_model(level, &self.model));
-        let effort_budget = api::effort_budget_with_floor(
-            self.thinking_budget_tokens.filter(|&budget| budget > 0),
-            route_effort.map(route_effort_floor),
-        );
+        let own_budget = self.thinking_budget_tokens.filter(|&budget| budget > 0);
+        // The conversation named the level by the model the agent started on. On
+        // one it fell back to, where a change loses the cached prefix, the level
+        // sent last goes on.
+        if api::effort_change_keeps_the_cache(&self.selection) {
+            self.held_step = request.effort_step;
+        }
+        // A level named for this request stands in for the agent's own, up or
+        // down; an agent that sends none goes on sending none.
+        let (route_effort, own_budget) = match self.held_step {
+            Some(step) if route_effort.is_some() || own_budget.is_some() => {
+                let effort = api::effective_effort_for_model(step.effort, &self.model);
+                (Some(effort), Some(effort.preset_budget_tokens()))
+            }
+            _ => (route_effort, own_budget),
+        };
+        let effort_budget = api::effort_budget_with_floor(own_budget, route_effort.map(route_effort_floor));
         // Reminders ride the newest user message (see runtime_bridge) so the
         // system blocks and cached history stay byte-identical across turns.
         let mut messages = runtime::convert_messages_for(
@@ -1364,7 +1388,7 @@ impl ProviderRuntimeClient {
                     self.run_generation,
                     &message_request.model,
                 );
-                let stream = match self.client.stream_message(&message_request).await {
+                let stream = match self.request_client(compaction_summary).stream_message(&message_request).await {
                     Ok(stream) => stream,
                     Err(error) => {
                         request_usage.reject(&error);
@@ -1754,7 +1778,7 @@ impl ProviderRuntimeClient {
                     &message_request.model,
                 );
                 let response = match self
-                    .client
+                    .request_client(compaction_summary)
                     .send_message(&MessageRequest {
                         stream: false,
                         ..message_request.clone()
@@ -2074,6 +2098,7 @@ impl ProviderRuntimeClient {
             workflow_member: false,
             thinking_budget_tokens: None,
             route_effort: None,
+            held_step: None,
             api_concurrency: None,
             rate_limit_fallback_models: std::collections::VecDeque::new(),
             cancel_signal: None,

@@ -41,11 +41,9 @@ impl Launch {
     pub(crate) fn effective_effort(&self, input: &AgentInput, model: Option<&str>) -> Option<String> {
         self.effort.clone().or_else(|| {
             let zo_agent = self.agent.as_deref().unwrap_or("zo") == "zo";
-            let person_pin = input
-                .route_source
-                .as_deref()
-                .is_some_and(super::super::smart_router::route_source_is_a_persons);
-            if zo_agent && person_pin {
+            // A person's route may name the model alone; its effort is theirs
+            // only with the session's helper model.
+            if zo_agent && input.sidekick {
                 input.route_effort.map(|effort| {
                     let clamped = model.map_or(effort, |m| api::effective_effort_for_model(effort, m));
                     clamped.label().to_string()
@@ -378,9 +376,9 @@ fn execute_with_client(
     handed_on: Option<&crate::HandedOn>,
 ) -> Result<AgentOutput, ToolError> {
     input.launch.selected = true;
+    let model = input.launch.model(&input);
+    input.launch.effort = input.launch.effective_effort(&input, model.as_deref());
     let mut launch = input.launch.clone();
-    let model = launch.model(&input);
-    launch.effort = launch.effective_effort(&input, model.as_deref());
     validate_catalog(&client, &launch, model.as_deref())?;
     let worktree_explicit = launch.worktree.is_some();
     let default_dir = std::env::current_dir().ok();

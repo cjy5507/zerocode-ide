@@ -1093,6 +1093,73 @@ mod tests {
         assert_eq!(manifest_low.activity.effective_effort.as_deref(), Some("low"));
     }
 
+    /// A helper a skill's turn starts is started at the effort the skill names,
+    /// with that level's own budget. A level the router recommends gives way to
+    /// it; the one the person gave their helpers does not.
+    #[test]
+    fn a_helper_starts_at_the_effort_its_parents_skill_names() {
+        use api::EffortLevel::{High, Low, Ultra};
+        const MODEL: &str = "claude-opus-5-5";
+        let _lock = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _agent_model = EnvGuard::set(super::super::agent_tools::AGENT_MODEL_ENV, "");
+        let store = tempfile::tempdir().expect("agent store tempdir");
+        let _store = EnvGuard::set("ZO_AGENT_STORE", store.path());
+        let config_dir = tempfile::tempdir().expect("empty config tempdir");
+        let _cfg = EnvGuard::set("ZO_CONFIG_HOME", config_dir.path());
+        let _zo_home = EnvGuard::set("ZO_HOME", config_dir.path());
+        let _home = EnvGuard::set("HOME", config_dir.path());
+
+        let started = |skill: Option<api::EffortLevel>, helper: Option<&str>, recommended: Option<api::EffortLevel>| {
+            let ctx = ToolContext::new();
+            ctx.set_active_model(MODEL);
+            ctx.set_helper_model(helper.map(|effort| crate::HelperModel {
+                model: "claude-sonnet-5-5".to_string(),
+                effort: Some(effort.to_string()).filter(|effort| !effort.is_empty()),
+            }));
+            ctx.set_skill_effort(skill);
+            let mut input: AgentInput = serde_json::from_value(json!({
+                "description": "Review the parser",
+                "prompt": "review this patch carefully",
+                "subagent_type": "code-reviewer"
+            }))
+            .expect("agent input");
+            let parent = ctx.spawn_parent_model();
+            prepare_agent_input_routing(&ctx, &mut input, parent.as_deref());
+            if recommended.is_some() {
+                // The router's, for the session's model, which the person chose.
+                input.route_effort = recommended;
+                input.route_source = Some("pin".to_string());
+            }
+            input.registry = Some(super::super::AgentRegistry::unowned_from_cwd());
+            let mut job = None;
+            let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(
+                input,
+                |started| {
+                    job = Some(started);
+                    Ok(())
+                },
+                parent.as_deref(),
+                Some(&ctx.handed_on()),
+            )
+            .expect("the helper starts");
+            let job = job.expect("a job");
+            assert_eq!(job.handed_on.skill_effort, None, "what the helper's own skills name is its own");
+            (job.route_effort, job.thinking_budget_tokens, manifest.activity.effective_effort)
+        };
+        let at = |level: api::EffortLevel| (Some(level), Some(level.preset_budget_tokens()), Some(level.label().to_string()));
+        assert_eq!(started(Some(Low), None, None), at(Low), "nobody named a level");
+        assert_eq!(started(Some(Low), None, Some(Ultra)), at(Low), "a recommendation");
+        assert_eq!(started(Some(Low), Some(""), None), at(Low), "the person named a model alone");
+        assert_eq!(started(Some(Low), Some("high"), None), at(High), "the person named the level");
+        assert_eq!(
+            started(None, None, Some(Ultra)),
+            at(api::effective_effort_for_model(Ultra, MODEL)),
+            "no skill, the recommendation"
+        );
+    }
+
     #[test]
     fn agent_helper_model_respects_explicit_calls_and_turn_pin() {
         let _lock = crate::tests::env_lock()

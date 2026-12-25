@@ -302,7 +302,9 @@ pub(crate) struct AgentInput {
     /// smuggled alongside `route_model` (`__zo_route_effort`, scrubbed from
     /// untrusted input the same way). Hidden from tool input; `None` = no
     /// recommendation (the byte-identical default — the agent's effort is
-    /// whatever the task-difficulty budget would already produce).
+    /// whatever the task-difficulty budget would already produce). The
+    /// person's helper model puts its own effort here, and a repair the one the
+    /// helper it repairs was started at.
     #[serde(skip)]
     pub route_effort: Option<api::EffortLevel>,
     /// Smart-router role label (`RouteRole`, lowercased — e.g. `"coding"`),
@@ -1478,13 +1480,22 @@ where
         mut thinking_budget_tokens,
     } = selection;
     // Clamp any routed/pinned effort to the final resolved model (e.g. if
-    // `ZO_AGENT_MODEL` replaced the model). For a person-pinned effort, use
-    // that tier's preset thinking budget rather than task-difficulty heuristics
-    // so an explicit `low`/`medium` helper pin is never inflated to `high`.
-    let route_effort = input
-        .route_effort
+    // `ZO_AGENT_MODEL` replaced the model). For a named effort use that tier's
+    // preset thinking budget rather than task-difficulty heuristics so an
+    // explicit `low`/`medium` is never inflated to `high`.
+    // The person names one with the session's helper model alone; the skill the
+    // parent works by comes next. The router recommends `Ultra` and no other, so
+    // a lower one on the route was named when the helper under repair was
+    // started.
+    let routed = input.route_effort;
+    let named_effort = routed
+        .filter(|_| input.sidekick)
+        .or_else(|| handed_on.and_then(|parent| parent.skill_effort))
+        .or_else(|| routed.filter(|effort| route_is_person_pin || *effort != api::EffortLevel::Ultra));
+    let route_effort = named_effort
+        .or(routed)
         .map(|effort| api::effective_effort_for_model(effort, &model));
-    if let Some(effort) = route_effort.filter(|_| route_is_person_pin) {
+    if let Some(effort) = route_effort.filter(|_| named_effort.is_some()) {
         thinking_budget_tokens = Some(effort.preset_budget_tokens());
     }
     let requested_model = if input.launch.selected { input.model.clone().or_else(|| input.launch.model(&input)) } else { requested_agent_model(
@@ -1680,7 +1691,13 @@ where
         output_tail: String::new(),
         last_activity_at: None,
         activity: AgentActivityTelemetry {
-            effective_effort: route_effort.map(|effort| effort.label().to_string()),
+            // The ledger starts its worker at the word the launch names, and
+            // picks the level itself where that is none.
+            effective_effort: if input.launch.selected {
+                input.launch.effort.clone()
+            } else {
+                route_effort.map(|effort| effort.label().to_string())
+            },
             fallback_models: route_fallback_models.clone(),
             ..AgentActivityTelemetry::default()
         },

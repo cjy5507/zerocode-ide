@@ -244,6 +244,80 @@ async fn a_long_question_with_a_heavy_word_goes_out_at_xhigh_at_smart() {
     assert_eq!(body["output_config"]["effort"], "xhigh");
 }
 
+/// The effort at the top of each request, and the ones its conversation carries
+/// behind the messages they were changed after.
+async fn efforts(service: &ScriptedAnthropicService) -> Vec<(String, Vec<String>)> {
+    let word = |holder: &Value| holder["output_config"]["effort"].as_str().map(str::to_string);
+    service.request_bodies().await.iter().map(|body| {
+        let body: Value = serde_json::from_str(body).unwrap();
+        (word(&body).unwrap_or_default(), body["messages"].as_array().unwrap().iter().filter_map(word).collect())
+    }).collect()
+}
+
+/// What each request asked for in a run that types `line` into the conversation
+/// `id`. A line that comes while a turn runs goes into that turn, so each has a
+/// run of its own.
+async fn typed(f: &Fixture, id: &str, line: &str, service: ScriptedAnthropicService) -> Vec<(String, Vec<String>)> {
+    let args = ["--plain", "--model", "claude-opus-5-5", "--effort", "max", "--permission-mode", "danger-full-access", "--resume", id];
+    success(&f.run(&args, format!("{line}\n"), Some(&service)).await);
+    efforts(&service).await
+}
+
+/// A skill that names an effort is worked at it until its turn ends: one the
+/// model reads from the next request on, one that is typed from the first of
+/// its turn, and the same one again in the next turn. The change rides in the
+/// conversation: the level at the top, which the cache is keyed on, is the one
+/// the conversation opened at.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_skill_that_names_an_effort_is_worked_at_it_until_its_turn_ends() {
+    let f = Fixture::new();
+    let skill = f.cwd.join(".zo").join("skills").join("zqcalm");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "---\ndescription: calm work\neffort: low\n---\nWork calmly.\n").unwrap();
+    let of = |top: &str, changes: &[&str]| (top.to_string(), changes.iter().map(|word| (*word).to_string()).collect::<Vec<_>>());
+    let answers = || async { ScriptedAnthropicService::text("fixture answer").await.unwrap() };
+    let reads = || async { ScriptedAnthropicService::tool_calls(&[("Skill", json!({"skill": "zqcalm"}))], "fixture answer").await.unwrap() };
+
+    f.seed("read", "hello");
+    assert_eq!(typed(&f, "read", "use the calm skill", reads().await).await, [of("max", &[]), of("max", &["low"])]);
+    assert_eq!(typed(&f, "read", "and once more", reads().await).await, [of("max", &["low", "max"]), of("max", &["low", "max", "low"])]);
+
+    f.seed("behind", "hello");
+    assert_eq!(typed(&f, "behind", "a question", answers().await).await, [of("max", &[])]);
+    assert_eq!(typed(&f, "behind", "/zqcalm the parser", answers().await).await, [of("max", &["low"])]);
+    assert_eq!(typed(&f, "behind", "and now?", answers().await).await, [of("max", &["low", "max"])]);
+
+    f.seed("first", "hello");
+    assert_eq!(typed(&f, "first", "/zqcalm the parser", answers().await).await, [of("low", &[])]);
+    assert_eq!(typed(&f, "first", "and now?", answers().await).await, [of("low", &["max"])]);
+
+    // A `/compact` typed next is no part of the turn: its summary is asked at
+    // the session's own level. One that comes while the turn runs is turned
+    // away, so it is typed until one is taken.
+    let mut long = Session::new();
+    long.session_id = "long".into();
+    for _ in 0..4 {
+        long.push_user_text("a line of the conversation\n".repeat(600)).unwrap();
+        long.push_message(ConversationMessage::assistant(vec![ContentBlock::Text { text: "fixture answer".into() }])).unwrap();
+    }
+    long.save_to_path(f.store.join("sessions").join("long.jsonl")).unwrap();
+    let folded = ScriptedAnthropicService::slow_summary("fixture answer", 1, Duration::ZERO).await.unwrap();
+    let args = ["--plain", "--stdin-lines", "--model", "claude-opus-5-5", "--effort", "max", "--permission-mode", "danger-full-access", "--resume", "long"];
+    let mut child = f.command(&args, Some(&folded)).spawn().unwrap();
+    let mut lines = child.stdin.take().unwrap();
+    let ended = tokio::spawn(child.wait_with_output());
+    lines.write_all(b"/zqcalm the parser\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while folded.request_bodies().await.len() < 2 {
+            lines.write_all(b"/compact\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("the summary is asked for");
+    drop(lines);
+    success(&ended.await.unwrap().unwrap());
+    assert_eq!(efforts(&folded).await[..2], [of("low", &[]), of("low", &["max"])]);
+}
+
 /// `cat log | zo -p`: a pipe with no prompt beside it is one prompt, however
 /// many lines it has and whatever its first line opens with. One line that is
 /// a slash command is run; a script that opens with one, or that refuses a

@@ -1297,6 +1297,39 @@ mod tests {
         assert!(note.contains("`Skill`") && note.contains("whole"), "{note}");
     }
 
+    /// The effort a skill's heading names is its turn's from the moment the
+    /// model reads the skill. A range of its lines and a skill that names none,
+    /// or none zo knows, leave the one in force; a helper starts without one.
+    #[test]
+    fn a_skill_the_model_reads_sets_the_effort_of_its_turn() {
+        use api::EffortLevel::{Low, Max};
+        let (root, cwd) = project_with_skills(&[
+            ("zqcalm", "zqcalm things\neffort: low"),
+            ("zqdeep", "zqdeep things\neffort: max"),
+            ("zqodd", "zqodd things\neffort: calm"),
+            ("zqplain", "zqplain things"),
+        ]);
+        let ctx = crate::tests::tool_context_outside_cwd_windows().with_cwd(&cwd);
+        let after = ["zqplain", "zqcalm#L1-L4", "zqcalm", "zqplain", "zqodd", "zqdeep"].map(|skill| {
+            crate::execute_tool(&ctx, "Skill", &serde_json::json!({ "skill": skill })).expect("the skill loads");
+            (skill, ctx.skill_effort())
+        });
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(
+            after,
+            [
+                ("zqplain", None),
+                ("zqcalm#L1-L4", None),
+                ("zqcalm", Some(Low)),
+                ("zqplain", Some(Low)),
+                ("zqodd", Some(Low)),
+                ("zqdeep", Some(Max)),
+            ]
+        );
+        assert_eq!(ctx.handed_on().skill_effort, Some(Max));
+        assert_eq!(ctx.handed_on().for_helper(false).skill_effort, None);
+    }
+
     // ---- a range of a skill, asked in its name (t-116290) ------------------
 
     use super::{execute_skill_at, range_text, SkillInput};

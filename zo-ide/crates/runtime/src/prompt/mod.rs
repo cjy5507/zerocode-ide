@@ -1134,6 +1134,16 @@ pub fn skill_description(content: &str) -> Option<String> {
         .map(|(_key, value)| value)
 }
 
+/// The effort a `SKILL.md` asks to be worked at, from its frontmatter. `None`
+/// for a file that names none, or none zo knows.
+#[must_use]
+pub fn skill_effort(content: &str) -> Option<::api::EffortLevel> {
+    parse_frontmatter_fields(content)
+        .into_iter()
+        .rfind(|(key, _value)| key == "effort")
+        .and_then(|(_key, value)| ::api::parse_effort_level(&value))
+}
+
 /// Every directory skills are discovered from for `cwd`, in precedence order:
 /// walk-up `.zo/skills` → the Zo global homes. Only Zo roots are read; skills
 /// from another tool must be placed (or symlinked) under a Zo root. The single source of

@@ -63,9 +63,10 @@ pub(crate) struct AgentJob {
     /// keeps the provider default; GPT hard/deep routes set this so gpt-5.5
     /// receives the effort tier that matches the delegated task.
     pub thinking_budget_tokens: Option<u32>,
-    /// Named reasoning-effort tier the Smart router recommends for this
-    /// agent's route (carried from [`AgentInput::route_effort`]). `None` (the
-    /// default for every pre-existing spawn path) keeps
+    /// The level named for this agent: the person's, with the session's helper
+    /// model; else the effort of the skill the turn that started it works by;
+    /// else the Smart router's, which recommends `Ultra` and no other. `None`
+    /// (the default for every pre-existing spawn path) keeps
     /// [`ProviderRuntimeClient`](super::provider_client::ProviderRuntimeClient)'s
     /// behavior byte-identical.
     pub route_effort: Option<api::EffortLevel>,
@@ -834,12 +835,12 @@ fn route_outcome_record(
 
 /// `EffortLevel`'s lowercase wire token (`#[serde(rename_all = "lowercase")]`)
 /// — the same projection `apply.rs` uses to smuggle it, reused here instead
-/// of a parallel token table. `route_effort` is the Smart router's
-/// RECOMMENDATION for this route (`AgentJob::route_effort`), not necessarily
-/// the effort the provider request ultimately used (a starvation/budget
-/// clamp can still lower it) — the closest available signal without
-/// threading the provider client's actual per-request effort back through
-/// the job boundary.
+/// of a parallel token table. `route_effort` is the level the agent was
+/// started at (`AgentJob::route_effort`), not necessarily the effort the
+/// provider request ultimately used (a skill of its own or a
+/// starvation/budget clamp can still change it) — the closest available signal
+/// without threading the provider client's actual per-request effort back
+/// through the job boundary.
 fn effort_level_label(route_effort: Option<api::EffortLevel>) -> Option<String> {
     route_effort
         .and_then(|effort| serde_json::to_value(effort).ok())
@@ -3617,6 +3618,19 @@ mod tests {
         assert_eq!(repair.route_effort, Some(api::EffortLevel::High));
         assert_eq!(repair.manifest.route_complexity.as_deref(), Some("large"));
         assert!(repair.route_fallback_models.is_empty(), "a pin does not escape to fallbacks");
+
+        // An effort a skill named holds for the repair, though its route is no
+        // person's: its budget is not the one the task's difficulty would give.
+        let mut calm = contracted_implementer(&checkout);
+        calm.manifest.model = Some("parent-session-model".to_string());
+        calm.manifest.route_source = None;
+        calm.route_effort = Some(api::EffortLevel::Low);
+        let judging = run(av::plan_auto_verify(&calm, &passing_completion(None), unattended, None, epoch(1100)), &calm);
+        let calm_repair = run(av::plan_retry(&judging, &finding_1, unattended, None, epoch(1200)), &judging);
+        assert_eq!(
+            (calm_repair.route_effort, calm_repair.thinking_budget_tokens),
+            (Some(api::EffortLevel::Low), Some(api::EffortLevel::Low.preset_budget_tokens()))
+        );
 
         let verifier_2 = run(av::plan_auto_verify(&repair, &passing_completion(None), unattended, None, epoch(1300)), &repair);
         let state_2 = verifier_2.verify_loop.clone().expect("loop state");

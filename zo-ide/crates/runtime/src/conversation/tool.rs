@@ -171,6 +171,9 @@ pub trait ToolExecutor {
     /// Reset evidence scoped to one user turn; internal continuations keep it.
     fn begin_user_turn(&mut self) {}
 
+    /// The effort a skill of this turn names, for the rest of the turn.
+    fn skill_effort(&self) -> Option<::api::EffortLevel> { None }
+
     /// A finished call, before hooks add text to its result. The host can
     /// report successful skill loads with the provider's original call id.
     fn note_successful_tool(&self, _call_id: &str, _tool: &str, _output: &str) {}

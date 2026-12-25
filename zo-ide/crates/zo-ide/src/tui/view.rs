@@ -1949,12 +1949,13 @@ fn tagged(line: Line, tag: &str, width: usize, selected: bool, focus: Color) -> 
 /// Between the footer's permission mark and the model.
 const FOOTER_MARK_GAP: &str = "   ";
 
-const SMART_EFFORT_ARROW: &str = " → ";
+const EFFORT_ARROW: &str = " → ";
 
-/// Formats the footer's live smart-effort label (`smart → <active>`).
+/// Formats the footer's label of a level that differs from the one picked
+/// (`smart → <active>`).
 #[must_use]
-pub(crate) fn format_smart_active_effort(base: &str, active: &str) -> String {
-    format!("{base}{SMART_EFFORT_ARROW}{active}")
+pub(crate) fn format_effort_in_force(picked: &str, active: &str) -> String {
+    format!("{picked}{EFFORT_ARROW}{active}")
 }
 
 /// Renders an effort label (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`,

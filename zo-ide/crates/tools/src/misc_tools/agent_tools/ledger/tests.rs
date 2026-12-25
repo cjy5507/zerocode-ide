@@ -179,7 +179,7 @@ elif verb == 'worker-start':
         until = time.time() + 10
         while not (base/'release').exists() and time.time() < until: time.sleep(0.02)
     (base/'started').write_text('yes')
-    out = {'workerId':'w-2','dispatchId':'dp-3','agent':'codex','model':'exact-model','effort':'low','pane':'%2','worktree':'--worktree' in args}
+    out = {'workerId':'w-2','dispatchId':'dp-3','agent':'codex','model':'exact-model','effort':'minimal' if 'minimal' in args else 'low','pane':'%2','worktree':'--worktree' in args}
 elif verb == 'check':
     if '--ack' in args:
         if kind == 'ack_failure':
@@ -1140,6 +1140,7 @@ fn effective_effort_forwards_clamped_pinned_route_effort_for_zo_only() {
     input.route_model = Some("gemini-3-flash".to_string());
     input.route_effort = Some(api::EffortLevel::Xhigh);
     input.route_source = Some("pin".to_string());
+    input.sidekick = true;
 
     // Default `zo` launch forwards the clamped pinned helper effort.
     let launch = Launch::default();
@@ -1166,9 +1167,41 @@ fn effective_effort_forwards_clamped_pinned_route_effort_for_zo_only() {
     };
     assert_eq!(external_agent.effective_effort(&input, None), None);
 
-    // Non-pinned automatic routes keep existing behavior (no forced --effort).
-    input.route_source = Some("auto".to_string());
+    // The router's effort on the model the person chose is not theirs: no
+    // forced --effort, as on its own route.
+    input.sidekick = false;
     assert_eq!(launch.effective_effort(&input, Some("gemini-3-flash")), None);
+}
+
+/// A worker's level is the one its start names, or the ledger's own choice: the
+/// skill its parent works by neither goes out with the start nor stands on
+/// record as if it had. The word is the other program's (`minimal` is no level
+/// of zo's own), so it stands there as it was sent.
+#[cfg(unix)]
+#[test]
+fn a_worker_is_on_record_at_the_effort_its_start_named() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let parent = crate::HandedOn { skill_effort: Some(api::EffortLevel::Medium), ..crate::HandedOn::default() };
+    for named in [None, Some("low"), Some("minimal")] {
+        let root = tempfile::tempdir().unwrap();
+        let client = fake_door(root.path(), "worker_done", true);
+        let mut input: AgentInput = serde_json::from_value(json!({
+            "description":"survey fixture", "prompt":"report fixture", "agent":"codex", "effort":named, "worktree":false,
+        }))
+        .unwrap();
+        input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-effort", &root.path().join("store")));
+        let manifest = execute_with_client(input, client, None, Some(&parent)).unwrap();
+        assert_eq!(manifest.activity.effective_effort.as_deref(), named);
+        let results = super::super::wait_for_agent_completions(
+            std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10),
+        );
+        assert_eq!(results[0].status, "completed", "{results:?}");
+        let raw = std::fs::read_to_string(root.path().join("raw.jsonl")).unwrap();
+        let start = raw.lines().map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+            .find(|call| call[0] == "worker-start").expect("the worker-start");
+        let sent = start.iter().position(|arg| arg == "--effort").map(|at| start[at + 1].as_str());
+        assert_eq!(sent, named, "{start:?}");
+    }
 }
 
 /// The person's word in this turn is the model that runs, over the one the
