@@ -522,25 +522,27 @@ mod tests {
 
     /// A message given up while it is written goes out whole, ahead of the next
     /// one. The child reads nothing until it is told to, and then says how long
-    /// each line is.
+    /// each line is. It waits 1,500 rounds for the word and not for ever: a test
+    /// that fails before it leaves no child behind.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_write_given_up_inside_a_message_is_written_on() {
         let place = tempfile::tempdir().expect("a temporary folder");
         let go = place.path().join("go");
         let mut process = spawn_sh(&format!(
-            "until [ -e '{}' ]; do sleep 0.02; done; while read -r line; do echo \"${{#line}}\"; done",
+            "n=0; until [ -e '{}' ] || [ $n -ge 1500 ]; do sleep 0.02; n=$((n+1)); done; \
+             while read -r line; do echo \"${{#line}}\"; done",
             go.display()
         ));
-        // More than a pipe holds.
-        let long = vec![b'a'; 300_000];
+        // More than a pipe holds, one of 64 KiB pages too.
+        let long = vec![b'a'; 1_200_000];
         let given_up = std::time::Duration::from_millis(300);
         tokio::time::timeout(given_up, process.write_frame(&long))
             .await
             .expect_err("nobody reads it yet");
         std::fs::write(&go, "").expect("the word");
         process.write_frame(b"short").await.expect("the next message");
-        for length in ["300000\n", "5\n"] {
+        for length in ["1200000\n", "5\n"] {
             assert_eq!(process.read_bounded_line().await.expect("a line"), length);
         }
     }

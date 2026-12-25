@@ -49,6 +49,8 @@ fn check_all(rules: &[&str], rows: &[(&str, &str)]) {
 
 #[test]
 fn a_file_refused_for_reading_is_not_shown_by_a_command() {
+    // Rows about `~`: no other test may move the home folder meanwhile.
+    let _still = crate::test_env_lock();
     check(
         "Read(.env)=deny",
         &[
@@ -195,6 +197,8 @@ fn a_folder_a_wildcard_meets_is_read_by_a_program_that_enters_it() {
 
 #[test]
 fn a_cd_leads_to_the_folder_the_next_command_runs_in() {
+    // Rows about `~`: no other test may move the home folder meanwhile.
+    let _still = crate::test_env_lock();
     check(
         "Read(conf/secrets/**)=deny",
         &[
