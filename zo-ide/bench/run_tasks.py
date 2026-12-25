@@ -32,10 +32,12 @@ Standard library only. Run it with `python3 -I`.
 """
 
 import argparse
+import contextlib
 import json
 import math
 import os
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -359,6 +361,24 @@ def _judge_env(checker_path):
     return env
 
 
+def run_script(command, env, timeout):
+    """One judge script, ended with all it started: `subprocess.run` ends the
+    `sh` alone when the time is up, and a test caught in an endless loop ran
+    on behind it, beside every run measured after."""
+    with subprocess.Popen(
+        command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", start_new_session=True,
+    ) as script:
+        try:
+            stdout, stderr = script.communicate(timeout=timeout)
+        except BaseException:
+            # macOS refuses a group of which only ended members are left.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(script.pid, signal.SIGKILL)
+            raise
+    return subprocess.CompletedProcess(command, script.returncode, stdout, stderr)
+
+
 def judge(task, work, answer, timeout=None):
     """The task's own `check.sh` when it has one; otherwise its hidden
     verifier on a copy of the tree, so a model cannot pass by editing what
@@ -376,12 +396,7 @@ def judge(task, work, answer, timeout=None):
     _check_optional_entry(check, task_path, "task check.sh")
     try:
         if check.is_file():
-            done = subprocess.run(
-                ["sh", str(check), str(work), str(answer)],
-                env=env,
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=effective_timeout, stdin=subprocess.DEVNULL,
-            )
+            done = run_script(["sh", str(check), str(work), str(answer)], env, effective_timeout)
         else:
             hidden_dir = _ensure_within(task_path / "hidden", task_path, "task hidden directory")
             verify_sh = _ensure_within(hidden_dir / "verify.sh", task_path, "task hidden/verify.sh")
@@ -392,11 +407,8 @@ def judge(task, work, answer, timeout=None):
                 raise JudgeError(f"task repo is not a directory: {repo_path}")
             with tempfile.TemporaryDirectory(prefix=f"zo-judge-{task_path.name}-") as scratch:
                 shutil.copytree(work, scratch, symlinks=True, dirs_exist_ok=True)
-                done = subprocess.run(
-                    ["sh", str(verify_sh), scratch, str(repo_path), str(answer)],
-                    env=env,
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=effective_timeout, stdin=subprocess.DEVNULL,
+                done = run_script(
+                    ["sh", str(verify_sh), scratch, str(repo_path), str(answer)], env, effective_timeout,
                 )
     except subprocess.TimeoutExpired as exc:
         tail = (_timeout_text(exc.stdout) + _timeout_text(exc.stderr)).strip()[-600:]

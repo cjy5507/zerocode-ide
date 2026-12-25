@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -973,12 +974,18 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
         def fake_run(cmd, *a, **kw):
             if cmd and cmd[0] == "fake-zo":
                 return next(it)(cmd, kw)
-            if sh_handler is not None and cmd and cmd[0] == "sh":
-                return sh_handler(cmd, a, kw, real_run)
             return real_run(cmd, *a, **kw)
+
+        real_script = run_tasks.run_script
+
+        def fake_script(cmd, env, timeout):
+            if sh_handler is not None:
+                return sh_handler(cmd, env, timeout, real_script)
+            return real_script(cmd, env, timeout)
 
         out_buf, err_buf = io.StringIO(), io.StringIO()
         with mock.patch.object(run_tasks.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(run_tasks, "run_script", side_effect=fake_script), \
              contextlib.redirect_stdout(out_buf), \
              contextlib.redirect_stderr(err_buf):
             rc = run_tasks.main(argv)
@@ -1100,6 +1107,24 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
+    def test_a_judge_out_of_time_ends_what_it_started(self):
+        with tempfile.TemporaryDirectory(prefix="zo-bench-unit-") as tmp:
+            root = Path(tmp)
+            for part in ("task/repo", "task/hidden", "work"):
+                (root / part).mkdir(parents=True)
+            left = root / "left.pid"
+            (root / "task" / "hidden" / "verify.sh").write_text(
+                f"#!/bin/sh\nsleep 60 &\necho $! > '{left}'\necho started\nwait\n", encoding="utf-8")
+            with self.assertRaises(run_tasks.JudgeError) as out_of_time:
+                run_tasks.judge(root / "task", root / "work", root / "answer.txt", timeout=5)
+            self.assertIn("timed out after 5s for task: started", str(out_of_time.exception))
+            pid = int(left.read_text())
+            until = time.monotonic() + 10
+            with self.assertRaises(ProcessLookupError, msg=f"{pid} outlived its judge"):
+                while time.monotonic() < until:
+                    os.kill(pid, 0)
+                    time.sleep(0.02)
+
     def test_verifier_missing_broken_timeout_and_exec_errors_abort_without_scoring_or_summary(self):
         judge_error = getattr(run_tasks, "JudgeError", None)
         self.assertIsNotNone(judge_error, "run_tasks must define JudgeError")
@@ -1189,29 +1214,29 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
             timeout_calls = []
 
             def inject_judge_timeout(out_val, err_val):
-                def fake_run(cmd, *a, **kw):
+                def fake_script(cmd, _env, timeout):
                     scratch_dir = Path(cmd[2])
                     timeout_calls.append((
                         list(cmd),
-                        dict(kw),
+                        timeout,
                         scratch_dir.is_dir(),
                         scratch_dir.resolve() != slow_work.resolve(),
                     ))
-                    raise subprocess.TimeoutExpired(cmd, kw["timeout"], output=out_val, stderr=err_val)
-                return fake_run
+                    raise subprocess.TimeoutExpired(cmd, timeout, output=out_val, stderr=err_val)
+                return fake_script
 
             trunc_out = b"partial-out: " + "가나다".encode("utf-8")[:4]
             trunc_err = b" partial-err: " + "한글".encode("utf-8")[:2]
             with mock.patch.object(
-                run_tasks.subprocess,
-                "run",
+                run_tasks,
+                "run_script",
                 side_effect=inject_judge_timeout(trunc_out, trunc_err),
             ):
                 with self.assertRaises(judge_error) as timeout_cm:
                     run_tasks.judge(slow_task, slow_work, ans_27, timeout=0.5)
             self.assertEqual(len(timeout_calls), 1)
-            seen_cmd, seen_kw, scratch_was_dir, scratch_isolated = timeout_calls[0]
-            self.assertEqual(seen_kw["timeout"], 0.5)
+            seen_cmd, seen_timeout, scratch_was_dir, scratch_isolated = timeout_calls[0]
+            self.assertEqual(seen_timeout, 0.5)
             self.assertEqual(seen_cmd[0], "sh")
             self.assertEqual(Path(seen_cmd[1]), (slow_task / "hidden" / "verify.sh").resolve())
             self.assertTrue(scratch_was_dir)
@@ -1224,8 +1249,8 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
             self.assertIn("partial-err: \ufffd", timeout_msg)
 
             with mock.patch.object(
-                run_tasks.subprocess,
-                "run",
+                run_tasks,
+                "run_script",
                 side_effect=inject_judge_timeout(None, None),
             ):
                 with self.assertRaises(judge_error) as empty_timeout_cm:
@@ -1233,7 +1258,7 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
             self.assertEqual(str(empty_timeout_cm.exception), "verifier timed out after 0.5s for slow-task")
 
             def timeout_on_second_sh(state):
-                def handler(cmd, a, kw, real_run):
+                def handler(cmd, env, timeout, real_script):
                     state["n"] += 1
                     if state["n"] == 2:
                         raise subprocess.TimeoutExpired(
@@ -1242,7 +1267,7 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
                             output=b"partial: " + "가나다".encode("utf-8")[:4],
                             stderr=b" hung: " + "오류".encode("utf-8")[:2],
                         )
-                    return real_run(cmd, *a, **kw)
+                    return real_script(cmd, env, timeout)
                 return handler
 
             out_timeout = root / "timeout.jsonl"
@@ -1265,7 +1290,7 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
             self.assertTrue(timeout_rows[0]["passed"])
 
             # 4. Script execution failure (OSError spawning sh, and exit 127 command-not-found) aborts without scoring.
-            def os_error_sh(cmd, a, kw, real_run):
+            def os_error_sh(_cmd, _env, _timeout, _real_script):
                 raise OSError("sh unavailable")
 
             out_oserr = root / "oserr.jsonl"
@@ -1501,11 +1526,11 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
                     out_append.rename(moved_out)
                 return self._fake_zo("make zebra-check\n")(cmd, kw)
 
-            def fail_on_third_sh(cmd, a, kw, real_run):
+            def fail_on_third_sh(cmd, env, timeout, real_script):
                 sh_calls["n"] += 1
                 if sh_calls["n"] == 3:
                     raise OSError("third judge failed")
-                return real_run(cmd, *a, **kw)
+                return real_script(cmd, env, timeout)
 
             rc, printed, err = self._run_main(
                 [
@@ -1533,7 +1558,7 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
             if os.name != "nt":
                 self.assertFalse(out_append.exists(), "runner must keep writing to the originally opened handle")
 
-            def fail_sh(cmd, a, kw, real_run):
+            def fail_sh(cmd, env, timeout, real_script):
                 raise OSError("judge unavailable")
 
             # Pre-existing empty --out file must never be deleted on first-attempt judge failure.
@@ -1708,12 +1733,8 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
                     run_tasks.judge(task_28, work_ok, ans_ok)
             self.assertIn("exit 127", str(cm_127.exception))
 
-            def sh_without_cmp(cmd, a, kw, real_run):
-                env = dict(kw["env"])
-                env["PATH"] = path_no_cmp
-                kw = dict(kw)
-                kw["env"] = env
-                return real_run(cmd, *a, **kw)
+            def sh_without_cmp(cmd, env, timeout, real_script):
+                return real_script(cmd, {**env, "PATH": path_no_cmp}, timeout)
 
             out_cmp_127 = root / "cmp-127.jsonl"
             rc, printed, err = self._run_main(
