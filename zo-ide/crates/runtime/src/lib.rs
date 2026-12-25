@@ -312,6 +312,7 @@ pub use prompt::{
     PROJECT_INSTRUCTIONS_HEADING, SCOPED_INSTRUCTIONS_HEADING,
     frontier_model_name, retarget_prompt_model, CLAUDE_CODE_IDENTITY,
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY, DATE_LINE, delegation_first_line, DELEGATION_HEADING,
+    project_instructions, prompt_holds_instructions,
 };
 pub use skills::SKILL_RECOMMENDATION_REMINDER_PREFIX;
 pub use skill_sources::{SkillCandidate, SkillCatalog, SkillSource};

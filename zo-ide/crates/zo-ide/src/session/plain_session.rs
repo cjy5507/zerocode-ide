@@ -1975,15 +1975,22 @@ impl PlainSession {
         tools::note_turn_ended(&self.cwd, &self.handle.id, &messages[from..]);
     }
 
-    /// The day's and the roles' notices, kept in step with the clock and the
-    /// settings at each turn: a change since the model last heard is told
-    /// once, and a notice it has heard stops riding the requests after (review
-    /// t-147804, 8).
+    /// The day's, the rule files' and the roles' notices, kept in step with
+    /// the clock, the disk and the settings at each turn: a change since the
+    /// model last heard is told once, and a notice it has heard stops riding
+    /// the requests after (review t-147804, 8).
     fn sync_notices(&mut self) {
         let advisor_on = self.advisor_told();
         let helper = self.helper_model();
         if let Some(inner) = self.runtime.try_runtime_mut() {
             sync_date_notice(inner, &crate::default_prompt_date());
+            // A helper in a pane works by the rules its parent wrote into its
+            // prompt, read at the parent's folder: its own may be another.
+            if !runtime::subagent_panes::nested() {
+                if let Some(rules) = runtime::project_instructions(&self.cwd) {
+                    sync_rules_notice(inner, &rules);
+                }
+            }
             sync_advisor_notice(inner, advisor_on);
             let line = runtime::delegation_first_line(helper.as_ref().map(crate::conversation_support::helper_spelling).as_deref());
             sync_helper_notice(inner, &line);
@@ -3740,6 +3747,24 @@ fn sync_prompt_notice<C: runtime::ApiClient, T: runtime::ToolExecutor>(
     runtime.set_persisted_compaction_notice(opening, needed.then_some(now));
 }
 
+/// What opens the notice that the workspace's rule files read otherwise now:
+/// its prompt keeps the rules it was built with.
+const RULES_NOTICE: &str = "The project instructions have changed. ";
+
+/// Tell the model the rule files as they read now (`rules`,
+/// [`runtime::project_instructions`]) where its prompt holds them otherwise.
+/// All of them at once, as Codex does, so a rule taken out is gone with the
+/// rest it stood in.
+fn sync_rules_notice<C: runtime::ApiClient, T: runtime::ToolExecutor>(runtime: &mut ConversationRuntime<C, T>, rules: &str) {
+    let now = if rules.is_empty() {
+        format!("{RULES_NOTICE}None of those given before apply any more.")
+    } else {
+        format!("{RULES_NOTICE}These replace all given before.\n\n{rules}")
+    };
+    let in_prompt = runtime::prompt_holds_instructions(runtime.system_prompt(), rules);
+    sync_prompt_notice(runtime, RULES_NOTICE, &now, in_prompt);
+}
+
 /// The line a session is told when its advisor setting is not the one its
 /// prompt was built with (v2 PR 4): the prompt stays — a changed tool list
 /// would re-bill the whole conversation — and `Advisor` runs by name. Told
@@ -4123,6 +4148,23 @@ mod tests {
             let (requests, _) = third_turn(prompt, days, super::sync_date_notice);
             let sent = format!("{requests:?}");
             assert!(sent.contains("go") && !sent.contains(super::DATE_NOTICE), "{sent}");
+        }
+    }
+
+    /// ...and so are rule files changed: taken away and written again, or cut
+    /// short at their end.
+    #[test]
+    fn changed_rule_files_are_told_once_from_the_turns_first_request() {
+        let _env = crate::test_env_lock();
+        let _stores = super::super::task_continuity::tests::Stores::new();
+        let prompt = format!("# Project context\n - {}2026-12-24.", runtime::DATE_LINE);
+        let one = format!("{}\n\n## AGENTS.md (scope: /w)\n\nRule one.", runtime::PROJECT_INSTRUCTIONS_HEADING);
+        let two = format!("{one}\nRule two.");
+        let told = |rules: &str| format!("{}These replace all given before.\n\n{rules}", super::RULES_NOTICE);
+        let gone = format!("{}None of those given before apply any more.", super::RULES_NOTICE);
+        for (first, second) in [(one.as_str(), ""), ("", two.as_str())] {
+            let (requests, began) = third_turn(prompt.clone(), [first, second, one.as_str()], super::sync_rules_notice);
+            heard_once_and_last(&requests, began, &told(&one), &[told(&one).as_str(), told(&two).as_str(), gone.as_str()]);
         }
     }
 

@@ -359,22 +359,27 @@ async fn a_picture_stands_in_the_result_of_the_call_that_opened_it() {
     ]);
 }
 
-/// A conversation keeps the prompt it was opened with, and the day it names.
-/// Taken up on another day it hears today's date once: in the turn that takes
+/// A conversation keeps the prompt it was opened with: the day it names and
+/// the project's rules as they read then. Taken up on another day, after the
+/// rules changed, it hears both as they are now once: in the turn that takes
 /// it up, and not again in the next.
 #[tokio::test(flavor="multi_thread", worker_threads=2)]
-async fn a_conversation_taken_up_on_another_day_hears_the_date_once() {
+async fn a_conversation_taken_up_on_another_day_hears_the_date_and_the_changed_rules_once() {
     let f = Fixture::new();
     let stored = f.seed("old", "hello").with_extension("system-prompt.json");
-    fs::write(&stored, r#"["Fixture prompt. Today's date is 2026-01-02."]"#).unwrap();
-    let notice = format!("Today's date is now {}.", core_types::date::current_local_date());
+    let prompt = ["Today's date is 2026-01-02.", "# Project instructions\n\n## AGENTS.md (scope: /w)\n\nThe first rule."];
+    fs::write(&stored, json!(prompt).to_string()).unwrap();
+    fs::write(f.cwd.join("AGENTS.md"), "The second rule.\n").unwrap();
+    let date = format!("Today's date is now {}.", core_types::date::current_local_date());
     for line in ["and now?", "and once more"] {
         let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
         success(&f.run(&[OPTIONS, &["--resume", "old", line]].concat(), "", Some(&service)).await);
         let bodies = service.request_bodies().await;
         assert_eq!(bodies.len(), 1, "one question, one request");
-        assert_eq!(bodies[0].matches(&notice).count(), 1, "{line}: {}", bodies[0]);
-        assert!(bodies[0].contains("Today's date is 2026-01-02."), "the prompt stays as it was stored");
+        for said in [date.as_str(), "The project instructions have changed.", "The second rule."] {
+            assert_eq!(bodies[0].matches(said).count(), 1, "{line}, {said}: {}", bodies[0]);
+        }
+        assert!(bodies[0].contains(prompt[0]) && bodies[0].contains("The first rule."), "the prompt stays as it was stored");
     }
 }
 

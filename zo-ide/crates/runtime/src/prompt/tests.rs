@@ -2538,6 +2538,37 @@ fn renders_instruction_file_metadata() {
     assert!(rendered.contains("Project rules"));
 }
 
+/// A prompt holds the rules it was built with until their own words change:
+/// one taken away at either end counts, a heading zo words anew does not. A
+/// rule file that cannot be read says nothing; a plain file named `.zo` holds
+/// none.
+#[test]
+fn a_prompt_holds_its_rule_files_until_their_words_change() {
+    use super::{project_instructions, prompt_holds_instructions};
+    let root = temp_dir();
+    let rules = root.join("AGENTS.md");
+    fs::create_dir_all(&root).expect("root dir");
+    fs::write(&rules, "Rule one.\n\n## Style\nRule two.\n").expect("write rules");
+    let context = ProjectContext::discover(&root, "2026-03-31").expect("context should load");
+    let prompt = SystemPromptBuilder::new().with_project_context(context).build();
+    fs::write(root.join(".zo"), "no folder").expect("write a plain file");
+    let held = |prompt: &[String]| prompt_holds_instructions(prompt, &project_instructions(&root).expect("readable rules"));
+    assert!(held(&prompt));
+    let older: Vec<String> = prompt.iter().map(|section| section.replace("(scope: ", "(scope: /else").replace("standing rules", "rules")).collect();
+    assert!(older != prompt && held(&older), "zo's own words changed");
+
+    for changed in ["Rule one.", "## Style\nRule two.", "Rule one.\n\n## Style\nRule three.", ""] {
+        fs::write(&rules, changed).expect("change rules");
+        assert!(!held(&prompt), "{changed:?}");
+        assert!(held(&["You help.".to_string()]), "a prompt without the project");
+    }
+    assert_eq!(project_instructions(&root).as_deref(), Some(""));
+    fs::create_dir_all(root.join("CLAUDE.md")).expect("a folder under a rule file's name");
+    assert_eq!(project_instructions(&root), None);
+
+    fs::remove_dir_all(root).expect("cleanup temp dir");
+}
+
 /// Two rule files on the way up to a folder are told apart, each by the folder
 /// its rules hold for. One in `.zo` holds for the folder above it.
 #[test]

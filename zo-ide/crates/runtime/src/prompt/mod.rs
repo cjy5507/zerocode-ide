@@ -1023,6 +1023,19 @@ pub(crate) fn ancestor_discovery_disabled() -> bool {
 }
 
 fn discover_instruction_files(cwd: &Path) -> Vec<ContextFile> {
+    // Instruction files are best-effort context, and the ancestor walk
+    // probes fixed candidate paths in every directory up to the
+    // filesystem root — an unreadable probe there (permissions on a
+    // parent directory, a transient error on a shared temp root) must
+    // not kill session startup. Warn and boot without the file.
+    read_instruction_files(cwd, |path, error| {
+        eprintln!("warning: skipping unreadable instruction file {}: {error}", path.display());
+    })
+}
+
+/// The instruction files `cwd` works under, outermost folder first;
+/// `unreadable` hears of each that is there and cannot be read.
+fn read_instruction_files(cwd: &Path, mut unreadable: impl FnMut(&Path, &std::io::Error)) -> Vec<ContextFile> {
     let boundary = if ancestor_discovery_disabled() {
         let Ok(root) = cwd.canonicalize() else { return Vec::new() };
         Some(root)
@@ -1043,10 +1056,10 @@ fn discover_instruction_files(cwd: &Path) -> Vec<ContextFile> {
     let mut files = Vec::new();
     for dir in directories {
         for name in INSTRUCTION_FILE_NAMES {
-            push_context_file(&mut files, dir.join(name), boundary.as_deref());
+            push_context_file(&mut files, dir.join(name), boundary.as_deref(), &mut unreadable);
         }
         for (folder, name) in INSTRUCTION_FOLDER_FILES {
-            push_context_file(&mut files, dir.join(folder).join(name), boundary.as_deref());
+            push_context_file(&mut files, dir.join(folder).join(name), boundary.as_deref(), &mut unreadable);
         }
     }
     dedupe_instruction_files(files)
@@ -1359,7 +1372,12 @@ fn push_unique_skill_entry(entries: &mut Vec<SkillIndexEntry>, entry: SkillIndex
     entries.push(entry);
 }
 
-fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf, boundary: Option<&Path>) {
+fn push_context_file(
+    files: &mut Vec<ContextFile>,
+    path: PathBuf,
+    boundary: Option<&Path>,
+    unreadable: &mut impl FnMut(&Path, &std::io::Error),
+) {
     let resolved;
     let read_path = if let Some(boundary) = boundary {
         resolved = match path.canonicalize() {
@@ -1376,18 +1394,9 @@ fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf, boundary: Opti
             files.push(ContextFile::instruction(path, &expanded));
         }
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        // Instruction files are best-effort context, and the ancestor walk
-        // probes fixed candidate paths in every directory up to the
-        // filesystem root — an unreadable probe there (permissions on a
-        // parent directory, a transient error on a shared temp root) must
-        // not kill session startup. Warn and boot without the file.
-        Err(error) => {
-            eprintln!(
-                "warning: skipping unreadable instruction file {}: {error}",
-                path.display()
-            );
-        }
+        // Not there, also where a plain file stands under its folder's name.
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+        Err(error) => unreadable(&path, &error),
     }
 }
 
@@ -1671,6 +1680,31 @@ fn render_instruction_sections(project_context: &ProjectContext) -> Vec<String> 
         sections.push(render_scoped_instruction_index(&scoped));
     }
     sections
+}
+
+/// The section of the instruction files that always apply, as a prompt built
+/// now would hold it; empty when there are none. `None` when one of them
+/// cannot be read now, which says nothing of what it holds.
+#[must_use]
+pub fn project_instructions(cwd: &Path) -> Option<String> {
+    let mut whole = true;
+    let mut files = read_instruction_files(cwd, |_, _| whole = false);
+    files.retain(ContextFile::is_always_instruction);
+    whole.then(|| if files.is_empty() { String::new() } else { render_instruction_files(&files) })
+}
+
+/// Whether the instruction files read in `prompt` as they do in `section`
+/// ([`project_instructions`]). The lines zo writes over them are not compared:
+/// a release may word those anew under a conversation that keeps its prompt. A
+/// prompt built without the project has nothing to keep up with.
+#[must_use]
+pub fn prompt_holds_instructions(prompt: &[String], section: &str) -> bool {
+    fn rules(section: &str) -> impl Iterator<Item = &str> {
+        let files = section.find("\n\n## ").map_or("", |first| &section[first..]);
+        files.lines().filter(|line| !(line.starts_with("## ") && line.contains(" (scope: ")))
+    }
+    let held = prompt.iter().find(|held| held.starts_with(PROJECT_INSTRUCTIONS_HEADING));
+    rules(held.map_or("", String::as_str)).eq(rules(section)) || !prompt.iter().any(|held| held.contains(DATE_LINE))
 }
 
 fn render_instruction_files(files: &[ContextFile]) -> String {
@@ -2357,7 +2391,7 @@ mod import_tests {
         fs::write(&root, "Top.\n@./conventions.md").expect("write root");
 
         let mut files: Vec<ContextFile> = Vec::new();
-        push_context_file(&mut files, root, None);
+        push_context_file(&mut files, root, None, &mut |_, error| panic!("{error}"));
 
         let stored = &files.first().expect("one context file").content;
         assert!(

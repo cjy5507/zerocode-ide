@@ -12030,6 +12030,43 @@ async fn e2e_a_teammate_carried_an_empty_tool_list_is_offered_no_tool() {
     let _ = run.finish();
 }
 
+/// A helper works by the rules in the prompt its parent wrote. Those of its
+/// own folder, a worktree with an older `AGENTS.md`, are no change of them:
+/// it hears of the new day, and of no new rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_teammate_in_another_folder_keeps_the_rules_of_its_prompt() {
+    use runtime::subagent_panes::Exit;
+
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("quick answer\n").await.expect("start script");
+    let directory = layout.root.path().join("agent-rules-1");
+    let worktree = layout.root.path().join("its-worktree");
+    fs::create_dir_all(&directory).expect("teammate directory");
+    fs::create_dir_all(&worktree).expect("worktree");
+    fs::write(worktree.join("AGENTS.md"), "The rule of the worktree.\n").expect("rule file");
+    let mut brief = teammate_brief_v2("agent-rules-1", "Answer quickly.", "Explore", "read-only", None, Some(60_000));
+    brief.cwd = Some(worktree);
+    brief.harness.as_mut().expect("harness").system_prompt.extend([
+        "Today's date is 2026-01-02.".to_string(),
+        "# Project instructions\n\n## AGENTS.md (scope: /w)\n\nThe rule of the parent.".to_string(),
+    ]);
+    brief.write(&directory).expect("write brief");
+    let dir_arg = directory.to_string_lossy().into_owned();
+    let run = pty(&layout, service.base_url(), &["--teammate", &dir_arg]);
+    let first = wait_for_turn_result(&directory, 1, Duration::from_secs(20));
+    assert_eq!(first.exit, Exit::Ok, "{first:?}");
+    let bodies = service.request_bodies().await;
+    let _ = run.finish();
+    for (said, expected) in [
+        ("The rule of the parent.", true),
+        ("Today's date is now ", true),
+        ("The rule of the worktree.", false),
+        ("The project instructions have changed.", false),
+    ] {
+        assert_eq!(bodies[0].contains(said), expected, "{said}: {}", bodies[0]);
+    }
+}
+
 /// The parent closes an idle teammate over its channel — the polite road a
 /// `StopAgent` takes before `kill-pane` (design §2.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
