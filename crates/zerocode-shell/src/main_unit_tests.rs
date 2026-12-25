@@ -38216,6 +38216,7 @@ mod browser_form_fill {
             .expect("the press road");
         for piece in [
             "pressed_after(",
+            ".and_then(page_value)\n                .map_err(BrowserRefusal::Unsent)?;",
             "settle_after_press(pane, &epoch, at)",
             "known_buttons(label)",
             "PressAfter::against(",

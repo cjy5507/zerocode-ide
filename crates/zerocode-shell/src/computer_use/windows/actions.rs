@@ -258,13 +258,20 @@ impl Provider {
                 && button == MouseButton::Left
                 && let Some(action) = uia::primary_click_action(&record.actions)
             {
-                let answered = uia::perform_action(element, action).is_ok();
+                let pressed = uia::perform_action(element, action);
                 // On the record either way: a press the element did not
-                // answer may still have acted, in the element's window, and
-                // the presses below follow it.
-                self.sent_by(Road::PressPattern(calls_on(element, usize::from(answered))));
-                if answered {
-                    return Ok(ActionMetadata::new(ActionPath::Accessibility).named(action));
+                // answer may still have acted, in the element's window.
+                self.sent_by(Road::PressPattern(calls_on(
+                    element,
+                    usize::from(pressed.is_ok()),
+                )));
+                match pressed {
+                    Ok(()) => {
+                        return Ok(ActionMetadata::new(ActionPath::Accessibility).named(action));
+                    }
+                    // Nobody answered: a press below could be the second one.
+                    Err(error) if error.delivery.is_some() => return Err(error),
+                    Err(_) => {}
                 }
             }
             // Classic UIA proxies can acknowledge ShowContextMenu without

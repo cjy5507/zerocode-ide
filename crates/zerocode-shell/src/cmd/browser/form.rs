@@ -2504,8 +2504,12 @@ pub(crate) async fn press_in_form(
     let done = pressed_after(
         || async move {
             let script = form_script(&form_request(), BROWSER_PRESS_BEFORE_BODY);
-            let reply = page_json(pane, script, BROWSER_CALLBACK_DEADLINE).await?;
-            serde_json::from_value::<PressBefore>(page_value(reply)?).map_err(unreadable)
+            // Nothing is pressed yet, so a page that does not answer was sent nothing.
+            let stood = page_json(pane, script, BROWSER_CALLBACK_DEADLINE)
+                .await
+                .and_then(page_value)
+                .map_err(BrowserRefusal::Unsent)?;
+            serde_json::from_value::<PressBefore>(stood).map_err(unreadable)
         },
         || press(pane, selector, None),
         |epoch, at| async move { settle_after_press(pane, &epoch, at).await },
