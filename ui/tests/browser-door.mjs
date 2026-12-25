@@ -4693,11 +4693,12 @@ await test("a_page_of_this_machine_is_pressed_unasked_but_not_on_a_walk_nor_one_
 });
 
 /* A switch that pays, moves money or deletes once it is on is left as it was by a fill, which says so; the rest of the
- * bundle is written, and so is what a press would not be asked about. */
+ * bundle is written, and so is what a press would not be asked about. A press by its name, as the fill advises, is
+ * asked about, though the page draws the switch by its label. */
 const SWITCHES = `
   <label>이름 <input id="name"></label>
   <button id="auto" type="button" role="switch" aria-checked="false" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') !== 'true')">자동 결제</button>
-  <label class="switch"><input id="monthly" type="checkbox"> 정기 구독</label>
+  <label class="switch"><input id="monthly" type="checkbox" style="opacity: 0; width: 0; height: 0"> 정기 구독</label>
   <label class="switch"><input id="kept" type="checkbox" checked> 자동 충전</label>
   <label class="switch"><input id="night" type="checkbox"> 야간 모드</label>
   <label><input id="agree" type="checkbox"> 결제 진행에 동의합니다</label>`;
@@ -4707,20 +4708,26 @@ await test("a_fill_leaves_a_switch_that_pays_alone_and_writes_the_rest", async (
   const entries = Object.entries(asked).map(([handle, value]) => ({ handle, value }));
   const stands = () => ({ name: document.querySelector("#name").value, auto: document.querySelector("#auto").getAttribute("aria-checked") === "true",
     ...Object.fromEntries(["monthly", "kept", "night", "agree"].map((id) => [id, document.getElementById(id).checked])) });
-  const fill = async (url, guards, turned = asked) => {
+  const fill = async (url, guards, turned = asked, then = () => null) => {
     const till = await openTill(url, `<form>${SWITCHES}</form>`);
     try {
       const wrote = await evalJson(till, fillWriteScript(Object.entries(turned).map(([handle, value]) => ({ handle, value })), null, guards));
       const read = await evalJson(till, fillReadScript(wrote.value.held, wrote.value.epoch));
-      return { now: await till.evaluate(stands), said: Object.fromEntries(read.value.results.map((one) => [one.handle, one.status])) };
+      const now = await till.evaluate(stands);
+      return { now, said: Object.fromEntries(read.value.results.map((one) => [one.handle, one.status])), then: await then(till) };
     } finally { await till.close(); }
   };
   const all = { name: "김하나", auto: true, monthly: true, kept: true, night: true, agree: true };
   const { asks } = asksOf(), shop = "https://shop.example/";
   for (const [who, guards] of [["an agent's", { held: ASKED_WORDS, asks }], ["a walk's", { held: ASKED_WORDS }]]) {
-    const { now, said } = await fill(shop, guards);
+    const { now, said, then } = await fill(shop, guards, asked, async (till) => {
+      const held = [];
+      for (const words of ["자동 결제", "정기 구독"]) held.push(await evalJson(till, twin.namedScript({ words }, guards.held, guards.asks)));
+      return { held, stood: JSON.stringify(await till.evaluate(stands)) };
+    });
     assert(JSON.stringify(now) === JSON.stringify({ ...all, auto: false, monthly: false }), `${who} fill turned a paying switch on, or left more`, now);
     assert(said["#auto"] === "guarded" && said["#monthly"] === "guarded" && said["#kept"] === "same" && said["#name"] === "set", `${who} fill said otherwise`, said);
+    assert(then.held.every((one) => one.code === "held_press" && one.kind === "payment") && then.stood === JSON.stringify(now), `${who} press by the switch's name was not held`, then);
   }
   for (const [why, url, guards] of [["on this machine's own page", "http://localhost:4321/", { held: ASKED_WORDS, asks }],
     ["for a kind the settings do not ask about", shop, { held: ASKED_WORDS.filter((row) => row.kind !== "payment"), asks }], ["with no guards", shop, {}]]) {

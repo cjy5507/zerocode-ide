@@ -98,8 +98,9 @@ Read this when a look shows no progress, an action must be undone, the person mu
     transaction the card names — `recipe-run --name <n> --start <next>
     --confirm <txn> --params …`; the Flow's ledger beside the recipe keeps
     every transaction, and one already acting or acted is refused
-    `flow_txn_seen`; one left `acting` was pressed and nobody read whether it
-    moved — the person looks at the account, never press it again yourself).
+    `flow_txn_seen`; one left `acting` was pressed, may have been, or was
+    left to the person, and nobody read whether the money moved — the person
+    looks at the account, never press it again yourself).
     Do that step with a lone command (or wait for the
     person), look, then `recipe-run --name <n> --start <next>`.
     If the answer never comes (the call timed out), `evidence --json` lists

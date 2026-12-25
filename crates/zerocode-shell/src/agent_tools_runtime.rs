@@ -11423,6 +11423,11 @@ pub(super) async fn answer_browser_command(
     if answer.exit_code == 0 {
         dispatched = crate::browser_workspace::Dispatch::Completed;
     }
+    if dispatched != crate::browser_workspace::Dispatch::NotSent
+        && zerocode_core::agent_browser::unknown_outcome_pauses(verb)
+    {
+        computer_use::confirm::went_out();
+    }
     if let Some(note) = pause_note.as_mut() {
         note.answered(dispatched, answer.exit_code);
     }
