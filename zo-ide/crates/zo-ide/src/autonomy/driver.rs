@@ -65,8 +65,8 @@ pub(crate) trait AutonomyFrontend {
     /// Run `prompt` as one autonomous turn that may write what `writes` says;
     /// `None` when the frontend is leaving.
     async fn run_turn(&mut self, prompt: &str, writes: TurnWrites) -> Option<TurnOutcome>;
-    /// The turn is on record: what the person typed while it ran goes before
-    /// the next one is dispatched. `interrupted`: they stopped it.
+    /// The turn is over: what the person typed while it ran goes before the
+    /// next one is dispatched. `interrupted`: they stopped it.
     async fn turn_recorded(&mut self, interrupted: bool);
     /// The goal/loop status changed — a turn was dispatched or recorded.
     fn status_changed(&mut self);
@@ -101,9 +101,10 @@ pub(crate) async fn drive<F: AutonomyFrontend>(front: &mut F) -> Drive {
 /// What one look for a due turn came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
-    /// None is due, or its state could not be saved (said already).
+    /// None is due, or its start could not be saved: paused, and said already.
     Idle,
-    /// One ran and is on record. `interrupted`: the person stopped it.
+    /// One ran. That its end could not be saved is said already; the next
+    /// start saves the whole state. `interrupted`: the person stopped it.
     Ran { interrupted: bool },
     /// The frontend is on its way out.
     Leaving,
@@ -142,7 +143,12 @@ async fn goal_turn<F: AutonomyFrontend>(front: &mut F) -> Step {
             return Step::Idle;
         }
         Err(error) => {
-            front.note(SystemLevel::Error, &format!("goal state could not be saved: {error}"));
+            session.pause_unsaved_goal(&error);
+            front.note(
+                SystemLevel::Error,
+                &format!("goal state could not be saved: {error} · paused · /goal resume to keep going"),
+            );
+            front.status_changed();
             return Step::Idle;
         }
     };
@@ -162,13 +168,12 @@ async fn goal_turn<F: AutonomyFrontend>(front: &mut F) -> Step {
         Ok(notice) => {
             front.note(SystemLevel::Info, &notice);
             front.status_changed();
-            Step::Ran { interrupted }
         }
         Err(error) => {
             front.note(SystemLevel::Error, &format!("goal state could not be saved: {error}"));
-            Step::Idle
         }
     }
+    Step::Ran { interrupted }
 }
 
 /// Print what the scheduler did while nobody was looking — the notices a
@@ -202,7 +207,12 @@ async fn loop_turn<F: AutonomyFrontend>(front: &mut F) -> Step {
         Ok(Some(turn)) => turn,
         Ok(None) => return Step::Idle,
         Err(error) => {
-            front.note(SystemLevel::Error, &format!("loop state could not be saved: {error}"));
+            session.pause_unsaved_loops(&error);
+            front.note(
+                SystemLevel::Error,
+                &format!("loop state could not be saved: {error} · paused · /loop resume to keep going"),
+            );
+            front.status_changed();
             return Step::Idle;
         }
     };
@@ -234,14 +244,13 @@ async fn loop_turn<F: AutonomyFrontend>(front: &mut F) -> Step {
             );
             let _ = flush_notices(front);
             front.status_changed();
-            Step::Ran { interrupted }
         }
         Err(error) => {
             front.loop_turn_ended(&turn, dynamic_iteration, LoopTurnEnd::Dropped);
             front.note(SystemLevel::Error, &format!("loop state could not be saved: {error}"));
-            Step::Idle
         }
     }
+    Step::Ran { interrupted }
 }
 
 /// The next due cron record's turn, under the session's own permission mode

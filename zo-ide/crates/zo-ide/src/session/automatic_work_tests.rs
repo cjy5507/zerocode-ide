@@ -457,13 +457,16 @@ fn the_persons_next_message_renews_the_unattended_budget() {
 
 /// A frontend whose turns reach no model: each ends as `ended` says, and
 /// `asked` lists the turns the driver opened, each before the word on how the
-/// person left it.
+/// person left it; a line that says something was not saved is `unsaved`.
 struct TurnsWithoutAModel<'a> {
     session: &'a mut PlainSession,
     /// Whether the turn stopped at an approval, and whether it was cancelled.
     ended: (bool, bool),
     /// The `/goal` the person types while the first turn runs.
     goal: Option<&'static str>,
+    /// A state file that cannot be saved from the first turn on, a folder
+    /// stands in its place: until that turn is over, or (`true`) for good.
+    blocked: Option<(PathBuf, bool)>,
     asked: Vec<String>,
 }
 
@@ -476,13 +479,21 @@ impl driver::AutonomyFrontend for TurnsWithoutAModel<'_> {
         true
     }
 
-    fn note(&mut self, _: SystemLevel, text: &str) {
+    fn note(&mut self, level: SystemLevel, text: &str) {
         self.asked.extend(text.strip_prefix("autonomous → ").map(str::to_string));
+        if level == SystemLevel::Error {
+            assert!(text.contains("could not be saved"), "{text}");
+            self.asked.push("unsaved".to_string());
+        }
     }
 
     async fn run_turn(&mut self, _: &str, _: TurnWrites) -> Option<TurnOutcome> {
         if let Some(goal) = self.goal.take() {
             assert!(self.session.goal_command(goal).unwrap().started);
+        }
+        if let Some((file, _)) = &self.blocked {
+            fs::remove_file(file).unwrap();
+            fs::create_dir(file).unwrap();
         }
         let (permission_blocked, cancelled) = self.ended;
         Some(TurnOutcome { permission_blocked, cancelled, ..TurnOutcome::default() })
@@ -490,6 +501,9 @@ impl driver::AutonomyFrontend for TurnsWithoutAModel<'_> {
 
     async fn turn_recorded(&mut self, interrupted: bool) {
         self.asked.push(if interrupted { "stopped" } else { "go on" }.to_string());
+        if let Some((file, false)) = self.blocked.take() {
+            fs::remove_dir(file).unwrap();
+        }
     }
 
     fn status_changed(&mut self) {}
@@ -521,7 +535,8 @@ fn the_persons_words_go_before_the_next_autonomous_turn() {
                     registry(&session).create_at("* * * * *", "look", None, minute).unwrap();
                 }
             }
-            let mut front = TurnsWithoutAModel { session: &mut session, ended, goal: None, asked: Vec::new() };
+            let mut front =
+                TurnsWithoutAModel { session: &mut session, ended, goal: None, blocked: None, asked: Vec::new() };
             assert_eq!(executor.block_on(driver::drive(&mut front)), Drive::Idle);
             let asked = front.asked;
             assert!(
@@ -529,6 +544,49 @@ fn the_persons_words_go_before_the_next_autonomous_turn() {
                 "{work} {ended:?}: {asked:?}"
             );
         }
+    }
+}
+
+/// A turn whose end could not be saved is over as well: what the person typed
+/// during it goes before the next one. That one starts once its start can be
+/// saved; while it cannot, the work stands paused, said once, and a resume
+/// goes on where it stopped.
+#[test]
+fn work_whose_state_cannot_be_saved_goes_on_or_stands_paused_and_says_so() {
+    if isolated_process("work_whose_state_cannot_be_saved_goes_on_or_stands_paused_and_says_so") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::ReadOnly);
+    let drive = |session: &mut PlainSession, blocked: Option<(PathBuf, bool)>| {
+        let mut front = TurnsWithoutAModel { session, ended: (false, false), goal: None, blocked, asked: Vec::new() };
+        assert_eq!(executor.block_on(driver::drive(&mut front)), Drive::Idle);
+        front.asked.iter().filter_map(|said| said.rsplit(" · ").next()).map(str::to_string).collect::<Vec<_>>()
+    };
+    let start = |session: &mut PlainSession, goal: bool, words: &str| {
+        if goal { drop(session.goal_command(words).unwrap()) } else { drop(session.loop_command(words).unwrap()) }
+    };
+    for (goal, file, words, first, rest) in [
+        (true, "goal.json", "ship it", "plan", vec!["action", "go on", "action", "go on"]),
+        (false, "loops.json", "2 look again", "loop", vec!["loop", "go on"]),
+    ] {
+        let file = session.handle.path.with_extension(file);
+        start(&mut session, goal, words);
+        let once = drive(&mut session, Some((file.clone(), false)));
+        assert_eq!(once[..3], [first, "unsaved", "go on"], "{file:?}");
+        assert_eq!(once[3..], rest, "{file:?}: it goes on");
+
+        start(&mut session, goal, words);
+        assert_eq!(drive(&mut session, Some((file.clone(), true))), [first, "unsaved", "go on", "unsaved"], "{file:?}");
+        assert_eq!(drive(&mut session, None), Vec::<String>::new(), "{file:?}: paused, it is not asked again");
+        if !goal {
+            use crate::autonomy::loops::HeadlessLoopState::Limit;
+            assert_eq!(session.headless_loop_state("loop-2"), Some(Limit), "a `--loop-…` run ends");
+        }
+        fs::remove_dir(&file).unwrap();
+        start(&mut session, goal, "resume");
+        assert_eq!(drive(&mut session, None), rest, "{file:?}: a resume goes on");
     }
 }
 
@@ -544,7 +602,7 @@ fn a_goal_started_during_a_loops_turn_goes_before_the_loops_next() {
     let mut session = world.open(PermissionMode::ReadOnly);
     session.loop_command("2 look again").unwrap();
     let mut front =
-        TurnsWithoutAModel { session: &mut session, ended: (false, false), goal: Some("ship it"), asked: Vec::new() };
+        TurnsWithoutAModel { session: &mut session, ended: (false, false), goal: Some("ship it"), blocked: None, asked: Vec::new() };
     assert_eq!(executor.block_on(driver::drive(&mut front)), Drive::Idle);
     let turns: Vec<&str> = front.asked.iter().step_by(2).filter_map(|turn| turn.rsplit(" · ").next()).collect();
     assert_eq!(turns, ["loop", "plan", "action", "action", "loop"], "{:?}", front.asked);

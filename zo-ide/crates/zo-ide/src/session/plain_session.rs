@@ -2474,6 +2474,18 @@ impl PlainSession {
         result
     }
 
+    /// The goal's next turn could not be put on record, so it did not start,
+    /// and every look would fail the same way: the goal stands paused.
+    pub fn pause_unsaved_goal(&mut self, error: &str) {
+        let _ = self.autonomy.goal.pause_for_session_limit(&format!("its state could not be saved: {error}"));
+        self.sync_goal_reminder();
+    }
+
+    /// [`Self::pause_unsaved_goal`] for the loops, which share one file.
+    pub fn pause_unsaved_loops(&mut self, error: &str) {
+        let _ = self.autonomy.loops.pause_for_session_limit(&format!("its state could not be saved: {error}"));
+    }
+
     #[must_use]
     pub fn expected_goal_gate<'a>(&'a self, turn: &'a GoalTurn) -> Option<&'a str> {
         self.autonomy.goal.expected_gate(turn)
