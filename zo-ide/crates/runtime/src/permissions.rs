@@ -14,7 +14,8 @@ use zerocode_core::shell_rule::kill::KillVerdict;
 use crate::apply_patch::{parse_patch, PatchOperation};
 use crate::config::RuntimePermissionRuleConfig;
 use crate::file_ops::glob_roots;
-use crate::BuiltinSubagentProfile;
+use crate::skill_rank::normalise_skill_name;
+use crate::{BuiltinSubagentProfile, SkillRange};
 
 pub use core_types::PermissionMode;
 
@@ -1709,6 +1710,9 @@ impl PermissionRule {
                 PermissionRuleMatcher::Any => !name.by_path || action == PermissionRuleAction::Allow,
                 PermissionRuleMatcher::Files(files) if action == PermissionRuleAction::Allow => any(&|text| files.let_through(text)),
                 PermissionRuleMatcher::Files(files) => any(&|text| files.hold_back(text)),
+                PermissionRuleMatcher::Exact(skill) if self.tool_name == "skill" && action != PermissionRuleAction::Allow => {
+                    any(&|asked| loads_skill(asked, skill))
+                }
                 PermissionRuleMatcher::Exact(expected) => any(&|text| text == expected),
                 PermissionRuleMatcher::Prefix(prefix) => any(&|text| text.starts_with(prefix.as_str())),
                 PermissionRuleMatcher::Glob(pattern) => any(&|text| pattern.matches(text)),
@@ -1719,6 +1723,13 @@ impl PermissionRule {
                 }),
             }
     }
+}
+
+/// Whether the `Skill` tool, asked for `asked`, loads `skill`: it looks past
+/// case and separators, and past a range at the end (`deploy#L1-L9`).
+fn loads_skill(asked: &str, skill: &str) -> bool {
+    let whole = SkillRange::split(asked).map_or(asked, |(whole, _)| whole);
+    [asked, whole].into_iter().any(|text| normalise_skill_name(text) == normalise_skill_name(skill))
 }
 
 /// A rule's tool name as written and its parenthesised subject, when the rule
@@ -3470,6 +3481,24 @@ mod tests {
         ] {
             assert_eq!(rules_say(&under(rule), tool, &input.to_string()), said, "{rule} on {tool} {input}");
         }
+    }
+
+    /// `Skill` loads one skill for many spellings of its name. A refusal or a
+    /// question of it holds for each of them, an allow for the name as it stands.
+    #[test]
+    fn a_refusal_of_a_skill_holds_for_every_spelling_that_loads_it() {
+        let asked = |skill: &str| serde_json::json!({ "skill": skill }).to_string();
+        for spelling in ["deploy_prod", "Deploy Prod", "DEPLOY-PROD", "/deploy-prod", "$deploy-prod", "deployprod", "deploy-prod#L1-L99"] {
+            assert_eq!(rules_say(&under("Skill(deploy-prod)=deny"), "Skill", &asked(spelling)), "deny", "{spelling}");
+            assert_eq!(rules_say(&under("Skill(deploy-prod)=ask"), "Skill", &asked(spelling)), "ask", "{spelling}");
+            assert_eq!(rules_say(&under("Skill(deploy-prod)=allow"), "Skill", &asked(spelling)), "nothing", "{spelling}");
+        }
+        assert_eq!(rules_say(&under("Skill(deploy-prod)=deny"), "Skill", &asked("deploy-prod-2")), "nothing");
+        assert_eq!(rules_say(&under("Skill(deploy-prod)=allow"), "Skill", &asked("deploy-prod")), "allow");
+        // A skill may have a name that ends like a range, and no other tool looks
+        // past the letters.
+        assert_eq!(rules_say(&under("Skill(odd#L2)=deny"), "Skill", &asked("Odd#L2")), "deny");
+        assert_eq!(rules_say(&under("mcp__ops__run(deploy-prod)=deny"), "mcp__ops__run", &asked("deploy_prod")), "nothing");
     }
 
     /// A refusal or a question may name anything a call says. An allow has to name
