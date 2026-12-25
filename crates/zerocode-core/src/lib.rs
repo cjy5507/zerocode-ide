@@ -33,6 +33,7 @@ pub mod bots;
 pub mod bounded_map;
 pub mod branching;
 pub mod browser_form;
+pub mod browser_hand;
 pub mod build_failures;
 pub mod build_file;
 pub mod build_presets;

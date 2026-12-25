@@ -2452,6 +2452,8 @@ pub fn usage() -> String {
         "                                             페이지에서 찾아 칠하고 그 자리로 스크롤 — {count,index} (--count: 화면에 보이는 글에서 세기만 — 칠하지도 스크롤하지도 않고, 링크나 줄바꿈으로 나뉜 문장도 셈)",
         "  zerocode-browser diagnose <label> [--json]",
         "                                             왜 안 되는지 한 문단: 죽음 → 문서 4xx/5xx → 이름 게이팅 → 로그인 벽 → API 실패 → 스크립트 오류 → 이상 없음",
+        "  zerocode-browser hand start | hand <n> --value-stdin | hand wait <count>",
+        "                                             심부름 여럿을 도우미에게 하나씩 맡길 때 답을 모으는 자리: 맡기기 전에 start, 도우미는 끝나면 제 번호로 stdin의 답 한 줄을 내고, 맡긴 쪽은 wait로 번호 순서대로 받음 (한 번에 90초까지 기다림; 덜 왔으면 다시 wait)",
         "",
         "공통 옵션: --workspace-revision <u64> — 행동을 고른 관측의 workspaceRevision입니다. 작업 탭에서는 생략하세요.",
         "작업 탭의 read·marks·fields·agent screenshot 답이 이 번호를 줍니다. plain 답은 페이지 울타리 밖의 마지막 workspaceRevision: 줄입니다.",
@@ -3121,7 +3123,7 @@ printf 'ok\n200'
     #[test]
     fn the_usage_names_every_verb() {
         let said = usage();
-        for verb in VERBS {
+        for verb in VERBS.into_iter().chain([crate::browser_hand::HAND_VERB]) {
             assert!(
                 said.contains(&format!("zerocode-browser {verb}")),
                 "dispatcher verb `{verb}` is absent from usage:\n{said}"
