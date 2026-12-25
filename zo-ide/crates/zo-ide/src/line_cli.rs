@@ -10,6 +10,7 @@
 
 mod slot_target;
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
@@ -717,8 +718,9 @@ fn wait(line: &Line, machine: &MachineRules, id: &str, started_for: Option<&OsSt
     if started_for == Some(OsStr::new(id)) {
         return be_the_waiter(line, machine, id);
     }
+    let mut read = HashSet::new();
     loop {
-        if let Some(code) = watch(line, id)? {
+        if let Some(code) = watch(line, id, &mut read)? {
             return Ok(code);
         }
         std::thread::sleep(machine.look_every);
@@ -726,9 +728,10 @@ fn wait(line: &Line, machine: &MachineRules, id: &str, started_for: Option<&OsSt
 }
 
 /// One look of a wait that runs nothing: the job's code once it has ended.
-fn watch(line: &Line, id: &str) -> Result<Option<i32>, String> {
+/// `read` as in `look`.
+fn watch(line: &Line, id: &str, read: &mut HashSet<PathBuf>) -> Result<Option<i32>, String> {
     let mut ended = Vec::new();
-    let code = look(line, id, &mut ended).map(|(_lock, _, job)| job.state.ended().then(|| code_of(&job)));
+    let code = look(line, id, &mut ended, read).map(|(_lock, _, job)| job.state.ended().then(|| code_of(&job)));
     tell_ended(line, &ended);
     code
 }
@@ -785,8 +788,9 @@ fn let_waiter_lock_go(line: &Line, id: &str, held: File) {
 /// waiter the line started for the job. Returns the job's code (`code_of`).
 fn run_job(line: &Line, machine: &MachineRules, id: &str, foreground: bool) -> Result<i32, String> {
     std::fs::create_dir_all(&machine.slots).map_err(|error| error.to_string())?;
+    let mut read = HashSet::new();
     let held = loop {
-        match take_turn(line, machine, id)? {
+        match take_turn(line, machine, id, &mut read)? {
             Turn::Mine(held) => break held,
             Turn::Ended(rc) => return Ok(rc),
             Turn::Wait => {
@@ -811,11 +815,12 @@ enum Turn {
 /// What every look at the line starts with, under its lock (held until the
 /// returned file drops): running jobs whose runner is gone are lost, and
 /// waiting jobs whose waiter is gone are ended. The jobs it ends go to `ended`,
-/// to be told once the lock is let go (`tell_ended`). The lock, the line's jobs
-/// and job `id`.
-fn look(line: &Line, id: &str, ended: &mut Vec<Job>) -> Result<(File, Vec<Job>, Job), String> {
+/// to be told once the lock is let go (`tell_ended`). `read` holds the records
+/// the same process's looks before found ended: they are not opened again
+/// (`Line::jobs_but`). The lock, the jobs read and job `id`.
+fn look(line: &Line, id: &str, ended: &mut Vec<Job>, read: &mut HashSet<PathBuf>) -> Result<(File, Vec<Job>, Job), String> {
     let held = lock(line)?;
-    let mut jobs = line.jobs();
+    let mut jobs = line.jobs_but(read);
     mark_lost(line, &mut jobs, ended);
     end_orphans(line, &mut jobs, ended);
     let mine = jobs
@@ -827,18 +832,18 @@ fn look(line: &Line, id: &str, ended: &mut Vec<Job>) -> Result<(File, Vec<Job>, 
 }
 
 /// One look at job `id`'s turn (`turn_of`); the jobs the look ended are told
-/// after it, the line's lock let go.
-fn take_turn(line: &Line, machine: &MachineRules, id: &str) -> Result<Turn, String> {
+/// after it, the line's lock let go. `read` as in `look`.
+fn take_turn(line: &Line, machine: &MachineRules, id: &str, read: &mut HashSet<PathBuf>) -> Result<Turn, String> {
     let mut ended = Vec::new();
-    let turn = turn_of(line, machine, id, &mut ended);
+    let turn = turn_of(line, machine, id, &mut ended, read);
     tell_ended(line, &ended);
     turn
 }
 
 /// One look, under the line's lock: is it job `id`'s turn, and is a slot
 /// free for it? Its turn and a slot it can take make it running.
-fn turn_of(line: &Line, machine: &MachineRules, id: &str, ended: &mut Vec<Job>) -> Result<Turn, String> {
-    let (_lock, jobs, mine) = look(line, id, ended)?;
+fn turn_of(line: &Line, machine: &MachineRules, id: &str, ended: &mut Vec<Job>, read: &mut HashSet<PathBuf>) -> Result<Turn, String> {
+    let (_lock, jobs, mine) = look(line, id, ended, read)?;
     match mine.state {
         JobState::Waiting if mine.stop_asked => {
             let mut job = mine;
@@ -1708,7 +1713,7 @@ mod tests {
             Ok(())
         })
         .expect("a stop asked");
-        assert_eq!(watch(&line, &reused.id), Ok(Some(1)), "a wait on it ends with its code");
+        assert_eq!(watch(&line, &reused.id, &mut HashSet::new()), Ok(Some(1)), "a wait on it ends with its code");
         let ended: Vec<(JobState, Option<u32>)> =
             [&reused, &stopped].iter().map(|job| line.job(&job.id).expect("a record")).map(|job| (job.state, job.pid)).collect();
         assert_eq!(ended, [(JobState::Lost, Some(taken)), (JobState::Withdrawn, Some(dead))], "no new waiter is named");
@@ -1729,7 +1734,7 @@ mod tests {
         line.make().expect("folders");
         let job = put(&line, cwd.path(), "w-1", &["true"]);
         named(&line, &job.id, std::process::id());
-        assert_eq!(watch(&line, &job.id), Ok(None), "the job still waits");
+        assert_eq!(watch(&line, &job.id, &mut HashSet::new()), Ok(None), "the job still waits");
         assert_eq!(line.job(&job.id).expect("its record").state, JobState::Waiting);
         assert!(!line.log_path(&job.id).exists(), "no log says the line ended it");
     }
@@ -1751,11 +1756,60 @@ mod tests {
         put_long_ago(&line, &kept.id);
         let none = put(&line, cwd.path(), "w-2", &["true"]);
         put_long_ago(&line, &none.id);
-        assert_eq!(watch(&line, &none.id), Ok(None));
+        assert_eq!(watch(&line, &none.id, &mut HashSet::new()), Ok(None));
         let left: Vec<(JobState, Option<u32>)> =
             [&kept, &none].iter().map(|job| line.job(&job.id).expect("a record")).map(|job| (job.state, job.pid)).collect();
         assert_eq!(left, [(JobState::Waiting, Some(1)), (JobState::Waiting, None)]);
         assert!(!line.log_path(&kept.id).exists() && !line.log_path(&none.id).exists(), "no log says the line ended them");
+    }
+
+    /// A process that waits keeps the records it read as ended from look to
+    /// look, and that hides nothing from it: the job before its own has the
+    /// turn for as long as it runs, however often it looked, and a wait on that
+    /// job takes its code — whether the command ended or its runner is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_looks_again_and_again_sees_every_job_run_and_end() {
+        let home = tempfile::tempdir().expect("a zo home");
+        let cwd = tempfile::tempdir().expect("a folder");
+        let line = Line::at(home.path());
+        line.make().expect("folders");
+        let machine = rules(&home.path().join(SLOTS_FOLDER));
+        std::fs::create_dir_all(&machine.slots).expect("the slots' folder");
+        let mut child = std::process::Command::new("true").spawn().expect("a process");
+        let dead = child.id();
+        child.wait().expect("it ended");
+        for (owner, state, rc, pid, code) in [
+            ("w-1", JobState::Failed, Some(3), std::process::id(), 3),
+            ("w-2", JobState::Running, None, dead, 1),
+        ] {
+            let ahead = put(&line, cwd.path(), owner, &["true"]);
+            let behind = put(&line, cwd.path(), owner, &["true"]);
+            let set = |state, rc, pid| {
+                change(&line, &ahead.id, |job| {
+                    (job.state, job.rc, job.pid) = (state, rc, Some(pid));
+                    Ok(())
+                })
+                .expect("its record");
+            };
+            set(JobState::Running, None, std::process::id());
+            let (mut turns, mut ends) = (HashSet::new(), HashSet::new());
+            for _ in 0..3 {
+                assert!(matches!(take_turn(&line, &machine, &behind.id, &mut turns), Ok(Turn::Wait)), "{owner}: it still runs");
+                assert_eq!(watch(&line, &ahead.id, &mut ends), Ok(None), "{owner}: it still runs");
+            }
+            set(state, rc, pid);
+            assert_eq!(watch(&line, &ahead.id, &mut ends), Ok(Some(code)), "{owner}: its end is seen");
+            match take_turn(&line, &machine, &behind.id, &mut turns) {
+                Ok(Turn::Mine(_)) => {}
+                _ => panic!("{owner}: the job behind takes the turn"),
+            }
+            change(&line, &behind.id, |job| {
+                job.state = JobState::Passed;
+                Ok(())
+            })
+            .expect("it ends");
+        }
     }
 
     /// A running job whose waiter holds its lock no more is lost, though another
@@ -1782,7 +1836,7 @@ mod tests {
         let _waiter = hold_waiter_lock(&line, &standing.id);
         let here = put(&line, cwd.path(), "w-3", &["true"]);
         change(&line, &here.id, running).expect("running");
-        assert_eq!(watch(&line, &here.id), Ok(None));
+        assert_eq!(watch(&line, &here.id, &mut HashSet::new()), Ok(None));
         let states: Vec<JobState> = [&gone, &standing, &here].iter().map(|job| line.job(&job.id).expect("a record").state).collect();
         assert_eq!(states, [JobState::Lost, JobState::Running, JobState::Running]);
     }
@@ -1810,14 +1864,15 @@ mod tests {
         let behind = put(&line, cwd.path(), "w-2", &["true"]);
         // As if the run had waited past the minute a waiter is given to take its lock.
         put_long_ago(&line, &orphan.id);
-        assert!(matches!(take_turn(&line, &machine, &behind.id), Ok(Turn::Wait)), "the run that stands keeps its place");
+        assert!(matches!(take_turn(&line, &machine, &behind.id, &mut HashSet::new()), Ok(Turn::Wait)), "the run that stands keeps its place");
         // Gone, the run lets its lock go; its pid, this test's, stands, as one another process took would.
         drop(held);
         // The waiter behind looks until its turn comes, as `run_job` does: in a line job that ran every
         // line test at once, the one look taken here gave it no turn (t-170263).
         let until = Instant::now() + Duration::from_secs(10);
+        let mut read = HashSet::new();
         let turn = loop {
-            match take_turn(&line, &machine, &behind.id) {
+            match take_turn(&line, &machine, &behind.id, &mut read) {
                 Ok(Turn::Wait) if Instant::now() < until => std::thread::sleep(machine.look_every),
                 turn => break turn,
             }
@@ -1905,8 +1960,9 @@ mod tests {
         // The waiter's pid is this test's, and stands: the lock's file alone tells the waiter is gone. The test
         // looks until the job ends, as a wait does: a process another test starts can hold the lock a moment.
         let until = Instant::now() + Duration::from_secs(10);
+        let mut read = HashSet::new();
         let code = loop {
-            match watch(&line, &job.id) {
+            match watch(&line, &job.id, &mut read) {
                 Ok(None) if Instant::now() < until => std::thread::sleep(machine.look_every),
                 code => break code,
             }
@@ -2257,7 +2313,7 @@ mod tests {
 
         line.set_pause(&Pause { by: "person".into(), since_ms: now_ms(), why: String::new(), until: None }).expect("paused");
         let held = put(&line, cwd.path(), "w-2", &["touch ran-held"]);
-        assert!(matches!(take_turn(&line, &machine, &held.id), Ok(Turn::Wait)), "nothing starts while paused");
+        assert!(matches!(take_turn(&line, &machine, &held.id, &mut HashSet::new()), Ok(Turn::Wait)), "nothing starts while paused");
         line.lift_pause().expect("resumed");
         assert_eq!(run_job(&line, &machine, &held.id, false), Ok(0));
         assert!(cwd.path().join("ran-held").exists());
@@ -2383,7 +2439,7 @@ mod tests {
         let behind = put(&line, cwd.path(), "w-2", &["echo behind"]);
 
         let machine = MachineRules { free: |_| Some(22 << 30), ..rules(&slots) };
-        assert!(matches!(take_turn(&line, &machine, &front.id), Ok(Turn::Wait)));
+        assert!(matches!(take_turn(&line, &machine, &front.id, &mut HashSet::new()), Ok(Turn::Wait)));
         assert_eq!(run_job(&line, &machine, &behind.id, false), Ok(0));
         let room = MachineRules { free: |_| Some(23 << 30), ..rules(&slots) };
         assert_eq!(run_job(&line, &room, &front.id, false), Ok(0));
@@ -2408,7 +2464,7 @@ mod tests {
         };
 
         let short = MachineRules { memory_is_short: || true, ..rules(&slots) };
-        assert!(matches!(take_turn(&line, &short, &job.id), Ok(Turn::Wait)));
+        assert!(matches!(take_turn(&line, &short, &job.id, &mut HashSet::new()), Ok(Turn::Wait)));
         assert_eq!(list(&short)["held"], "macOS says that memory runs short");
         let full = MachineRules { free: |_| Some(1 << 30), ..rules(&slots) };
         assert_eq!(list(&full)["jobs"][0]["held"], "the disk has less than its floor of 16 GiB free");

@@ -25,7 +25,7 @@
 //! behind it that have theirs. The window reads the records and never writes
 //! them: its buttons run `zo line`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
@@ -348,15 +348,30 @@ impl Line {
     /// Every job on the line, oldest put in first.
     #[must_use]
     pub fn jobs(&self) -> Vec<Job> {
+        self.jobs_but(&mut HashSet::new())
+    }
+
+    /// The jobs on the line but those whose records are in `ended`, oldest put
+    /// in first. A job that has ended never runs again, so who looks over and
+    /// over opens its record once: the ones found ended now are in the answer,
+    /// and their records in `ended`.
+    pub fn jobs_but(&self, ended: &mut HashSet<PathBuf>) -> Vec<Job> {
         let Ok(entries) = std::fs::read_dir(self.root.join(JOBS)) else {
             return Vec::new();
         };
-        let mut jobs: Vec<Job> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-            .filter_map(|path| read_job(&path).ok())
-            .collect();
+        let mut jobs = Vec::new();
+        for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+            if path.extension().is_none_or(|ext| ext != "json") || ended.contains(&path) {
+                continue;
+            }
+            let Ok(job) = read_job(&path) else {
+                continue;
+            };
+            if job.state.ended() {
+                ended.insert(path);
+            }
+            jobs.push(job);
+        }
         jobs.sort_by(|one, other| {
             one.queued_ms
                 .cmp(&other.queued_ms)
@@ -1171,6 +1186,47 @@ mod tests {
             4,
             "a quiet job's turn while another runs hides no place: {around_quiet:?}"
         );
+    }
+
+    /// Who looks over and over (`zo line wait`) opens the record of a job that
+    /// ended once; one that ends in between is in the next answer.
+    #[test]
+    fn a_reader_that_looks_again_opens_no_record_it_read_as_ended() {
+        let home = tempfile::tempdir().expect("a zo home");
+        let line = Line::at(home.path());
+        line.make().expect("folders");
+        let mut runs = Job {
+            state: JobState::Running,
+            ..job("1-a", "w-1", 1)
+        };
+        let waits = job("2-b", "w-2", 2);
+        let done = Job {
+            state: JobState::Passed,
+            ..job("3-c", "w-3", 3)
+        };
+        for job in [&runs, &waits, &done] {
+            line.save(job).expect("saved");
+        }
+        // A record that cannot be read for a moment is read at the next look.
+        let late = job("4-d", "w-4", 4);
+        std::fs::write(line.job_path(&late.id), "{").expect("half a record");
+
+        let mut ended = HashSet::new();
+        assert_eq!(
+            line.jobs_but(&mut ended),
+            vec![runs.clone(), waits.clone(), done.clone()]
+        );
+        assert_eq!(line.jobs_but(&mut ended), vec![runs.clone(), waits.clone()]);
+
+        runs.state = JobState::Failed;
+        line.save(&runs).expect("saved");
+        line.save(&late).expect("saved");
+        assert_eq!(
+            line.jobs_but(&mut ended),
+            vec![runs.clone(), waits.clone(), late.clone()]
+        );
+        assert_eq!(line.jobs_but(&mut ended), vec![waits.clone(), late.clone()]);
+        assert_eq!(line.jobs(), vec![runs, waits, done, late], "the whole line");
     }
 
     #[test]
