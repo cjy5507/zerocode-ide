@@ -889,6 +889,26 @@ impl Workspaces {
             .transpose()
     }
 
+    /// Whether a box this tab's page raises — `alert`, `confirm`, `prompt`,
+    /// the question before leaving — is the person's to answer: the tab is no
+    /// work browser, or they hold it or are taking it, which a page that asks
+    /// until it hears Yes lets them do only so. Asked on the window's own
+    /// thread, which may hold one of these locks already, so it waits for
+    /// neither: with the list out of reach the box is drawn, and a tab out of
+    /// reach is a work browser all the same.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn persons_box(&self, label: &str) -> bool {
+        let Ok(held) = self.held.try_lock() else {
+            return true;
+        };
+        held.get(label).is_none_or(|workspace| {
+            workspace
+                .state
+                .try_lock()
+                .is_ok_and(|state| persons_hand(&state))
+        })
+    }
+
     pub(crate) fn snapshots(&self) -> Result<Vec<Snapshot>, String> {
         self.lock()?
             .values()

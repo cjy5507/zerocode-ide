@@ -4368,6 +4368,25 @@ const gridPage = async (options = {}) => {
 };
 const written = (title) => GRID_CELLS.filter(([cell, value]) => title.split(" ").includes(`${cell}=${value}`)).length;
 
+await test("a_field_that_drops_what_it_shows_at_the_first_key_keeps_the_words_typed_and_enter_sends_them", async () => {
+  // A bookshop's search box (2026-12-25): an advertisement stands in it until the first key, and an empty one says so in a box.
+  const page = await browser.newPage();
+  try {
+    await page.setContent(`<form onsubmit="document.title = 'sent ' + this.q.value; return false;">
+      <input id="q" name="q" value="오늘의 책"
+        onkeydown="keys.push(event.keyCode); if (!this.dropped) { this.dropped = true; this.value = ''; }">
+      <input type="submit" value="검색"></form><script>const keys = [];</script>`);
+    const typed = await evalJson(page, typeInto("#q", "러스트"));
+    const after = await page.evaluate(() => [document.getElementById("q").value, keys.join()]);
+    assert(typed.ok && after[0] === "러스트", "the words are in the field", { typed, after });
+    assert(after[1] === "229", "one key goes down", after);
+    await evalJson(page, keyScript("enter"));
+    const title = await page.title();
+    assert(title === "sent 러스트", "the Enter dropped the words", title);
+    return title;
+  } finally { await page.close(); }
+});
+
 await test("a_canvas_grid_takes_no_cell_from_the_typing_alone_the_name_box_and_formula_bar_wait_for_enter", async () => {
   const grid = await gridPage();
   try {

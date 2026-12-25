@@ -8419,12 +8419,17 @@ impl computer_use::enter::Typer for LiveTyper<'_> {
         input_answered(&tauri::async_runtime::block_on(
             computer_use::with_code_entry_scope(
                 scope,
-                answer_browser_command(
-                    app,
-                    words,
-                    self.pane.as_deref(),
-                    workspace_revision,
-                    &mut None,
+                // Dropped but for whether it went (`input_answered`): what the
+                // page has to say stays for its agent's next answer.
+                OWN_LOOK.scope(
+                    (),
+                    answer_browser_command(
+                        app,
+                        words,
+                        self.pane.as_deref(),
+                        workspace_revision,
+                        &mut None,
+                    ),
                 ),
             ),
         ))
@@ -11068,7 +11073,7 @@ pub(super) fn found_answer(
 }
 
 tokio::task_local! {
-    /// The door's own look, whose answer its agent is not shown.
+    /// A command of the door's own, whose answer its agent is not shown.
     static OWN_LOOK: ();
 }
 
@@ -11419,9 +11424,25 @@ pub(super) async fn answer_browser_command(
             cmd::browser::shown(label);
         }
         if !answers_json(argv) && !one_object(&answer.stdout) {
+            #[cfg(any(target_os = "macos", test))]
+            if let Some(boxes) = cmd::browser::take_boxes(label) {
+                tell_boxes(&mut answer, &boxes.said(label), verb);
+            }
             let stands = |tab: &str| state.browser_records().contains_key(tab);
             name_new_tabs(&mut answer, &cmd::browser::take_new_tabs(label, stands));
         }
+    }
+    // A step of a walk or a recording whose page heard No, or was not left, did
+    // not do what it is there for. What else a page said there waits for its
+    // agent's next answer.
+    #[cfg(any(target_os = "macos", test))]
+    if let Some(label) = label
+        && answer.exit_code == 0
+        && !computer_use::confirm::agents_own()
+        && cmd::browser::boxes_heard_no(label)
+        && let Some(boxes) = cmd::browser::take_boxes(label)
+    {
+        answer = browser_refused(format!("zerocode-browser: {}", boxes.said(label)));
     }
     if answer.exit_code != 0 || !zerocode_core::agent_browser::sets_off(verb) {
         answer = undone(answer);
@@ -11447,24 +11468,41 @@ pub(super) async fn answer_browser_command(
 
 /// An answer, ended with the tabs its page has opened since the last one: a
 /// page opens its links where it likes, and nothing else tells their labels.
-/// Only the revision an answer ends with stands behind them.
 pub(super) fn name_new_tabs(answer: &mut zerocode_hookd::TeamAnswer, tabs: &[String]) {
+    for tab in tabs {
+        end_with(
+            answer,
+            &format!("새 탭이 열렸습니다: {tab} — zerocode-browser read {tab}\n"),
+        );
+    }
+}
+
+/// An answer that tells the boxes its page raised: a look in front of what it
+/// shows, which its agent may cut after the first lines (`read … | head`), an
+/// act and a refusal behind their own words.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn tell_boxes(answer: &mut zerocode_hookd::TeamAnswer, said: &str, verb: &str) {
+    if answer.exit_code == 0 && zerocode_core::agent_browser::observes(verb) {
+        answer.stdout.insert_str(0, said);
+    } else {
+        end_with(answer, said);
+    }
+}
+
+/// An answer, ended with `more`: only the revision it ends with stands behind.
+pub(super) fn end_with(answer: &mut zerocode_hookd::TeamAnswer, more: &str) {
     use zerocode_core::agent_browser::WORKSPACE_REVISION_LINE;
     let said = match answer.exit_code {
         0 => &mut answer.stdout,
         _ => &mut answer.stderr,
     };
     let last = said.trim_end().rfind('\n').map_or(0, |end| end + 1);
-    let mut at = if said[last..].starts_with(WORKSPACE_REVISION_LINE) {
+    let at = if said[last..].starts_with(WORKSPACE_REVISION_LINE) {
         last
     } else {
         said.len()
     };
-    for tab in tabs {
-        let named = format!("새 탭이 열렸습니다: {tab} — zerocode-browser read {tab}\n");
-        said.insert_str(at, &named);
-        at += named.len();
-    }
+    said.insert_str(at, more);
 }
 
 /// Whether an answer is one JSON object, asked for as JSON or not.

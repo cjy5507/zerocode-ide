@@ -427,6 +427,43 @@ mod own_look_regressions {
         );
     }
 
+    /// A box a page raises is the person's to answer in a tab of their own and
+    /// in one they hold by hand or are taking. In every other work browser — paused, brought
+    /// back with no agent, or out of reach for the moment — it is put away.
+    #[test]
+    fn a_page_box_is_the_persons_only_where_they_hold_the_tab() {
+        let workspaces = Workspaces::default();
+        assert!(workspaces.persons_box(TAB), "no work browser");
+        workspaces.register(TAB, Some(AGENT), false).unwrap();
+        workspaces.register("browser-back", None, true).unwrap();
+        assert!(!workspaces.persons_box(TAB));
+        assert!(!workspaces.persons_box("browser-back"));
+        for (mode, persons) in [
+            (Mode::Human, true),
+            (Mode::Paused, false),
+            (Mode::Agent, false),
+        ] {
+            let at = workspaces.snapshot(TAB).unwrap().unwrap().revision;
+            let mut handed = workspaces.transition(TAB, mode, at).unwrap();
+            assert_eq!(
+                workspaces.persons_box(TAB),
+                persons,
+                "on its way to {mode:?}"
+            );
+            handed.confirm_fence().unwrap();
+            handed.finish().unwrap();
+            assert_eq!(workspaces.persons_box(TAB), persons, "{mode:?}");
+        }
+        // The window's own thread may hold either lock as CEF asks: no wait.
+        let tab = workspaces.get(TAB).unwrap().unwrap();
+        let state = tab.lock().unwrap();
+        assert!(!workspaces.persons_box(TAB));
+        drop(state);
+        let list = workspaces.lock().unwrap();
+        assert!(workspaces.persons_box(TAB), "drawn, as it was before");
+        drop(list);
+    }
+
     /// A tab the person holds answers every agent verb at once and by name
     /// (t-67064) — a look as much as a change — and the agent's `open` beside
     /// it names that tab and the person's 「다시 맡기기」.
