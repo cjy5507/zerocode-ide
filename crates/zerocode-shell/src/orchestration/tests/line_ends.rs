@@ -21,6 +21,7 @@
 use super::restore::{Restoring, a_run, a_worker, row, say};
 use super::*;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use zerocode_core::line::{Job, Line};
 
 /// What whoever put a job in wrote of it — never the ledger's to repeat.
@@ -324,19 +325,25 @@ fn an_end_the_line_could_not_tell_is_told_once_by_the_ledger() {
     }
 }
 
-/// A window whose panes an agent runs in, as a room's letters ask, and whose
-/// returned pane goes on with another's conversation ([`Restoring`]).
-struct WithAgents(Restoring);
+/// A window whose panes an agent runs in, as a room's letters ask, and in which
+/// one pane after another goes on with the conversation of a pane that is gone.
+struct WithAgents {
+    host: Restoring,
+    gone: u32,
+    /// The terminal that shows its conversation now: every other shows its own.
+    shown_in: AtomicU32,
+}
 
 impl Host for WithAgents {
     fn agent_of(&self, _term: u32) -> Option<String> {
         Some("claude".to_string())
     }
     fn actor_for(&self, term: u32) -> Option<String> {
-        self.0.actor_for(term)
+        let now = self.shown_in.load(Ordering::Relaxed);
+        Some(test_actor(if term == now { self.gone } else { term }))
     }
     fn worktree_of(&self, term: u32) -> Option<std::path::PathBuf> {
-        self.0.worktree_of(term)
+        self.host.worktree_of(term)
     }
     fn split(
         &self,
@@ -348,7 +355,7 @@ impl Host for WithAgents {
         command: &str,
         token: &str,
     ) -> Option<u32> {
-        self.0.split(
+        self.host.split(
             team,
             leader_term,
             from_term,
@@ -359,40 +366,47 @@ impl Host for WithAgents {
         )
     }
     fn send(&self, term: u32, text: &str) -> bool {
-        self.0.send(term, text)
+        self.host.send(term, text)
     }
     fn capture(&self, term: u32) -> Option<String> {
-        self.0.capture(term)
+        self.host.capture(term)
     }
     fn focus(&self, term: u32) -> bool {
-        self.0.focus(term)
+        self.host.focus(term)
     }
     fn close(&self, term: u32) {
-        self.0.close(term);
+        self.host.close(term);
     }
 }
 
 /// A pane in no run binds its jobs' ends to itself, in its project's room. A
 /// restart retires that address, and the ledger tells each end where the pane
 /// the conversation goes on in reads its mail — not before that pane is back,
-/// at its address in the room, once, and in the run it chairs once it has one.
+/// at its address in the room, once, and in the run it chairs once it has one:
+/// the last such pane, when the conversation went on in several.
 #[test]
 fn an_end_a_pane_bound_to_itself_is_told_in_the_pane_its_conversation_goes_on_in() {
     const PEER: u32 = 1_971_920;
     const OLD: u32 = 1_971_921;
     const NEW: u32 = 1_971_922;
+    const LAST: u32 = 1_971_923;
     let _window = the_window();
     let _turn = one_beat_at_a_time();
     let checkout = tempfile::tempdir().expect("the project");
-    let host = WithAgents(Restoring::new(
-        checkout.path(),
-        NEW + 1,
-        (NEW, test_actor(OLD)),
-    ));
+    let host = WithAgents {
+        host: Restoring::new(checkout.path(), LAST + 1, (NEW, test_actor(OLD))),
+        gone: OLD,
+        shown_in: AtomicU32::new(NEW),
+    };
     let json = |team: &str, line: &str| -> serde_json::Value {
         serde_json::from_str(&say(&host, team, line)).expect("a JSON answer")
     };
-    let (peer, old, new) = ("team-end-peer", "team-end-old", "team-end-new");
+    let (peer, old, new, last) = (
+        "team-end-peer",
+        "team-end-old",
+        "team-end-new",
+        "team-end-last",
+    );
     let at = |team: &str| format!("pane:{team}/{}", zerocode_core::agent_teams::LEADER_PANE);
     seat_a_team(peer, PEER);
     seat_a_team(old, OLD);
@@ -414,7 +428,7 @@ fn an_end_a_pane_bound_to_itself_is_told_in_the_pane_its_conversation_goes_on_in
         said["run"].as_str().expect("the room").to_string()
     };
     let room = bound(51);
-    assert_eq!(bound(52), room);
+    assert_eq!([bound(52), bound(53)], [room.clone(), room.clone()]);
     let (_home, line) = a_line();
     let first = an_end(&line, 51, checkout.path(), &at(old), &room, Some(true));
 
@@ -446,18 +460,45 @@ fn an_end_a_pane_bound_to_itself_is_told_in_the_pane_its_conversation_goes_on_in
         "the pane did not read its end: {read}"
     );
 
-    let since = json(new, "run-create --name since")["runId"]
-        .as_str()
-        .expect("a run id")
-        .to_string();
+    // The conversation goes on in a second pane, and the first still stands.
+    seat_a_team(last, LAST);
+    host.shown_in.store(LAST, Ordering::Relaxed);
+    tick(&host, &[], clock());
     let second = an_end(&line, 52, checkout.path(), &at(old), &room, Some(true));
     super::super::line_ends::sweep_line(&line, clock());
     assert_eq!(
-        told_to(&letters_of_ends(&since)),
-        [(told_as(&second), format!("run:{since}"))]
+        told_to(&letters_of_ends(&room)),
+        [(told_as(&first), at(new)), (told_as(&second), at(last))]
     );
-    assert_eq!(letters_of_ends(&room).len(), 1);
-    for term in [PEER, NEW] {
+
+    let run_of = |name: &str| {
+        json(last, &format!("run-create --name {name}"))["runId"]
+            .as_str()
+            .expect("a run id")
+            .to_string()
+    };
+    let since = run_of("since");
+    let third = an_end(&line, 53, checkout.path(), &at(old), &room, Some(true));
+    super::super::line_ends::sweep_line(&line, clock());
+    assert_eq!(
+        told_to(&letters_of_ends(&since)),
+        [(told_as(&third), format!("run:{since}"))]
+    );
+
+    // The next window has forgotten which ends were told — another line stands
+    // in for it — and finds the pane in one more run by then.
+    let another = run_of("another");
+    let (_again, line) = a_line();
+    for n in [51, 52, 53] {
+        an_end(&line, n, checkout.path(), &at(old), &room, Some(true));
+    }
+    super::super::line_ends::sweep_line(&line, clock());
+    assert_eq!(
+        [&room, &since, &another].map(|run| letters_of_ends(run).len()),
+        [2, 1, 0],
+        "an end was told twice"
+    );
+    for term in [PEER, NEW, LAST] {
         crate::agent_teams::forget_term(term);
     }
 }

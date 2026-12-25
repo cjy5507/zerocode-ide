@@ -307,7 +307,18 @@ fn an_end_bound_in_the_room_is_handed_to_the_chair_its_pane_took_since() {
         .iter()
         .map(|message| &message["messageId"])
         .collect();
-    assert_eq!(ids, [&told["deliveredTo"]["messageId"]], "{read}");
+    let copy = &told["deliveredTo"]["messageId"];
+    assert_eq!(ids, [copy], "{read}");
+    let (run, letter) = bench
+        .ledger
+        .runs()
+        .iter()
+        .find_map(|run| Some((run, run.message(copy.as_str()?)?)))
+        .expect("the copy");
+    assert!(
+        !room::of_a_room(run, letter),
+        "the end is counted among the letters other panes wrote: {letter:?}"
+    );
 }
 
 /// Nobody speaks as the room. The leader-shaped pane — the one a run with no

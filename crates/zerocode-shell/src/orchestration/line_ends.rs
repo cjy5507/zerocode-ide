@@ -38,7 +38,8 @@
 //!   to borrow, and the record's facts are not the ledger's to vouch for.
 //! - **Once.** Under the end's name (`line::told_as`), which the line's own
 //!   letter carries as its subject too: not when a letter by that name stands
-//!   in the run, whoever sent it, and the ledger files one of its own a name.
+//!   in a run of that project, whoever sent it, and the ledger files one of its
+//!   own a name.
 //!
 //! A teller whose window stood when its tell failed is not the ledger's to
 //! speak for — that send may still land — so its failure stays in the record
@@ -172,14 +173,18 @@ fn ask(held: &LiveRuntime, line: &Line, end: &Job, now_ms: i64) -> Asked {
     let name = line::told_as(&end.id);
     let Some(found) = with_ledger_seats(|ledger, _| {
         ledger.run(&run).map(|row| {
-            let stands = row
-                .messages()
+            let ours = row.project.as_ref().map(|project| project.root.clone());
+            // Told where that pane read its mail then, which an earlier window may have found to be
+            // another run than now.
+            let stands = ledger
+                .runs()
                 .iter()
+                .filter(|one| one.project.as_ref().map(|project| &project.root) == ours.as_ref())
+                .flat_map(|one| one.messages())
                 .any(|mail| mail.subject.as_str() == name);
             // Where that pane reads its mail now: a run of this project it sits in since, else the
             // run the end was bound in.
             let read_at = back.as_deref().map(|seat| {
-                let ours = row.project.as_ref().map(|project| project.root.clone());
                 ledger
                     .seat_reader(seat)
                     .filter(|_| ledger.seated_root(seat) == ours)

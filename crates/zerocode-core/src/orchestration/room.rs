@@ -418,12 +418,14 @@ pub(super) fn reply_allowed(
 /// was written in its own run. Only an answer TO the room letter's writer: a
 /// worker's word filed under that thread with `--thread-id` and sent to its
 /// coordinator is not a room's (review t-105587). Nor is the end of a build
-/// line job, told the pane that put it in as that pane: no other pane wrote
-/// it, and the pane waits for it (2026-12-24 19:05, a pane three room letters
-/// had woken was not told that its job had passed).
+/// line job, told the pane that put it in as that pane, or copied by the line
+/// to where that pane reads since: no other pane wrote it, and the pane waits
+/// for it (2026-12-24 19:05, a pane three room letters had woken was not told
+/// that its job had passed).
 #[must_use]
 pub fn of_a_room(run: &super::Run, message: &super::Message) -> bool {
-    if message.from == message.to && crate::line::told_job(message.subject.as_str()).is_some() {
+    let its_own = message.from == message.to || message.author_seat.is_none();
+    if its_own && crate::line::told_job(message.subject.as_str()).is_some() {
         return false;
     }
     message.room.is_some()
