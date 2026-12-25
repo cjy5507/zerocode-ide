@@ -66,7 +66,8 @@ async fn e2e_context_in_the_pipe_prints_what_fills_the_window() {
 /// A skill typed while a turn runs is opened once, when its turn comes. It was
 /// opened as it was typed, and again as the queue handed it on: the model read
 /// the skill twice, the second time with all of the first as its `ARGUMENTS`.
-/// The effort it names opens its turn.
+/// The effort it names opens its turn, and a picture pasted into the line goes
+/// with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_skill_typed_mid_turn_reaches_the_model_once() {
     let layout = Layout::new();
@@ -82,7 +83,12 @@ async fn e2e_a_skill_typed_mid_turn_reaches_the_model_once() {
     run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run the held command\r").expect("send prompt");
     wait_for_path(&hold.join("started"), TEST_TIMEOUT);
-    run.send(b"/dual-brain the parser\r").expect("type the skill mid-turn");
+    let picture = layout.root.path().join("diagram.png");
+    image::RgbImage::new(1, 1).save(&picture).expect("a picture");
+    run.send(format!("/dual-brain the parser \x1b[200~{}\x1b[201~", picture.display()).as_bytes())
+        .expect("type the skill mid-turn");
+    run.wait_for("[Image #1]", TEST_TIMEOUT);
+    run.send(b"\r").expect("send the skill");
     run.wait_for("Queued follow-up inputs", TEST_TIMEOUT);
     fs::write(hold.join("release"), "").expect("let the held command end");
     // The held call, the answer that ends its turn, then the skill's turn.
@@ -95,7 +101,12 @@ async fn e2e_a_skill_typed_mid_turn_reaches_the_model_once() {
     let sent = request["messages"].as_array().expect("the messages sent");
     assert_eq!(sent.last().expect("the change of effort")["output_config"]["effort"], "low", "{request}");
     let turn = sent.iter().rfind(|message| message["role"] == "user").expect("the skill's turn").to_string();
-    for once in ["Base directory for this skill: ", "Review it twice.", "ARGUMENTS: the parser"] {
+    for once in [
+        "Base directory for this skill: ",
+        "Review it twice.",
+        "ARGUMENTS: the parser [Image #1]",
+        r#""type":"image""#,
+    ] {
         assert_eq!(turn.matches(once).count(), 1, "{once:?} in {turn}");
     }
     let shown = history_rows_raw(&capture)

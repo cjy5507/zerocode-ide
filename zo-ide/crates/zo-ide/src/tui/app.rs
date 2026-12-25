@@ -8371,7 +8371,12 @@ impl App {
                 self.ui.show_slash_input(trimmed, command);
                 self.asked = None;
                 self.slash(command);
-                return self.asked.take();
+                let mut asked = self.asked.take();
+                if let Some(Work::Turn(turn)) = asked.as_mut() {
+                    // The pictures pasted into the line go with its text.
+                    turn.image_paths.clone_from(&submission.image_paths);
+                }
+                return asked;
             }
             slash::Line::Plain | slash::Line::Path => {}
         }
@@ -9243,6 +9248,8 @@ impl App {
         let images = match load_submission_images(&input.image_paths) {
             Ok(images) => images,
             Err(error) => {
+                // The effort of the skill typed goes with its turn.
+                self.session_mut().opening_effort = None;
                 self.ui.note(SystemLevel::Error, &error);
                 return TurnOutcome {
                     summary: None,
