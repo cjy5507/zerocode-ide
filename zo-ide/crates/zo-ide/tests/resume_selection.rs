@@ -314,6 +314,15 @@ async fn unreadable_settings_stop_a_reopen_as_a_config_load_failure() {
     assert!(said.contains("startup stage config-load"), "{said}");
     assert!(!said.contains("which no longer serves it"), "{said}");
     assert_eq!(fixture.selection("behind-broken-settings")["provider"], "acme-own");
+    assert!(said.contains("settings.json: ") && !said.contains("Parse("), "{said}");
+
+    // A file that is there and cannot be read is named the same way.
+    let settings = fixture.root.path().join("config/settings.json");
+    fs::write(&settings, [0xff, 0xfe]).unwrap();
+    let refused = fixture.output(&["--status", "--permission-mode", "read-only"]).await;
+    assert!(!refused.status.success(), "opened: {}", String::from_utf8_lossy(&refused.stdout));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("settings.json: ") && !said.contains("Io("), "{said}");
 }
 
 /// One open reads the settings' `providers` once: a `providers` that is not
