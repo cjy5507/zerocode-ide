@@ -15,7 +15,8 @@
 //!    a worker, a gate or a handover needs a run somebody coordinates, so a
 //!    verb that names a room for any of them is refused (`refused_here`).
 //!    A room has no chair, and no chair must not read as "anybody may open
-//!    work".
+//!    work". Where a build line job's end will be told is mail as well
+//!    ([`super::line_notify`]).
 //! 2. **Nobody speaks as the room.** In a run with no coordinator record the
 //!    ledger signs a leader-shaped pane as `run:` — the operator voice a
 //!    worker obeys. A room has no coordinator record by design, so in a room
@@ -45,7 +46,14 @@ use super::{
 pub const PEERS_VERB: &str = "peers";
 
 /// What a room answers. Everything else needs a run somebody coordinates.
-pub const ROOM_VERBS: &[&str] = &[PEERS_VERB, "send", "ask", "reply", "check"];
+pub const ROOM_VERBS: &[&str] = &[
+    PEERS_VERB,
+    "send",
+    "ask",
+    "reply",
+    "check",
+    super::line_notify::VERB,
+];
 
 /// Room letters two panes may write each other, both ways together, between
 /// two of the person's inputs in either pane (`pair_allowed`): a question
@@ -346,7 +354,8 @@ pub(super) fn ask_allowed(
 /// counted in the room, both ways (review t-105450, held for v1.1.146). Not a
 /// room, or not a pane: nothing to count — a conversation a coordinator
 /// carries on in its own run is not counted here yet (review t-105808, 1:
-/// v1.1.147).
+/// v1.1.147). Nor is a pane's letter to itself, which the build line writes for
+/// it at the end of each job it put in: no two panes are talking.
 pub(super) fn pair_allowed(
     ledger: &Ledger,
     launcher: &dyn Launcher,
@@ -357,7 +366,10 @@ pub(super) fn pair_allowed(
     let Some(room) = ledger.run(run_id).filter(|run| run.is_room()) else {
         return Ok(());
     };
-    let Some(other) = to.and_then(|to| to.strip_prefix(PANE_ADDRESS_PREFIX)) else {
+    let Some(other) = to
+        .and_then(|to| to.strip_prefix(PANE_ADDRESS_PREFIX))
+        .filter(|other| *other != seat)
+    else {
         return Ok(());
     };
     let since = [seat, other]
@@ -405,9 +417,17 @@ pub(super) fn reply_allowed(
 /// coordinator's reply to the copy of a room letter is a room reply though it
 /// was written in its own run. Only an answer TO the room letter's writer: a
 /// worker's word filed under that thread with `--thread-id` and sent to its
-/// coordinator is not a room's (review t-105587).
+/// coordinator is not a room's (review t-105587). Nor is the end of a build
+/// line job, told the pane that put it in as that pane, or copied by the line
+/// to where that pane reads since: no other pane wrote it, and the pane waits
+/// for it (2026-12-24 19:05, a pane three room letters had woken was not told
+/// that its job had passed).
 #[must_use]
 pub fn of_a_room(run: &super::Run, message: &super::Message) -> bool {
+    let its_own = message.from == message.to || message.author_seat.is_none();
+    if its_own && crate::line::told_job(message.subject.as_str()).is_some() {
+        return false;
+    }
     message.room.is_some()
         || message
             .thread

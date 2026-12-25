@@ -401,8 +401,9 @@ pub(super) const BUDGET_SPENT: &str =
 /// [`WAKES_PER_HAND`] other room letters since the person last typed there.
 ///
 /// `None` the moment one waiting letter is not a room's: a `worker_done`, a
-/// coordinator's word or the ledger's news of the run behind a held room copy
-/// is pointed at as it always was. The ledger's notices to a pane no run holds
+/// coordinator's word, the end of the pane's own build line job or the
+/// ledger's news of the run behind a held room copy is pointed at as it always
+/// was. The ledger's notices to a pane no run holds
 /// that hang on no room letter's thread are passed over.
 /// `None` too for a room letter the budget still covers — counted here, once
 /// per letter (the newest of them), so a pointer said again for the same
@@ -436,9 +437,12 @@ pub(super) fn held_back(
              * the coordinator at its mail as it always did (review t-105844,
              * 1). One threaded on a room letter — the asked coordinator's
              * turn ended with no answer — is asked first, above, and stays a
-             * room reply, as in v1.1.145 (review t-105879, 1). */
+             * room reply, as in v1.1.145 (review t-105879, 1). The end of a
+             * job the pane put in, which the ledger tells after a restart, is
+             * the pane's own news. */
             if message.from == LEDGER_ITSELF
                 && (held.is_room() || message.to.starts_with(PANE_ADDRESS_PREFIX))
+                && zerocode_core::line::told_job(message.subject.as_str()).is_none()
             {
                 continue;
             }
@@ -625,6 +629,48 @@ mod tests {
         );
         person_at(TERM);
         assert_eq!(held(&ledger, &room, &to, TERM), None);
+    }
+
+    /// The end of a pane's own build line job is no other pane's letter: it
+    /// wakes the pane though the room letters have spent its budget, and those
+    /// wait on as they did — told by the line, or after a restart by the ledger.
+    #[test]
+    fn the_end_of_a_panes_own_build_job_wakes_it_past_the_budget() {
+        const END: &str = "zo-line-j-1795663698796-00a1";
+        let own = pane("team-room-s", "%8");
+        for (term, by_the_ledger) in [(71_046, false), (71_047, true)] {
+            let mut ledger = Ledger::new();
+            let mut team = Team::new("team-room-s", "token", 7);
+            let mut waits = None;
+            for at in 0..=WAKES_PER_HAND {
+                let news = letter(&own, "news");
+                typed(
+                    &mut ledger,
+                    &mut team,
+                    "%9",
+                    &words(&news),
+                    1_000 + at as i64,
+                );
+                let room = ledger.room_of(A).expect("a room").to_string();
+                waits = held(&ledger, &room, &own, term);
+            }
+            assert_eq!(waits, Some(BUDGET_SPENT));
+
+            let room = ledger.room_of(A).expect("a room").to_string();
+            if by_the_ledger {
+                let filed = ledger.post_seat_observation(&room, &own, "passed", END, 1_010);
+                assert_eq!(filed, 1);
+            } else {
+                let mut end = letter(&own, "passed");
+                end.extend(["--subject", END].map(str::to_string));
+                typed(&mut ledger, &mut team, "%8", &words(&end), 1_010);
+            }
+            assert_eq!(
+                held(&ledger, &room, &own, term),
+                None,
+                "told by the ledger: {by_the_ledger}"
+            );
+        }
     }
 
     /// A room reply wakes nobody — the asker has it as its tool's answer —

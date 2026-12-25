@@ -14,7 +14,10 @@
 //! For those ends the beat has the ledger tell, in the ledger's own voice: one
 //! `status` from the ledger itself at the address the job named, the road a
 //! window observation for one seat takes (`seat_observation`, t-67064) — a
-//! worker of the run the job was put in from, or a run's chair.
+//! worker of the run the job was put in from, or a run's chair. A pane's own
+//! address went with its window: such an end is told where the pane its
+//! conversation goes on in reads its mail (`project_scope::goes_on_at`), and
+//! waits for that pane to come back.
 //!
 //! - **The wall.** Only an end the pane that put the job in bound while its
 //!   window stood (`line-notify`, F1 of the review t-131831): the window held
@@ -35,7 +38,8 @@
 //!   to borrow, and the record's facts are not the ledger's to vouch for.
 //! - **Once.** Under the end's name (`line::told_as`), which the line's own
 //!   letter carries as its subject too: not when a letter by that name stands
-//!   in the run, whoever sent it, and the ledger files one of its own a name.
+//!   in a run of that project, whoever sent it, and the ledger files one of its
+//!   own a name.
 //!
 //! A teller whose window stood when its tell failed is not the ledger's to
 //! speak for — that send may still land — so its failure stays in the record
@@ -46,7 +50,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use zerocode_core::line::{self, Job, Line};
-use zerocode_core::orchestration::{RUN_ADDRESS_PREFIX, WORKER_ADDRESS_PREFIX};
+use zerocode_core::orchestration::{
+    PANE_ADDRESS_PREFIX, RUN_ADDRESS_PREFIX, WORKER_ADDRESS_PREFIX,
+};
 use zerocode_orchestrator::runtime_actor::RuntimeError;
 
 use crate::agent_teams::Host;
@@ -56,7 +62,8 @@ use super::{LiveRuntime, note_ledger_unwritten, project_scope, rang, runtime, wi
 /// What the beat holds of the line it reads: its stamp when last read — the
 /// records are read again only once it moves — the ends this window settled,
 /// told or not the ledger's to tell, and the ends the ledger could not be
-/// asked about yet, asked again each beat without reading the line.
+/// asked about yet or whose pane is not back, asked again each beat without
+/// reading the line.
 #[derive(Default)]
 struct Seen {
     stamp: Option<(PathBuf, u64)>,
@@ -73,7 +80,8 @@ fn memory() -> &'static Mutex<Seen> {
 enum Asked {
     /// Told, or not the ledger's to tell: not asked again.
     Settled,
-    /// The ledger could not be read or written: asked again on a later beat.
+    /// The ledger could not be read or written, or no pane goes on for the one
+    /// that bound the end: asked again on a later beat.
     Again,
 }
 
@@ -135,14 +143,16 @@ fn untold(job: &Job) -> bool {
             .is_some_and(|failed| failed.window_gone)
 }
 
-/// The run a job's end is told in, and the address told there: a run's chair,
-/// in that run, or a worker, in the run the pane that put the job in stood in
-/// (`notify_run`). A pane's address goes with its window: none.
+/// The run a job's end is bound in, and the address bound there: a run's chair,
+/// in that run, or a worker or a pane, in the run the window answered for the
+/// pane that put the job in (`notify_run`).
 fn addressed(job: &Job) -> Option<(String, String)> {
     let to = job.notify.as_deref()?;
     let run = match to.strip_prefix(RUN_ADDRESS_PREFIX) {
         Some(run) => run.to_string(),
-        None if to.starts_with(WORKER_ADDRESS_PREFIX) => job.notify_run.clone()?,
+        None if to.starts_with(WORKER_ADDRESS_PREFIX) || to.starts_with(PANE_ADDRESS_PREFIX) => {
+            job.notify_run.clone()?
+        }
         None => return None,
     };
     Some((run, to.to_string()))
@@ -153,23 +163,44 @@ fn ask(held: &LiveRuntime, line: &Line, end: &Job, now_ms: i64) -> Asked {
     let Some((run, to)) = addressed(end) else {
         return Asked::Settled;
     };
+    let back = match to.strip_prefix(PANE_ADDRESS_PREFIX) {
+        Some(gone) => match project_scope::goes_on_at(gone) {
+            None => return Asked::Again,
+            seat => seat,
+        },
+        None => None,
+    };
     let name = line::told_as(&end.id);
     let Some(found) = with_ledger_seats(|ledger, _| {
         ledger.run(&run).map(|row| {
-            let stands = row
-                .messages()
+            let ours = row.project.as_ref().map(|project| project.root.clone());
+            // Told where that pane read its mail then, which an earlier window may have found to be
+            // another run than now.
+            let stands = ledger
+                .runs()
                 .iter()
+                .filter(|one| one.project.as_ref().map(|project| &project.root) == ours.as_ref())
+                .flat_map(|one| one.messages())
                 .any(|mail| mail.subject.as_str() == name);
+            // Where that pane reads its mail now: a run of this project it sits in since, else the
+            // run the end was bound in.
+            let read_at = back.as_deref().map(|seat| {
+                ledger
+                    .seat_reader(seat)
+                    .filter(|_| ledger.seated_root(seat) == ours)
+                    .unwrap_or_else(|| (run.clone(), format!("{PANE_ADDRESS_PREFIX}{seat}")))
+            });
             (
                 ledger.line_end_bound(&end.id, &to, &run, end.queued_ms),
                 stands,
+                read_at,
             )
         })
     }) else {
         return Asked::Again;
     };
     // A run this ledger does not hold, or a letter about the end already there.
-    let Some((bound, false)) = found else {
+    let Some((bound, false, read_at)) = found else {
         return Asked::Settled;
     };
     if !bound {
@@ -182,6 +213,7 @@ fn ask(held: &LiveRuntime, line: &Line, end: &Job, now_ms: i64) -> Asked {
         ));
         return Asked::Settled;
     }
+    let (run, to) = read_at.unwrap_or((run, to));
     match held
         .actor
         .seat_observation(run, to, letter(line, end), name, now_ms)
@@ -220,7 +252,7 @@ fn letter(line: &Line, end: &Job) -> String {
     format!(
         "zo line {}: by the line's record, {} ({code}) at {at}; its log is {}. The line could \
          not tell this end: the pane that put the job in held a seat of a window that has \
-         restarted since, so the ledger tells it at the address that pane bound it to.",
+         restarted since, so the ledger tells it.",
         end.id,
         end.state.word(),
         line.log_path(&end.id).display(),

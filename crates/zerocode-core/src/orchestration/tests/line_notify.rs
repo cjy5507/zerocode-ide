@@ -2,9 +2,10 @@
 //! a build line job's end to the pane that puts the job in, before the job
 //! runs, so the ledger can tell that end itself when a window restart leaves
 //! the line no pane to tell it from. The ledger answers only for a job id, an
-//! address the run reads at — a worker of the run, or its chair — and a pane
-//! and a run of one known project; the answer is filed under the job's own
-//! name, and nothing else is written.
+//! address the run reads at — a worker of the run, or its chair — or the
+//! asking pane's own, and a pane and a run of one known project; the answer is
+//! filed under the job's own name, and nothing else is written. A pane no run
+//! holds binds in its project's room (`tests/peer_room.rs`).
 
 use super::letter_answers::as_leader_of;
 use super::*;
@@ -194,7 +195,11 @@ fn the_ledger_binds_no_end_it_could_not_tell_and_files_nothing_for_one() {
     );
 
     let a_pane = bind(&mut bench, &pane, A, JOB, "pane:team-1/%9", None);
-    refused(&a_pane, "a worker or a run's chair", "a pane's address");
+    refused(
+        &a_pane,
+        "the pane that puts the job in",
+        "another pane's address",
+    );
 
     let another_chair = bind(
         &mut bench,
@@ -246,6 +251,58 @@ fn the_ledger_binds_no_end_it_could_not_tell_and_files_nothing_for_one() {
             "a refused bind was filed under {name}"
         );
     }
+}
+
+/// A pane names itself by an address that goes with its window, and one that
+/// chairs a run or works in it reads nothing there. The end it binds to itself
+/// is answered at the address it does read, which the next window still knows.
+#[test]
+fn a_panes_own_address_is_bound_where_that_pane_reads_its_mail() {
+    let mut bench = Bench::new();
+    let (run, worker, seat) = a_run_of(&mut bench, A, "lines");
+    let team = bench.team.id.clone();
+    for (pane, job, read_at) in [
+        (agent_teams::LEADER_PANE, JOB, format!("run:{run}")),
+        (seat.as_str(), OTHER_JOB, format!("worker:{worker}")),
+    ] {
+        let own = format!("pane:{team}/{pane}");
+        let bound = bind(&mut bench, pane, A, job, &own, None);
+        assert_eq!(bound.reply.exit_code, 0, "{own}: {}", bound.reply.stderr);
+        let said: serde_json::Value = serde_json::from_str(&bound.reply.stdout).expect("JSON");
+        assert_eq!(
+            said,
+            serde_json::json!({ "job": job, "to": read_at, "run": run, "project": A })
+        );
+    }
+}
+
+/// The case of 2026-12-24 13:20: a pane stands in a run it neither chairs nor
+/// works in, where it never spoke, and names itself. Both the bind and the end
+/// were refused — 「a seat is answerable once it has spoken」 — though that very
+/// pane was speaking. The end is bound at its own address there, told there,
+/// and its `check` hands it over.
+#[test]
+fn a_pane_that_only_stands_in_a_run_is_told_the_end_it_bound_to_itself() {
+    const BESIDE: &str = "%9";
+    let mut bench = Bench::new();
+    let run = a_run_alone(&mut bench, A, "lines");
+    let own = format!("pane:{}/{BESIDE}", bench.team.id);
+    let stands = from_project(
+        &mut bench,
+        BESIDE,
+        A,
+        &["run-use", &run, "--retry-request", "stand-here"],
+    );
+    let stands: serde_json::Value = serde_json::from_str(&stands.reply.stdout).expect("JSON");
+    assert_eq!(stands["seated"], false, "the pane took the chair: {stands}");
+
+    let bound = bind(&mut bench, BESIDE, A, JOB, &own, None);
+    assert_eq!(bound.reply.exit_code, 0, "{}", bound.reply.stderr);
+    let end = the_line_tells_the_end(&mut bench, BESIDE, &run, &own, JOB);
+    let read = from_project(&mut bench, BESIDE, A, &["check"]);
+    assert_eq!(read.reply.exit_code, 0, "{}", read.reply.stderr);
+    let read: serde_json::Value = serde_json::from_str(&read.reply.stdout).expect("JSON");
+    assert_eq!(handed_over(&read), [end], "{read}");
 }
 
 /// The job the coordinator of run-193637 put in on 2026-12-19 and bound to its

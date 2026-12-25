@@ -11,9 +11,20 @@
 //! the end while it is still the window's own. The window holds this verb to
 //! a `send`'s boundary ([`super::project_scope::reach`]); the ledger answers
 //! only for a job id, an address the run reads at — a worker of the run, or
-//! its chair — and a pane and a run of one known project; and the answer is
-//! filed under the job's own name ([`crate::line::bound_as`]) as every named
-//! answer is. Nothing else is written: no letter, no row.
+//! its chair — or the asking pane's own, and a pane and a run of one known
+//! project; and the answer is filed under the job's own name
+//! ([`crate::line::bound_as`]) as every named answer is. Nothing else is
+//! written: no letter, no row.
+//!
+//! A pane names itself by an address that goes with its window, and a chair's
+//! pane reads nothing there while its window stands. So the answer names where
+//! that pane reads its mail ([`Ledger::seat_reader`]): the run it chairs or the
+//! worker it is, which the next window still knows, else its own address, in
+//! the run it stands in or its project's room once one is open — told after a
+//! restart in the pane its conversation goes on in (`line_ends`). In the four
+//! days to 2026-12-25 ten of 63 ends put in for a pane's own address were told
+//! to nobody: seven for a restart, two because the run the pane stood in did
+//! not know that address.
 //!
 //! The ledger tells an end only when such an answer stands for that job, at
 //! the address and in the run the line's record names, in the project the run
@@ -38,8 +49,8 @@
 //! line wrote them.
 
 use super::{
-    Draft, Ledger, MessageKind, RETRY_REQUEST, RUN_ADDRESS_PREFIX, ServedAnswer, Team,
-    WORKER_ADDRESS_PREFIX, Words, bound, sender,
+    Draft, Launcher, Ledger, MessageKind, RETRY_REQUEST, RUN_ADDRESS_PREFIX, ServedAnswer, Team,
+    WORKER_ADDRESS_PREFIX, Words, bound, pane_address, room, sender,
 };
 
 /// The verb, named once: the table, the plan, the window's boundary and `zo`.
@@ -52,7 +63,8 @@ pub const VERB: &str = "line-notify";
 pub struct Bound {
     /// The build line job.
     pub job: String,
-    /// Where its end is told: `worker:<id>` or `run:<id>`.
+    /// Where its end is told: `worker:<id>`, `run:<id>`, or the `pane:` address
+    /// of the pane that bound it, when no run seats that pane.
     pub to: String,
     /// The run it is told in.
     pub run: String,
@@ -61,12 +73,14 @@ pub struct Bound {
     pub project: String,
 }
 
-/// `line-notify --job <id> --to <worker:…|run:…> [--run <id>]` from the pane
-/// `team/pane`, working in `project` — the window's record of its folder:
+/// `line-notify --job <id> --to <worker:…|run:…|pane:…> [--run <id>]` from the
+/// pane `team/pane`, working in `project` — the window's record of its folder:
 /// `Some("")` for a pane in none it knows, `None` only for the window's own
-/// verbs. Answers the binding, or why the ledger could not tell that end.
+/// verbs. Answers the binding, a pane's own address as the one it reads its
+/// mail at, or why the ledger could not tell that end.
 pub(super) fn bind(
     ledger: &Ledger,
+    launcher: &dyn Launcher,
     team: &Team,
     pane: &str,
     words: &Words,
@@ -86,10 +100,16 @@ pub(super) fn bind(
              finds the binding by"
         ));
     }
-    let to = words
+    let asked = words
         .value("--to")
-        .ok_or("line-notify needs --to <worker:…|run:…>: where the job's end is told")?;
-    let run_id = bound(ledger, words, caller, seat)?;
+        .ok_or("line-notify needs --to <worker:…|run:…|pane:…>: where the job's end is told")?;
+    let own = pane_address((&team.id, pane));
+    let (run_id, to) = match ledger.seat_reader(seat).filter(|_| asked == own) {
+        Some(read_at) => read_at,
+        None => (bound(ledger, words, caller, seat)?, asked.to_string()),
+    };
+    // A room is held by the person's switch, and has no chair to tell.
+    room::reply_allowed(ledger, launcher, &run_id)?;
     match to.strip_prefix(RUN_ADDRESS_PREFIX) {
         Some(there) if there != run_id => {
             return Err(format!(
@@ -97,17 +117,17 @@ pub(super) fn bind(
                  (--run {there})"
             ));
         }
-        Some(_) => {}
-        None if to.starts_with(WORKER_ADDRESS_PREFIX) => {}
-        None => {
+        Some(_) if !room::signs_as_pane(ledger, &run_id) => {}
+        None if to == own || to.starts_with(WORKER_ADDRESS_PREFIX) => {}
+        _ => {
             return Err(format!(
-                "the ledger tells a build line job's end only to a worker or a run's chair, \
-                 not to {to}"
+                "the ledger tells a build line job's end only to a worker, a run's chair or \
+                 the pane that puts the job in, not to {to}"
             ));
         }
     }
     let from = sender(ledger, &team.leader_pane, &run_id, (&team.id, pane));
-    ledger.resolve_address(&run_id, to, &from)?;
+    ledger.resolve_address(&run_id, &to, &from)?;
     let here = project.filter(|root| !root.is_empty()).ok_or(
         "the project this pane works in is not known, so the ledger cannot tell a build line \
          job's end it puts in",
@@ -132,7 +152,7 @@ pub(super) fn bind(
     }
     serde_json::to_value(Bound {
         job: job.to_string(),
-        to: to.to_string(),
+        to,
         run: run_id,
         project: here.to_string(),
     })

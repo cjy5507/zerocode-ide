@@ -6,7 +6,14 @@ export async function installHarnessWaits(page) {
       let frame;
       const timer = setTimeout(() => {
         cancelAnimationFrame(frame);
-        reject(new Error(`Timed out waiting for ${label}`));
+        // A page held past the bound may meet this clock before its next frame: a state that came meanwhile has come
+        // (the 3D view's first frame, painted in 0.2 s, then held 9 s by the software renderer at load 14).
+        try {
+          if (predicate()) resolve();
+          else reject(new Error(`Timed out waiting for ${label}`));
+        } catch (error) {
+          reject(error);
+        }
       }, timeout);
       const check = () => {
         try {

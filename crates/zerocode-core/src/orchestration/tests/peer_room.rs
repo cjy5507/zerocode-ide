@@ -209,6 +209,118 @@ fn a_room_letter_is_refused_while_the_persons_switch_is_off() {
     );
 }
 
+/// `line-notify` for `job`'s end at `to` from the lone pane, as `zo line add`
+/// asks it.
+fn bind(bench: &mut Bench, launcher: &dyn Launcher, job: &str, to: &str) -> Decided {
+    let name = format!("zo-line-notify-{job}");
+    let line = [
+        "line-notify",
+        "--job",
+        job,
+        "--to",
+        to,
+        "--retry-request",
+        &name,
+    ];
+    typed(bench, launcher, LONE, Some(A), &line)
+}
+
+/// `job`'s end as its waiter tells it: as the lone pane, to itself, in the room
+/// it was bound in.
+fn tell_the_end(bench: &mut Bench, launcher: &dyn Launcher, job: &str, room: &str) -> Decided {
+    let (own, name) = (format!("pane:team-1/{LONE}"), format!("zo-line-{job}"));
+    let mut line = letter(&own, "passed");
+    line.extend(["--subject", &name, "--retry-request", &name, "--run", room].map(str::to_string));
+    let line: Vec<&str> = line.iter().map(String::as_str).collect();
+    typed(bench, launcher, LONE, Some(A), &line)
+}
+
+/// A pane no run holds reads its mail in its project's room, so the end of a
+/// build line job it binds to itself is bound there (`line-notify`) — once a
+/// letter opened the room, which a bind does not, while the person's switch is
+/// on, and at its own address alone: a room has no chair. The line tells every
+/// such end there, more of them than two panes may write each other unread.
+#[test]
+fn a_pane_no_run_holds_binds_its_jobs_ends_in_the_room_and_is_told_them_all() {
+    let mut bench = Bench::new();
+    let launcher = on();
+    let own = format!("pane:team-1/{LONE}");
+    let other = format!("pane:team-1/{OTHER}");
+    let job = |n: usize| format!("j-1795663698796-{n:04x}");
+
+    let early = refused(&bind(&mut bench, &launcher, &job(0), &own));
+    assert!(early.contains("no run in use"), "{early}");
+    assert!(bench.ledger.room_of(A).is_none(), "a bind opened a room");
+
+    answered(&send(&mut bench, &launcher, LONE, &other, "open-it"));
+    let room = the_room(&bench).id.clone();
+    let the_room_itself = format!("run:{room}");
+    let not_theirs: [(&str, &dyn Launcher, &str); 3] = [
+        (&other, &launcher, "the pane that puts the job in"),
+        (&the_room_itself, &launcher, "the pane that puts the job in"),
+        (&own, &Catalog(&["claude"]), MAIL_OFF),
+    ];
+    for (to, launcher, why) in not_theirs {
+        let said = refused(&bind(&mut bench, launcher, &job(0), to));
+        assert!(said.contains(why), "{to}: {said}");
+    }
+
+    for n in 1..=room::PAIR_LETTERS + 1 {
+        assert_eq!(
+            answered(&bind(&mut bench, &launcher, &job(n), &own)),
+            serde_json::json!({ "job": job(n), "to": own, "run": room, "project": A })
+        );
+        answered(&tell_the_end(&mut bench, &launcher, &job(n), &room));
+    }
+    assert_eq!(
+        the_room(&bench).unread(&own).len(),
+        room::PAIR_LETTERS + 1,
+        "an end was not told"
+    );
+}
+
+/// A pane that opens a run after it put a job in reads its mail in that run's
+/// chair from then on: the end told in the room is copied there, and the copy
+/// is the line's word too, not the chair's own handed back to nobody.
+#[test]
+fn an_end_bound_in_the_room_is_handed_to_the_chair_its_pane_took_since() {
+    const JOB: &str = "j-1795663698796-00a1";
+    let mut bench = Bench::new();
+    let launcher = on();
+    let own = format!("pane:team-1/{LONE}");
+    let other = format!("pane:team-1/{OTHER}");
+    answered(&send(&mut bench, &launcher, LONE, &other, "open-it"));
+    let room = the_room(&bench).id.clone();
+    answered(&bind(&mut bench, &launcher, JOB, &own));
+    answered(&typed(
+        &mut bench,
+        &launcher,
+        LONE,
+        Some(A),
+        &["run-create", "--name", "since"],
+    ));
+    let told = answered(&tell_the_end(&mut bench, &launcher, JOB, &room));
+    let read = answered(&typed(&mut bench, &launcher, LONE, Some(A), &["check"]));
+    let ids: Vec<&serde_json::Value> = read["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|message| &message["messageId"])
+        .collect();
+    let copy = &told["deliveredTo"]["messageId"];
+    assert_eq!(ids, [copy], "{read}");
+    let (run, letter) = bench
+        .ledger
+        .runs()
+        .iter()
+        .find_map(|run| Some((run, run.message(copy.as_str()?)?)))
+        .expect("the copy");
+    assert!(
+        !room::of_a_room(run, letter),
+        "the end is counted among the letters other panes wrote: {letter:?}"
+    );
+}
+
 /// Nobody speaks as the room. The leader-shaped pane — the one a run with no
 /// coordinator record signs as `run:` — signs as its pane in a room, and a
 /// letter to the room's own `run:` address is refused.

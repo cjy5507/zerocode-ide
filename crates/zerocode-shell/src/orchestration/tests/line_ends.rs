@@ -14,10 +14,14 @@
 //! And only a binding filed before the job was put in (review t-131848): a
 //! pane reads a job's id off the line once the job is in it, and the pane that
 //! put it in bound its end before that.
+//!
+//! A pane in no run binds its own address, which goes with its window: its end
+//! is told where the pane its conversation goes on in reads its mail.
 
-use super::restore::{Restoring, a_run, a_worker, row};
+use super::restore::{Restoring, a_run, a_worker, row, say};
 use super::*;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use zerocode_core::line::{Job, Line};
 
 /// What whoever put a job in wrote of it — never the ledger's to repeat.
@@ -318,6 +322,184 @@ fn an_end_the_line_could_not_tell_is_told_once_by_the_ledger() {
     );
     for pane in [WORKER, LEADER] {
         crate::agent_teams::forget_term(pane);
+    }
+}
+
+/// A window whose panes an agent runs in, as a room's letters ask, and in which
+/// one pane after another goes on with the conversation of a pane that is gone.
+struct WithAgents {
+    host: Restoring,
+    gone: u32,
+    /// The terminal that shows its conversation now: every other shows its own.
+    shown_in: AtomicU32,
+}
+
+impl Host for WithAgents {
+    fn agent_of(&self, _term: u32) -> Option<String> {
+        Some("claude".to_string())
+    }
+    fn actor_for(&self, term: u32) -> Option<String> {
+        let now = self.shown_in.load(Ordering::Relaxed);
+        Some(test_actor(if term == now { self.gone } else { term }))
+    }
+    fn worktree_of(&self, term: u32) -> Option<std::path::PathBuf> {
+        self.host.worktree_of(term)
+    }
+    fn split(
+        &self,
+        team: &str,
+        leader_term: u32,
+        from_term: u32,
+        pane: &str,
+        direction: zerocode_core::agent_teams::Direction,
+        command: &str,
+        token: &str,
+    ) -> Option<u32> {
+        self.host.split(
+            team,
+            leader_term,
+            from_term,
+            pane,
+            direction,
+            command,
+            token,
+        )
+    }
+    fn send(&self, term: u32, text: &str) -> bool {
+        self.host.send(term, text)
+    }
+    fn capture(&self, term: u32) -> Option<String> {
+        self.host.capture(term)
+    }
+    fn focus(&self, term: u32) -> bool {
+        self.host.focus(term)
+    }
+    fn close(&self, term: u32) {
+        self.host.close(term);
+    }
+}
+
+/// A pane in no run binds its jobs' ends to itself, in its project's room. A
+/// restart retires that address, and the ledger tells each end where the pane
+/// the conversation goes on in reads its mail — not before that pane is back,
+/// at its address in the room, once, and in the run it chairs once it has one:
+/// the last such pane, when the conversation went on in several.
+#[test]
+fn an_end_a_pane_bound_to_itself_is_told_in_the_pane_its_conversation_goes_on_in() {
+    const PEER: u32 = 1_971_920;
+    const OLD: u32 = 1_971_921;
+    const NEW: u32 = 1_971_922;
+    const LAST: u32 = 1_971_923;
+    let _window = the_window();
+    let _turn = one_beat_at_a_time();
+    let checkout = tempfile::tempdir().expect("the project");
+    let host = WithAgents {
+        host: Restoring::new(checkout.path(), LAST + 1, (NEW, test_actor(OLD))),
+        gone: OLD,
+        shown_in: AtomicU32::new(NEW),
+    };
+    let json = |team: &str, line: &str| -> serde_json::Value {
+        serde_json::from_str(&say(&host, team, line)).expect("a JSON answer")
+    };
+    let (peer, old, new, last) = (
+        "team-end-peer",
+        "team-end-old",
+        "team-end-new",
+        "team-end-last",
+    );
+    let at = |team: &str| format!("pane:{team}/{}", zerocode_core::agent_teams::LEADER_PANE);
+    seat_a_team(peer, PEER);
+    seat_a_team(old, OLD);
+    // The first letter opens the project's room.
+    json(
+        old,
+        &format!("send --to {} --type status --body hello", at(peer)),
+    );
+    let bound = |n: u32| {
+        let id = zerocode_core::line::new_id(ENDED_MS - 700_000, n);
+        let said = json(
+            old,
+            &format!(
+                "line-notify --job {id} --to {} --retry-request zo-line-notify-{id}",
+                at(old)
+            ),
+        );
+        assert_eq!(said["to"], at(old), "{said}");
+        said["run"].as_str().expect("the room").to_string()
+    };
+    let room = bound(51);
+    assert_eq!([bound(52), bound(53)], [room.clone(), room.clone()]);
+    let (_home, line) = a_line();
+    let first = an_end(&line, 51, checkout.path(), &at(old), &room, Some(true));
+
+    // The restart: the pane is gone, and the window's memory of it.
+    crate::agent_teams::forget_term(OLD);
+    crate::orchestration::project_scope::forget_seat_conversations_for_tests();
+    super::super::line_ends::sweep_line(&line, clock());
+    assert!(
+        letters_of_ends(&room).is_empty(),
+        "an end was told with no pane to read it"
+    );
+
+    seat_a_team(new, NEW);
+    tick(&host, &[], clock());
+    for _ in 0..2 {
+        super::super::line_ends::sweep_line(&line, clock());
+    }
+    assert_eq!(
+        told_to(&letters_of_ends(&room)),
+        [(told_as(&first), at(new))]
+    );
+    let read = json(new, "check");
+    assert!(
+        read["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| message["subject"] == told_as(&first)),
+        "the pane did not read its end: {read}"
+    );
+
+    // The conversation goes on in a second pane, and the first still stands.
+    seat_a_team(last, LAST);
+    host.shown_in.store(LAST, Ordering::Relaxed);
+    tick(&host, &[], clock());
+    let second = an_end(&line, 52, checkout.path(), &at(old), &room, Some(true));
+    super::super::line_ends::sweep_line(&line, clock());
+    assert_eq!(
+        told_to(&letters_of_ends(&room)),
+        [(told_as(&first), at(new)), (told_as(&second), at(last))]
+    );
+
+    let run_of = |name: &str| {
+        json(last, &format!("run-create --name {name}"))["runId"]
+            .as_str()
+            .expect("a run id")
+            .to_string()
+    };
+    let since = run_of("since");
+    let third = an_end(&line, 53, checkout.path(), &at(old), &room, Some(true));
+    super::super::line_ends::sweep_line(&line, clock());
+    assert_eq!(
+        told_to(&letters_of_ends(&since)),
+        [(told_as(&third), format!("run:{since}"))]
+    );
+
+    // The next window has forgotten which ends were told — another line stands
+    // in for it — and finds the pane in one more run by then.
+    let another = run_of("another");
+    let (_again, line) = a_line();
+    for n in [51, 52, 53] {
+        an_end(&line, n, checkout.path(), &at(old), &room, Some(true));
+    }
+    super::super::line_ends::sweep_line(&line, clock());
+    assert_eq!(
+        [&room, &since, &another].map(|run| letters_of_ends(run).len()),
+        [2, 1, 0],
+        "an end was told twice"
+    );
+    for term in [PEER, NEW, LAST] {
+        crate::agent_teams::forget_term(term);
     }
 }
 

@@ -597,12 +597,32 @@ pub(super) fn continuing(
 }
 
 /// The `(old, new)` pairs this process has already told the ledger about
-/// ([`continue_seat`]), so the beat does not ask again every second. Process
-/// memory: after the next restart both seats are gone, and both are told the
-/// pane the conversation goes on in then.
-fn continued() -> &'static Mutex<std::collections::HashSet<(String, String)>> {
-    static TOLD: OnceLock<Mutex<std::collections::HashSet<(String, String)>>> = OnceLock::new();
-    TOLD.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+/// ([`continue_seat`]), oldest first, so the beat does not ask again every
+/// second. Process memory: after the next restart both seats are gone, and
+/// both are told the pane the conversation goes on in then.
+fn continued() -> &'static Mutex<Vec<(String, String)>> {
+    static TOLD: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    TOLD.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// The pane the conversation that wrote from the seat `old` goes on in — the
+/// last of them, when it went on in several — once the beat saw it there
+/// ([`continue_seat`]) and while that pane stands. The pairs are let go before
+/// the pane table is asked: [`continuing`] takes the two the other way round.
+pub(super) fn goes_on_at(old: &str) -> Option<String> {
+    let seats: Vec<String> = continued()
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .iter()
+        .rev()
+        .filter(|(was, _)| was == old)
+        .map(|(_, now)| now.clone())
+        .collect();
+    let teams = crate::agent_teams::teams();
+    seats.into_iter().find(|seat| {
+        seat.split_once('/')
+            .is_some_and(|(team, _)| teams.contains_key(team))
+    })
 }
 
 /// The ledger is told that `one`'s conversation goes on in its new pane
@@ -623,7 +643,7 @@ pub(super) fn continue_seat(held: &LiveRuntime, one: &Continuing, now_ms: i64) {
     continued()
         .lock()
         .unwrap_or_else(|held| held.into_inner())
-        .insert((one.old.clone(), one.new.clone()));
+        .push((one.old.clone(), one.new.clone()));
     {
         let mut store = seat_conversations()
             .lock()

@@ -79,6 +79,18 @@ export async function testBoardWaits(browser, origin, ok) {
       !before && after.error === null && after.snapshots === 0
         && after.labels.includes("Held snapshot") && faults.length === 0,
       JSON.stringify({ before, ...after, faults }));
+
+    const held = await page.evaluate(async () => {
+      const hold = (ms) => { for (const end = performance.now() + ms; performance.now() < end;); };
+      const said = (wait) => wait.then(() => "came", (late) => late.message);
+      let drawn = false;
+      const came = said(window.__UNTIL__(() => drawn, "a frame that holds its page", 100));
+      requestAnimationFrame(() => { drawn = true; hold(300); });
+      const never = said(window.__UNTIL__(() => false, "a state that never comes", 100));
+      return { came: await came, never: await never };
+    });
+    ok("a wait whose page was held past its bound reads the state before it calls it late",
+      held.came === "came" && held.never === "Timed out waiting for a state that never comes", JSON.stringify(held));
   } finally { await page.close(); }
 }
 

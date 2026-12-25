@@ -52,9 +52,10 @@ const REFUSAL: &str = "orchestration: send changes the ledger, so it needs --ret
 /// there. Asked `line-notify` (t-131644), it writes its arguments one a line and the pane it was called
 /// from to `$ORC_SEEN.bound`, then answers as a window too old to know the verb (`$ORC_BIND` is
 /// `unknown`), does not answer for half a minute (`silent`), refuses four seconds later (`late`), or
-/// binds — a second later when `$ORC_BIND` is `slow`: the job, the address and the run its `--run`
-/// names, else `$ORC_RUN`, refusing as the window does when there is none, and writing the second it
-/// answered in to `$ORC_SEEN.answered`. Asked `run-current`, it answers the run `$ORC_RUN` names, or
+/// binds — a second later when `$ORC_BIND` is `slow`: the job, the address — `$ORC_READS_AT`, when it is
+/// set, for a pane that reads its mail elsewhere — and the run its `--run` names, else `$ORC_RUN`,
+/// refusing as the window does when there is none, and writing the second it answered in to
+/// `$ORC_SEEN.answered`. Asked `run-current`, it answers the run `$ORC_RUN` names, or
 /// that the pane stands in none, as the window does, and writes nothing — or, with `$ORC_CURRENT` set
 /// to `silent`, does not answer for half a minute. Any other verb it writes, its arguments one a line
 /// and the pane it was called from, to `$ORC_SEEN`; it refuses as the window does when `$ORC_REFUSE`
@@ -76,7 +77,7 @@ if [ "${1:-}" = line-notify ]; then
   done
   if [ -z "$run" ]; then printf '%s\n' 'orchestration: no run in use — run-create or run-use first' >&2; exit 1; fi
   date +%s > "$ORC_SEEN.answered"
-  printf '{"job":"%s","to":"%s","run":"%s","project":"/p/.git"}\n' "$job" "$to" "$run"
+  printf '{"job":"%s","to":"%s","run":"%s","project":"/p/.git"}\n' "$job" "${ORC_READS_AT:-$to}" "$run"
   exit 0
 fi
 if [ "${1:-}" = run-current ]; then
@@ -406,6 +407,37 @@ fn zo_line_add_binds_its_jobs_end_to_the_pane_that_puts_it_in() {
     assert!(fixture.record(&job).get("notify_run").is_none(), "{}", fixture.record(&job));
     fixture.told(&job, "chair");
     fixture.settled(&job);
+}
+
+/// A pane names itself, and the window answers where that pane reads its mail: itself in its project's
+/// room, or the run it chairs. The job's record keeps that answer, so its end is told there — by the
+/// line, and by the ledger when a restart has retired the pane's own address.
+#[test]
+fn zo_line_add_tells_a_panes_own_end_where_the_window_says_that_pane_reads() {
+    let fixture = Fixture::new();
+    let own = "pane:team-1/%1";
+    for (seen, reads_at, kept, told_in) in
+        [("room", None, (own, Some(PUT_RUN)), PUT_RUN), ("chair", Some("run:run-9"), ("run:run-9", None), "run-9")]
+    {
+        let mut command = fixture.zo(PANE, seen);
+        if let Some(reads_at) = reads_at {
+            command.env("ORC_READS_AT", reads_at).env("ORC_RUN", "run-9");
+        }
+        let output = command
+            .args(["line", "add", "--owner", seen, "--cap", "90s", "--notify", own, "--", "sh", "-c", "exit 0"])
+            .output()
+            .expect("zo line add");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && !said.contains("warning"), "{seen}: {said}");
+        let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).expect("the receipt");
+        let job = receipt["job"].as_str().expect("the job's id").to_owned();
+        assert_eq!(value(&fixture.bound(seen), "--to"), Some(own), "{seen}: the address asked");
+        let record = fixture.record(&job);
+        assert_eq!((record["notify"].as_str(), record["notify_run"].as_str()), (Some(kept.0), kept.1), "{record}");
+        let words = fixture.told(&job, seen);
+        assert_eq!((value(&words, "--to"), value(&words, "--run")), (Some(kept.0), Some(told_in)), "{words:?}");
+        fixture.settled(&job);
+    }
 }
 
 /// Red → green (t-131644, F1 of the review t-131848): `zo line add` puts its job in after the window
