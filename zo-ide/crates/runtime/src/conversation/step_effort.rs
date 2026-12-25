@@ -796,16 +796,16 @@ where
             .and_then(|state| state.next)
     }
 
-    /// Upper bound on reasoning effort while recovering from empty streams,
-    /// or `None` when not retrying or when the active wire keys its prompt
-    /// cache on effort (`ProviderKind::effort_keys_the_cache`), where lowering
-    /// and restoring effort would rewrite the cached prefix.
+    /// Upper bound on reasoning effort while recovering from empty streams, or
+    /// `None` when not retrying. Claude keeps its effort: one lowered and put
+    /// back wrote its cached conversation twice. Another provider may lose the
+    /// cached prefix as well, for an answer the turn would go without.
     pub(super) fn effective_effort_ceiling(&self) -> Option<EffortLevel> {
         let cap = self.empty_retry_effort_cap?;
         if self
             .wire_model()
             .and_then(|(model, _)| ::api::metadata_for_model(model))
-            .is_some_and(|meta| meta.provider.effort_keys_the_cache())
+            .is_some_and(|meta| meta.provider == ::api::ProviderKind::Anthropic)
         {
             return None;
         }
@@ -1446,7 +1446,7 @@ mod tests {
     fn a_step_is_graded_only_where_the_judgment_moved_what_the_request_carried() {
         use zerocode_core::step_effort::{NOT_CARRIED, SAME_AS_RULE};
         // Held on this wire: the request never carried the move.
-        let held = graded_after(RouteTaskComplexity::Large, false, Some("anthropic_cache_prefix"));
+        let held = graded_after(RouteTaskComplexity::Large, false, Some("cache_prefix"));
         assert_eq!((held.agreed, held.not_compared), (None, Some(NOT_CARRIED)));
         // A recording seat: nothing carried either.
         let recording = graded_after(RouteTaskComplexity::Large, false, None);

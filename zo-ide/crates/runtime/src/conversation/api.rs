@@ -65,8 +65,7 @@ pub struct ApiRequest {
     /// Per-request reasoning-effort **ceiling**, or `None` for no upper bound.
     /// Unlike `effort_step`, a ceiling never raises an already-lower level
     /// and never enables thinking when the client has none configured. Set
-    /// while recovering from empty streams on providers whose prompt cache does
-    /// not key on effort.
+    /// while recovering from empty streams, except on Claude.
     pub effort_ceiling: Option<::api::EffortLevel>,
     /// Per-turn wire-model override, or `None` for the client's bound model.
     /// The runtime sets it VERBATIM when an Anthropic safety classifier declines
