@@ -97,6 +97,8 @@ MCP 도구 호출 하나의 한도는 60초다. 서버 설정의 `toolCallTimeou
 | `TurnEnd`(`Stop`) | 까닭을 새 입력으로 삼아 이어서 일한다 | 턴이 끝난다 |
 | `PreCompact` | 자동 압축을 건너뛴다 | 그대로 압축한다 |
 
+본 대화의 한 답에서 함께 부른 읽기와 도우미는 그 뒤에 훅이 있어도 나란히 돈다. 훅은 부른 순서대로 하나씩 돈다.
+
 JSON의 다른 칸은 종료 코드가 `0`일 때 `hookSpecificOutput` 안에 적는다: `additionalContext`(모델만 읽는 글), `permissionDecision`과 `updatedInput`(`PreToolUse`), `updatedMCPToolOutput`(`PostToolUse`, 도구의 결과를 바꾼다). `systemMessage`는 맨 바깥에 적는다. `{"continue": false, "stopReason": …}`도 맨 바깥에 적으며 그 까닭으로 거절한다. `TurnEnd`에서는 턴을 그대로 끝낸다.
 
 GPT 모델은 파일을 `apply_patch`로 고친다. `matcher`가 `Edit`이나 `Write`에 맞고 `apply_patch`에는 맞지 않는 훅은 패치가 그렇게 바꾸는 파일마다 한 번씩, `tool_name`이 `Edit`이나 `Write`이고 `tool_input`이 `{"file_path": <전체 경로>}`인 호출로 돈다(`old_string`과 `content`는 없다). `PreToolUse`에서 한 파일을 거절하면 패치 전체가 멈추고, `"permissionDecision": "allow"`는 훅이 패치의 모든 파일을 허락해야 듣는다. 이 호출의 `updatedInput`은 쓰지 않고 경고로 한 번 알리며, 그와 함께 온 `allow`는 세지 않는다. `PostToolUse`에는 지워지거나 옮겨 가서 없는 파일을 알리지 않고, 한 파일을 거절해도 그 훅은 나머지 파일에 마저 돈다. `apply_patch`에 맞는 훅은 패치 전체를 `tool_input.input`으로 한 번 받는다.
