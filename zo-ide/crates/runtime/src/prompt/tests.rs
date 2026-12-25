@@ -2538,6 +2538,22 @@ fn renders_instruction_file_metadata() {
     assert!(rendered.contains("Project rules"));
 }
 
+/// Two rule files on the way up to a folder are told apart, each by the folder
+/// its rules hold for. One in `.zo` holds for the folder above it.
+#[test]
+fn a_rule_file_is_named_with_the_folder_it_holds_for() {
+    let files = ["/w/AGENTS.md", "/w/.zo/context.md", "/w/pkg/AGENTS.md"].map(|path| ContextFile {
+        path: PathBuf::from(path),
+        content: format!("The rules of {path}"),
+        globs: Vec::new(),
+        always_apply: true,
+    });
+    let rendered = render_instruction_files(&files);
+    for (heading, file) in ["AGENTS.md (scope: /w)", "context.md (scope: /w)", "AGENTS.md (scope: /w/pkg)"].iter().zip(&files) {
+        assert!(rendered.contains(&format!("## {heading}\n\n{}", file.content)), "{rendered}");
+    }
+}
+
 #[test]
 fn git_status_snapshot_small_passes_through_unchanged() {
     // A clean-ish repo's status is embedded verbatim (no summary line).

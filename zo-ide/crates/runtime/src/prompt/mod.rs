@@ -1692,7 +1692,7 @@ fn render_instruction_files(files: &[ContextFile]) -> String {
         let consumed = rendered_content.chars().count().min(remaining_chars);
         remaining_chars = remaining_chars.saturating_sub(consumed);
 
-        sections.push(format!("## {}", describe_instruction_file(file, files)));
+        sections.push(format!("## {}", describe_instruction_file(file)));
         sections.push(rendered_content);
     }
     sections.join("\n\n")
@@ -1763,16 +1763,16 @@ fn stable_content_hash(content: &str) -> u64 {
     hasher.finish()
 }
 
-fn describe_instruction_file(file: &ContextFile, files: &[ContextFile]) -> String {
+/// A file's name and the folder its rules hold for: the one it lies in, or
+/// the one above it for a file in `.zo`.
+fn describe_instruction_file(file: &ContextFile) -> String {
     let path = display_context_path(&file.path);
-    let scope = files
-        .iter()
-        .filter_map(|candidate| candidate.path.parent())
-        .find(|parent| file.path.starts_with(parent))
-        .map_or_else(
-            || "workspace".to_string(),
-            |parent| parent.display().to_string(),
-        );
+    let scope = file
+        .path
+        .ancestors()
+        .skip(1)
+        .find(|folder| folder.file_name().is_none_or(|name| name != ".zo"))
+        .map_or_else(|| "workspace".to_string(), |folder| folder.display().to_string());
     format!("{path} (scope: {scope})")
 }
 
