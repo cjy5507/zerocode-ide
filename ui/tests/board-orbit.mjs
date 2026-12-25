@@ -249,7 +249,10 @@ const openPaintedOrbit = async (page, fixture) => {
   await openOrbit(page, fixture);
   await page.evaluate((timeout) => window.__UNTIL__(
     () => window.__ORBIT__().frames > 0, "the first visible 3D frame", timeout,
-  ), ORBIT_ACTION_MS);
+  ).catch((late) => {
+    // No frame asked, none given by the browser and none drawn read alike without the view's own counts.
+    throw new Error(`${late.message}: ${JSON.stringify({ hidden: document.hidden, ...window.__ORBIT__() })}`);
+  }), ORBIT_ACTION_MS);
 };
 
 /* 한 구간 동안 이 보기가 건 rAF와 그린 그림의 수. */
