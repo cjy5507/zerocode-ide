@@ -36,9 +36,7 @@ mod original_observation_regressions {
                 error.starts_with(code) && error.contains("zerocode-browser marks browser-1")
             })
         };
-        for verb in [
-            "click", "type", "fill", "upload", "goto", "close", "scroll", "find",
-        ] {
+        for verb in ["click", "type", "fill", "upload", "goto", "scroll", "find"] {
             assert!(
                 says(
                     workspaces.begin_at("browser-1", Some("pane-a"), verb, None),
@@ -323,6 +321,110 @@ mod own_look_regressions {
                 "{refusal}"
             );
         }
+    }
+
+    /// An agent closes a tab that stands as it opened it without a look: a
+    /// page that hangs answers none. One the person had, or another agent, is
+    /// looked at first.
+    #[test]
+    fn a_tab_that_stands_as_it_was_opened_is_closed_without_a_look() {
+        const OTHER: &str = "term-22";
+        for (hands, taken) in [
+            (&[][..], true),
+            (&[(Mode::Human, AGENT), (Mode::Agent, AGENT)], false),
+            (&[(Mode::Agent, OTHER)], false),
+        ] {
+            let workspaces = Workspaces::default();
+            workspaces.register(TAB, Some(AGENT), false).unwrap();
+            for &(mode, owner) in hands {
+                let at = workspaces.snapshot(TAB).unwrap().unwrap().revision;
+                let mut handed = workspaces
+                    .transition_owned(TAB, mode, at, Some(owner))
+                    .unwrap();
+                handed.confirm_fence().unwrap();
+                handed.finish().unwrap();
+            }
+            let owner = hands.last().map_or(AGENT, |&(_, owner)| owner);
+            let close = workspaces.begin_at(TAB, Some(owner), "close", None);
+            assert_eq!(close.is_ok(), taken, "{hands:?}");
+            if let Err(refused) = close {
+                assert!(
+                    refused.starts_with("workspace_observation_required: "),
+                    "{refused}"
+                );
+            }
+        }
+    }
+
+    /// So does one whose page stopped answering after its agent had seen it:
+    /// the look that timed out asks for another before a press, not before the
+    /// tab is closed.
+    #[test]
+    fn a_tab_whose_page_stops_answering_after_a_look_is_closed_by_its_agent() {
+        let workspaces = Workspaces::default();
+        workspaces.register(TAB, Some(AGENT), false).unwrap();
+        let read = || {
+            workspaces
+                .begin_at(TAB, Some(AGENT), "read", None)
+                .unwrap()
+                .unwrap()
+        };
+        read().finish_observation().unwrap();
+        read().settle(Dispatch::Uncertain);
+        let refused = |verb| workspaces.begin_at(TAB, Some(AGENT), verb, None).err();
+        let press = refused("click");
+        assert!(
+            press
+                .as_ref()
+                .is_some_and(|error| error.starts_with("workspace_observation_required: ")),
+            "{press:?}"
+        );
+        assert_eq!(refused("close"), None);
+    }
+
+    /// What an agent hears of a page that keeps silent is what the door lets
+    /// it do: close the tab as it saw it last, and tell the person of one
+    /// that was in other hands since.
+    #[test]
+    fn a_silent_tab_is_to_be_closed_only_where_its_agent_may_close_it() {
+        let workspaces = Workspaces::default();
+        workspaces.register(TAB, Some(AGENT), false).unwrap();
+        workspaces
+            .begin_at(TAB, Some(AGENT), "read", None)
+            .unwrap()
+            .unwrap()
+            .finish_observation()
+            .unwrap();
+        let told_and_refused = || {
+            let told = workspaces.after_failed_look(TAB, Some(AGENT), false);
+            let refused = match workspaces.begin_at(TAB, Some(AGENT), "close", None) {
+                Ok(close) => {
+                    close.unwrap().settle(Dispatch::NotSent);
+                    None
+                }
+                Err(refused) => Some(refused),
+            };
+            (
+                told.unwrap()
+                    .contains(&format!("zerocode-browser close {TAB}")),
+                refused,
+            )
+        };
+        assert_eq!(told_and_refused(), (true, None));
+        for mode in [Mode::Human, Mode::Agent] {
+            let at = workspaces.snapshot(TAB).unwrap().unwrap().revision;
+            let mut handed = workspaces.transition(TAB, mode, at).unwrap();
+            handed.confirm_fence().unwrap();
+            handed.finish().unwrap();
+        }
+        let (told, refused) = told_and_refused();
+        assert!(!told, "told to close a tab the door keeps");
+        assert!(
+            refused
+                .as_ref()
+                .is_some_and(|error| error.starts_with("workspace_changed: ")),
+            "{refused:?}"
+        );
     }
 
     /// A tab the person holds answers every agent verb at once and by name
@@ -639,8 +741,8 @@ mod own_look_regressions {
             stale(TAB),
             look_first(TAB),
             moved_since_look(TAB),
-            look_unanswered(TAB, true),
-            look_unanswered(TAB, false),
+            look_unanswered(TAB, true, true),
+            look_unanswered(TAB, false, false),
             person_controlled(TAB),
             paused(TAB, Resume::Observe),
             paused(TAB, Resume::Person),
@@ -693,8 +795,8 @@ mod own_look_regressions {
             stale(TAB),
             look_first(TAB),
             moved_since_look(TAB),
-            look_unanswered(TAB, true),
-            look_unanswered(TAB, false),
+            look_unanswered(TAB, true, true),
+            look_unanswered(TAB, false, false),
             person_controlled(TAB),
             paused(TAB, Resume::Observe),
             paused(TAB, Resume::Person),
@@ -1795,7 +1897,8 @@ mod boundary_tests {
         let workspaces = owned();
         observe(&workspaces);
         for entry in zerocode_core::agent_browser::BROWSER_VERBS {
-            if !entry.changes_page {
+            // A tab that stands as it was opened is closed without a look.
+            if !entry.changes_page || entry.word == "close" {
                 continue;
             }
             assert!(
@@ -3006,7 +3109,10 @@ mod session_regrant_tests {
     #[test]
     fn a_paused_refusal_says_who_lifts_it_and_what_to_do() {
         for (resume, next) in [
-            (Resume::Observe, "새로 본 뒤 이어 가세요"),
+            (
+                Resume::Observe,
+                "새로 본 뒤 이어 가세요. 페이지가 계속 답하지 않으면 사람에게 알리세요",
+            ),
             (Resume::Person, "사람이 풀 때까지 멈추세요"),
         ] {
             let said = paused(TAB, resume);

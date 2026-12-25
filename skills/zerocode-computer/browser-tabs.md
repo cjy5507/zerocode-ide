@@ -114,9 +114,13 @@ mode (`agent`, `person` or `paused`), your last look's revision and the
 tab's current one, and shows no title or address for a tab out of your
 hands. A look whose page did not answer also says
 `workspace_look_unanswered`: whether the page is still loading, and to look
-once more before telling the person. A recipe uses observations made during its current
-run; include a read before its managed actions. It discards recorded control
-revisions. A code handoff keeps the original revision while the person answers.
+once more. If it still does not answer, do as the answer says: `close` the
+tab and open the page anew, or tell the person - when closing would lose
+something, when you do not know what came of what you just sent, or when the
+tab was in other hands since your last look. A recipe uses observations made
+during its current run; include a read before its managed actions. It discards
+recorded control revisions. A code handoff keeps the original revision while
+the person answers.
 Working-tab `viewport` requests report that application cannot be confirmed.
 The ownership check uses the current window's terminal identity. The browser
 bridge also requires its existing capability token. Ownership prevents

@@ -697,6 +697,22 @@ fn standing(session: &Session, app: &str) -> Value {
         .collect()
 }
 
+/// The app's windows once two lists in a row are alike: a program's windows
+/// may still be opening when it says it is up, and a list of that moment is
+/// no other's.
+fn standing_still(session: &Session, app: &str) -> Value {
+    let mut windows = standing(session, app);
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = standing(session, app);
+        if now == windows {
+            break;
+        }
+        windows = now;
+    }
+    windows
+}
+
 /// A control another window of its app stands over is pressed where it is, the
 /// first time it is asked (m-221501): by its words and by its number, in its
 /// own window, with no window moved, raised or brought forward — so it is the
@@ -724,7 +740,7 @@ fn a_control_under_a_window_of_its_app_is_pressed_where_it_is() {
         for by in ["words", "number"] {
             let fixture = Fixture::start(&program, &root, mode, &format!("{mode}-{by}"));
             let (app, target) = (fixture.app(), fixture.target());
-            let before = standing(&session, &app);
+            let before = standing_still(&session, &app);
             let mut road = Road::default();
             let look =
                 json!({"app": app, "windowId": target, "noScreenshot": true, "background": true});
