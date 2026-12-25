@@ -209,6 +209,8 @@ pub struct IdleGap {
     /// What this request wrote that any lifetime would have written — its
     /// new content, not a rewrite an expiry forced.
     pub written_tokens: u64,
+    /// The conversation ended and no refresh was spent on it.
+    pub ended_unkept: bool,
 }
 
 /// The recorded pauses, arranged so the expected cost of a plan is a handful
@@ -219,6 +221,8 @@ pub struct IdleProfile {
     written_tokens: u64,
     /// Prefix waiting on a conversation that never came back.
     ended_prefix_tokens: u64,
+    /// The part of it that refreshes were spent on.
+    ended_kept_tokens: u64,
     /// The pauses that did end, longest first, with the running sum of their
     /// prefixes: `returned[i].1` is the prefix of every pause at least as
     /// long as `returned[i].0`.
@@ -233,9 +237,13 @@ impl IdleProfile {
         for gap in gaps {
             profile.requests += 1;
             profile.written_tokens += gap.written_tokens;
-            match gap.until_next {
-                Some(pause) => returned.push((pause, gap.prefix_tokens)),
-                None => profile.ended_prefix_tokens += gap.prefix_tokens,
+            if let Some(pause) = gap.until_next {
+                returned.push((pause, gap.prefix_tokens));
+            } else {
+                profile.ended_prefix_tokens += gap.prefix_tokens;
+                if !gap.ended_unkept {
+                    profile.ended_kept_tokens += gap.prefix_tokens;
+                }
             }
         }
         returned.sort_unstable_by(|left, right| right.0.cmp(&left.0));
@@ -287,10 +295,10 @@ fn refresh_every(ttl: CacheTtl) -> Duration {
 }
 
 /// What the `refresh`-th refresh of a conversation reads back, summed over
-/// the profile: the prefix of every pause that outlasted it, and of every
-/// conversation that never came back.
-fn refresh_reads(profile: &IdleProfile, every: Duration, refresh: u32) -> u64 {
-    profile.returned_beyond(every * refresh) + profile.ended_prefix_tokens
+/// the profile: the prefix of every pause that outlasted it, and `ended`, that
+/// of the conversations that never came back.
+fn refresh_reads(profile: &IdleProfile, every: Duration, refresh: u32, ended: u64) -> u64 {
+    profile.returned_beyond(every * refresh) + ended
 }
 
 /// The expected lifetime-dependent input cost of one request under `ttl` with
@@ -317,13 +325,14 @@ fn as_f64(count: u64) -> f64 {
 
 /// The fewest refreshes at `ttl` that cost the least over `profile`. No
 /// refresh past the longest pause anyone came back from can save anything,
-/// so the search stops there.
+/// so the search stops there. A conversation that never came back counts
+/// against them where refreshes were spent on it.
 #[must_use]
 pub fn cheapest_refreshes(rates: CacheRates, profile: &IdleProfile, ttl: CacheTtl) -> u32 {
-    cheapest_refreshes_with_cost(rates, profile, ttl).0
+    cheapest_refreshes_with_cost(rates, profile, ttl, profile.ended_kept_tokens).0
 }
 
-fn cheapest_refreshes_with_cost(rates: CacheRates, profile: &IdleProfile, ttl: CacheTtl) -> (u32, f64) {
+fn cheapest_refreshes_with_cost(rates: CacheRates, profile: &IdleProfile, ttl: CacheTtl, ended: u64) -> (u32, f64) {
     let every = refresh_every(ttl);
     let reach = profile.longest_return().saturating_sub(ttl.lifetime());
     let most = u32::try_from(reach.as_nanos().div_ceil(every.as_nanos().max(1))).unwrap_or(u32::MAX);
@@ -334,7 +343,7 @@ fn cheapest_refreshes_with_cost(rates: CacheRates, profile: &IdleProfile, ttl: C
     let mut reads = 0_u64;
     let mut best = (0, plan_cost(rates, profile, ttl, 0, reads));
     for refreshes in 1..=most {
-        reads += refresh_reads(profile, every, refreshes);
+        reads += refresh_reads(profile, every, refreshes, ended);
         let cost = plan_cost(rates, profile, ttl, refreshes, reads);
         if cost < best.1 {
             best = (refreshes, cost);
@@ -347,20 +356,27 @@ fn cheapest_refreshes_with_cost(rates: CacheRates, profile: &IdleProfile, ttl: C
 /// `refresh` allows them. A tie keeps the earlier lifetime and the fewer
 /// refreshes, so an empty profile plans the provider's default and no
 /// refresh at all.
+///
+/// The lifetimes are compared with every conversation that never came back
+/// counting against the refreshes, for these are credited with every pause
+/// that did end, also where the program was closed and sent none. Without that
+/// weight the short lifetime would win for somebody who closes a conversation
+/// and opens it again within the hour, and each return would write it anew.
 #[must_use]
 pub fn cheapest_plan(rates: CacheRates, profile: &IdleProfile, ttls: &[CacheTtl], refresh: bool) -> CachePlan {
-    let mut best: Option<(CachePlan, f64)> = None;
+    let mut best: Option<(CacheTtl, f64)> = None;
     for &ttl in ttls {
-        let (refreshes, cost) = if refresh {
-            cheapest_refreshes_with_cost(rates, profile, ttl)
+        let cost = if refresh {
+            cheapest_refreshes_with_cost(rates, profile, ttl, profile.ended_prefix_tokens).1
         } else {
-            (0, plan_cost(rates, profile, ttl, 0, 0))
+            plan_cost(rates, profile, ttl, 0, 0)
         };
         if best.is_none_or(|(_, least)| cost < least) {
-            best = Some((CachePlan { ttl, refreshes }, cost));
+            best = Some((ttl, cost));
         }
     }
-    best.map(|(plan, _)| plan).unwrap_or_default()
+    let ttl = best.map(|(ttl, _)| ttl).unwrap_or_default();
+    CachePlan { ttl, refreshes: if refresh { cheapest_refreshes(rates, profile, ttl) } else { 0 } }
 }
 
 /// How the host asked the conversation's lifetime to be chosen.
@@ -511,6 +527,12 @@ pub fn conversation_refreshes(model: &str, ttl: CacheTtl) -> u32 {
 /// it wrote that any lifetime would have written. A refresh row is neither a
 /// request nor a pause — it is what this module adds — and a request beside
 /// the turn does not end the pause it falls in.
+///
+/// On a conversation that did not come back and holds no refresh after its
+/// last request nothing was spent: a one-shot run, a window that was closed,
+/// or nobody was sending refreshes. Counted as kept for nothing, those take
+/// refreshes from the conversations that wait: on this machine's fourteen days
+/// to 2026-12-26 they left 8 where 18 are cheapest.
 #[must_use]
 pub fn idle_gaps_under(root: &Path, provider: &str, since: SystemTime, sub_agent_prefix: &str) -> Vec<IdleGap> {
     let since_ms = since
@@ -519,18 +541,31 @@ pub fn idle_gaps_under(root: &Path, provider: &str, since: SystemTime, sub_agent
     let Ok(sessions) = std::fs::read_dir(root) else {
         return Vec::new();
     };
-    let mut gaps = Vec::new();
+    let mut gaps: Vec<IdleGap> = Vec::new();
+    let mut refreshing_since = u64::MAX;
+    let mut ended_unrefreshed = Vec::new();
     for session in sessions.flatten() {
         if session.file_name().to_string_lossy().starts_with(sub_agent_prefix) {
             continue;
         }
-        let rows: Vec<_> = crate::prompt_cache::read_request_ledger(&session.path().join("requests.jsonl"))
+        let mut rows: Vec<_> = crate::prompt_cache::read_request_ledger(&session.path().join("requests.jsonl"))
             .into_iter()
-            .filter(|row| {
-                !row.refresh && !row.beside_turn && row.provider == provider && row.ts_unix_ms >= since_ms
-            })
+            .filter(|row| !row.beside_turn && row.provider == provider && row.ts_unix_ms >= since_ms)
             .collect();
+        for refresh in rows.iter().filter(|row| row.refresh) {
+            refreshing_since = refreshing_since.min(refresh.ts_unix_ms);
+        }
+        let last = rows.iter().max_by_key(|row| row.ts_unix_ms).map(|row| (row.refresh, row.ts_unix_ms));
+        rows.retain(|row| !row.refresh);
         gaps.extend(session_gaps(&rows));
+        if let Some((false, asked_ms)) = last {
+            ended_unrefreshed.push((gaps.len() - 1, asked_ms));
+        }
+    }
+    // Before the first refresh on record no request had one after it, whoever
+    // was there.
+    for (at, asked_ms) in ended_unrefreshed {
+        gaps[at].ended_unkept = asked_ms >= refreshing_since;
     }
     gaps
 }
@@ -565,6 +600,7 @@ fn session_gaps(rows: &[crate::prompt_cache::RequestLedgerRow]) -> Vec<IdleGap> 
                     .map(|next| Duration::from_millis(next.ts_unix_ms.saturating_sub(row.ts_unix_ms))),
                 prefix_tokens: prefix(row),
                 written_tokens,
+                ended_unkept: false,
             }
         })
         .collect()
@@ -591,6 +627,8 @@ mod tests {
         note_conversation_touch, outlived_on_the_wall_clock, CacheRates, CachePlan, CacheTtl,
         IdleGap, IdleProfile, TtlChoice,
     };
+    use crate::prompt_cache::RequestLedgerRow;
+    use std::path::Path;
     use std::time::{Duration, Instant, SystemTime};
 
     /// The next request after a pause past the entry's lifetime writes the
@@ -665,7 +703,7 @@ mod tests {
     }
 
     fn gap(until_next: Option<Duration>, prefix_tokens: u64, written_tokens: u64) -> IdleGap {
-        IdleGap { until_next, prefix_tokens, written_tokens }
+        IdleGap { until_next, prefix_tokens, written_tokens, ended_unkept: false }
     }
 
     thread_local! {
@@ -687,7 +725,8 @@ mod tests {
     fn cheapest_refreshes_count_by_count(rates: CacheRates, profile: &IdleProfile, ttl: CacheTtl) -> (u32, f64) {
         let every = super::refresh_every(ttl);
         let cost_of = |refreshes: u32| {
-            let reads: u64 = (1..=refreshes).map(|refresh| super::refresh_reads(profile, every, refresh)).sum();
+            let ended = profile.ended_prefix_tokens;
+            let reads: u64 = (1..=refreshes).map(|refresh| super::refresh_reads(profile, every, refresh, ended)).sum();
             super::plan_cost(rates, profile, ttl, refreshes, reads)
         };
         let reach = profile.longest_return().saturating_sub(ttl.lifetime());
@@ -734,7 +773,8 @@ mod tests {
         for (at, profile) in records.iter().enumerate() {
             for rates in [OPUS_5_5, standard] {
                 for ttl in CacheTtl::ALL {
-                    let (refreshes, cost) = super::cheapest_refreshes_with_cost(rates, profile, ttl);
+                    let ended = profile.ended_prefix_tokens;
+                    let (refreshes, cost) = super::cheapest_refreshes_with_cost(rates, profile, ttl, ended);
                     let (expected, expected_cost) = cheapest_refreshes_count_by_count(rates, profile, ttl);
                     assert_eq!(
                         (refreshes, cost.to_bits()),
@@ -761,7 +801,7 @@ mod tests {
         );
         let ttl = CacheTtl::FiveMinutes;
         let counts: u64 = 959;
-        let (_, one_pass) = lookups_of(|| super::cheapest_refreshes_with_cost(OPUS_5_5, &profile, ttl));
+        let (_, one_pass) = lookups_of(|| cheapest_refreshes(OPUS_5_5, &profile, ttl));
         let (_, count_by_count) = lookups_of(|| cheapest_refreshes_count_by_count(OPUS_5_5, &profile, ttl));
         assert_eq!(one_pass, 2 * counts + 1);
         assert_eq!(count_by_count, counts * (counts + 1) / 2 + counts + 1);
@@ -848,65 +888,114 @@ mod tests {
         assert_eq!(CacheTtl::from_label("1h").map(CacheTtl::lifetime), Some(minutes(60)));
     }
 
+    /// A request recorded `at` minutes into the record.
+    fn asked(at: u64, cache_read: u32, cache_creation: u32) -> RequestLedgerRow {
+        RequestLedgerRow {
+            ts_unix_ms: 1_000 + at * 60_000,
+            provider: "anthropic".to_string(),
+            cache_read,
+            cache_creation,
+            ..Default::default()
+        }
+    }
+
+    /// A refresh recorded `at` minutes into the record.
+    fn refreshed(at: u64, cache_read: u32) -> RequestLedgerRow {
+        RequestLedgerRow { refresh: true, ..asked(at, cache_read, 0) }
+    }
+
+    fn record(root: &Path, session: &str, rows: &[RequestLedgerRow]) {
+        let folder = root.join(session);
+        std::fs::create_dir_all(&folder).expect("session dir");
+        let lines: Vec<_> = rows.iter().map(|row| serde_json::to_string(row).expect("row")).collect();
+        std::fs::write(folder.join("requests.jsonl"), lines.join("\n")).expect("rows");
+    }
+
+    fn recorded_gaps(root: &Path) -> Vec<IdleGap> {
+        super::idle_gaps_under(root, "anthropic", SystemTime::UNIX_EPOCH, "agent-")
+    }
+
     /// The recorded pauses come from foreground sessions only, one pause per
     /// request of the named provider, a refresh row being neither; a request
-    /// after a pause past the shortest lifetime counts only what it added.
+    /// after a pause past the shortest lifetime counts only what it added. Of
+    /// two conversations that did not come back, refreshes were spent on one.
     #[test]
     fn the_record_is_the_foreground_sessions_requests_and_their_pauses() {
-        let root = std::env::temp_dir().join(format!(
-            "zo-cache-policy-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_nanos())
-        ));
-        let row = |ts: u64, read: u32, written: u32, provider: &str, refresh: bool| {
-            let row = crate::prompt_cache::RequestLedgerRow {
-                ts_unix_ms: ts,
-                provider: provider.to_string(),
-                cache_read: read,
-                cache_creation: written,
-                refresh,
-                ..Default::default()
-            };
-            serde_json::to_string(&row).expect("row") + "\n"
-        };
-        let write = |dir: &str, rows: &[String]| {
-            std::fs::create_dir_all(root.join(dir)).expect("session dir");
-            std::fs::write(root.join(dir).join("requests.jsonl"), rows.concat()).expect("rows");
-        };
-        let minute = 60_000;
-        let beside_the_turn = crate::prompt_cache::RequestLedgerRow {
-            ts_unix_ms: 1_000 + 2 * minute,
-            provider: "anthropic".to_string(),
-            cache_read: 12_000,
-            beside_turn: true,
-            ..Default::default()
-        };
-        write(
+        let root = tempfile::tempdir().expect("a record");
+        record(
+            root.path(),
             "session-1",
             &[
-                row(1_000, 0, 10_000, "anthropic", false),
-                row(1_000 + minute, 10_000, 2_000, "anthropic", false),
-                serde_json::to_string(&beside_the_turn).expect("row") + "\n",
-                row(1_000 + 5 * minute, 12_000, 0, "anthropic", true),
-                row(1_000 + 21 * minute, 0, 15_000, "anthropic", false),
-                row(1_000 + 22 * minute, 0, 9_000, "openai", false),
+                asked(0, 0, 10_000),
+                asked(1, 10_000, 2_000),
+                RequestLedgerRow { beside_turn: true, ..asked(2, 12_000, 0) },
+                refreshed(5, 12_000),
+                asked(21, 0, 15_000),
+                RequestLedgerRow { provider: "openai".to_string(), ..asked(22, 0, 9_000) },
+                asked(51, 0, 16_000),
             ],
         );
-        write("agent-7", &[row(1_000, 0, 50_000, "anthropic", false)]);
+        record(root.path(), "session-2", &[asked(30, 0, 40_000), refreshed(34, 40_000)]);
+        record(root.path(), "agent-7", &[asked(0, 0, 50_000)]);
 
-        let mut gaps = super::idle_gaps_under(&root, "anthropic", std::time::UNIX_EPOCH, "agent-");
-        gaps.sort_by_key(|gap| gap.until_next.unwrap_or(Duration::MAX));
-        std::fs::remove_dir_all(&root).ok();
+        let mut gaps = recorded_gaps(root.path());
+        gaps.sort_by_key(|gap| (gap.until_next.unwrap_or(Duration::MAX), gap.prefix_tokens));
 
         assert_eq!(
             gaps,
             vec![
                 gap(Some(minutes(1)), 10_000, 10_000),
                 gap(Some(minutes(20)), 12_000, 2_000),
-                gap(None, 15_000, 3_000),
+                gap(Some(minutes(30)), 15_000, 3_000),
+                IdleGap { ended_unkept: true, ..gap(None, 16_000, 1_000) },
+                gap(None, 40_000, 40_000),
             ]
+        );
+    }
+
+    /// A one-shot run ends with its turn and nobody is left to refresh its
+    /// entry: however many there are, they are no reason to refresh less for
+    /// somebody who comes back after an hour.
+    #[test]
+    fn runs_that_ended_with_their_program_do_not_shorten_the_refreshes_of_those_that_wait() {
+        let root = tempfile::tempdir().expect("a record");
+        let cheapest = || {
+            cheapest_refreshes(OPUS_5_5, &IdleProfile::new(recorded_gaps(root.path())), CacheTtl::FiveMinutes)
+        };
+        for person in 0..5 {
+            let rows = [asked(1_000, 0, 200_000), refreshed(1_004, 200_000), asked(1_060, 0, 201_000)];
+            record(root.path(), &format!("session-person-{person}"), &rows);
+        }
+        assert_eq!(cheapest(), 13, "thirteen refreshes keep an entry to the hour");
+        for run in 0..40 {
+            record(root.path(), &format!("session-run-{run}"), &[asked(1_004 + run, 0, 200_000)]);
+        }
+        assert_eq!(cheapest(), 13, "nobody paid for the runs that ended");
+
+        // Before the first refresh on record nothing tells a run from somebody
+        // who waits, so those count as kept for nothing.
+        for run in 0..40 {
+            record(root.path(), &format!("session-old-run-{run}"), &[asked(run, 0, 200_000)]);
+        }
+        assert_eq!(cheapest(), 0);
+    }
+
+    /// Nobody is there to refresh a conversation that is closed and opened
+    /// again within the hour: it keeps the longer lifetime, also where another
+    /// one is being refreshed.
+    #[test]
+    fn a_conversation_opened_again_within_the_hour_keeps_the_longer_lifetime() {
+        let root = tempfile::tempdir().expect("a record");
+        record(root.path(), "session-waiting", &[asked(0, 100_000, 15_000), refreshed(4, 100_000)]);
+        for closed in 0..3 {
+            let turns: Vec<_> =
+                (0..12).map(|turn| asked(10 + turn / 3 * 27 + turn % 3, 100_000, 15_000)).collect();
+            record(root.path(), &format!("session-closed-{closed}"), &turns);
+        }
+        let profile = IdleProfile::new(recorded_gaps(root.path()));
+        assert_eq!(
+            cheapest_plan(OPUS_5_5, &profile, &CacheTtl::ALL, true),
+            CachePlan { ttl: CacheTtl::OneHour, refreshes: 0 }
         );
     }
 }
